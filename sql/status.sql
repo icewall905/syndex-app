@@ -55,6 +55,7 @@ CREATE OR REPLACE VIEW lab_status_open_incidents AS
   SELECT i.*
   FROM lab_health_incident i LEFT JOIN lab_health_incident parent ON parent.id = i.suppressed_by
   WHERE i.resolved_at IS NULL AND lab_status_availability(i.kind, i.check_name)
+    AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=i.entity)
     AND (parent.id IS NULL OR parent.resolved_at IS NOT NULL
          OR NOT lab_status_availability(parent.kind, parent.check_name));
 
@@ -67,6 +68,7 @@ LANGUAGE sql STABLE AS $$
            min(s.since) FILTER (WHERE s.status IN ('down', 'degraded')) AS since
     FROM lab_health_check c LEFT JOIN lab_health_state s ON s.check_id = c.id
     WHERE c.enabled AND lab_status_availability(c.kind, c.name)
+      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)
     GROUP BY c.entity
   ), r AS (
     SELECT x.child AS route, x.parent AS backend, lab_status_label(x.evidence->>'rule') AS label,
@@ -84,7 +86,8 @@ LANGUAGE sql STABLE AS $$
     LEFT JOIN lab_health_check c ON c.entity = r.route AND c.name = 'route'
     LEFT JOIN lab_health_state s ON s.check_id = c.id
     LEFT JOIN availability a ON a.entity = r.backend
-    WHERE r.label IS NOT NULL AND coalesce(c.enabled, true)),
+    WHERE r.label IS NOT NULL AND coalesce(c.enabled, true)
+      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=r.route)),
   svc AS (
     SELECT 'Services'::text AS grp, label AS ckey, initcap(replace(label, '-', ' ')) AS name, min(host) AS host,
            (ARRAY['unknown', 'up', 'degraded', 'down'])[max(lab_status_rank(st)) + 1] AS status,

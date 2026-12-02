@@ -337,7 +337,7 @@ BEGIN
 
   -- 4. retired devices that answer again come back
   FOR r IN SELECT s.addr, t.entity FROM lab_scout_sighting s JOIN lab_cmdb_retired t ON t.entity = 'server:' || s.addr
-            WHERE s.last_run = rid AND s.missed = 0 AND s.last_seen >= run.started_at
+            WHERE NOT t.removed_manually AND s.last_run = rid AND s.missed = 0 AND s.last_seen >= run.started_at
               AND NOT EXISTS (SELECT 1 FROM lab_scout_cmdb_alias(s.addr)) LOOP
     PERFORM lab_scout_restore(jsonb_build_object('entity', r.entity, 'by', 'scout'));
     INSERT INTO lab_scout_finding (run_id, kind, subject, title, detail, status)

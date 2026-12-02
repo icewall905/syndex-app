@@ -68,12 +68,13 @@ const cmPlural = (n, s, p = s + 's') => num(n) + ' ' + (n === 1 ? s : p);
 
 /* health from a CI/node/health row: up | down | stale (check older than 15 min) | unchecked */
 function cmHealth(x) {
+  if (x?.monitoring_suspended) return 'suspended';
   const st = x?.health?.status ?? (typeof x?.health === 'string' ? x.health : null);
   const at = x?.health?.checked_at ?? x?.checked_at;
   if (!st) return 'unchecked';
   return at && Date.now() - Date.parse(at) > (x?.stale_min || 15) * 60_000 ? 'stale' : st;   // stale_min: typed checks with a long interval
 }
-const CM_HEALTH_LABEL = { up: 'Up', down: 'Down', degraded: 'Degraded', error: 'Check broken', asleep: 'Asleep (Sablier)', ignored: 'Ignored', stale: 'Check stale', unchecked: 'No check' };
+const CM_HEALTH_LABEL = { up: 'Up', down: 'Down', degraded: 'Degraded', error: 'Check broken', asleep: 'Asleep (Sablier)', ignored: 'Ignored', suspended: 'Monitoring suspended', stale: 'Check stale', unchecked: 'No check' };
 const cmState = (s, label) => `<span class="cm-state" data-s="${esc(s)}"><i class="cm-dot"></i>${esc(label ?? s)}</span>`;
 const cmIco = (type, lg) => `<span class="cm-ico${lg ? ' lg' : ''}" style="--c:var(${cmT(type).c})" title="${esc(cmT(type).label)}">${cmI(type)}</span>`;
 const cmNameHTML = (type, name, sub) => `<span class="cm-name">${cmIco(type)}<span><b>${esc(name)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span></span>`;
@@ -126,20 +127,12 @@ const cmLoading = (text = 'Loading…') => `<div class="cm-loading"><span class=
 const cmErr = e => `<div class="cm-pad"><div class="cm-error"><b>Could not load this view.</b><br>${esc(e.message || e)}</div></div>`;
 
 // ---------------------------------------------------------------- routing
-const CM_NAV = [
-  ['overview', 'Overview'], ['map', 'Topology map'], ['impact', 'Blast radius'], ['cis', 'Configuration items'],
-  ['incidents', 'Incidents'], ['health', 'Service health'], ['quality', 'Data quality'], ['wiki', 'Wiki'],
-];
 const CM_ROUTES = [...CM_NAV, ['incident', 'Incident']];   // incident: one ticket (#/incident?t=INC-H-5), opened from incLink
 function cmParse() {
   const h = location.hash.replace(/^#\/?/, '');
   const [name, qs] = h.split('?');
   const params = Object.fromEntries(new URLSearchParams(qs || ''));
   return { name: CM_ROUTES.some(n => n[0] === name) ? name : 'overview', params };
-}
-function cmHref(name, params = {}) {
-  const p = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
-  return '#/' + name + (String(p) ? '?' + p : '');
 }
 function cmGo(name, params = {}, replace = false) {
   const h = cmHref(name, params);
@@ -189,12 +182,16 @@ function cmShell() {
     setTimeout(() => CM.cur?.inst?.resize?.(), 50);
   };
   const top = () => document.documentElement.style.setProperty('--cm-top', ($('header.top')?.offsetHeight || 52) + 'px');
-  top(); addEventListener('resize', top); setTimeout(top, 300);
+  top();
+  new ResizeObserver(top).observe($('header.top'));
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-ci]');
     if (b && !b.closest('.cm-menu')) { e.preventDefault(); cmOpen(b.dataset.ci, b.dataset.tab); }
   });
-  cmPalette();
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !e.defaultPrevented && $('#cm-insp').classList.contains('open')
+        && !document.querySelector('dialog[open]')) cmPatch({ ci: null, tab: null }, false);
+  });
   addEventListener('hashchange', cmRoute);
   LAB.redraw = () => CM.cur?.inst?.restyle?.();
   cmBadges();
@@ -207,66 +204,6 @@ async function cmBadges() {
     const b = $('#cm-review-badge'); b.hidden = !review; b.textContent = review; b.className = 'cm-badge soft';
     const d = $('#cm-down-badge'); d.hidden = !s.health?.down; d.textContent = s.health?.down || '';
   } catch (e) {}
-}
-
-// ---------------------------------------------------------------- search palette
-function cmPalette() {
-  const pal = $('#cm-pal'), input = $('#cm-pal-input'), list = $('#cm-pal-list');
-  let results = [], wikiRes = [], sel = 0, timer, gen = 0, mode = '';
-  const commands = [
-    ...CM_NAV.map(([id, label]) => ({ cmd: true, label: 'Go to ' + label, icon: id, run: () => cmGo(id) })),
-  ];
-  const open = m => { mode = typeof m === 'string' ? m : ''; input.placeholder = mode === 'focus' ? 'Center the map on…' : mode === 'root' ? 'Which item fails?' : 'Search by name, address, alias, VM ID or key…'; pal.classList.add('open'); input.value = ''; draw(''); setTimeout(() => input.focus(), 20); };
-  const close = () => pal.classList.remove('open');
-  CM.openPalette = open;
-  function draw(q) {
-    const cmds = commands.filter(c => !q || c.label.toLowerCase().includes(q.toLowerCase())).slice(0, q ? 3 : 7);
-    const rows = [...results.map(r => ({ ...r })), ...wikiRes.map(w => ({ wiki: w.slug })), ...cmds];
-    sel = Math.min(sel, Math.max(rows.length - 1, 0));
-    list.innerHTML = (results.length ? '<div class="sec">Configuration items</div>' : '')
-      + results.map((r, i) => `<button role="option" data-i="${i}" aria-selected="${i === sel}">${cmIco(r.type)}<span class="cm-name"><span><b>${esc(r.name)}</b><small>${esc(r.subtitle || r.key)}${r.match && r.match !== r.name && r.match !== r.key ? ' · ' + esc(r.match) : ''}</small></span></span><span class="cm-tag" style="margin-left:auto">${esc(cmT(r.type).label)}</span></button>`).join('')
-      + (wikiRes.length ? '<div class="sec">Wiki</div>' : '')
-      + wikiRes.map((w, j) => `<button role="option" data-i="${results.length + j}" aria-selected="${results.length + j === sel}"><span class="cm-ico" style="--c:var(--ink-2)">${cmI('wiki')}</span><span class="cm-name"><span><b>${esc(w.title)}</b><small>${esc((w.snippet || '').replace(/<<|>>/g, ''))}</small></span></span></button>`).join('')
-      + (cmds.length ? '<div class="sec">Navigate</div>' : '')
-      + cmds.map((c, j) => `<button role="option" data-i="${results.length + wikiRes.length + j}" aria-selected="${results.length + wikiRes.length + j === sel}"><span class="cm-ico" style="--c:var(--ink-2)">${cmI(c.icon)}</span>${esc(c.label)}</button>`).join('')
-      + (q && !results.length && !wikiRes.length ? `<div class="cm-empty">${q.length < 2 ? 'Keep typing…' : 'No matching items'}</div>` : '');
-    list._rows = rows;
-  }
-  function choose(i, how) {
-    const r = list._rows?.[i]; if (!r) return;
-    close();
-    if (r.cmd) return r.run();
-    if (r.wiki) return cmGo('wiki', { p: r.wiki });
-    if (mode === 'focus' && !how) cmPatch({ focus: r.key }, false);
-    else if (mode === 'root' && !how) cmPatch({ root: r.key, at: null, ticket: null }, false);
-    else if (how === 'map') cmGo('map', { focus: r.key });
-    else if (how === 'impact') cmGo('impact', { root: r.key });
-    else cmOpen(r.key);
-  }
-  input.addEventListener('input', () => {
-    const q = input.value.trim(); clearTimeout(timer); sel = 0;
-    if (q.length < 2) { results = []; wikiRes = []; draw(q); return; }
-    const my = ++gen;
-    timer = setTimeout(async () => {
-      const [d, w] = await Promise.all([cmData('cmdb_search', q, false).catch(() => ({})), mode ? [] : cmData('wiki_search', q, false).catch(() => [])]);
-      if (my === gen) { results = d.results || []; wikiRes = (w || []).slice(0, 5); draw(q); }
-    }, 160);
-  });
-  input.addEventListener('keydown', e => {
-    const n = list._rows?.length || 0;
-    if (e.key === 'ArrowDown') { sel = (sel + 1) % Math.max(n, 1); draw(input.value.trim()); e.preventDefault(); }
-    else if (e.key === 'ArrowUp') { sel = (sel - 1 + n) % Math.max(n, 1); draw(input.value.trim()); e.preventDefault(); }
-    else if (e.key === 'Enter') { choose(sel, e.shiftKey ? 'map' : e.altKey ? 'impact' : ''); e.preventDefault(); }
-    else if (e.key === 'Escape') close();
-  });
-  list.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (b) choose(Number(b.dataset.i)); });
-  pal.addEventListener('click', e => { if (e.target === pal) close(); });
-  $('#cm-palette-btn').onclick = () => open();
-  document.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); open(); }
-    else if (e.key === '/' && !e.target.closest('input, textarea, select')) { e.preventDefault(); open(); }
-    else if (e.key === 'Escape' && !pal.classList.contains('open') && $('#cm-insp').classList.contains('open') && !document.querySelector('dialog[open]')) cmPatch({ ci: null, tab: null }, false);
-  });
 }
 
 // ---------------------------------------------------------------- inspector
@@ -313,12 +250,13 @@ function cmInspDraw() {
   CM.insp.metricsCleanup = null;
   const el = $('#cm-insp'), { key, tab, data: d } = CM.insp, n = d.node || {}, type = n.type || cmType(key);
   const h = cmHealth(n), up = d.upstream || [], down = d.downstream || [];
+  const monitoring = d.health_checks || {};
   const pending = [...up, ...down].filter(e => e.state === 'proposed' || e.confidence !== 'verified').length;
   const counts = { relations: up.length + (d.downstream_total || 0), incidents: d.incident_total || 0, history: (d.history || []).length, discovery: (d.jobs || []).length };
   el.innerHTML = `<div class="cm-insp-head">
     <div class="top">${cmIco(type, true)}<div style="flex:1;min-width:0"><h2>${esc(d.details?.name || n.name || cmFallbackName(key))}</h2><div class="key">${esc(key)}</div></div>
       <button class="btn ghost sm" data-close aria-label="Close">${cmI('close')}</button></div>
-    <div class="pills"><span class="cm-tag">${esc(cmT(type).label)}</span>${h !== 'unchecked' ? cmState(h, CM_HEALTH_LABEL[h]) : ''}
+    <div class="pills"><span class="cm-tag">${esc(cmT(type).label)}</span>${monitoring.monitoring_suspended ? cmState('ignored', 'Monitoring suspended') : h !== 'unchecked' ? cmState(h, CM_HEALTH_LABEL[h]) : ''}
       ${n.runtime_state ? cmState(n.runtime_state === 'running' ? 'running' : 'stopped', n.runtime_state) : ''}
       ${cmFresh(n.freshness)}${d.gaps?.length ? `<span class="cm-tag warn">${cmPlural(d.gaps.length, 'gap')}</span>` : ''}
       ${pending ? `<span class="cm-tag warn">${pending} to review</span>` : ''}</div>
@@ -326,6 +264,11 @@ function cmInspDraw() {
     <div class="cm-btns">
       <button class="btn sm" data-go="map">${cmI('map')} Map</button>
       <button class="btn sm" data-go="impact">${cmI('impact')} Blast radius</button>
+      ${!d.retired && LAB.me?.role === 'admin' && 'monitoring_suspended' in monitoring ? `
+        ${monitoring.monitoring_suspended_here ? '<button class="btn sm" data-monitoring="resume">Resume monitoring</button>'
+          : monitoring.monitoring_suspended ? '' : '<button class="btn sm" data-monitoring="suspend">Suspend monitoring</button>'}
+        <button class="btn sm ghost" data-archive>Remove from Index</button>` : ''}
+
       ${cmEditable(key) ? `<button class="btn sm" data-tabgo="discovery">${cmI('bot')} Discover</button>` : ''}
     </div>
     <div class="cm-tabs" role="tablist">${CM_TABS.map(([id, label]) => `<button role="tab" data-tab="${id}" aria-selected="${id === tab}">${label}${counts[id] ? `<span class="cnt">${num(counts[id])}</span>` : ''}</button>`).join('')}</div>
@@ -333,6 +276,27 @@ function cmInspDraw() {
   el.querySelector('[data-close]').onclick = () => cmCloseInspector();
   const rb = el.querySelector('[data-restore]');
   if (rb) rb.onclick = async () => { rb.disabled = true; try { await cmAct({ action: 'scout_restore', entity: key, by: LAB.me?.user }); toast('Restored; its connections return with the next topology refresh'); cmInspReload(); } catch (e) { toast(e.message, { err: true }); rb.disabled = false; } };
+  const monitor = el.querySelector('[data-monitoring]');
+  const archive = el.querySelector('[data-archive]');
+  if (monitor) monitor.onclick = async () => {
+    const resume = monitor.dataset.monitoring === 'resume';
+    if (!resume && !confirm('Suspend monitoring for this item, its hosted items and their dedicated routes?')) return;
+    monitor.disabled = true;
+    try {
+      await cmAct({ action: resume ? 'health_resume' : 'health_suspend', entity: key });
+      toast(resume ? 'Monitoring resumed' : 'Monitoring suspended');
+      await cmInspReload();
+    } catch (e) { toast(e.message, { err: true }); monitor.disabled = false; }
+  };
+  if (archive) archive.onclick = async () => {
+    if (!confirm('Remove this item from the Index and suspend its monitoring scope? You can restore it from Removed items.')) return;
+    archive.disabled = true;
+    try {
+      await cmAct({ action: 'health_archive_item', entity: key, confirm_entity: key });
+      toast('Removed from the Index');
+      await cmInspReload();
+    } catch (e) { toast(e.message, { err: true }); archive.disabled = false; }
+  };
   el.querySelector('[data-go="map"]').onclick = () => cmGo('map', { focus: key, ci: key });
   el.querySelector('[data-go="impact"]').onclick = () => cmGo('impact', { root: key });
   el.querySelectorAll('[data-tabgo]').forEach(b => b.onclick = () => cmPatch({ tab: b.dataset.tabgo }, true));
@@ -633,16 +597,17 @@ function cmCheckFormRead(f, c, F) {
 }
 function cmTabHealth(body, d, key) {
   const det = d.details || {}, h = d.health, s = cmHealth(d.node);
+  const paused = d.health_checks?.monitoring_suspended;
   const hist = (d.history || []).filter(x => x.kind === 'health');
   const typed = (d.health_checks?.checks || []).length;
   if (typed) {
-    body.innerHTML = `<section><h3>Current state</h3><dl class="cm-kv"><dt>Status</dt><dd>${cmState(s, CM_HEALTH_LABEL[s])}</dd>
-      ${h?.detail ? `<dt>Worst check</dt><dd>${esc(h.detail)}</dd>` : ''}</dl>${cmSendBox(d, s)}${cmIgnoreBox(d)}</section>${cmTypedChecks(d.health_checks)}
+    body.innerHTML = `<section><h3>Current state</h3><dl class="cm-kv"><dt>Status</dt><dd>${paused ? cmState('ignored', 'Monitoring suspended') : cmState(s, CM_HEALTH_LABEL[s])}</dd>
+      ${!paused && h?.detail ? `<dt>Worst check</dt><dd>${esc(h.detail)}</dd>` : ''}</dl>${paused ? '' : cmSendBox(d, s) + cmIgnoreBox(d)}</section>${cmTypedChecks(d.health_checks)}
       ${hist.length ? `<section><h3>State changes</h3><div class="cm-timeline">${hist.map(x => `<div><i style="--c:var(${x.evidence?.status === 'down' ? '--critical' : ['asleep', 'ignored', 'watched again'].includes(x.evidence?.status) ? '--neutral' : x.evidence?.status === 'up' ? '--good' : '--warning'})"></i><div><div class="t">${esc(clock(x.at))}</div><div class="d">${esc(x.evidence?.status || '')}${x.evidence?.check ? ' (' + esc(x.evidence.check) + ')' : ''}</div></div></div>`).join('')}</div></section>` : ''}`;
   } else
-  body.innerHTML = `<section><h3>Current state</h3>${det.port ? `<dl class="cm-kv"><dt>Status</dt><dd>${cmState(s, CM_HEALTH_LABEL[s])}</dd>
+  body.innerHTML = `<section><h3>Current state</h3>${det.port ? `<dl class="cm-kv"><dt>Status</dt><dd>${paused ? cmState('ignored', 'Monitoring suspended') : cmState(s, CM_HEALTH_LABEL[s])}</dd>
       <dt>Endpoint</dt><dd class="cm-mono">${esc(det.target)}:${esc(det.port)} (TCP)</dd><dt>Checked</dt><dd>${esc(h ? ago(h.checked_at) : 'awaiting first check')}</dd>
-      ${h?.detail ? `<dt>Detail</dt><dd>${esc(h.detail)}</dd>` : ''}</dl>${cmSendBox(d, s)}${cmIgnoreBox(d)}` : '<p class="cm-muted" style="margin:0;font-size:13px">No health check. Add a TCP port and the health worker checks it every 2 minutes.</p>'}</section>
+      ${h?.detail ? `<dt>Detail</dt><dd>${esc(h.detail)}</dd>` : ''}</dl>${paused ? '' : cmSendBox(d, s) + cmIgnoreBox(d)}` : '<p class="cm-muted" style="margin:0;font-size:13px">No health check. Add a TCP port and the health worker checks it every 2 minutes.</p>'}</section>
     ${cmEditable(key) ? `<section><h3>Check configuration</h3><form class="cm-form" id="cm-hc"><div class="row">
       <label class="cm-field">Address<input class="cm-input" name="target" value="${esc(det.target || d.node?.address || '')}" placeholder="192.0.2.x"></label>
       <label class="cm-field">TCP port<input class="cm-input" name="port" type="number" min="1" max="65535" value="${esc(det.port ?? '')}"></label></div>
@@ -848,6 +813,7 @@ const CM_CI_COLS = [
   ['freshness', 'Evidence', 'hide-sm'], ['flags', 'Flags', 'hide-sm'],
 ];
 CM.views.cis = async (el, params) => {
+  await LAB.meP;
   const items = await cmCIs();
   let p = { ...params }, limit = 150, picked = new Set();
   const counts = {};
@@ -857,17 +823,28 @@ CM.views.cis = async (el, params) => {
     <div class="cm-tabs" id="cm-ci-tabs">${tabs.map(t => `<button data-type="${t}" aria-selected="false">${t ? esc(cmT(t).plural) : 'All'}<span class="cnt">${num(t ? counts[t] : items.length)}</span></button>`).join('')}</div>
     <div class="cm-tools">
       <input class="cm-input" type="search" id="cm-ci-q" placeholder="Filter by name, address, node, source…" value="${esc(p.q || '')}">
-      <select class="cm-input" id="cm-ci-health"><option value="">Any health</option><option value="down">Down</option><option value="up">Up</option><option value="stale">Check stale</option><option value="checked">Has a check</option><option value="unchecked">No check</option></select>
+      <select class="cm-input" id="cm-ci-health"><option value="">Any health</option><option value="down">Down</option><option value="up">Up</option><option value="stale">Check stale</option><option value="suspended">Monitoring suspended</option><option value="checked">Has a check</option><option value="unchecked">No check</option></select>
       <select class="cm-input" id="cm-ci-fresh"><option value="">Any evidence age</option><option value="fresh">Fresh</option><option value="ageing">Ageing</option><option value="stale">Stale</option><option value="missing">No relationships</option></select>
       <select class="cm-input" id="cm-ci-flag"><option value="">All items</option><option value="gaps">Has discovery gaps</option><option value="unverified">Unconfirmed links</option><option value="notes">Has notes</option><option value="stopped">Stopped guests</option><option value="orphan">No relationships</option></select>
       <span class="spacer" style="flex:1"></span>
       <span id="cm-ci-sel" class="cm-btns"></span>
-    </div>
+      ${LAB.me?.role === 'admin' ? '<button class="btn sm" id="cm-removed-items">Removed items</button>' : ''}
+    </div><div id="cm-removed-list" hidden></div>
     <div class="cm-scroll"><table class="cm-table"><thead><tr><th class="chk"><input type="checkbox" id="cm-ci-all" aria-label="Select all shown"></th>${CM_CI_COLS.map(([k, l, c]) => `<th data-sort="${k}" class="${c || ''}">${l}</th>`).join('')}</tr></thead><tbody id="cm-ci-rows"></tbody></table>
       <div id="cm-ci-foot" class="cm-empty"></div></div></div>`;
+  const removed = $('#cm-removed-items'), removedList = $('#cm-removed-list');
+  if (removed) removed.onclick = async () => {
+    removedList.hidden = !removedList.hidden;
+    if (removedList.hidden) return;
+    try {
+      const keys = await cmData('health_removed_items');
+      removedList.innerHTML = keys.length ? keys.map(k => `<button class="btn sm" data-removed="${esc(k)}">${esc(k)}</button>`).join(' ') : '<p>No manually removed items.</p>';
+      removedList.querySelectorAll('[data-removed]').forEach(b => b.onclick = () => cmOpen(b.dataset.removed));
+    } catch (e) { toast(e.message, { err: true }); }
+  };
   const q = $('#cm-ci-q'), sh = $('#cm-ci-health'), sf = $('#cm-ci-fresh'), sg = $('#cm-ci-flag');
   let rows = [];
-  const sortVal = (x, k) => k === 'name' ? x.name.toLowerCase() : k === 'type' ? x.type : k === 'host' ? (x.host_name || x.address || '') : k === 'health' ? ({ down: 0, degraded: 1, error: 2, stale: 3, up: 4, asleep: 5, ignored: 6, unchecked: 7 })[cmHealth(x)]
+  const sortVal = (x, k) => k === 'name' ? x.name.toLowerCase() : k === 'type' ? x.type : k === 'host' ? (x.host_name || x.address || '') : k === 'health' ? ({ down: 0, degraded: 1, error: 2, stale: 3, up: 4, asleep: 5, ignored: 6, suspended: 6, unchecked: 7 })[cmHealth(x)]
     : k === 'rels' ? x.up + x.down : k === 'freshness' ? ({ stale: 0, ageing: 1, fresh: 2, missing: 3 })[x.freshness || 'missing'] : k === 'flags' ? -((x.gaps || 0) + (x.unverified ? 1 : 0)) : 0;
   function filter() {
     const t = (p.q || '').toLowerCase().trim();
@@ -1274,6 +1251,12 @@ CM.views.quality = async (el, params) => {
 // ---------------------------------------------------------------- boot
 CM.reloadSummary = performance.getEntriesByType('navigation')[0]?.type === 'reload';
 CM.reloadCIs = CM.reloadSummary && ['cis', 'health'].includes(cmParse().name);
-shell('cmdb');
+CM.openPalette = shell('cmdb', (key, mode, action) => {
+  if (action === 'map') cmGo('map', { focus: key });
+  else if (action === 'impact') cmGo('impact', { root: key });
+  else if (mode === 'focus') cmPatch({ focus: key }, false);
+  else if (mode === 'root') cmPatch({ root: key, at: null, ticket: null }, false);
+  else cmOpen(key);
+});
 bootAgents();
 addEventListener('DOMContentLoaded', () => { cmShell(); cmRoute(); });

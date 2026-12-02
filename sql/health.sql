@@ -28,6 +28,30 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- A monitoring hold is independent of the check definition and survives a file sync.
+CREATE TABLE IF NOT EXISTS lab_health_suspension (
+  entity text PRIMARY KEY,
+  suspended_at timestamptz NOT NULL DEFAULT now(),
+  actor text NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION lab_health_owned_scope(root text) RETURNS TABLE(entity text)
+LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE owned(entity) AS (
+    SELECT root
+    UNION
+    SELECT r.child FROM owned o JOIN lab_cmdb_relation r ON r.parent = o.entity
+    WHERE r.state = 'current' AND r.requirement = 'required'
+      AND r.kind IN ('runs_on', 'hosted_on', 'exposed_by')
+  )
+  SELECT owned.entity FROM owned
+$$;
+
+CREATE OR REPLACE VIEW lab_health_suspended AS
+  SELECT o.entity FROM lab_health_suspension p CROSS JOIN LATERAL lab_health_owned_scope(p.entity) o
+  UNION
+  SELECT o.entity FROM lab_cmdb_retired r CROSS JOIN LATERAL lab_health_owned_scope(r.entity) o WHERE r.removed_manually;
+
 -- latest result per check; the real result, even while the CI is ignored (ignore applies to the CI aggregate)
 CREATE TABLE IF NOT EXISTS lab_health_state (
   check_id   text PRIMARY KEY REFERENCES lab_health_check(id) ON DELETE CASCADE,
@@ -318,7 +342,43 @@ DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state
 BEGIN
   PERFORM set_config('lab.actor', lab_left(coalesce(nullif(a->>'actor', ''), CASE WHEN op = 'health_results' THEN 'health' ELSE 'deploy' END), 60), true);
 
-  IF op = 'health_sync_batch' THEN
+  IF op IN ('health_suspend', 'health_resume', 'health_archive_item') THEN
+    k := a->>'entity';
+    IF k IS NULL OR (NOT EXISTS (SELECT 1 FROM lab_cmdb_keys() item WHERE item=k)
+      AND NOT EXISTS (SELECT 1 FROM lab_health_check WHERE entity=k)
+      AND NOT EXISTS (SELECT 1 FROM lab_health_suspension WHERE entity=k)) THEN
+      RETURN jsonb_build_object('error', 'Unknown Index item');
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+    IF op <> 'health_resume' THEN
+      IF op = 'health_archive_item' THEN
+        IF a->>'confirm_entity' IS DISTINCT FROM k THEN
+          RETURN jsonb_build_object('error', 'Confirm the Index item to remove');
+        END IF;
+        INSERT INTO lab_cmdb_retired(entity, by, reason, removed_manually)
+        VALUES (k, current_setting('lab.actor'), 'Removed from the Index', true)
+        ON CONFLICT (entity) DO UPDATE SET removed_manually=true;
+      ELSE
+        INSERT INTO lab_health_suspension(entity, actor) VALUES (k, current_setting('lab.actor'))
+        ON CONFLICT DO NOTHING;
+      END IF;
+      UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), resolution = 'monitoring suspended'
+      WHERE resolved_at IS NULL AND entity IN (SELECT entity FROM lab_health_owned_scope(k));
+      UPDATE lab_health_incident SET suppressed_by = NULL
+      WHERE resolved_at IS NULL AND suppressed_by IN (SELECT id FROM lab_health_incident WHERE resolved_at IS NOT NULL);
+      PERFORM lab_fix_skip_recovered();
+    ELSE
+      DELETE FROM lab_health_suspension WHERE entity=k;
+      UPDATE lab_health_state hs SET fails=0, oks=0, errors=0
+      FROM lab_health_check hc WHERE hs.check_id=hc.id AND hc.entity IN (SELECT entity FROM lab_health_owned_scope(k))
+        AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=hc.entity);
+    END IF;
+    INSERT INTO lab_cmdb_history(entity, kind, evidence)
+    VALUES (k, 'health_check', jsonb_build_object('change', CASE op WHEN 'health_suspend' THEN 'monitoring suspended' WHEN 'health_archive_item' THEN 'removed from Index' ELSE 'monitoring resumed' END));
+    RETURN jsonb_build_object('ok', true, 'checks', (SELECT count(*) FROM lab_health_check
+      WHERE enabled AND entity IN (SELECT entity FROM lab_health_owned_scope(k))));
+
+  ELSIF op = 'health_sync_batch' THEN
     -- tools/health.py sync: up to 25 validated checks per call, all tagged with the same sync_id
     IF coalesce(a->>'sync_id', '') !~ '^[a-f0-9-]{8,40}$' THEN RETURN jsonb_build_object('error', 'Invalid sync id'); END IF;
     IF jsonb_typeof(a->'checks') IS DISTINCT FROM 'array' OR jsonb_array_length(a->'checks') > 25 THEN
@@ -404,7 +464,8 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
     gateway := lab_site_text('network.recovery_check');
     FOR r IN SELECT * FROM jsonb_array_elements(a->'results') LOOP
-      SELECT * INTO c FROM lab_health_check WHERE id = r->>'id' AND hash = r->>'hash' AND enabled;
+      SELECT * INTO c FROM lab_health_check WHERE id = r->>'id' AND hash = r->>'hash' AND enabled
+        AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=lab_health_check.entity);
       st := r->>'status';
       IF NOT FOUND OR st IS NULL OR st NOT IN ('up','degraded','down','asleep','error') THEN stale := stale + 1; CONTINUE; END IF;
       observed := (r->>'observed_at')::timestamptz;
@@ -476,6 +537,7 @@ BEGIN
       INTO followups
       FROM lab_health_check hc JOIN lab_health_state hs ON hs.check_id = hc.id
       WHERE hc.enabled AND hc.kind = 'container' AND hc.entity = ANY(http_up)
+        AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=hc.entity)
         AND hs.checked_at <= now() - interval '60 seconds'
         AND (hs.status IN ('down', 'degraded') OR (hs.status = 'up' AND EXISTS (
           SELECT 1 FROM lab_health_incident i WHERE i.check_id = hc.id AND i.resolved_at IS NULL)));
@@ -612,15 +674,17 @@ END $$;
 
 
 CREATE OR REPLACE FUNCTION lab_health_row(c lab_health_check) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
-DECLARE s lab_health_state;
+DECLARE s lab_health_state; paused boolean := EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity);
 BEGIN
   SELECT * INTO s FROM lab_health_state WHERE check_id = c.id;
   RETURN jsonb_build_object('id', c.id, 'entity', c.entity, 'name', c.name, 'kind', c.kind, 'file', c.file, 'enabled', c.enabled,
     'interval', c.interval_s, 'fails_to_alert', c.fails_to_alert, 'note', c.spec->>'note',
     'target', coalesce(c.spec->>'url', c.spec->>'host' || coalesce(':' || (c.spec->>'port'), '') || coalesce(' ' || (c.spec->>'container'), '')
                        || coalesce(' ' || (c.spec->>'unit'), ''), (c.spec->>'server') || ' ' || (c.spec->>'query')),
-    'status', s.status, 'detail', s.detail, 'latency_ms', s.latency_ms,
-    'summary', CASE WHEN s.status IN ('down', 'degraded', 'error') THEN lab_health_detail_text(c.entity, s.detail) END,   -- plain words 'checked_at', s.checked_at, 'since', s.since,
+    'status', CASE WHEN paused THEN 'ignored' ELSE s.status END,
+    'detail', CASE WHEN paused THEN 'Monitoring suspended' ELSE s.detail END, 'latency_ms', s.latency_ms,
+    'summary', CASE WHEN NOT paused AND s.status IN ('down', 'degraded', 'error') THEN lab_health_detail_text(c.entity, s.detail) END,
+    'checked_at', s.checked_at, 'since', s.since,
     'fails', s.fails, 'errors', s.errors);
 END $$;
 
@@ -642,25 +706,30 @@ BEGIN
         AND recovery_until > statement_timestamp()), 'checks', coalesce((
       SELECT jsonb_agg(jsonb_build_object('id', c.id, 'hash', c.hash, 'spec', c.spec) ORDER BY c.id)
       FROM lab_health_check c JOIN lab_health_incident i ON i.check_id = c.id
-      WHERE c.enabled AND c.id <> gateway AND i.resolved_at IS NULL AND i.recovery_until > statement_timestamp()), '[]'));
+      WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) AND c.id <> gateway AND i.resolved_at IS NULL AND i.recovery_until > statement_timestamp()), '[]'));
   ELSIF v = 'health_due' THEN
     RETURN jsonb_build_object(
       'gateway', (SELECT jsonb_build_object('id', c.id, 'hash', c.hash, 'spec', c.spec)
-        FROM lab_health_check c WHERE c.enabled AND c.kind IN ('http','tcp','tls','dns')
+        FROM lab_health_check c WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) AND c.kind IN ('http','tcp','tls','dns')
           AND c.id = lab_site_text('network.recovery_check')),
       'checks', coalesce((SELECT jsonb_agg(jsonb_build_object('id', c.id, 'hash', c.hash, 'spec', c.spec) ORDER BY c.id)
         FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
-        WHERE c.enabled AND c.kind <> 'inventory' AND (x.checked_at IS NULL OR x.checked_at < now() - make_interval(secs => c.interval_s - 10)
+        WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)
+          AND c.kind <> 'inventory' AND (x.checked_at IS NULL OR x.checked_at < now() - make_interval(secs => c.interval_s - 10)
                              OR (s = 'all'))), '[]'),
       'legacy', coalesce((SELECT jsonb_object_agg(e.entity, jsonb_build_object('target', e.details->>'target', 'port', (e.details->>'port')::int))
         FROM lab_cmdb_entity e WHERE coalesce(e.details->>'port', '') <> ''
           AND NOT EXISTS (SELECT 1 FROM lab_health_check c WHERE c.entity = e.entity AND c.enabled)
-          AND e.entity NOT IN (SELECT entity FROM lab_cmdb_retired)), '{}'),
+          AND e.entity NOT IN (SELECT entity FROM lab_cmdb_retired)
+          AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=e.entity)), '{}'),
       -- patches / certs checks judge collected data (sql/patching.sql), not a live probe
       'feeds', CASE WHEN EXISTS (SELECT 1 FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
-                                 WHERE c.enabled AND c.kind IN ('patches', 'certs')
+                                 WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) AND c.kind IN ('patches', 'certs')
                                    AND (x.checked_at IS NULL OR x.checked_at < now() - make_interval(secs => c.interval_s - 10) OR s = 'all'))
                     THEN lab_patch_feeds() END);
+  ELSIF v = 'health_removed_items' THEN
+    RETURN coalesce((SELECT jsonb_agg(entity ORDER BY retired_at DESC)
+      FROM lab_cmdb_retired WHERE removed_manually), '[]');
   ELSIF v = 'health_badge' THEN
     -- top-bar count (common.js healthBadge): same set and predicate as cmdb_summary.health and the Service health list
     RETURN (WITH hc AS (SELECT h.status, h.checked_at > now() - c.stale_after AS fresh
@@ -674,14 +743,18 @@ BEGIN
                    'down', count(*) FILTER (WHERE x.status = 'down'), 'asleep', count(*) FILTER (WHERE x.status = 'asleep'),
                    'error', count(*) FILTER (WHERE x.status = 'error'), 'pending', count(*) FILTER (WHERE x.status IS NULL),
                    'stale', count(*) FILTER (WHERE x.checked_at < now() - make_interval(secs => c.interval_s * 3 + 120)),
-                   'by_kind', (SELECT jsonb_object_agg(kind, n) FROM (SELECT kind, count(*) n FROM lab_health_check WHERE enabled GROUP BY kind) q))
-                 FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id WHERE c.enabled),
+                   'by_kind', (SELECT jsonb_object_agg(kind, n) FROM (SELECT kind, count(*) n FROM lab_health_check c WHERE enabled
+                     AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) GROUP BY kind) q))
+                 FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id WHERE c.enabled
+                   AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)),
       'open_incidents', (SELECT count(*) FROM lab_health_incident WHERE resolved_at IS NULL),
       'checks', coalesce((SELECT jsonb_agg(lab_health_row(c) ORDER BY lab_health_rank(x.status) DESC, c.id)
         FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
         WHERE s = '' OR coalesce(x.status, 'pending') = s OR (s = 'error' AND x.status = 'error')), '[]'));
   ELSIF v = 'health_ci' THEN
     RETURN jsonb_build_object('entity', s,
+      'monitoring_suspended', EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=s),
+      'monitoring_suspended_here', EXISTS (SELECT 1 FROM lab_health_suspension p WHERE p.entity=s),
       'checks', coalesce((SELECT jsonb_agg(lab_health_row(c) || jsonb_build_object(
           'spec', c.spec, 'edited', (SELECT e.edited_at FROM lab_health_edited e WHERE e.id = c.id),
           'uptime_24h', (SELECT round(100.0 * sum(up + degraded + asleep) / nullif(sum(n - error), 0), 2) FROM lab_health_hourly h WHERE h.check_id = c.id AND h.hour > now() - interval '24 hours'),
@@ -757,10 +830,12 @@ CREATE OR REPLACE FUNCTION lab_health_cis() RETURNS TABLE (entity text, stale_af
 BEGIN
   RETURN QUERY
   SELECT c.entity, greatest(interval '15 minutes', make_interval(secs => max(c.interval_s) * 2 + 300))
-    FROM lab_health_check c WHERE c.enabled AND c.kind <> 'inventory' GROUP BY c.entity
+    FROM lab_health_check c WHERE c.enabled AND c.kind <> 'inventory'
+      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) GROUP BY c.entity
   UNION ALL
   SELECT e.entity, interval '15 minutes' FROM lab_cmdb_entity e
    WHERE coalesce(e.details->>'port', '') <> ''
+     AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=e.entity)
      AND NOT EXISTS (SELECT 1 FROM lab_health_check c WHERE c.entity = e.entity AND c.enabled AND c.kind <> 'inventory');
 END $$;
 
@@ -789,7 +864,7 @@ BEGIN
   SELECT max(o.observed_at) INTO newest FROM lab_cmdb_observed_service o WHERE o.kind IN ('systemd', 'docker');
   RETURN QUERY
   SELECT x.host, x.host_name, x.kind, x.name, x.state, x.observed_at,
-         lab_inventory_excepted(x.host, x.name), x.observed_at < newest - interval '36 hours'
+         (lab_inventory_excepted(x.host, x.name) OR EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity='server:' || x.host)), x.observed_at < newest - interval '36 hours'
   FROM (
     SELECT o.host, e.details->>'name' host_name, 'unit'::text kind, o.service name, o.state, o.observed_at
       FROM lab_cmdb_observed_service o LEFT JOIN lab_cmdb_entity e ON e.entity = 'server:' || o.host
@@ -805,6 +880,7 @@ DECLARE c lab_health_check; st text; det text; n int; newest timestamptz;
 BEGIN
   FOR c IN SELECT k.* FROM lab_health_check k LEFT JOIN lab_health_state x ON x.check_id = k.id
            WHERE k.kind = 'inventory' AND k.enabled
+             AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=k.entity)
              AND (x.checked_at IS NULL OR x.checked_at < now() - make_interval(secs => k.interval_s - 40)) LOOP
     SELECT max(o.observed_at) INTO newest FROM lab_cmdb_observed_service o WHERE o.kind IN ('systemd', 'docker');
     SELECT count(*), string_agg(coalesce(p.host_name, p.host) || ' ' || p.name || CASE WHEN p.kind = 'container' THEN ' (' || p.state || ')' ELSE '' END,

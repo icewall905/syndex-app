@@ -21,23 +21,12 @@
     <section class="cm-work">
       <div class="cm-bar">
         <h1 id="cm-title">CMDB</h1><span class="cm-crumb" id="cm-crumb"></span>
-        <span class="spacer"></span>
-        <button class="cm-palette-btn" id="cm-palette-btn" type="button" aria-label="Search configuration items">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          Search hosts, services, VMs…<kbd>Ctrl K</kbd></button>
       </div>
       <div class="cm-view" id="cm-view"></div>
       <aside class="cm-insp" id="cm-insp" aria-label="Configuration item" aria-hidden="true"></aside>
     </section>
   </div>
 </main>
-<div class="cm-pal" id="cm-pal" role="dialog" aria-modal="true" aria-label="Search">
-  <div class="cm-pal-box">
-    <input id="cm-pal-input" type="search" placeholder="Search by name, address, alias, VM ID or key…" autocomplete="off" maxlength="120">
-    <div class="cm-pal-list" id="cm-pal-list" role="listbox"></div>
-    <div class="cm-pal-foot"><span><span class="cm-kbd">↵</span> details</span><span><span class="cm-kbd">Shift ↵</span> open on map</span><span><span class="cm-kbd">Alt ↵</span> blast radius</span><span><span class="cm-kbd">Esc</span> close</span></div>
-  </div>
-</div>
 <script src="/common.js"></script>
 <script src="/resource-chart.js"></script>
 <script src="/cmdb-metrics.js"></script>

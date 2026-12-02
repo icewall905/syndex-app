@@ -25,6 +25,12 @@ site repo every 5 minutes (`agents-cmdb-autosave.timer`, docs/OPERATIONS.md "Hea
 `edits --write` copies them into their files (commit the site repo, then `tools/deploy.sh health`). **Revert to file**
 drops an app edit. If the file changes after an app edit, or `sync --only` names the check, the file wins.
 
+In the Index inspector, **Suspend monitoring** pauses checks for the item, its hosted items,
+and routes with a dedicated backend in that scope. **Resume monitoring** lifts that hold.
+Suspension preserves checks, history, file settings, and separately suspended items. **Ignore health**
+still runs checks while suppressing alerts. **Remove from Index** hides the item and suspends its scope.
+Open **Removed items** to restore it.
+
 ## File layout
 
 One file per host IP that the CI lives on (the middle part of `service:<ip>:<name>`, or the `server:<ip>` address):

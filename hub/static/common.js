@@ -215,7 +215,16 @@ function agentBy(slug) { return LAB.agents.find(a => a.slug === slug) || (slug =
 function badge(slug) { const a = agentBy(slug); return `<span class="ab" style="--c:var(${a.color})">${ICONS[a.icon] || ICONS.bot}${esc(a.name)}</span>`; }
 const PAGE_FOR = a => a.kind === 'wazuh' ? '/wazuh/' : a.kind === 'kuma' ? '/kuma.html' : `/agent.html?slug=${encodeURIComponent(a.slug)}`;
 
-function shell(current) {
+const CM_NAV = [
+  ['overview', 'Overview'], ['map', 'Topology map'], ['impact', 'Blast radius'], ['cis', 'Configuration items'],
+  ['incidents', 'Incidents'], ['health', 'Service health'], ['quality', 'Data quality'], ['wiki', 'Wiki'],
+];
+function cmHref(name, params = {}) {
+  const p = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+  return '#/' + name + (String(p) ? '?' + p : '');
+}
+
+function shell(current, pickCI) {
   const main = $('main');
   main.id = 'main-content';
   main.tabIndex = -1;
@@ -223,6 +232,10 @@ function shell(current) {
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="top"><div class="topin">
     <a class="brand" href="/" title="Syndex by TDGS Studios"><img class="logo" src="/syndex.svg" alt="" width="30" height="30"><span><b>Syndex</b></span></a>
+    <button class="hub-search" type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      Search <kbd aria-hidden="true">Ctrl K</kbd>
+    </button>
     <nav class="tabs" id="tabs" aria-label="Primary navigation"></nav>
     <span class="spacer"></span>
     <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden></div></div>
@@ -235,11 +248,17 @@ function shell(current) {
   <dialog id="mdlg"><h3 id="mdlgt">Mute</h3><p class="small">No attention items for this monitor until the mute ends. Alerts are still logged, and agents still run.</p>
     <div class="chips" id="mdur"><button class="chip" data-d="1" aria-pressed="true">1 day</button><button class="chip" data-d="7" aria-pressed="false">7 days</button><button class="chip" data-d="0" aria-pressed="false">Forever</button></div>
     <textarea id="mdlgi" rows="2" placeholder="Reason (e.g. test box, being rebuilt)"></textarea><div class="btnrow"><button class="btn" id="mdlgc">Cancel</button><button class="btn primary" id="mdlgo">Mute</button></div></dialog>
+  <dialog class="search-dialog" aria-label="Search Syndex">
+    <input type="search" aria-label="Search Syndex" autofocus autocomplete="off" maxlength="120">
+    <div class="search-status" role="status"></div>
+    <div class="search-results"></div>
+    <div class="search-footer">↑ ↓ Select · Enter Open · Shift Enter Map · Alt Enter Blast radius · Esc Close</div>
+  </dialog>
   <div id="toast"></div>`);
   if (!document.querySelector('link[rel=icon]')) document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/syndex.svg" type="image/svg+xml">');
   LAB.current = current;
   $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('.search-dialog').open) closeDrawer(); });
   $('#theme').onclick = () => { setTheme(themeNow().mode === 'dark' ? 'light' : 'dark'); };
   $('#nrbtn').onclick = e => { e.stopPropagation(); const p = $('#nrpop'), open = p.hidden; p.hidden = !open; $('#nrbtn').setAttribute('aria-expanded', String(open)); };
   document.addEventListener('click', e => { if (!e.target.closest('#nowrun')) { $('#nrpop').hidden = true; $('#nrbtn').setAttribute('aria-expanded', 'false'); } });
@@ -261,7 +280,130 @@ function shell(current) {
     $('#livetxt').textContent = LAB.failed ? 'OFFLINE' : LAB.last ? `LIVE · ${Math.round(s)}s` : 'LIVE';
     document.querySelectorAll('[data-count]').forEach(tick);
   }, 1000);
+  return hubSearch(pickCI);
 }
+function hubSearch(pickCI) {
+  const trigger = $('.hub-search'), dialog = $('.search-dialog');
+  const input = dialog.querySelector('input'), list = $('.search-results'), status = $('.search-status');
+  const commands = CM_NAV.map(([id, title]) => ({ title: 'Go to ' + title, href: cmHref(id) }));
+  let mode, timer, generation = 0, selected = 0, rows = [];
+
+  function select(index, scroll = false) {
+    selected = index;
+    list.querySelectorAll('button').forEach((button, i) => {
+      if (i === index) {
+        button.setAttribute('aria-current', 'true');
+        if (scroll) button.scrollIntoView({ block: 'nearest' });
+      } else button.removeAttribute('aria-current');
+    });
+  }
+
+  function draw(groups) {
+    rows = groups.flatMap(([, items]) => items);
+    list.innerHTML = groups.filter(([, items]) => items.length).map(([label, items]) =>
+      `<section aria-label="${esc(label)}"><h2>${esc(label)}</h2>
+      ${items.map(row => `<button type="button"><strong>${esc(row.title)}</strong>
+        ${row.detail ? `<small>${esc(row.detail)}</small>` : ''}</button>`).join('')}</section>`).join('');
+    select(0);
+  }
+
+  function navigate(href) {
+    if (pickCI) location.hash = href;
+    else location.href = '/cmdb.html' + href;
+  }
+
+  function choose(index, action) {
+    const row = rows[index];
+    if (!row) return;
+    dialog.close();
+    if (row.href) navigate(row.href);
+    else if (pickCI) pickCI(row.key, mode, action);
+    else if (action === 'map') navigate(cmHref('map', { focus: row.key }));
+    else if (action === 'impact') navigate(cmHref('impact', { root: row.key }));
+    else navigate(cmHref('cis', { ci: row.key }));
+  }
+
+  function update() {
+    clearTimeout(timer);
+    const request = ++generation, q = input.value.trim().slice(0, 120);
+    const navigation = ['Navigate', mode ? [] : commands.filter(row =>
+      row.title.toLowerCase().includes(q.toLowerCase()))];
+    draw([navigation]);
+    status.textContent = q.length < 2 ? 'Type at least two characters to search.' : 'Searching…';
+    if (q.length < 2) return;
+    timer = setTimeout(async () => {
+      const results = await Promise.allSettled([
+        view('cmdb_search', q),
+        mode ? null : view('incidents', JSON.stringify({ q })),
+        mode ? null : view('wiki_search', q),
+      ]);
+      if (request !== generation || !dialog.open) return;
+      const [cis, incidents, wiki] = results.map(result => result.value);
+      const groups = [
+        ['Configuration items', (cis?.results || []).slice(0, mode ? 25 : 6).map(r => ({
+          key: r.key, title: r.name,
+          detail: [r.subtitle || r.key, r.match !== r.name && r.match !== r.key ? r.match : ''].filter(Boolean).join(' · '),
+        }))],
+        ['Incidents', (incidents?.rows || []).slice(0, 5).map(r => ({
+          title: r.title || r.ticket, detail: [r.ticket, r.host].filter(Boolean).join(' · '),
+          href: cmHref('incident', { t: r.ticket }),
+        }))],
+        ['Wiki', (wiki || []).slice(0, 5).map(w => ({
+          title: w.title, detail: (w.snippet || '').replace(/<<|>>/g, ''),
+          href: cmHref('wiki', { p: w.slug }),
+        }))],
+      ];
+      if (incidents?.total > 5) groups[1][1].push({
+        title: 'See all matching incidents', href: cmHref('incidents', { q }),
+      });
+      const count = groups.reduce((n, [, items]) => n + items.length, 0);
+      draw([...groups, navigation]);
+      status.textContent = results.some(result => result.status === 'rejected')
+        ? 'Some search results are unavailable.' : count ? '' : 'No matching records.';
+    }, 160);
+  }
+
+  function open(picker = '') {
+    if (dialog.open) return;
+    mode = picker;
+    input.placeholder = mode === 'focus' ? 'Center the map on…' : mode === 'root'
+      ? 'Which item fails?' : 'Search configuration items, incidents, and wiki…';
+    input.value = '';
+    update();
+    dialog.showModal();
+  }
+
+  trigger.onclick = () => open();
+  input.addEventListener('input', update);
+  dialog.addEventListener('close', () => { if (!dialog.open) clearTimeout(timer); });
+  dialog.addEventListener('click', e => { if (e.target === dialog) dialog.close(); });
+  list.addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (button) choose(Array.from(list.querySelectorAll('button')).indexOf(button));
+  });
+  input.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      dialog.close();
+    } else if (rows.length && ['ArrowDown', 'ArrowUp'].includes(e.key)) {
+      const offset = e.key === 'ArrowDown' ? 1 : -1;
+      select((selected + offset + rows.length) % rows.length, true);
+      e.preventDefault();
+    } else if (e.key === 'Enter') {
+      choose(selected, e.shiftKey ? 'map' : e.altKey ? 'impact' : '');
+      e.preventDefault();
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.defaultPrevented || e.isComposing || document.querySelector('dialog[open]')) return;
+    const shortcut = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+    const slash = e.key === '/' && !e.target.closest('input, textarea, select, [contenteditable]');
+    if (shortcut || slash) { e.preventDefault(); open(); }
+  });
+  return open;
+}
+
 /* two groups: Syndicate = the agents and what they do, Index = the CMDB, incidents and history. The group label is a link:
    SYNDICATE opens the overview, INDEX the CMDB.
    Agent pages (kuma, wazuh, agent.html?slug=) light "Agents"; they are reached from the Agents page and the overview cards. */

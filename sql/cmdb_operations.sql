@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS lab_cmdb_entity (
 -- soft removal (Scout): retired items drop out of lab_cmdb_keys(); nothing is deleted, Restore brings them back
 CREATE TABLE IF NOT EXISTS lab_cmdb_retired (
   entity text PRIMARY KEY, retired_at timestamptz NOT NULL DEFAULT now(), by text NOT NULL, reason text);
+ALTER TABLE lab_cmdb_retired ADD COLUMN IF NOT EXISTS removed_manually boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS lab_cmdb_discovery (
   job_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -197,6 +198,10 @@ BEGIN
       RETURNING * INTO j;
     RETURN jsonb_build_object('ok',true,'job_id',j.job_id);
   ELSIF op = 'cmdb_health_result' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+    IF EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=k) THEN
+      RETURN jsonb_build_object('ok', true, 'skipped', 'monitoring suspended');
+    END IF;
     IF EXISTS (SELECT FROM lab_health_check WHERE entity=k AND enabled) THEN   -- typed checks own this CI (sql/health.sql)
       RETURN jsonb_build_object('ok',true,'skipped','typed checks');
     END IF;
