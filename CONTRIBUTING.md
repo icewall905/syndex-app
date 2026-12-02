@@ -1,10 +1,11 @@
 # Contributing
 
-Thanks for helping. Syndex is built for one homelab first, but every change here should work for any installation.
+This is the public Syndex source repository. Use synthetic examples in source, tests, bug reports and build logs.
+Keep private site data and deployment changes on your internal infrastructure. See [Day to day](docs/SETUP.md#day-to-day).
 
-1. `tools/install-hooks.sh` once. The pre-commit hook runs `tools/leakscan.py`. Never commit real addresses, domains,
-   names, tokens or n8n ids: use the example values (README, "Site data") and put installation values in
-   `site.example/syndex.toml` as a new key read via `tools/siteconf.py` (or `site()` in `hub/server.py`).
+1. Run `tools/install-hooks.sh` once. The pre-commit hook checks staged content with `tools/leakscan.py` and, when
+   available locally, the private value map. Add configuration keys with example values in `site.example/syndex.toml`.
+   Read them through `tools/siteconf.py` or `site()` in `hub/server.py`.
 2. Keep SQL idempotent (`CREATE OR REPLACE`, `IF NOT EXISTS`, `ON CONFLICT DO NOTHING`); data about one installation
    belongs in `site/sql/`, not `sql/`.
 3. Workflows: change the builder (`n8n/lab_build.py`, `n8n/wazuh_build.py`) and commit the rebuilt

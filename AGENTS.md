@@ -4,8 +4,9 @@ For Claude Code, Codex, Cursor, Aider and similar agents. A human should read [d
 It has the same steps with more explanation.
 
 Syndex = syndicate + index: a group of n8n AI agents that keep a homelab in order, plus a CMDB that gives the
-complete overview. This repo is **public and generic**. Everything about one installation lives in `site/`, the
-owner's private repo (gitignored here). Hold on to that split for the whole session.
+complete overview. `icewall905/syndex-app` is the public source repository. Push only generic code, docs and
+fixtures. Keep real site data in ignored `site/` and host-local configuration. Run approved deployments directly
+against the targets in the private configuration.
 
 ## Ground rules (always)
 
@@ -56,7 +57,8 @@ Each phase lists its commands and the check that proves it worked. Stop and repo
 | 9 | write `site/health/checks/<ip>.toml` with the human (format: health/README.md) | `python3 tools/health.py validate`; `tools/health.py test <entity>`; then **ask**, `tools/deploy.sh health` |
 | 10 | optional Android apps: the human sets the repo variables and secrets (android/README.md) | the CI run publishes an APK |
 
-Commit `site/` changes to the site repo after each phase (`git -C site commit`). Never commit them to this repo.
+If the operator versions private site configuration, use the internal site repository. Keep credentials on the
+target hosts or in n8n credentials. Keep private site data out of public commits, issue text, CI and release assets.
 
 ## Working on the code later
 

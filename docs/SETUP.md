@@ -29,12 +29,12 @@ and optional Android apps.
 
 ## 1. Your private site repo
 
-Everything that belongs to *your* installation — addresses, check definitions, n8n ids, notes — lives in `site/`,
-a private git repo of your own that this repo ignores. Start it from the template:
+Keep your installation's addresses, check definitions, n8n IDs and deployment notes in an ignored `site/`
+directory on a trusted machine. If you version that directory, use an internal Git server and exclude secret files.
+Start it from the template:
 
 ```bash
 cp -r site.example site
-cd site && git init && git add -A && git commit -m "Syndex site" && cd ..
 ```
 
 ```bash
@@ -228,7 +228,17 @@ The workflows in `.github/workflows/` build and publish the APKs.
 
 ## Day to day
 
-- Software changes go in this repo; your site changes go in `site/` and its own git.
-- After `git pull`, run `tools/deploy.sh sql`, `tools/deploy.sh static`, `tools/deploy.sh server` and
-  `tools/deploy.sh worker`, and push workflows with `--diff` first.
-- [OPERATIONS.md](OPERATIONS.md) explains every moving part.
+Publish generic changes to the public `syndex-app` repository. Keep real configuration, check definitions,
+database seeds, workflow exports, backups and logs on your internal infrastructure.
+
+Deploy from a trusted checkout connected to your internal network:
+
+1. Run `python3 tools/siteconf.py path` and confirm it resolves to your private site configuration. Check the
+   target roles in that file before running a deployment.
+2. Run only the commands for the components you changed. Use `tools/deploy.sh static` or `tools/deploy.sh server`
+   for hub changes, `tools/deploy.sh sql` for schema or site SQL, and `tools/deploy.sh worker` or
+   `tools/deploy.sh health` for worker code or health checks. Use [the Compose guide](../deploy/README.md)
+   for a one-host installation.
+3. For installed workflows, review `python3 tools/push_workflow.py --core --dry --diff` against your internal n8n
+   before importing updates. Keep resolved workflow files and credentials on that network.
+4. Verify the affected component on the internal host. See [OPERATIONS.md](OPERATIONS.md) for runbooks.

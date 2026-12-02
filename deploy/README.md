@@ -79,6 +79,10 @@ private infrastructure. Replace the sample checks in `site/health/checks/` befor
 
 ## Operating the stack
 
+The public GitHub repository distributes generic source. Pull that source onto a trusted checkout on your
+internal network, then run Compose there with your private `site/` and `deploy/.env`. Keep your resolved
+configuration and operational data on that network.
+
 Use `deploy/up.sh logs -f hub worker` to inspect logs and `deploy/up.sh restart hub worker` after updating
 their source files. `deploy/up.sh` reapplies the schema after a code update. Postgres, Qdrant and SearXNG stay
 on the Compose network. Optional Ollama runs with `deploy/up.sh --profile llm up -d`; pull a model before

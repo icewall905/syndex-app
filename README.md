@@ -112,14 +112,15 @@ n8n credentials, workflow activation and the first health check. For existing Po
 
 ## Site data (public repo, private values)
 
-This repo holds generic software only. Every address, domain, name and secret in it is an **example**: hosts in the
-documentation ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, domains `example.net` / `example.edu` /
-`home.arpa`, the owner "Robin". Your installation's values and data live in a private repo checked out at `site/`
-(gitignored). Start it from the template:
+[`syndex-app`](https://github.com/icewall905/syndex-app) is the public source repository. Publish generic source,
+tests and examples only. Use documentation ranges such as `192.0.2.0/24` and example domains in tracked files.
+Keep real hostnames, addresses, inventory, workflow exports and IDs, tokens, configuration, logs and deployment
+notes on your internal infrastructure. Keep them out of commits, issues, pull requests, CI and release assets.
 
-```bash
-cp -r site.example site          # then: cd site && git init, and push it to your private site repo
-```
+Create your ignored site directory with `cp -r site.example site`. Run deployment tools from a trusted checkout
+with your private `site/` configuration. They send changes directly to the configured internal hosts and n8n instance.
+A push to GitHub publishes source and runs CI. Deployment is a separate operator action. See
+[Day to day](docs/SETUP.md#day-to-day) for the commands.
 
 | `site/` path | what |
 |---|---|
