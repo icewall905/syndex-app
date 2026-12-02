@@ -361,14 +361,16 @@ FIX_SCHEMA = '"proposed_fix": {"host": "192.0.x.y", "summary": "one sentence Rob
 
 def ssh_check(name, pos, exec_expr, ns=D):
     """Read-only SSH via wazuh-ssh-guard: only allowlisted read commands outside an approved Wazuh fix run."""
+    # $fromAI defaults make host/command optional in the tool schema: a call missing one reaches the guard, which
+    # tells the model what is missing, instead of the schema check failing the whole agent run.
     col = lambda i: {"id": i, "displayName": i, "required": False, "defaultMatch": False, "display": True,
                      "canBeUsedToMatch": True, "type": "string", "removed": False}
     return node(ns, name, "@n8n/n8n-nodes-langchain.toolWorkflow", 2.2, {
         "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
         "workflowId": {"__rl": True, "value": wf_ref("wazuh-ssh-guard"), "mode": "list", "cachedResultName": "wazuh-ssh-guard"},
         "workflowInputs": {"mappingMode": "defineBelow", "value": {
-            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
-            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
             "parent_exec": exec_expr},
             "matchingColumns": [], "schema": [col("command"), col("host"), col("parent_exec")],
             "attemptToConvertTypes": False, "convertFieldsToString": False}}, pos)

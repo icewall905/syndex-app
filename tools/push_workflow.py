@@ -152,6 +152,22 @@ def push(path, ids, dry, diff, forced_id=None):
         same = all(json.dumps(live.get(k), sort_keys=True) == json.dumps(body.get(k), sort_keys=True)
                    for k in ("nodes", "connections"))
         print(f"{'same' if same else 'DIFFERS'}: {body['name']} ({wid}) vs n8n")
+        if not same:   # name the nodes that differ and the first differing value
+            mine, theirs = {n["name"]: n for n in body["nodes"]}, {n["name"]: n for n in live.get("nodes") or []}
+            for n in sorted(mine.keys() | theirs.keys()):
+                a, b = mine.get(n), theirs.get(n)
+                if json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True):
+                    continue
+                if a is None or b is None:
+                    print(f"  node {n}: only {'in n8n' if a is None else 'here'}")
+                    continue
+                for k in sorted(a.keys() | b.keys()):
+                    x, y = json.dumps(a.get(k), sort_keys=True), json.dumps(b.get(k), sort_keys=True)
+                    if x != y:
+                        i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
+                        print(f"  node {n}.{k}: here …{x[max(0, i - 60):i + 80]}… | n8n …{y[max(0, i - 60):i + 80]}…")
+            if json.dumps(live.get("connections"), sort_keys=True) != json.dumps(body.get("connections"), sort_keys=True):
+                print("  connections differ")
     if dry:
         print(f"ok: {body['name']} -> {wid or 'new'} ({len(body['nodes'])} nodes), not pushed")
         return name

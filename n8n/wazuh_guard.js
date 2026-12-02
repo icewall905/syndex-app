@@ -10,8 +10,9 @@ const autoRemediate = granted;
 const calls = Number($input.first().json.calls || 0), maxCalls = Number($input.first().json.max_calls || 10);
 
 const block = reason => [{ json: { allowed: 'no', host, command, reason } }];
+if (!host) return block('missing host: call ssh_check again with host=<IP or hostname> and command=<the command>');
 if (!/^[A-Za-z0-9._:-]{1,253}$/.test(host)) return block(`invalid host "${host}" - pass a bare IP or hostname`);
-if (!command) return block('empty command');
+if (!command) return block('missing command: call ssh_check again with host=<IP or hostname> and command=<the command>');
 if (calls > maxCalls) return block(`TOOL BUDGET USED (${maxCalls} commands). Stop investigating and output the final JSON now`);
 
 // Only as a command word (start, after ; & | ( sudo, or as a systemctl verb) - not in paths like /var/run/reboot-required.

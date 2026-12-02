@@ -1606,12 +1606,20 @@ def mcp_handle(msg, me, role, client=""):
         return ok({})
     tools = [t for t in MCP_TOOLS if role == "admin" or not t[3]]
     if method == "tools/list":
-        return ok({"tools": [{"name": n, "description": d, "inputSchema": s, "annotations": {"readOnlyHint": not w}} for n, d, s, w in tools]})
+        # No "required" in the schema: LangChain agents (n8n) validate tool calls against it and a call missing an
+        # argument fails the whole agent run. The description names them and tools/call answers what is missing.
+        return ok({"tools": [{"name": n, "description": d + (f" Required: {', '.join(s['required'])}." if s.get("required") else ""),
+                              "inputSchema": {k: v for k, v in s.items() if k != "required"}, "annotations": {"readOnlyHint": not w}}
+                             for n, d, s, w in tools]})
     if method == "tools/call":
         name = p.get("name")
         if name not in {t[0] for t in tools}:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool {name}" + (" (needs a write token)" if name in {t[0] for t in MCP_TOOLS} else "")}}
-        write = next(t[3] for t in tools if t[0] == name)
+        write, req = next((t[3], t[2].get("required", [])) for t in tools if t[0] == name)
+        missing = [k for k in req if (p.get("arguments") or {}).get(k) in (None, "")]
+        if missing:
+            return ok({"content": [{"type": "text", "text": f"missing argument{'s' if len(missing) > 1 else ''}: {', '.join(missing)}. "
+                                    f"Call {name} again with {', '.join(req)}."}], "isError": True})
         res = None
         try:
             res = mcp_call(name, p.get("arguments"), me)
