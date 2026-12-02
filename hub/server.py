@@ -390,13 +390,21 @@ def inbox_url(approvals=False):
 
 
 def android_asset_links():
-    fingerprints = [value.upper() for value in site("android.app_link_fingerprints", [])
-                    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}", value)]
-    return [{
-        "relation": ["delegate_permission/common.handle_all_urls"],
-        "target": {"namespace": "android_app", "package_name": "dk.tdgs.agents",
-                   "sha256_cert_fingerprints": fingerprints},
-    }] if fingerprints else []
+    links = []
+    packages = (
+        ("dk.tdgs.agents", "android.app_link_fingerprints"),
+        ("dk.tdgs.syndex", "android.public_app_link_fingerprints"),
+    )
+    for package, setting in packages:
+        fingerprints = [value.upper() for value in site(setting, [])
+                        if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}", value)]
+        if fingerprints:
+            links.append({
+                "relation": ["delegate_permission/common.handle_all_urls"],
+                "target": {"namespace": "android_app", "package_name": package,
+                           "sha256_cert_fingerprints": fingerprints},
+            })
+    return links
 
 
 def load_ntfy():

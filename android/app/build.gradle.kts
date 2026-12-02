@@ -20,7 +20,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dk.tdgs.agents"
+        applicationId = "dk.tdgs.syndex"
         minSdk = 26
         targetSdk = 37
         // CI passes the commit count, so every release installs as an update.

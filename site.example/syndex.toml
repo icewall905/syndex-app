@@ -32,8 +32,9 @@ health_sources = ["192.0.2.7"]
 "server:192.0.2.7" = "pve-1"
 
 [android]
-# Public SHA-256 certificate fingerprints for signed Syndex APKs (uppercase, colon-separated).
-app_link_fingerprints = []
+# SHA-256 certificate fingerprints (uppercase, colon-separated).
+app_link_fingerprints = []         # existing private package dk.tdgs.agents
+public_app_link_fingerprints = []  # public source package dk.tdgs.syndex
 
 [db]
 ssh = "root@192.0.2.150"                 # Postgres host; tools run psql there as the postgres user

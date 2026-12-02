@@ -4,7 +4,7 @@ Native Android client (Kotlin + Jetpack Compose, Material 3) for **Syndex**, by 
 of AI agents (running on n8n) that keeps your infrastructure in order, plus an index (the CMDB) that gives you the
 complete overview; the hub serves both as a web dashboard and an API ([main README](../README.md)). This app talks
 to your own hub (e.g. https://agents.example.net; hub source `hub/server.py`), so you need a running hub first
-([docs/SETUP.md](../docs/SETUP.md)). The package id is `dk.tdgs.agents` (it updates the older Agents app in place).
+([docs/SETUP.md](../docs/SETUP.md)). The public package ID is `dk.tdgs.syndex`. It can be installed alongside the older `dk.tdgs.agents` app. Set your hub address and sign in after installation.
 
 Two groups in the bottom bar, as on the web: **Syndicate** (Needs you · Agents · Assistant) and **Index**
 (CMDB · Service health · Incidents · History · Wiki). Each group has a tab row at the top. Service health and the Index
@@ -58,13 +58,12 @@ tokens stay on the hub. Stored in the app's private storage (backups disabled).
 
 ## Install with Obtainium (official builds)
 
-Every push to `main` that touches `android/` runs `.github/workflows/android.yml` and publishes a GitHub release
-`android-v1.0.<commit count>` with the signed `syndex-<version>.apk`. In Obtainium: `Add App` →
-`https://github.com/icewall905/syndex-app`. The same repo also releases the **tdgs Status** app (`status-android/`, tag
-`status-v…`, published as pre-releases), so set **Filter release titles by regular expression** to `^Syndex` on this
-entry and keep "Include prereleases" off.
+In Obtainium, add `https://github.com/icewall905/syndex-app` and set **Filter release titles by regular expression**
+to `^Syndex `. Leave **Include prereleases** off. You can also download the signed APK from the
+[GitHub releases](https://github.com/icewall905/syndex-app/releases).
 
-Builds use the release's configured hub URL, which you can change in Settings after installing.
+Official builds start with `https://agents.example.net`. Enter your own hub address in Settings. CI builds and tests
+the app. Official releases are signed locally with the public distribution key and only the APK is uploaded.
 
 Syndex Inbox notifications sent through ntfy use HTTPS App Links. On a device with the matching
 signed app and verified domain, tapping a notification opens **Needs you**. Other clients can follow
@@ -77,7 +76,7 @@ the same link to the web Inbox.
    Variables) to your hub's URL. It becomes the URL a fresh install starts with (`DEFAULT_URL` in
    `app/build.gradle.kts`) and sets the notification App Links host. Without it the build uses
    `https://agents.example.net`. To verify the domain, set `site.hub_url` to the same HTTPS origin and
-   put your release APK's SHA-256 certificate fingerprint in `android.app_link_fingerprints` in
+   put your release APK's SHA-256 certificate fingerprint in `android.public_app_link_fingerprints` in
    the hub's site config. The hub serves it at `/.well-known/assetlinks.json`.
 3. Make a release keystore once and keep it safe (an APK signed with a different key will not install as an update):
 
@@ -104,7 +103,7 @@ An app signed with your key cannot update one signed with another: uninstall the
 
 ```bash
 cd android
-./gradlew :app:testDebugUnitTest assembleDebug   # debug installs as dk.tdgs.agents.debug, side by side
+./gradlew :app:testDebugUnitTest assembleDebug   # debug installs as dk.tdgs.syndex.debug, side by side
 SYNDEX_DEFAULT_URL=https://agents.example.net ./gradlew assembleRelease   # signed if keystore.properties exists
 ```
 
@@ -112,7 +111,10 @@ Debug builds allow plain HTTP. For `tools/preview.py` on your workstation, use t
 alias and the port printed by the preview tool.
 
 Release signing uses `keystore.properties` (git-ignored) in `android/`: `storeFile`, `storePassword`, `keyAlias`,
-`keyPassword`. CI writes it from the secrets above.
+`keyPassword`. CI writes it from the secrets above for forks that use CI signing. For the official build, use the
+dedicated public distribution key locally. Build from the release commit with `SYNDEX_DEFAULT_URL=https://agents.example.net`,
+set `-PappVersionCode` to the commit count and `-PappVersionName` to `1.0.<commit count>`, and verify the APK with
+`apksigner verify` before attaching it to a GitHub release. Keep signing materials out of source, logs and release assets.
 
 ## Code map
 
