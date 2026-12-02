@@ -198,6 +198,7 @@ function llmForm() {
       <label>Timeout (s)<input name="timeout" type="number" min="10" max="3600" value="${esc(m.timeout || 600)}"></label>
       <label>At once<input name="max_concurrent" type="number" min="0" max="32" value="${esc(m.max_concurrent || 0)}" aria-describedby="lm-cap"><small id="lm-cap">Calls at once to this endpoint (host:port), across every role and every model on it. 0 = no limit.</small></label>
       <label class="chk"><input type="checkbox" name="big" ${m.big ? 'checked' : ''}> Big model (for hard tasks)</label>
+      <label class="chk wide"><input type="checkbox" name="thinking_switch" ${m.thinking_switch ? 'checked' : ''}> Thinking switch: a local reasoning model (Qwen3, llama.cpp/vLLM) that accepts <code>chat_template_kwargs.enable_thinking</code>; the roles' Thinking and Step cap settings apply</label>
       <div class="wide accbtns" style="justify-content:flex-start"><button class="btn primary" type="submit">${isNew ? 'Add model' : 'Save'}</button>${isNew ? '' : '<button class="btn" type="button" id="lm-cancel">Cancel</button>'}<span class="sv" role="status" aria-live="polite"></span></div>
     </div></form>`;
 }
@@ -213,9 +214,11 @@ function llmBody() {
         <button class="btn sm" type="button" data-test-role>Test</button>
         <div class="llmlim" title="Keeps one role from taking the whole model endpoint">
           <label>At once<input type="number" data-lim="max_concurrent" min="0" max="32" value="${esc(r.max_concurrent || 0)}" aria-describedby="lim-${esc(r.slug)}"></label>
-          <label class="llmlow"><input type="checkbox" data-lim="low_priority" ${r.low_priority ? 'checked' : ''}> Low priority</label>
+          <label>Priority<select data-lim="priority">${['First', 'High', 'Normal', 'Low', 'Background'].map((t, i) => `<option value="${i}" ${r.priority === i ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
           <label>Wait up to<input type="number" data-lim="queue_seconds" min="5" max="3600" value="${esc(r.queue_seconds || 600)}"> s</label>
-          <small id="lim-${esc(r.slug)}">${r.in_flight ? esc(r.in_flight) + ' running now · ' : ''}0 = no limit. Low priority waits while any other role has a call running.</small></div></div></div>`).join('');
+          <label>Thinking<select data-lim="thinking">${[['first', 'First call only'], ['off', 'Off'], ['on', 'Every call']].map(([v, t]) => `<option value="${v}" ${r.thinking === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+          <label>Step cap<input type="number" data-lim="step_max_tokens" min="0" max="65536" step="256" value="${esc(r.step_max_tokens ?? 4096)}"> tokens</label>
+          <small id="lim-${esc(r.slug)}">${r.in_flight ? esc(r.in_flight) + ' running now · ' : ''}At once 0 = no limit. A role waits while a higher-priority role is working (and up to 2 min between its steps). Thinking and step cap apply to models marked “thinking switch”; “first call only” thinks while planning and answers tool steps directly.</small></div></div></div>`).join('');
   const models = llm.models.map(m => `<div class="setrow llmmodel" data-model="${esc(m.id)}" data-find="${esc(['ai model llm', m.id, m.name, m.base_url, m.model, m.big ? 'big hard' : ''].join(' ').toLowerCase())}">
       <div class="lbl"><label>${esc(m.name)}${m.big ? ' <span class="tag">big</span>' : ''}${m.has_key ? ' <span class="tag">key saved</span>' : ''}</label>
         <p class="mono">${esc(m.model)} @ ${esc(m.base_url)}</p>
@@ -252,7 +255,8 @@ function wireLlm() {
       const v = k => el.querySelector(`[data-lim=${k}]`);
       try {
         llm = await api('/api/llm', { op: 'set_limits', role: slug, max_concurrent: +v('max_concurrent').value || 0,
-                                      low_priority: v('low_priority').checked, queue_seconds: +v('queue_seconds').value || 600 });
+                                      priority: +v('priority').value, queue_seconds: +v('queue_seconds').value || 600,
+                                      thinking: v('thinking').value, step_max_tokens: +v('step_max_tokens').value || 0 });
         status(st, 'ok', 'Saved');
       } catch (e) { status(st, 'bad', e.message); }
     }));
@@ -297,7 +301,7 @@ function wireLlm() {
     status(fst, '', 'Saving…');
     try {
       llm = await api('/api/llm', { op: 'save_model', new: isNew, api_key: el.api_key.value, remove_key: !!(el.remove_key && el.remove_key.checked),
-        model: { id: el.id.value.trim().toLowerCase(), name: el.name.value.trim(), base_url: el.base_url.value.trim(), model: el.model.value.trim(), timeout: Number(el.timeout.value) || 600, big: el.big.checked,
+        model: { id: el.id.value.trim().toLowerCase(), name: el.name.value.trim(), base_url: el.base_url.value.trim(), model: el.model.value.trim(), timeout: Number(el.timeout.value) || 600, big: el.big.checked, thinking_switch: el.thinking_switch.checked,
           max_concurrent: Number(el.max_concurrent.value) || 0 } });
       const id = el.id.value.trim().toLowerCase();
       llmEdit = null; redrawLlm(); toast(isNew ? 'Model added. Test it, then pick it for a role.' : 'Model saved');

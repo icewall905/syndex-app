@@ -604,7 +604,7 @@ LLM_ROLES = [   # (slug, label, help) - the workflows request model "syndex-<slu
     ("status", "Status page", "Rewrites incident updates for the public status page."),
     ("assistant", "Assistant", "The Assistant chat page (large context)."),
     ("matrix", "Matrix chat", "The Matrix chat agent."),
-    ("wiki", "Wiki agent", "Checks wiki pages against the CMDB and live state and corrects them. Low priority by default: it waits while any other role has a call running, one call at a time."),
+    ("wiki", "Wiki agent", "Checks wiki pages against the CMDB and live state and corrects them. Background priority by default: it waits while any other role is working, one call at a time."),
     ("retry", "Second try (hard tasks)", "Wazuh, Dispatcher and Overseer start a second analyst when the first answer was unusable (gave up, broken JSON, out of steps). Point this at a big model so the cases the regular model cannot handle get it."),
 ]
 LLM_ROLE_SLUGS = [r[0] for r in LLM_ROLES]
@@ -616,7 +616,20 @@ LLM_DEFAULTS = {
 # per-role limits (Settings > AI models): max_concurrent (0 = no limit), low_priority (wait while any normal-priority role has a
 # call in flight), queue_seconds (how long a call may wait before 503). The wiki role starts low priority, one at a time.
 LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue_seconds": 600}}
+# Priority (0 = first). A role waits while a higher-priority role has a call in flight, and briefly (LLM_LEASE_WAIT) while
+# one finished a call in the last LLM_LEASE seconds - the gap while its tools run - so an agent run keeps the model's prompt
+# cache warm instead of a background agent evicting it between steps. Legacy low_priority = 4.
+LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1, "retry": 1,
+                         "wazuh": 2, "default": 2, "overseer": 3, "scout": 3, "wiki": 4}
+LLM_LEASE, LLM_LEASE_WAIT = 90, 120
+# Thinking (Settings > AI models, per role): "first" = think on the planning call only (no tool results yet) and answer
+# tool steps directly; "off"; "on". Local reasoning models spend 5-15k hidden tokens per tool step otherwise. Applied only
+# to models marked thinking_switch (they accept chat_template_kwargs.enable_thinking).
+LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "overseer": "first", "default": "first",
+                         "assistant": "first", "matrix": "off", "status": "off", "scout": "off", "wiki": "off", "retry": "on"}
+LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
+_llm_last_done = {}               # role -> time.time() its last call finished (run lease)
 _llm_cv = threading.Condition()
 _llm_lock = threading.Lock()
 _llm_stats = {}   # "role:<slug>" / "model:<id>" -> {calls, errors, last_ms, last_at, last_error, fallbacks}; kept in LLM_STATS_FILE
@@ -688,20 +701,61 @@ def llm_limits(cfg, slug):
             min(3600, max(5, int(r.get("queue_seconds") or 600))))
 
 
+def llm_priority(cfg, slug):
+    r = cfg["roles"].get(slug) or {}
+    if r.get("priority") is not None:
+        try:
+            return min(4, max(0, int(r["priority"])))
+        except (TypeError, ValueError):
+            pass
+    return 4 if r.get("low_priority") else LLM_PRIORITY_DEFAULTS.get(slug, 2)
+
+
+def llm_tuning(cfg, slug):
+    """(thinking, step_max_tokens) for a role: Settings value, else the default."""
+    r = cfg["roles"].get(slug) or {}
+    t = r.get("thinking") if r.get("thinking") in ("first", "off", "on") else LLM_THINKING_DEFAULTS.get(slug, "first")
+    try:
+        cap = int(r.get("step_max_tokens") if r.get("step_max_tokens") is not None else LLM_STEP_MAX_TOKENS)
+    except (TypeError, ValueError):
+        cap = LLM_STEP_MAX_TOKENS
+    return t, max(0, cap)
+
+
+def llm_shape(body, m, cfg, slug):
+    """Thinking switch, output cap and temperature for one call; returns (body, enable_thinking or None if untouched)."""
+    if not m.get("thinking_switch"):
+        return body, None
+    mode, cap = llm_tuning(cfg, slug)
+    msgs = body.get("messages") or []
+    think = mode == "on" or (mode == "first" and not any(isinstance(x, dict) and x.get("role") == "tool" for x in msgs))
+    out = dict(body)
+    out["chat_template_kwargs"] = (body.get("chat_template_kwargs") or {}) | {"enable_thinking": think}
+    if cap and not any(body.get(k) for k in ("max_tokens", "max_completion_tokens")):
+        out["max_tokens"] = max(cap, LLM_THINK_MAX_TOKENS) if think else cap
+    if body.get("temperature") is None:
+        out["temperature"] = 0.6 if think else 0.7   # Qwen's recommended values; the server default is 1.0
+    return out, think
+
+
 def llm_acquire(cfg, slug):
-    """Wait for a slot for this role; False after queue_seconds. Low-priority roles also wait while any normal-priority
-    role has a call in flight, so a background agent never takes the endpoint from the ones that matter."""
-    maxc, low, wait = llm_limits(cfg, slug)
-    normal = {s for s in LLM_ROLE_SLUGS if not llm_limits(cfg, s)[1]}
-    deadline = time.time() + wait
+    """Wait for a slot for this role; False after queue_seconds. A role also waits while a higher-priority role has a call
+    in flight, and up to LLM_LEASE_WAIT s while one finished a call in the last LLM_LEASE s (its tools are running)."""
+    maxc, _, wait = llm_limits(cfg, slug)
+    mine = llm_priority(cfg, slug)
+    above = {s for s in LLM_ROLE_SLUGS if llm_priority(cfg, s) < mine}
+    start = time.time()
+    deadline = start + wait
     with _llm_cv:
         while True:
+            now = time.time()
             full = maxc and _llm_flight.get(slug, 0) >= maxc
-            yield_ = low and any(n for s, n in _llm_flight.items() if s in normal and s != slug)
-            if not full and not yield_:
+            busy = any(n for s, n in _llm_flight.items() if s in above)
+            leased = now - start < LLM_LEASE_WAIT and any(now - t < LLM_LEASE for s, t in _llm_last_done.items() if s in above)
+            if not full and not busy and not leased:
                 _llm_flight[slug] = _llm_flight.get(slug, 0) + 1
                 return True
-            left = deadline - time.time()
+            left = deadline - now
             if left <= 0:
                 return False
             _llm_cv.wait(min(left, 5))
@@ -710,11 +764,22 @@ def llm_acquire(cfg, slug):
 def llm_release(slug):
     with _llm_cv:
         _llm_flight[slug] = max(0, _llm_flight.get(slug, 0) - 1)
+        _llm_last_done[slug] = time.time()
         _llm_cv.notify_all()
 
 
 def llm_elapsed_ms(start):
     return round((time.monotonic() - start) * 1000)
+
+
+def llm_usage(tail):
+    """Token counts from the end of a reply (the usage object of a JSON reply or the last stream chunk)."""
+    out = {}
+    for k, key in (("prompt_tokens", "in"), ("completion_tokens", "out"), ("reasoning_tokens", "reasoning"), ("cached_tokens", "cached")):
+        hit = re.findall(rb'"' + k.encode() + rb'"\s*:\s*([0-9]+)', tail)
+        if hit:
+            out["tokens_" + key] = int(hit[-1])
+    return out
 
 
 def log_llm_timing(timing, outcome, **fields):
@@ -757,10 +822,12 @@ def public_llm(cfg):
         stats = json.loads(json.dumps(_llm_stats))
     return {
         "models": [{k: m.get(k) for k in ("id", "name", "base_url", "model", "timeout", "big")} | {"has_key": bool(m.get("api_key")),
+                    "thinking_switch": bool(m.get("thinking_switch")),
                     "max_concurrent": int(m.get("max_concurrent") or 0), "endpoint": llm_endpoint(m),
                     "endpoint_cap": llm_endpoint_cap(cfg, llm_endpoint(m)), "endpoint_in_flight": _llm_ep_flight.get(llm_endpoint(m), 0),
                     "stats": stats.get("model:" + m["id"])} for m in cfg["models"]],
         "roles": [{"slug": s, "label": l, "help": h, "max_concurrent": 0, "low_priority": False, "queue_seconds": 600, **cfg["roles"].get(s, {}),
+                   "priority": llm_priority(cfg, s), "thinking": llm_tuning(cfg, s)[0], "step_max_tokens": llm_tuning(cfg, s)[1],
                    "stats": stats.get("role:" + s), "in_flight": _llm_flight.get(s, 0)} for s, l, h in LLM_ROLES],
         "endpoint": "/v1", "role_prefix": "syndex-",
     }
@@ -893,7 +960,7 @@ def llm_op(j):
         if old and old["base_url"] != base and not (isinstance(j.get("api_key"), str) and j["api_key"].strip()):
             key = ""   # never send a saved key to a different server
         new = {"id": mid, "name": name, "base_url": base, "model": model, "api_key": key, "timeout": timeout, "big": bool(m.get("big")),
-               "max_concurrent": maxc}
+               "max_concurrent": maxc, "thinking_switch": bool(m.get("thinking_switch"))}
         with _llm_lock:
             cfg = load_llm()
             cfg["models"] = [new if x["id"] == mid else x for x in cfg["models"]] if old else cfg["models"] + [new]
@@ -936,13 +1003,26 @@ def llm_op(j):
             return 400, {"error": "Unknown role."}
         try:
             maxc, wait = int(j.get("max_concurrent") or 0), int(j.get("queue_seconds") or 600)
+            prio = int(j["priority"]) if j.get("priority") is not None else (4 if j.get("low_priority") else None)
+            cap = int(j["step_max_tokens"]) if j.get("step_max_tokens") is not None else None
         except (TypeError, ValueError):
             return 400, {"error": "Numbers only."}
         if not (0 <= maxc <= 32 and 5 <= wait <= 3600):
             return 400, {"error": "At most 32 at once; wait 5-3600 seconds."}
+        if (prio is not None and not 0 <= prio <= 4) or (cap is not None and not (cap == 0 or 256 <= cap <= 65536)):
+            return 400, {"error": "Priority 0-4; step cap 0 (none) or 256-65536 tokens."}
+        if j.get("thinking") is not None and j["thinking"] not in ("first", "off", "on"):
+            return 400, {"error": "Thinking: first, off or on."}
+        upd = {"max_concurrent": maxc, "queue_seconds": wait}
+        if prio is not None:
+            upd |= {"priority": prio, "low_priority": prio == 4}
+        if cap is not None:
+            upd["step_max_tokens"] = cap
+        if j.get("thinking") is not None:
+            upd["thinking"] = j["thinking"]
         with _llm_lock:
             cfg = load_llm()
-            cfg["roles"][slug] = cfg["roles"].get(slug, {}) | {"max_concurrent": maxc, "low_priority": bool(j.get("low_priority")), "queue_seconds": wait}
+            cfg["roles"][slug] = cfg["roles"].get(slug, {}) | upd
             save_llm(cfg)
         with _llm_cv:
             _llm_cv.notify_all()
@@ -2439,9 +2519,12 @@ class Handler(SimpleHTTPRequestHandler):
                 log_llm_timing(attempt, "endpoint_queue_timeout", endpoint_wait_ms=wait_ms)
                 continue
             attempt["endpoint_wait_ms"] = llm_elapsed_ms(t0)
+            shaped, think = llm_shape(body, m, cfg, slug)
+            if think is not None:
+                attempt["thinking"] = think
             upstream_at = time.monotonic()
             try:
-                resp = llm_request(m, "/chat/completions", json.dumps(body | {"model": m["model"]}).encode(), session=session)
+                resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(), session=session)
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 llm_ep_release(m)
                 ms = llm_elapsed_ms(t0)
@@ -2463,14 +2546,17 @@ class Handler(SimpleHTTPRequestHandler):
                     self.send_header("Content-Length", resp.headers["Content-Length"])
                 self.send_header("Connection", "close")
                 self.end_headers()
+                tail = b""
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
                     if "provider_first_byte_ms" not in attempt:
                         attempt["provider_first_byte_ms"] = llm_elapsed_ms(upstream_at)
+                    tail = (tail + chunk)[-8192:]
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                attempt |= llm_usage(tail)
                 ms = llm_elapsed_ms(t0)
                 llm_stat("model:" + m["id"], ms)
                 llm_stat("role:" + slug, ms, fallback=i > 0)
