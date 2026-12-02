@@ -4,7 +4,7 @@ Tokens stay server-side (.env); the browser only sees a session cookie or HTTP b
 Accounts: the owner (DASHBOARD_USER/PASSWORD in .env, always admin) plus accounts made on the Settings page,
 kept in data/users.json (scrypt hashes). Roles: admin (everything) or viewer (reads only; every POST but
 /api/error and their own password change is refused with 403)."""
-import base64, gzip, hashlib, hmac, html, http.client, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
+import base64, gzip, hashlib, hmac, html, http.client, io, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
@@ -722,15 +722,28 @@ def llm_tuning(cfg, slug):
     return t, max(0, cap)
 
 
-def llm_shape(body, m, cfg, slug):
-    """Thinking switch, output cap and temperature for one call; returns (body, enable_thinking or None if untouched)."""
+def llm_msg_text(x):
+    c = x.get("content") if isinstance(x, dict) else None
+    if isinstance(c, list):
+        c = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict))
+    return c if isinstance(c, str) else ""
+
+
+def llm_shape(body, m, cfg, slug, force_think=False):
+    """Thinking switch, output cap and temperature for one call; returns (body, enable_thinking or None if untouched).
+    "first" thinks on the planning call, after a BLOCKED tool result (re-plan), every 10th tool step, and on the final
+    report once the tool budget is used up (then tools are switched off so the model has to answer)."""
     if not m.get("thinking_switch"):
         return body, None
     mode, cap = llm_tuning(cfg, slug)
-    msgs = body.get("messages") or []
-    think = mode == "on" or (mode == "first" and not any(isinstance(x, dict) and x.get("role") == "tool" for x in msgs))
+    tools = [llm_msg_text(x) for x in body.get("messages") or [] if isinstance(x, dict) and x.get("role") == "tool"]
+    final = any("TOOL BUDGET USED" in t for t in tools[-3:])
+    think = force_think or mode == "on" or (mode == "first" and (
+        not tools or final or tools[-1].lstrip().startswith("BLOCKED") or len(tools) % 10 == 0))
     out = dict(body)
     out["chat_template_kwargs"] = (body.get("chat_template_kwargs") or {}) | {"enable_thinking": think}
+    if final and body.get("tools"):
+        out["tool_choice"] = "none"
     if cap and not any(body.get(k) for k in ("max_tokens", "max_completion_tokens")):
         out["max_tokens"] = max(cap, LLM_THINK_MAX_TOKENS) if think else cap
     if body.get("temperature") is None:
@@ -770,6 +783,19 @@ def llm_release(slug):
 
 def llm_elapsed_ms(start):
     return round((time.monotonic() - start) * 1000)
+
+
+class LlmBuffered:
+    """A provider reply already read into memory, served through the same interface as the live response."""
+    def __init__(self, resp, data):
+        self.status, self._buf = resp.status, io.BytesIO(data)
+        self.headers = {"Content-Type": resp.headers.get("Content-Type", "application/json"), "Content-Length": str(len(data))}
+
+    def read1(self, n):
+        return self._buf.read(n)
+
+    def close(self):
+        pass
 
 
 def llm_usage(tail):
@@ -2534,6 +2560,28 @@ class Handler(SimpleHTTPRequestHandler):
                                status=getattr(e, "code", None))
                 continue
             attempt["provider_headers_ms"] = llm_elapsed_ms(upstream_at)
+            if think is False and not body.get("stream") and resp.status == 200:
+                # a step without thinking that ran out of tokens with nothing to show (the model reasoned anyway):
+                # ask once more with thinking on and the larger cap, so the agent gets an answer instead of ""
+                data, empty = b"", False
+                try:
+                    data = resp.read()
+                    ch = (json.loads(data).get("choices") or [{}])[0]
+                    msg = ch.get("message") or {}
+                    empty = ch.get("finish_reason") == "length" and not (msg.get("content") or "").strip() and not msg.get("tool_calls")
+                except (ValueError, AttributeError, IndexError, OSError, http.client.HTTPException):
+                    pass
+                resp.close()
+                if empty:
+                    attempt["rethink"] = True
+                    again, _ = llm_shape(body, m, cfg, slug, force_think=True)
+                    try:
+                        r2 = llm_request(m, "/chat/completions", json.dumps(again | {"model": m["model"]}).encode(), session=session)
+                        data, resp = r2.read(), r2
+                        r2.close()
+                    except (urllib.error.URLError, OSError, http.client.HTTPException):
+                        pass
+                resp = LlmBuffered(resp, data)
             outcome = "ok"
             try:
                 self.send_response(resp.status)
