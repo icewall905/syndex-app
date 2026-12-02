@@ -165,7 +165,9 @@ BEGIN
     RETURN jsonb_build_object('ok',true);
   END IF;
 
-  IF k IS NULL OR length(k) > 480 OR k !~ '^(server|service|guest):[^[:cntrl:]]+$' THEN
+  -- ignore / watch again works on any CI with a health check (routes and backups are group:... keys)
+  IF k IS NULL OR length(k) > 480 OR (k !~ '^(server|service|guest):[^[:cntrl:]]+$'
+     AND NOT (op IN ('cmdb_health_ignore', 'cmdb_health_unignore') AND k ~ '^[a-z]+:[^[:cntrl:]]+$')) THEN
     RETURN jsonb_build_object('error','Invalid inventory item');
   END IF;
   IF op = 'cmdb_edit' THEN
@@ -233,10 +235,16 @@ BEGIN
       ON CONFLICT(entity) DO UPDATE SET until=EXCLUDED.until, reason=EXCLUDED.reason, by=EXCLUDED.by, created_at=now();
     UPDATE lab_cmdb_health SET status='ignored', detail=lab_left('Last check: ' || status || ' (' || detail || ')',240)
       WHERE entity=k AND status <> 'ignored';
+    -- its open health incidents leave the Inbox and the dispatch queue for as long as the ignore lasts
+    UPDATE lab_health_incident SET snoozed_until = coalesce((SELECT until FROM lab_cmdb_health_ignore WHERE entity=k), 'infinity'),
+      updated_at = now(), ack_note = coalesce(ack_note, 'health ignored: ' || coalesce(nullif(lab_left(a->>'reason',200),''), 'no reason given'))
+      WHERE entity=k AND resolved_at IS NULL;
     INSERT INTO lab_cmdb_history(entity,kind,evidence) VALUES(k,'health',jsonb_build_object('status','ignored','reason',a->>'reason'));
   ELSIF op = 'cmdb_health_unignore' THEN
     DELETE FROM lab_cmdb_health_ignore WHERE entity=k;
-    DELETE FROM lab_cmdb_health WHERE entity=k AND status='ignored';  -- the next pass (2 min) records the real state
+    DELETE FROM lab_cmdb_health WHERE entity=k AND status='ignored';
+    UPDATE lab_health_incident SET snoozed_until = NULL, updated_at = now()
+      WHERE entity=k AND resolved_at IS NULL AND snoozed_until IS NOT NULL AND ack_note LIKE 'health ignored:%';  -- the next pass (2 min) records the real state
     INSERT INTO lab_cmdb_history(entity,kind,evidence) VALUES(k,'health',jsonb_build_object('status','watched again'));
   ELSE
     RETURN jsonb_build_object('error','Unknown inventory action');
