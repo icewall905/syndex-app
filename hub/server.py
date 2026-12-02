@@ -732,7 +732,7 @@ def llm_msg_text(x):
 def llm_shape(body, m, cfg, slug, force_think=False):
     """Thinking switch, output cap and temperature for one call; returns (body, enable_thinking or None if untouched).
     "first" thinks on the planning call, after a BLOCKED tool result (re-plan), every 10th tool step, and on the final
-    report once the tool budget is used up (then tools are switched off so the model has to answer)."""
+    report once the tool budget is used up (then the tools are removed and the model is told to answer)."""
     if not m.get("thinking_switch"):
         return body, None
     mode, cap = llm_tuning(cfg, slug)
@@ -742,8 +742,12 @@ def llm_shape(body, m, cfg, slug, force_think=False):
         not tools or final or tools[-1].lstrip().startswith("BLOCKED") or len(tools) % 10 == 0))
     out = dict(body)
     out["chat_template_kwargs"] = (body.get("chat_template_kwargs") or {}) | {"enable_thinking": think}
-    if final and body.get("tools"):
-        out["tool_choice"] = "none"
+    if final:   # tool_choice "none" alone is not enough: the model then writes the tool call as text
+        out.pop("tools", None)
+        out.pop("tool_choice", None)
+        out["messages"] = list(body.get("messages") or []) + [{"role": "user", "content":
+            "The tool budget is used up and no tools are available any more. Reply now with your final answer only, "
+            "in the exact format your instructions ask for (the final JSON report), based on what you found."}]
     if cap and not any(body.get(k) for k in ("max_tokens", "max_completion_tokens")):
         out["max_tokens"] = max(cap, LLM_THINK_MAX_TOKENS) if think else cap
     if body.get("temperature") is None:
