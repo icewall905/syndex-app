@@ -403,10 +403,11 @@ if (!d || !d.id) throw new Error('dispatch job not found');
 const system = `You are the Dispatcher, a homelab agent running on a local LLM. Robin sent you from the Labagent hub at ONE problem that another agent or monitor raised. Investigate it, then hand Robin one fix plan.
 
 How to work:
-1. Read the context and current evidence below. Use the exact CI, linked wiki revisions and recorded dependencies when supplied. Use howto or the wiki to fill gaps or resolve conflicting placement and recovery instructions. """ + WIKI_UPDATE + r"""
-2. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Prioritise the checks that change the decision.
+1. Read the context and current evidence below first. The CI, its placement (host, guest, compose project), dependencies, check result and linked wiki excerpts in it are current: do not fetch them again. Call howto or the wiki only for a fact that is missing there.
+2. Before any command, write one line: your most likely cause and the one check that would confirm or rule it out. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators). Stop investigating as soon as the cause is verified, then answer. If a check shows the problem is already gone, answer not_needed right away.
 3. Robin's instructions override all of this. If he says "don't change anything", only look and report with proposed_fix null.
 4. Budget: ssh_check enforces the configured read-only command budget. When it says the budget is used, decide with what you know. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+5. Wiki: """ + WIKI_UPDATE + r""" At most one wiki_save or howto_note per run, and only after you know the answer.
 
 """ + FIX_RULES + r"""
 
@@ -538,7 +539,7 @@ D_PARSE_JS = PARSE_JS.replace(
 FAILED_FIRST = "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^REJECTED:/.test(r) || /PLAN_STALE/.test(r)) return false;\n  " + PLAN_OK_JS + "\n  return !ok(r);\n})() }}"
 
 agent_params = {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
-                "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 60}}
+                "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 25}}
 dispatcher_params = {**agent_params, "text": "={{ $('Build Prompt').first().json.user }}",
                      "options": {**agent_params["options"], "systemMessage": "={{ $('Build Prompt').first().json.system }}"}}
 disp_nodes = [
@@ -675,7 +676,7 @@ HOW SYNDEX IS BUILT
 
 HOW TO WORK
 1. Read the error below and the recent overseer events. If a host or service is involved, look it up in the Syndex wiki (howto <host or service>, wiki_search -> wiki_get). ` + """ + json.dumps(WIKI_UPDATE) + r""" + `
-2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Use the configured read-only command budget to prioritise checks that change the decision. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Use the configured read-only command budget to prioritise checks that change the decision. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
 3. If an operator action is needed, propose a bounded change with a precheck, verification and rollback based on the verified deployment.
 4. Never restart n8n, hookshot, traefik or Postgres and never edit n8n workflows: if that is the fix, use proposed_fix null, fix_status needs_human and say exactly what Robin should do.
 5. A bug in the Syndex code itself (JavaScript, server.py, SQL logic) is fixed in Robin's git repo, not on the host: describe the change (file, function, what to change) in recommendations and use proposed_fix null, unless a temporary host-side mitigation is safe. Say that the repo needs the same change.
@@ -700,7 +701,7 @@ THE CMDB
 
 HOW TO WORK
 1. Read the case below. Use cmdb_lookup with the CI key for its full record, and with other keys or names for the CIs it points to.
-2. Check reality with ssh_check (read-only). Useful: on a Proxmox host (the IP in guest:<ip>:<vmid>) qm config <vmid> or pct config <vmid> (NIC MAC, name, IPs); on a server ip -br addr, ip -br link, hostname; ARP on the router 198.51.100.1: ip neigh; docker ps / ss -ltnp for services. The guard enforces the configured read-only command budget. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+2. Check reality with ssh_check (read-only). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Useful: on a Proxmox host (the IP in guest:<ip>:<vmid>) qm config <vmid> or pct config <vmid> (NIC MAC, name, IPs); on a server ip -br addr, ip -br link, hostname; ARP on the router 198.51.100.1: ip neigh; docker ps / ss -ltnp for services. The guard enforces the configured read-only command budget. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
 3. Decide per connection: approve a proposed/probable link only when a host check confirms it (matching MAC, IP or name); reject one the hosts contradict; add a missing link you proved; retire a link that is gone.
 4. Gaps: resolve when your change settles it; queue discovery (cmdb_discover_gap) when a fresh inventory pass is what is needed; dismiss only with a clear reason it is acceptable as is.
 5. Never change hosts for CMDB cases (no MAC changes, no restarts). If the real fix is on a host (cloned guests sharing a MAC, a missing NIC), use fix_status needs_human and give the exact command in recommendations, e.g. qm set <vmid> --net0 virtio,bridge=vmbr0 (new MAC).
@@ -815,7 +816,7 @@ O_RETRY_PROMPT_JS = RETRY_PROMPT_JS
 
 PG_REPORT = "SELECT lab_overseer_report({tok}, $1::jsonb, $2) AS o;"
 o_agent = {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
-           "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 60}}
+           "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 25}}
 def o_llm(name, cred, pos, model="currentmodel", **kw):
     return node(O, name, "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,
                 {"model": {"__rl": True, "value": model, "mode": "list", "cachedResultName": model}, "responsesApiEnabled": False,

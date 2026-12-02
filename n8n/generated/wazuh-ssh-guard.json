@@ -207,6 +207,19 @@
       }
     },
     {
+      "id": "fee08048-c3ec-57ee-a292-c7a2919a117b",
+      "name": "Trim output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const MAX = 4000, HEAD = 2400;\nreturn $input.all().map(it => {\n  const j = { ...it.json };\n  const r = typeof j.result === 'string' ? j.result : null;\n  if (r && r.length > MAX)\n    j.result = r.slice(0, HEAD) + `\\n... [${r.length - MAX} chars cut: narrow the command (grep, tail -n, head -n) to see them] ...\\n` + r.slice(-(MAX - HEAD));\n  return { json: j };\n});"
+      }
+    },
+    {
       "id": "180af7d7-4105-5454-85c1-08d8113e7db8",
       "name": "About",
       "type": "n8n-nodes-base.stickyNote",
@@ -268,6 +281,17 @@
         [
           {
             "node": "Blocked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run via SSH_jumphost_tool": {
+      "main": [
+        [
+          {
+            "node": "Trim output",
             "type": "main",
             "index": 0
           }

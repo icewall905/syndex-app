@@ -68,6 +68,19 @@ const j = $input.first().json;
 return [{ json: { result: `BLOCKED: ${j.reason}. Do not retry variants of this command; put it in your recommendations instead.` } }];
 """
 
+# Long command output fills the agent's context and every later step re-reads it: keep the head and the tail (the
+# tail holds PLAN_OK / exit codes of fix runs) and say how much was cut.
+TRIM_JS = r"""
+const MAX = 4000, HEAD = 2400;
+return $input.all().map(it => {
+  const j = { ...it.json };
+  const r = typeof j.result === 'string' ? j.result : null;
+  if (r && r.length > MAX)
+    j.result = r.slice(0, HEAD) + `\n... [${r.length - MAX} chars cut: narrow the command (grep, tail -n, head -n) to see them] ...\n` + r.slice(-(MAX - HEAD));
+  return { json: j };
+});
+"""
+
 guard_nodes = [
     node("Start", "n8n-nodes-base.executeWorkflowTrigger", 1.1,
          {"workflowInputs": {"values": [{"name": "command"}, {"name": "host"}, {"name": "parent_exec"}]}}, [0, 300]),
@@ -83,6 +96,7 @@ guard_nodes = [
                                      "force_approval": "={{ $json.force || '' }}"}),
         "options": {"waitForSubWorkflow": True}}, [880, 200]),
     code("Blocked", BLOCKED_JS.strip(), [880, 400]),
+    code("Trim output", TRIM_JS.strip(), [1100, 200]),
     node("About", "n8n-nodes-base.stickyNote", 1, {"content": "## wazuh-ssh-guard\nCalled by every agent's ssh_check (Wazuh, Dispatcher, Overseer, Scout, Assistant) and the Wazuh fix runs. Built by n8n/wazuh_build.py; Guard code in n8n/wazuh_guard.js.\n\n- Read-only for everything except an approved fix run: a small shell parser allows pipes, ; && ||, loops, $( ), docker/pct exec, curl to lab addresses... when every command inside is on the read-only allowlist. No writes, no > except /dev/null.\n- Approved fix run (wazuh_remediation running, exec_id = this execution): anything goes to lab-ssh-guard with no per-command approval. Disk wiping blocked; reboot/shutdown only if the plan has allows_power.\n- Budget per execution: wazuh.max_tool_calls / max_fix_tool_calls (Settings > Security triage).", "height": 300, "width": 420}, [0, 0]),
 ]
 guard = {
@@ -94,6 +108,7 @@ guard = {
         "Guard": main("Allowed?"),
         "Allowed?": {"main": [[{"node": "Run via SSH_jumphost_tool", "type": "main", "index": 0}],
                               [{"node": "Blocked", "type": "main", "index": 0}]]},
+        "Run via SSH_jumphost_tool": main("Trim output"),
     },
     "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner"},
 }

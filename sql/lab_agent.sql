@@ -965,8 +965,19 @@ CREATE OR REPLACE FUNCTION lab_dispatch_health_evidence(incident_ref text) RETUR
         AND r.kind IN ('hosted_on','runs_on','depends_on','uses_storage','resolves_to','reachable_via')
       ORDER BY (h.status IS NOT NULL AND h.status <> 'up') DESC, r.kind, r.parent LIMIT 9
     ) dep),
+    -- where it runs, two levels up (service -> server -> guest/node, compose project): saves the agent a howto call
+    'placement', (SELECT coalesce(jsonb_agg(jsonb_build_object('kind', x.kind, 'ci', x.parent, 'via', x.via,
+                    'name', lab_cmdb_node(x.parent)->>'name', 'address', lab_cmdb_node(x.parent)->>'address',
+                    'subtitle', lab_cmdb_node(x.parent)->>'subtitle')), '[]') FROM (
+      SELECT r.kind, r.parent, NULL::text AS via FROM lab_cmdb_relation r
+       WHERE r.child = i.entity AND r.state = 'current' AND r.kind IN ('runs_on','hosted_on','member_of','exposed_by')
+      UNION
+      SELECT r2.kind, r2.parent, r.parent FROM lab_cmdb_relation r JOIN lab_cmdb_relation r2 ON r2.child = r.parent AND r2.state = 'current'
+       WHERE r.child = i.entity AND r.state = 'current' AND r.kind IN ('runs_on','hosted_on','exposed_by')
+         AND r2.kind IN ('hosted_on','runs_on')
+      LIMIT 8) x),
     'wiki', (SELECT coalesce(jsonb_agg(to_jsonb(wiki)), '[]') FROM (
-      SELECT p.slug, p.rev, p.title, lab_left(p.body, 750) AS excerpt
+      SELECT p.slug, p.rev, p.title, lab_left(p.body, 1500) AS excerpt
       FROM lab_wiki_link l JOIN lab_wiki_page p ON p.slug = l.from_slug
       WHERE l.target = 'ci:' || i.entity AND p.deleted_at IS NULL
       ORDER BY p.updated_at DESC, p.slug LIMIT 2
