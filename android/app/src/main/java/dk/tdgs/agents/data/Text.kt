@@ -105,12 +105,14 @@ fun planOutcome(x: Attention): PlanOutcome {
 /** What is needed and which buttons apply - mirrors describeAttention() in common.js. */
 fun describe(x: Attention): Described {
     if (x.slug == "health") {
-        val subject = x.check ?: x.title.ifBlank { "Health check" }
-        val kind = x.checkKind?.let { " ($it)" } ?: ""
-        val observation = x.detail?.takeIf { it.isNotBlank() } ?: "The check reported a problem."
-        val where = x.host?.let { " on $it" } ?: ""
-        val ticket = x.ticket?.let { " Ticket $it." } ?: ""
-        return Described(Tone.Crit, "$subject$kind$where: ${short(observation, 420)}$ticket", null, null,
+        // plain sentence first (summary + hint from lab_attention), then which check and the ticket
+        val r = x.raw
+        val what = (r.str("summary") ?: x.detail)?.takeIf { it.isNotBlank() }?.let { short(it, 300).replaceFirstChar(Char::uppercase) + "." }
+            ?: "The check reported a problem."
+        val hint = r.str("hint")?.let { " $it" } ?: ""
+        val check = x.check?.let { " Check “$it”" + (x.checkKind?.let { k -> " ($k)" } ?: "") + (x.host?.let { h -> " on $h" } ?: "") + "." } ?: ""
+        val ticket = x.ticket?.let { " $it." } ?: ""
+        return Described(Tone.Crit, "$what$hint$check$ticket", null, null,
             listOf(Btn.Ack, Btn.Dispatch, Btn.Cmdb))
     }
     if (x.slug == "scout" && x.kind?.startsWith("scout_") == true) { // a failed Scout run falls through to the generic run failure

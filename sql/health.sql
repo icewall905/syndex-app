@@ -767,7 +767,7 @@ BEGIN
         FROM (SELECT * FROM lab_health_incident WHERE entity = s ORDER BY opened_at DESC LIMIT 20) i), '[]'),
       -- the latest Dispatcher job sent at this item (Send agent, or auto-dispatch of one of its INC-H)
       'dispatch', (SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'at', d.created_at, 'finished_at', d.finished_at,
-                     'source', d.source_slug, 'ref', d.ref, 'summary', d.report->>'summary', 'fix_status', d.report->>'fix_status')
+                     'source', d.source_slug, 'ref', d.ref, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status')
         FROM lab_dispatch d WHERE (d.source_slug = 'ci' AND d.ref = s)
            OR (d.source_slug = 'health' AND d.ref IN (SELECT id::text FROM lab_health_incident WHERE entity = s))
         ORDER BY d.id DESC LIMIT 1));

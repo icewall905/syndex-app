@@ -449,13 +449,104 @@ BEGIN
   RETURN detail;
 END $$;
 
+-- What is wrong in a few words, for titles and phone/watch notifications ("<CI>: <headline>").
+-- The full sentence is lab_health_detail_text; what it means is lab_health_hint.
+CREATE OR REPLACE FUNCTION lab_health_headline(entity text, detail text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE m text[]; t text;
+BEGIN
+  IF detail IS NULL OR detail = '' THEN RETURN 'check failed'; END IF;
+  t := lab_health_detail_text(entity, detail);
+  IF lab_health_alert_items(detail) IS NOT NULL THEN RETURN lab_left(t, 80); END IF;
+  IF t ~ '^could not check: ' THEN
+    m := regexp_match(detail, '^host (\S+) unreachable over SSH');
+    RETURN CASE WHEN m IS NOT NULL THEN 'cannot check: no SSH to ' || m[1] ELSE lab_left('cannot check: ' || substring(t FROM '^could not check: (.*)$'), 80) END;
+  END IF;
+  m := regexp_match(detail, '^HTTP ([0-9]{3}), expected');
+  IF m IS NOT NULL THEN RETURN 'HTTP error ' || m[1] || coalesce(' (' || CASE m[1] WHEN '502' THEN 'app behind the proxy is down'
+                                                      WHEN '504' THEN 'app behind the proxy too slow'
+                                                      ELSE substring(lab_http_code_text(m[1]) FROM '\((.*)\)$') END || ')', ''); END IF;
+  m := regexp_match(detail, '^no HTTP answer: (.*)$');
+  IF m IS NOT NULL THEN RETURN 'not answering (' || lab_health_net_reason(m[1]) || ')'; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3} in ([0-9]+) ms \(slower than ([0-9]+) ms\)$');
+  IF m IS NOT NULL THEN RETURN 'slow: ' || m[1] || ' ms (limit ' || m[2] || ' ms)'; END IF;
+  m := regexp_match(detail, '^TCP connection failed \((.*)\)$');
+  IF m IS NOT NULL THEN RETURN 'cannot connect (' || lab_health_net_reason(m[1]) || ')'; END IF;
+  IF detail ~ '^TCP connection failed and no container' THEN RETURN 'container is gone'; END IF;
+  m := regexp_match(detail, '^(unverified )?certificate for (\S+) expires ([0-9-]+) \((-?[0-9]+) days\)');
+  IF m IS NOT NULL THEN RETURN CASE WHEN m[4]::int < 0 THEN 'certificate expired' ELSE 'certificate expires in ' || m[4] || ' days' END; END IF;
+  m := regexp_match(detail, '^no container named (\S+)');
+  IF m IS NOT NULL THEN RETURN 'container ' || m[1] || ' is gone'; END IF;
+  IF detail ~ '^container restarting in a loop' THEN RETURN 'container keeps crashing'; END IF;
+  m := regexp_match(detail, '^container (\w+) \(exit code (-?[0-9]+)\)');
+  IF m IS NOT NULL THEN RETURN CASE m[2] WHEN '0' THEN 'container stopped' WHEN '137' THEN 'container killed (out of memory?)'
+                                         WHEN '143' THEN 'container was shut down' ELSE 'container crashed (exit ' || m[2] || ')' END; END IF;
+  m := regexp_match(detail, '^container running but (.*)$');
+  IF m IS NOT NULL THEN RETURN 'container ' || m[1]; END IF;
+  m := regexp_match(detail, '^([0-9]+) failed: (.*)$');
+  IF m IS NOT NULL THEN RETURN m[1] || ' failed service' || CASE WHEN m[1] = '1' THEN '' ELSE 's' END || ': ' || lab_left(m[2], 70); END IF;
+  RETURN lab_left(t, 80);
+END $$;
+
+-- What a failing check usually means, one plain sentence (Inbox "what's needed", notifications).
+CREATE OR REPLACE FUNCTION lab_health_hint(detail text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE m text[];
+BEGIN
+  IF detail IS NULL OR detail = '' THEN RETURN NULL; END IF;
+  IF lab_health_alert_items(detail) IS NOT NULL THEN RETURN 'A resource on the host crossed its alert limit.'; END IF;
+  IF detail ~ '^(host \S+ unreachable over SSH|secret \S+ is not set|cannot read |check crashed: |invalid check: )' OR detail ~ 'needs? syndex-ro v2' THEN
+    RETURN 'The service itself may be fine: Syndex cannot look at it, so fix the check or its access.';
+  END IF;
+  m := regexp_match(detail, '^HTTP ([0-9]{3}), expected');
+  IF m IS NOT NULL THEN RETURN CASE
+    WHEN m[1] = '503' THEN 'The web server is up but says it cannot serve right now: still starting, overloaded, or something it needs is down.'
+    WHEN m[1] = '502' THEN 'The proxy works, but the app behind it is not running or not answering.'
+    WHEN m[1] = '504' THEN 'The proxy works, but the app behind it answers too slowly.'
+    WHEN m[1] IN ('401', '403') THEN 'The service is up but refuses the check: a login, token or access rule changed.'
+    WHEN m[1] = '404' THEN 'The service is up but the page is gone: moved, renamed, or the app''s config changed.'
+    WHEN m[1] ~ '^5' THEN 'The service is up but failing internally; its logs say why.'
+    ELSE 'The service is up but answers differently than expected.' END; END IF;
+  IF detail ~ '^no HTTP answer: ' OR detail ~ '^TCP connection failed \(' THEN RETURN CASE
+    WHEN detail ILIKE '%refused%' THEN 'The host is up but the service is not running.'
+    WHEN detail ILIKE '%unreachable%' OR detail ILIKE '%no route%' THEN 'The whole host looks down or cut off from the network.'
+    ELSE 'The service is down, hung, or the host is unreachable.' END; END IF;
+  IF detail ~ ' ms \(slower than ' THEN RETURN 'It works, just slower than its limit. Usually load; act only if it lasts.'; END IF;
+  IF detail ~ 'but keyword .* not in the page|and the page contains ' THEN RETURN 'The page loads but shows the wrong content (an error page or a login screen).'; END IF;
+  IF detail ~ '^(unverified )?certificate for .* \(-[0-9]+ days\)' THEN RETURN 'Browsers and apps now refuse the site: renew the certificate.'; END IF;
+  IF detail ~ '^(unverified )?certificate for ' THEN RETURN 'Renew the certificate before it expires.'; END IF;
+  IF detail ~ '^no container named |no container' THEN RETURN 'The container was removed or renamed; update the check if that was on purpose.'; END IF;
+  IF detail ~ '^container restarting in a loop' THEN RETURN 'It crashes right after starting; its logs say why.'; END IF;
+  m := regexp_match(detail, '^container \w+ \(exit code (-?[0-9]+)\)');
+  IF m IS NOT NULL THEN RETURN CASE m[1]
+    WHEN '137' THEN 'Docker killed it, usually for running out of memory, and it did not come back. Start it again; raise its memory limit if it repeats.'
+    WHEN '0' THEN 'It stopped cleanly and did not come back. Start it again if it should run.'
+    WHEN '143' THEN 'Something shut it down and it did not come back. Start it again if it should run.'
+    ELSE 'It crashed and did not come back; its logs say why.' END; END IF;
+  IF detail ~ '^container running but ' THEN RETURN 'It runs, but its own health check fails; its logs say why.'; END IF;
+  IF detail ~ ' (failed|inactive) \(' OR detail ~ '^[0-9]+ failed: ' THEN RETURN 'A service stopped or failed; its journal says why.'; END IF;
+  IF detail ~ 'filesystem is [0-9]+% full' THEN RETURN 'Free space or grow the disk before it fills.'; END IF;
+  IF detail ~ 'snapshot|restore test|no matching backup' THEN RETURN 'Backups are missing or stale: a restore now could lose data.'; END IF;
+  IF detail ~ '^DNS |no DNS answer|returned no .* record|expected one of' THEN RETURN 'Names do not resolve as expected, so things that use this name may fail.'; END IF;
+  RETURN NULL;
+END $$;
+
+-- One plain sentence for a failed dispatcher run (the workflow only says "stopped without an answer").
+CREATE OR REPLACE FUNCTION lab_dispatch_summary(rep jsonb) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN CASE
+    WHEN rep->>'summary' IS DISTINCT FROM 'The dispatcher agent stopped without an answer.' THEN lab_report_summary(coalesce(rep->>'summary', rep->>'error'))
+    WHEN rep->>'error' ~ 'did not match expected schema' THEN 'The agent crashed before it finished: it called one of its tools without the required “'
+      || coalesce(substring(rep->>'error' FROM '→ at (\S+)'), '?') || '” field. It did not report what it found. Send it again.'
+    WHEN rep->>'error' ~* 'timed? ?out|timeout' THEN 'The agent ran out of time before it reported. Send it again.'
+    WHEN rep->>'error' ~* 'rate limit|429|overloaded|quota' THEN 'The AI model was busy or over its limit, so the agent stopped. Send it again later.'
+    WHEN coalesce(rep->>'error', 'no output') = 'no output' THEN 'The agent ended without a report (n8n stopped or restarted). Send it again.'
+    ELSE 'The agent crashed before it reported (' || lab_left(rep->>'error', 120) || '). Send it again.'
+  END;
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_health_alert_title(i lab_health_incident) RETURNS text LANGUAGE sql STABLE AS $$
-  SELECT coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ' · ' || CASE
-      WHEN i.kind = 'tls' AND i.first_detail ~ 'expires .* \(-[0-9]+ days?\)' THEN 'TLS certificate expired'
-      WHEN coalesce(i.last_detail, i.first_detail) LIKE 'no container named %' THEN 'container missing on ' || split_part(i.entity, ':', 2)
-      WHEN lab_health_alert_items(coalesce(i.last_detail, i.first_detail)) IS NOT NULL   -- resource alerts: the check name adds nothing
-        THEN lab_left(lab_health_detail_text(i.entity, coalesce(i.last_detail, i.first_detail)), 110)
-      ELSE i.check_name || ': ' || lab_left(lab_health_detail_text(i.entity, coalesce(i.last_detail, i.first_detail)), 100)
+  SELECT coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ': ' || CASE
+      WHEN i.kind = 'tls' AND i.first_detail ~ 'expires .* \(-[0-9]+ days?\)' THEN 'certificate expired'
+      ELSE lab_health_headline(i.entity, coalesce(i.last_detail, i.first_detail))
     END;
 $$;
 
@@ -481,7 +572,7 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_report_summary(d.report->>'summary'), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
+  SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
     'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
     'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
     'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
@@ -570,7 +661,7 @@ BEGIN
   UNION ALL   -- native health incidents awaiting acknowledgment or newly escalated
     SELECT jsonb_build_object('slug', 'health', 'ref', i.id::text, 'at', i.opened_at, 'kind', 'health_down',
       'title', lab_health_alert_title(i),
-      'detail', i.last_detail, 'summary', lab_health_detail_text(i.entity, i.last_detail), 'host', split_part(i.entity, ':', 2), 'entity', i.entity, 'ticket', 'INC-H-' || i.id,
+      'detail', i.last_detail, 'summary', lab_health_detail_text(i.entity, i.last_detail), 'hint', lab_health_hint(i.last_detail), 'host', split_part(i.entity, ':', 2), 'entity', i.entity, 'ticket', 'INC-H-' || i.id,
       'check', i.check_name, 'check_kind', i.kind, 'fails', i.fails, 'escalated_at', i.escalated_at,
       'carried', (SELECT count(*) FROM lab_health_incident c WHERE c.suppressed_by = i.id AND c.resolved_at IS NULL),
       'dispatch', lab_dispatch_state('health', i.id::text))
@@ -659,7 +750,7 @@ BEGIN
     'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'slug', d.source_slug, 'ref', d.ref,
         'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
                       WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE d.title END, 'status', d.status,
-        'exec_id', d.exec_id, 'summary', coalesce(d.report->>'summary', d.report->>'error'),
+        'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report),
         'fix_status', d.report->>'fix_status', 'at', d.created_at,
         'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
         'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
@@ -814,8 +905,11 @@ BEGIN
                             FROM lab_health_incident WHERE suppressed_by = hi.id AND resolved_at IS NULL));
   ELSIF src = 'ci' THEN   -- "Send agent" on a degraded/down CMDB item with no open INC-H (lab_health_action 'health_dispatch')
     IF lab_cmdb_node(ref) IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'CMDB item not found'); END IF;
+    -- lab_cmdb_health.detail is '<check>: <raw detail>'
     ttl := coalesce(lab_cmdb_node(ref)->>'name', ref) || ' is ' || coalesce((SELECT status FROM lab_cmdb_health WHERE entity = ref), 'unhealthy')
-      || coalesce(': ' || lab_left((SELECT detail FROM lab_cmdb_health WHERE entity = ref), 90), '');
+      || coalesce(': ' || (SELECT lab_health_headline(ref, s.detail) FROM lab_health_state s JOIN lab_health_check c ON c.id = s.check_id
+                              WHERE c.entity = ref AND s.status <> 'up' ORDER BY s.since LIMIT 1),
+                  ': ' || lab_left((SELECT detail FROM lab_cmdb_health WHERE entity = ref), 90), '');
     ctx := jsonb_build_object('source', 'Syndex CMDB health (the owner pressed Send agent on this item)', 'ci', ref,
       'ci_node', lab_cmdb_node(ref), 'health', (SELECT to_jsonb(h) FROM lab_cmdb_health h WHERE h.entity = ref),
       'checks', lab_health_view('health_ci', ref)->'checks',

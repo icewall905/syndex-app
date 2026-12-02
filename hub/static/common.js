@@ -789,7 +789,7 @@ function describeAttention(x) {
     const more = x.carried ? ` It also carries ${x.carried} check${x.carried > 1 ? 's' : ''} on things that run on it.` : '';
     const escalation = x.escalated_at ? ' This priority check has been failing for at least 45 minutes.' : '';
     const what = short(x.summary || x.detail, 240), cap = what.charAt(0).toUpperCase() + what.slice(1);
-    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(cap)}</b>. ${esc(`Failed ${x.fails} checks in a row (${x.check_kind} check “${x.check}”).${more}${escalation} Closes on its own once the check passes again.`)}`,
+    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(cap)}</b>. ${esc(`${x.hint ? x.hint + ' ' : ''}Failed ${x.fails} checks in a row (${x.check_kind} check “${x.check}”).${more}${escalation} Closes on its own once the check passes again.`)}`,
       buttons: [B('dispatch', 'Send agent', true), B('ci', 'Open in CMDB'), B('ack', 'Acknowledge'),
         B('h_snooze1', 'Snooze 1d'), B('h_snooze7', 'Snooze 7d'), B('h_ignore', 'Ignore')] };
   }

@@ -214,7 +214,7 @@ BEGIN
 
   -- dispatches (the Dispatcher) sent at this incident, any source
   SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id,
-           'instructions', d.instructions, 'summary', d.report->>'summary', 'fix_status', d.report->>'fix_status',
+           'instructions', d.instructions, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status',
            'at', d.created_at, 'started_at', d.started_at, 'finished_at', d.finished_at,
            'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)))
            ORDER BY d.id), '[]'),
