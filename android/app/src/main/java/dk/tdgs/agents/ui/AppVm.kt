@@ -10,6 +10,7 @@ import dk.tdgs.agents.data.Api
 import dk.tdgs.agents.data.Overview
 import dk.tdgs.agents.data.Prefs
 import dk.tdgs.agents.notify.Poller
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,7 +30,7 @@ sealed interface Screen {
     data class Ci(val key: String, val name: String = "", val tab: String = "overview") : Screen
     data class Blast(val root: String, val at: String? = null, val ticket: String? = null) : Screen
     data class Quality(val tab: String = "review") : Screen
-    data class Incidents(val server: String = "", val status: String = "", val around: String? = null) : Screen
+    data class Incidents(val server: String = "", val status: String = "", val around: String? = null, val query: String = "") : Screen
     data class Incident(val ticket: String) : Screen
     data object Health : Screen
     /** Wiki (sql/wiki.sql): a page, an old revision of it, or the editor (slug "" = new page). */
@@ -52,6 +53,20 @@ data class Snack(val text: String, val undo: (suspend () -> Unit)? = null, val e
 class AppVm(app: Application) : AndroidViewModel(app) {
     val prefs = Prefs.get(app)
     val api = Api(prefs)
+    private val account = mutableStateOf<JSONObject?>(null)
+    val isAdmin get() = account.value?.optString("role") == "admin"
+    val accountName get() = account.value?.optString("user").orEmpty()
+
+    suspend fun refreshRole() {
+        account.value = null
+        try {
+            account.value = api.me()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep privileged actions hidden when the hub cannot verify the account.
+        }
+    }
 
     private val _ov = MutableStateFlow<Overview?>(null)
     val overview = _ov.asStateFlow()

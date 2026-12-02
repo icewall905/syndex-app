@@ -83,14 +83,27 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
     }
     val screen = vm.stack.last()
     var more by rememberSaveable { mutableStateOf(false) }
+    var search by rememberSaveable { mutableStateOf(false) }
+    val openSearch = { search = true }
+    LaunchedEffect(version) { vm.refreshRole() }
+    if (search) GlobalSearchSheet(vm, onDismiss = { search = false })
     val screenState = rememberSaveableStateHolder()
     BackHandler(enabled = vm.stack.size > 1) { vm.back() }
 
-    when (screen) {
-        is Screen.Settings -> { SettingsScreen(vm, firstRun = false, onSaved = { onConfigured(); vm.back(); vm.refresh(true) }, onBack = { vm.back() }); return }
-        is Screen.HubSettings -> { HubSettingsScreen(vm, screen.section, onBack = { vm.back() }); return }
-        is Screen.WikiEdit -> { WikiEditScreen(vm, screen, onBack = { vm.back() }); return }
-        else -> {}
+    val screenKey = "${vm.stack.size}:$screen:${vm.tab.value}"
+    if (screen is Screen.Settings || screen is Screen.HubSettings || screen is Screen.WikiEdit) {
+        screenState.SaveableStateProvider(screenKey) {
+            when (screen) {
+                Screen.Settings -> SettingsScreen(vm, firstRun = false,
+                    onSaved = { onConfigured(); vm.back(); vm.refresh(true) }, onBack = { vm.back() }, onSearch = openSearch)
+                is Screen.HubSettings -> HubSettingsScreen(vm, screen.section, onBack = { vm.back() }, onSearch = openSearch)
+                is Screen.WikiEdit -> WikiEditScreen(vm, screen, onBack = {
+                    screenState.removeState(screenKey)
+                    vm.back()
+                }, onSearch = openSearch)
+            }
+        }
+        return
     }
 
     Scaffold(
@@ -118,6 +131,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
                         else Image(painterResource(R.drawable.ic_brand), "Syndex", Modifier.padding(start = 16.dp, end = 4.dp).size(26.dp))
                     },
                     actions = {
+                        SearchAction(openSearch)
                         if (screen is Screen.Home) IconButton(onClick = { vm.go(Screen.Settings) }) { Icon(Icons.Outlined.Settings, "Settings") }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -148,7 +162,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
         },
     ) { pad ->
         val m = Modifier.padding(pad)
-        screenState.SaveableStateProvider("${vm.stack.size}:$screen:${vm.tab.value}") {
+        screenState.SaveableStateProvider(screenKey) {
             when (screen) {
                 is Screen.AgentS -> AgentScreen(vm, screen.slug, m)
                 is Screen.RunS -> RunScreen(vm, screen.slug, screen.id, m)

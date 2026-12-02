@@ -55,7 +55,7 @@ import kotlinx.coroutines.launch
 @SuppressLint("BatteryLife")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: (() -> Unit)?) {
+fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: (() -> Unit)?, onSearch: (() -> Unit)? = null) {
     val p = vm.prefs
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -106,7 +106,8 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
 
     Scaffold(topBar = {
         TopAppBar(title = { Text(if (firstRun) "Connect to your hub" else "Settings", fontWeight = FontWeight.SemiBold) },
-            navigationIcon = { if (onBack != null) IconButton(onClick = { saveToggles(); onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
+            navigationIcon = { if (onBack != null) IconButton(onClick = { saveToggles(); onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+            actions = { onSearch?.let { SearchAction(it, enabled = !testing) } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (firstRun) {

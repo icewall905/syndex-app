@@ -101,7 +101,7 @@ private fun copy(ctx: Context, text: String) =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit) {
+fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit, onSearch: () -> Unit) {
     val sec = HUB_SECTIONS.firstOrNull { it.key == section } ?: HUB_SECTIONS.first()
     var reload by remember { mutableIntStateOf(0) }
     var me by remember { mutableStateOf<JSONObject?>(null) }
@@ -128,7 +128,7 @@ fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit) {
     Scaffold(topBar = {
         TopAppBar(title = { Text(sec.title, fontWeight = FontWeight.SemiBold) },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
-            actions = { IconButton(onClick = { reload++ }) { Icon(Icons.Filled.Refresh, "Reload") } })
+            actions = { SearchAction(onSearch); IconButton(onClick = { reload++ }) { Icon(Icons.Filled.Refresh, "Reload") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())

@@ -80,7 +80,7 @@ fun healthState(status: String?, checkedAt: String?, now: Long = System.currentT
     val at = parseTime(checkedAt)
     return if (at != null && now - at > staleMin.coerceAtLeast(15) * 60_000L) "stale" else status   // stale_min: typed checks with a long interval
 }
-val HEALTH_LABEL = mapOf("up" to "Up", "down" to "Down", "degraded" to "Degraded", "error" to "Check broken", "asleep" to "Asleep (Sablier)", "ignored" to "Ignored", "stale" to "Check stale", "unchecked" to "No check")
+val HEALTH_LABEL = mapOf("up" to "Up", "down" to "Down", "degraded" to "Degraded", "error" to "Check broken", "asleep" to "Asleep (Sablier)", "ignored" to "Ignored", "suspended" to "Monitoring suspended", "stale" to "Check stale", "unchecked" to "No check")
 val FRESH_LABEL = mapOf("fresh" to "Fresh", "ageing" to "Ageing", "stale" to "Stale", "missing" to "No evidence")
 
 /** Verified and seen within 26 h, as a share of current relationships (overview KPI). */

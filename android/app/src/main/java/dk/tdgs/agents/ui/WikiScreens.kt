@@ -390,14 +390,14 @@ fun WikiRefs(vm: AppVm, key: String) {
 // ---------------------------------------------------------------- editor
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WikiEditScreen(vm: AppVm, route: Screen.WikiEdit, onBack: () -> Unit) {
+fun WikiEditScreen(vm: AppVm, route: Screen.WikiEdit, onBack: () -> Unit, onSearch: () -> Unit) {
     val isNew = route.slug.isBlank()
     var loaded by rememberSaveable(route) { mutableStateOf(isNew) }
     var baseRev by rememberSaveable(route) { mutableStateOf<Int?>(null) }
     var title by rememberSaveable(route) { mutableStateOf(route.title) }
     var tags by rememberSaveable(route) { mutableStateOf("") }
     var note by rememberSaveable(route) { mutableStateOf("") }
-    var body by remember(route) { mutableStateOf(TextFieldValue(if (isNew && route.link.isNotBlank()) "Notes for [[ci:${route.link}]].\n\n" else "")) }
+    var body by rememberSaveable(route, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(if (isNew && route.link.isNotBlank()) "Notes for [[ci:${route.link}]].\n\n" else "")) }
     var preview by rememberSaveable { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -405,7 +405,7 @@ fun WikiEditScreen(vm: AppVm, route: Screen.WikiEdit, onBack: () -> Unit) {
     var parent by rememberSaveable(route) { mutableStateOf(route.parent) }
     var parentTitle by rememberSaveable(route) { mutableStateOf("") }
     var leave by remember { mutableStateOf(false) }
-    var orig by remember(route) { mutableStateOf("") }
+    var orig by rememberSaveable(route) { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     LaunchedEffect(route) {
         if (!isNew && !loaded) try {
@@ -433,7 +433,7 @@ fun WikiEditScreen(vm: AppVm, route: Screen.WikiEdit, onBack: () -> Unit) {
                 vm.snack(if (r.optBoolean("unchanged")) "No changes" else "Saved")
                 vm.acted.intValue++
                 WikiCache.at = 0
-                vm.back()
+                onBack()
                 if (pg != null && (isNew || vm.stack.lastOrNull() !is Screen.WikiPage)) vm.go(Screen.WikiPage(pg.t("slug"), pg.t("title")))
             } catch (e: CancellationException) { throw e } catch (e: Exception) { err = e.message; saving = false }
         }
@@ -442,6 +442,7 @@ fun WikiEditScreen(vm: AppVm, route: Screen.WikiEdit, onBack: () -> Unit) {
         TopAppBar(title = { Text(if (isNew) "New page" else "Edit", fontWeight = FontWeight.SemiBold) },
             navigationIcon = { IconButton(onClick = { if (dirty) leave = true else onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             actions = {
+                SearchAction(onSearch, enabled = !saving)
                 TextButton(onClick = { preview = !preview }) { Text(if (preview) "Write" else "Preview") }
                 TextButton(enabled = !saving && loaded && title.isNotBlank(), onClick = { save() }) { Text("Save") }
             })

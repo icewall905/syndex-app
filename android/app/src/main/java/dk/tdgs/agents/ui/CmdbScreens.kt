@@ -134,6 +134,7 @@ private val clockFmt = DateTimeFormatter.ofPattern("d MMM HH:mm")
 private fun clock(stamp: String): String = parseTime(stamp)?.let { clockFmt.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault())) } ?: stamp
 private fun String.words() = replace('_', ' ').replaceFirstChar { it.uppercase() }
 private fun ciHealth(x: JSONObject?): String {
+    if (x?.optBoolean("monitoring_suspended") == true) return "suspended"
     val h = x?.optJSONObject("health")
     val stale = x?.optInt("stale_min", 15) ?: 15
     return if (h != null) healthState(h.text("status"), h.text("checked_at"), staleMin = stale) else healthState(x?.text("health"), x?.text("checked_at"), staleMin = stale)
@@ -549,7 +550,8 @@ fun CisScreen(vm: AppVm, route: Screen.Cis, modifier: Modifier) {
     var type by rememberSaveable { mutableStateOf(route.type) }
     var query by rememberSaveable { mutableStateOf(route.filter) }
     var filter by rememberSaveable { mutableStateOf("") }
-    val r = remote("cmdb_cis", revision) { vm.view("cmdb_cis") }
+    var showRemoved by rememberSaveable { mutableStateOf(false) }
+    val r = remote("cmdb_cis", revision + vm.acted.intValue) { vm.view("cmdb_cis") }
     val all = remember(r.data) { r.data?.rows("items").orEmpty() }
     val counts = remember(all) { all.groupingBy { it.text("type") }.eachCount() }
     val q = query.trim()
@@ -575,6 +577,9 @@ fun CisScreen(vm: AppVm, route: Screen.Cis, modifier: Modifier) {
             }
         }
         item { SearchBox(query, { query = it }, "Filter by name, address, key, VM ID") }
+        if (vm.isAdmin && !route.pickBlast) item {
+            OutlinedButton(onClick = { showRemoved = true }) { Text("Removed items") }
+        }
         item {
             val types = listOf("all" to "All ${all.size}") + ciTypes(counts).map { (t, n) -> t to "${ciTypeInfo(t).plural} $n" }
             ChipRow(types, type) { type = it }
@@ -593,11 +598,42 @@ fun CisScreen(vm: AppVm, route: Screen.Cis, modifier: Modifier) {
             }.joinToString(" · ")
             CiRow(x.text("key"), x.text("name"), sub, type = t, trailing = {
                 if (x.optInt("gaps") > 0) Pill("${x.optInt("gaps")} gap", LocalHub.current.warn)
-                if (x.has("port")) HealthPill(ciHealth(x)) else if (x.optBoolean("unverified")) Pill("review", LocalHub.current.warn)
+                val health = ciHealth(x)
+                if (health == "suspended" || x.has("port") || x.optInt("checks") > 0) HealthPill(health)
+                else if (x.optBoolean("unverified")) Pill("review", LocalHub.current.warn)
             }) { if (route.pickBlast) vm.go(Screen.Blast(x.text("key"))) else vm.go(Screen.Ci(x.text("key"), x.text("name"))) }
         }
         if (shown.size > 400) item { Muted("Showing 400 of ${shown.size}. Narrow the filter.") }
     }
+    if (showRemoved && vm.isAdmin && !route.pickBlast) {
+        RemovedItemsDialog(vm, onDismiss = { showRemoved = false })
+    }
+}
+
+@Composable
+private fun RemovedItemsDialog(vm: AppVm, onDismiss: () -> Unit) {
+    var revision by remember { mutableIntStateOf(0) }
+    val result = remote("health_removed_items", revision) {
+        JSONObject().put("keys", vm.api.labList("health_removed_items"))
+    }
+    val keys = result.data?.strings("keys").orEmpty()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Removed items") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                loadState(result) { revision++ }
+                if (result.data != null && keys.isEmpty()) item { Muted("No manually removed items.") }
+                items(keys, key = { it }) { key ->
+                    CiRow(key, ciFallbackName(key), key) {
+                        onDismiss()
+                        vm.go(Screen.Ci(key))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 private fun ciTypes(counts: Map<String, Int>) = dk.tdgs.agents.data.CI_TYPES.keys.filter { (counts[it] ?: 0) > 0 }.map { it to counts.getValue(it) }
@@ -616,6 +652,10 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
     val n = d?.optJSONObject("node") ?: JSONObject()
     val det = d?.optJSONObject("details") ?: JSONObject()
     val key = route.key
+    val retired = d?.optJSONObject("retired") != null
+    val monitoring = d?.optJSONObject("health_checks")
+    val suspended = monitoring?.optBoolean("monitoring_suspended") == true
+    val suspendedHere = monitoring?.optBoolean("monitoring_suspended_here") == true
     val type = n.text("type").ifBlank { ciType(key) }
     val reload: () -> Unit = { revision++ }
     CmList(modifier) {
@@ -632,17 +672,21 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
                         }
                     }
                     if (d != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (det.has("port") || n.has("health")) HealthPill(ciHealth(n))
+                        if (suspended) HealthPill("suspended")
+                        else if (det.has("port") || n.has("health")) HealthPill(ciHealth(n))
                         FreshPill(n.text("freshness"))
                         if (d.rows("gaps").isNotEmpty()) Pill("${d.rows("gaps").size} gaps", LocalHub.current.warn)
                         if (d.optInt("incident_total") > 0) Pill("${d.optInt("incident_total")} incidents")
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(onClick = { vm.go(Screen.Blast(key)) }) { Icon(Icons.Outlined.Radar, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Blast radius") }
-                        if (ciEditable(key) && d != null) OutlinedButton(onClick = { dialog = "edit" }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Edit") }
+                        if (ciEditable(key) && d != null && !retired) OutlinedButton(onClick = { dialog = "edit" }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Edit") }
                     }
                 }
             }
+        }
+        if (retired || vm.isAdmin && monitoring?.has("monitoring_suspended") == true) item {
+            CiMonitoringActions(vm, key, retired, suspended, suspendedHere, reload)
         }
         item {
             val tabs = CI_TABS.map { (k, l) ->
@@ -666,6 +710,61 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
         }
     }
     if (dialog == "edit" && d != null) EditDialog(vm, key, det, close = { dialog = "" }, saved = reload)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CiMonitoringActions(vm: AppVm, key: String, retired: Boolean, suspended: Boolean, suspendedHere: Boolean, reload: () -> Unit) {
+    var confirm by remember(key) { mutableStateOf(false) }
+    var archive by remember(key) { mutableStateOf(false) }
+    var busy by remember(key) { mutableStateOf(false) }
+
+    fun apply(action: String, message: String, vararg fields: Pair<String, Any?>) {
+        busy = true
+        vm.cm({ busy = false; reload(); vm.refreshBadge(force = true); message },
+            "action" to action, "entity" to key, *fields, onFail = { busy = false })
+    }
+
+    Card {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (retired) {
+                Text("Removed from the Index", style = MaterialTheme.typography.titleSmall)
+                if (vm.isAdmin) OutlinedButton(enabled = !busy, onClick = {
+                    apply("scout_restore", "Restored. Connections return with the next topology refresh.", "by" to vm.accountName)
+                }) { Text("Restore") }
+            } else {
+                Text("Monitoring", style = MaterialTheme.typography.titleSmall)
+                if (suspended && !suspendedHere) Muted("Monitoring was suspended on a parent item.")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (suspendedHere) OutlinedButton(enabled = !busy, onClick = {
+                        apply("health_resume", "Monitoring resumed")
+                    }) { Text("Resume monitoring") }
+                    else if (!suspended) OutlinedButton(enabled = !busy, onClick = { archive = false; confirm = true }) {
+                        Text("Suspend monitoring")
+                    }
+                    TextButton(enabled = !busy, onClick = { archive = true; confirm = true }) {
+                        Text("Remove from Index", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text(if (archive) "Remove from Index?" else "Suspend monitoring?") },
+        text = {
+            Text(if (archive) "Monitoring stops for this item, its hosted items and their dedicated routes. You can restore the item from Removed items."
+                else "Monitoring stops for this item, its hosted items and their dedicated routes.")
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirm = false
+                if (archive) apply("health_archive_item", "Removed from the Index", "confirm_entity" to key)
+                else apply("health_suspend", "Monitoring suspended")
+            }) { Text(if (archive) "Remove" else "Suspend") }
+        },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+    )
 }
 
 private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) {
@@ -846,7 +945,8 @@ private fun review(vm: AppVm, e: JSONObject, approve: Boolean, done: () -> Unit,
 @Composable
 private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) {
     val det = d.optJSONObject("details") ?: JSONObject(); val h = d.optJSONObject("health"); val n = d.optJSONObject("node") ?: JSONObject()
-    val s = ciHealth(n)
+    val paused = d.optJSONObject("health_checks")?.optBoolean("monitoring_suspended") == true
+    val s = if (paused) "suspended" else ciHealth(n)
     var target by rememberSaveable(key) { mutableStateOf(det.text("target").ifBlank { n.text("address") }) }
     var port by rememberSaveable(key) { mutableStateOf(det.text("port")) }
     var rev by remember(key) { mutableIntStateOf(0) }
@@ -860,7 +960,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
         // Send agent: a degraded/down item gets the Dispatcher (its open INC-H, or the item itself; 'health_dispatch')
         val disp = typed.data?.optJSONObject("dispatch")
         val busy = disp != null && disp.text("status") in setOf("queued", "running")
-        if (busy || s == "degraded" || s == "down") Card {
+        if (!paused && (busy || s == "degraded" || s == "down")) Card {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (busy) {
                     Text("Dispatcher ${if (disp!!.text("status") == "queued") "queued" else "working on this"} since ${since(disp.text("at"))}",
@@ -889,7 +989,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Health checks", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     checks.forEach { c ->
-                        val st = healthState(c.text("status"), c.text("checked_at"), staleMin = (c.optInt("interval", 120) * 3 + 120) / 60)
+                        val st = if (paused) "suspended" else healthState(c.text("status"), c.text("checked_at"), staleMin = (c.optInt("interval", 120) * 3 + 120) / 60)
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(c.text("name"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -937,8 +1037,8 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
         ) }
         Card {
             Column(Modifier.padding(14.dp)) {
+                if (paused || det.has("port")) KeyValue("Status") { HealthPill(s) }
                 if (det.has("port")) {
-                    KeyValue("Status") { HealthPill(s) }
                     KeyValue("Endpoint") { Mono("${det.text("target")}:${det.text("port")} (TCP)") }
                     KeyValue("Checked") { Text(if (h != null) since(h.text("checked_at")) else "awaiting first check") }
                     if (h?.text("detail")?.isNotBlank() == true) KeyValue("Detail") { Mono(h.text("detail")) }
@@ -946,7 +1046,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
                              else "No health check. Add a TCP port and the health worker checks it every 2 minutes.")
             }
         }
-        if (det.has("port") || checks.isNotEmpty()) {  // ignore: for services you only start now and then (lab_cmdb_health_ignore)
+        if (!paused && (det.has("port") || checks.isNotEmpty())) {  // ignore: for services you only start now and then (lab_cmdb_health_ignore)
             val ign = d.optJSONObject("health_ignore")
             var ask by remember(key) { mutableStateOf(false) }
             Card {
@@ -1469,7 +1569,7 @@ private fun ReviewCard(vm: AppVm, x: JSONObject, after: () -> Unit) {
 
 // ---------------------------------------------------------------- health
 private val H_SEG = listOf("" to "All", "down" to "Down", "degraded" to "Degraded", "error" to "Check broken", "asleep" to "Asleep",
-    "ignored" to "Ignored", "stale" to "Check stale", "up" to "Up", "unchecked" to "No check")
+    "ignored" to "Ignored", "suspended" to "Suspended", "stale" to "Check stale", "up" to "Up", "unchecked" to "No check")
 
 @Composable
 fun HealthScreen(vm: AppVm, modifier: Modifier) {
@@ -1511,7 +1611,8 @@ fun HealthScreen(vm: AppVm, modifier: Modifier) {
                         Text(if (backups) "Backups · $hostName" else hostName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         if (down > 0) Pill("$down down", LocalHub.current.crit)
                         if (warn > 0) Pill("$warn warning", LocalHub.current.warn)
-                        if (down == 0 && warn == 0) Pill("${list.size} ok", LocalHub.current.good)
+                        val up = list.count { ciHealth(it) == "up" }
+                        if (up > 0 && down == 0 && warn == 0) Pill("$up ok", LocalHub.current.good)
                     }
                     list.sortedBy { it.text("name").lowercase() }.forEach { x ->
                         val st = ciHealth(x)
@@ -1541,7 +1642,7 @@ private val INC_STATUS = listOf("needs_action", "not_investigated", "agent_repor
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf(route.query) }
     var service by rememberSaveable { mutableStateOf("") }
     var server by rememberSaveable { mutableStateOf(route.server) }
     var severity by rememberSaveable { mutableStateOf("") }
