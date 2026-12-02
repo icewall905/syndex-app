@@ -6,15 +6,16 @@ Installation-specific context (real hosts, deploy notes, personal rules) lives i
 loads through the gitignored `CLAUDE.local.md` link (`site/DEPLOY.md`). Without it, work generically.
 
 ## Rules
-- **Public repo: only software goes here.** Infrastructure work (hosts, checks, notes, SQL seeds, live workflow
-  copies, n8n ids) goes in `site/` and is committed to the site repo. Never commit a real address, domain, name,
+- **Public source: `icewall905/syndex-app`.** Push only generic code, tests and documentation. Keep hosts, checks,
+  notes, SQL seeds, live workflow copies and n8n IDs in ignored `site/` or on the internal hosts. Never commit a real address, domain, name,
   token or n8n id here: use example values (README: Site data) and new installation values become keys in
   `site.example/syndex.toml` read through `tools/siteconf.py` / `site()` in server.py. The pre-commit hook
   (`tools/install-hooks.sh`) runs `tools/leakscan.py` + `tools/sitevals.py check`; never bypass it.
-- **Live first.** Run `tools/pull.sh` at session start; it flags any deployed file that differs
-  from here. Workflows (Matrix, Wazuh agents) are edited in n8n too — work from `site/n8n/live/`, then
+- **Live inspection.** For work on deployed components, use the internal runbook and run `tools/pull.sh`
+  from a trusted checkout when you need to check deployment drift. Workflows (Matrix, Wazuh agents) are edited in n8n too — work from `site/n8n/live/`, then
   publish with `tools/sanitize_workflow.py --live`.
-- Editing a file here changes nothing live. Say what is deployed and what is not.
+- Publish source through GitHub. Run approved deployments directly from the trusted checkout to the internal
+  hosts in `site/`. Report which components were deployed and verified.
 - SQL is idempotent (`CREATE OR REPLACE`, `IF NOT EXISTS`) and goes live the moment it is applied.
   `LANGUAGE sql` functions are validated at creation; plpgsql only at call time — call them after.
 - Hosts come from the site config (`hub.ssh`, `worker.ssh`, `db.ssh`, `jumphost.ssh`); `tools/deploy.sh` uses them.

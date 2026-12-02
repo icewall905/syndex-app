@@ -5,8 +5,8 @@ It has the same steps with more explanation.
 
 Syndex = syndicate + index: a group of n8n AI agents that keep a homelab in order, plus a CMDB that gives the
 complete overview. `icewall905/syndex-app` is the public source repository. Push only generic code, docs and
-fixtures. Keep real site data in ignored `site/` and host-local configuration. Run approved deployments directly
-against the targets in the private configuration.
+fixtures. Keep real site data in ignored `site/` and host-local configuration. Read the ignored `AGENTS.local.md`
+or `site/DEPLOY.md` when present. Run approved deployments directly against the targets in the private configuration.
 
 ## Ground rules (always)
 
