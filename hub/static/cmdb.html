@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CMDB · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/cmdb.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/layout-base@2.0.1/layout-base.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cose-base@2.2.0/cose-base.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape-fcose@2.2.0/cytoscape-fcose.min.js"></script>
+</head>
+<body class="cm-app">
+<main>
+  <div class="cm-shell" id="cm-shell">
+    <nav class="cm-rail" id="cm-rail" aria-label="CMDB sections"></nav>
+    <section class="cm-work">
+      <div class="cm-bar">
+        <h1 id="cm-title">CMDB</h1><span class="cm-crumb" id="cm-crumb"></span>
+        <span class="spacer"></span>
+        <button class="cm-palette-btn" id="cm-palette-btn" type="button" aria-label="Search configuration items">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          Search hosts, services, VMs…<kbd>Ctrl K</kbd></button>
+      </div>
+      <div class="cm-view" id="cm-view"></div>
+      <aside class="cm-insp" id="cm-insp" aria-label="Configuration item" aria-hidden="true"></aside>
+    </section>
+  </div>
+</main>
+<div class="cm-pal" id="cm-pal" role="dialog" aria-modal="true" aria-label="Search">
+  <div class="cm-pal-box">
+    <input id="cm-pal-input" type="search" placeholder="Search by name, address, alias, VM ID or key…" autocomplete="off" maxlength="120">
+    <div class="cm-pal-list" id="cm-pal-list" role="listbox"></div>
+    <div class="cm-pal-foot"><span><span class="cm-kbd">↵</span> details</span><span><span class="cm-kbd">Shift ↵</span> open on map</span><span><span class="cm-kbd">Alt ↵</span> blast radius</span><span><span class="cm-kbd">Esc</span> close</span></div>
+  </div>
+</div>
+<script src="/common.js"></script>
+<script src="/resource-chart.js"></script>
+<script src="/cmdb-metrics.js"></script>
+<script src="/cmdb.js"></script>
+<script src="/wiki.js"></script>
+<script src="/cmdb-graph.js"></script>
+</body>
+</html>

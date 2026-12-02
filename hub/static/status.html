@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status · example.net</title>
+<meta name="description" content="Live status of the example.net homelab services">
+<meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b141c" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/syndex.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/status.css">
+</head>
+<body>
+<div class="glow" aria-hidden="true"></div>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/syndex.svg" alt="" width="26" height="26"><span>tdgs<span class="dim">.org</span></span><em>Status</em></a>
+    <span class="upd" id="upd"><i></i><span>Loading</span></span>
+  </div>
+</header>
+
+<main class="wrap layout">
+  <div class="maincol">
+  <section class="hero" id="hero" aria-live="polite">
+    <div class="hero-icon" id="heroicon"></div>
+    <div class="hero-text">
+      <h1 id="headline">Checking every service…</h1>
+      <p id="sub">One moment.</p>
+    </div>
+    <div class="hero-stats" id="stats"></div>
+  </section>
+
+  <section id="issues" class="block" hidden>
+    <h2>Needs attention</h2>
+    <div id="issuelist" class="issues"></div>
+  </section>
+
+  <section class="block">
+    <div class="h2row"><h2>Core systems</h2></div>
+    <div class="chips" id="infra"></div>
+  </section>
+
+  <section class="block">
+    <div class="h2row">
+      <h2>Services <span class="count" id="svccount"></span></h2>
+      <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="q" type="search" placeholder="Find a service" autocomplete="off" aria-label="Find a service"></label>
+    </div>
+    <div class="panel"><div class="svc" id="services"></div></div>
+    <p class="note">Bars show the last 30 days, one per day. Hover a bar for that day's availability.</p>
+  </section>
+
+  </div>
+  <aside class="side" aria-label="Recent incidents">
+    <h2>Recent incidents</h2>
+    <div id="incidents" class="side-list"><div class="side-empty">No incidents yet.</div></div>
+  </aside>
+  <footer class="foot">Checked every 2 minutes · incidents written by the Syndex Status agent · Syndex by TDGS Studios</footer>
+</main>
+<script src="/status.js"></script>
+</body>
+</html>

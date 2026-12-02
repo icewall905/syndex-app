@@ -1,0 +1,39 @@
+# Merge with the existing hub compose file to enable metrics.
+services:
+  syndex-hub:
+    environment:
+      SYNDEX_METRICS_RECEIVER: http://metrics-receiver:9464
+      SYNDEX_METRICS_PROMETHEUS: http://metrics-prometheus:9090
+
+  metrics-receiver:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python", "-u", "/app/receiver.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./metrics/receiver.py:/app/receiver.py:ro
+      - metrics-inbox:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9464/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  metrics-prometheus:
+    image: prom/prometheus:v3.16.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=5GB
+    volumes:
+      - ./metrics/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./metrics/resource-alerts.yml:/etc/prometheus/resource-alerts.yml:ro
+      - metrics-tsdb:/prometheus
+
+volumes:
+  metrics-inbox:
+  metrics-tsdb:

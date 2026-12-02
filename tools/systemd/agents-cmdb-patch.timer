@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Syndex patch agent, inside the maintenance window (01:00-05:00)
+
+[Timer]
+OnCalendar=Sun *-*-* 02:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

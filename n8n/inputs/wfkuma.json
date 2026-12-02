@@ -1,0 +1,1922 @@
+{
+  "name": "Uptime Kuma AI Troubleshooter v3",
+  "nodes": [
+    {
+      "id": "e8ef67b0-5ce6-4a82-97e1-09f987060d01",
+      "name": "Webhook",
+      "webhookId": "5ed859ce-b266-4cae-82ab-f4f48bf6b18c",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -224,
+        -176
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "5ed859ce-b266-4cae-82ab-f4f48bf6b18c",
+        "options": {}
+      }
+    },
+    {
+      "id": "1e027a22-4e06-4c47-97d0-3faa8e0d30c4",
+      "name": "Service Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -176
+      ],
+      "parameters": {
+        "jsCode": "// Legacy Kuma monitor mapping. Operators can add their own monitor map to this node in n8n.\nconst SERVICE_CONFIG = {};\n\n// ===== FILTER: Only process DOWN alerts =====\nconst isDownAlert = msg.includes('🔴 Down') || msg.toLowerCase().includes('[down]');\nconst isUpAlert = msg.includes('✅ Up') || msg.toLowerCase().includes('[up]');\n\nif (isUpAlert || !isDownAlert) {\n  return [{\n    json: {\n      skip: true,\n      reason: isUpAlert ? 'Service recovered (Up alert)' : 'Not a down alert',\n      isUp: isUpAlert ? 'yes' : 'no',\n      upService: ($input.first().json.body?.monitor?.name) || '',\n      originalMsg: msg\n    }\n  }];\n}\n\n// ===== MATCH SERVICE =====\n// Exact \"[Name]\" match first, then a case-insensitive fallback.\nlet matchedService = null;\n\nfor (const name of Object.keys(SERVICE_CONFIG)) {\n  if (msg.includes(`[${name}]`)) {\n    matchedService = name;\n    break;\n  }\n}\n\nif (!matchedService) {\n  const lowerMsg = msg.toLowerCase();\n  for (const name of Object.keys(SERVICE_CONFIG)) {\n    if (lowerMsg.includes(`[${name.toLowerCase()}]`)) {\n      matchedService = name;\n      break;\n    }\n  }\n}\n\n// ===== MONITOR DETAILS (straight from the Kuma payload) =====\nconst alertData = $input.first().json.body || {};\nconst mon = alertData.monitor || {};\nconst hb = alertData.heartbeat || {};\nconst JUMPHOST = '192.0.2.29';\nconst isIp = h => /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(h || '');\nconst q = s => `'${String(s).replace(/'/g, `'\\\\''`)}'`;\n\n// Web checks target their URL (a stale 'hostname' field may linger); port/ping checks target hostname.\nlet monHost = '', monPort = '';\nconst um = String(mon.url || '').match(/^([a-z]+):\\/\\/(\\[[^\\]]+\\]|[^\\/:?#]+)(?::(\\d+))?/i);\nif (['http', 'keyword', 'json-query'].includes(mon.type) && um) {\n  monHost = um[2]; monPort = um[3] || (um[1].toLowerCase() === 'https' ? 443 : 80);\n} else {\n  monHost = mon.hostname || (um ? um[2] : ''); monPort = mon.port || (um ? um[3] : '') || '';\n}\n// LAN address -> WireGuard address, used when the LAN one cannot be reached (user remote, LAN down).\nconst WG_ALIAS = { '198.51.100.16': '192.0.2.73', '198.51.100.18': '192.0.2.73', '198.51.100.210': '192.0.2.150', '198.51.100.185': '192.0.2.120',\n  '198.51.100.134': '192.0.2.110', '198.51.100.54': '192.0.2.111', '198.51.100.85': '192.0.2.11', '198.51.100.56': '192.0.2.53', '198.51.100.8': '192.0.2.79' };\nconst isPrivateIp = h => /^(10\\.|192\\.168\\.|127\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(h || '');\n\n// One-shot reproduction of the Kuma check, run from the jumphost. Prints PROBE_OK / PROBE_FAIL / PROBE_SKIP.\nlet probeOnce;\nif (['http', 'keyword', 'json-query'].includes(mon.type) && mon.url) {\n  const ranges = (Array.isArray(mon.accepted_statuscodes) && mon.accepted_statuscodes.length ? mon.accepted_statuscodes : ['200-299'])\n    .map(r => String(r).replace(/[^0-9-]/g, '')).filter(Boolean).map(r => r.includes('-') ? r : `${r}-${r}`).join(' ');\n  probeOnce = `c=$(curl -sk -L --max-redirs 10 -o /dev/null -m 15 -w '%{http_code} %{time_total}s' ${q(mon.url)} 2>/dev/null); code=\\${c%% *}; ok=0; for r in ${ranges}; do [ \"$code\" -ge \"\\${r%-*}\" ] 2>/dev/null && [ \"$code\" -le \"\\${r#*-}\" ] && ok=1; done; if [ $ok = 1 ]; then echo \"PROBE_OK HTTP $c ${mon.url}\"; else echo \"PROBE_FAIL HTTP $c ${mon.url} (accepted: ${ranges})\"; fi`;\n} else if (mon.type === 'port' && monHost && monPort) {\n  probeOnce = `if timeout 8 bash -c ${q(`</dev/tcp/${monHost}/${monPort}`)} 2>/dev/null; then echo \"PROBE_OK tcp ${monHost}:${monPort} open\"; else echo \"PROBE_FAIL tcp ${monHost}:${monPort} closed/unreachable\"; fi`;\n} else if (mon.type === 'ping' && monHost) {\n  probeOnce = `if ping -c3 -W2 ${q(monHost)} >/dev/null 2>&1; then echo \"PROBE_OK ping ${monHost}\"; else echo \"PROBE_FAIL ping ${monHost}\"; fi`;\n} else {\n  probeOnce = `echo \"PROBE_SKIP monitor type '${mon.type || 'unknown'}' cannot be reproduced from the jumphost\"`;\n}\n// Verification gives a just-restarted service up to ~2 min to come back.\nconst verifyCmd = `for i in 1 2 3 4; do r=$(${probeOnce}); case \"$r\" in PROBE_FAIL*) [ $i -lt 4 ] && sleep 20;; *) break;; esac; done; echo \"$r (attempt $i)\"`;\n\n// ===== TARGET =====\nconst known = !!matchedService;\nconst config = known ? SERVICE_CONFIG[matchedService] : {\n  hostIP: isIp(monHost) ? monHost : 'UNKNOWN', hostname: monHost || 'UNKNOWN', serviceType: 'unknown',\n  serviceName: 'UNKNOWN', port: monPort || 0, description: 'an undocumented service',\n  expertCheck: ' - Not in the service map. Identify it first (Homelab Knowledge, the monitor URL, `ss -tlnp`, `docker ps`, the KB docs on the jumphost).'\n};\nconst serviceLabel = matchedService || mon.name || 'Unknown';\nconst svc = config.serviceName;\n\nlet statusCmd, logsCmd;\nif (config.serviceType === 'docker') {\n  statusCmd = `docker ps -a --filter name=${q(svc)} --format '{{.Names}}\\\\t{{.Status}}\\\\t{{.Image}}'; docker inspect ${q(svc)} --format 'state={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} err={{.State.Error}} health={{if .State.Health}}{{.State.Health.Status}}{{end}} started={{.State.StartedAt}} compose_dir={{index .Config.Labels \"com.docker.compose.project.working_dir\"}}'`;\n  logsCmd = `docker logs --tail 60 ${q(svc)} 2>&1`;\n} else if (config.serviceType === 'systemd') {\n  statusCmd = `systemctl status ${q(svc)} --no-pager -l 2>&1 | head -25`;\n  logsCmd = `journalctl -u ${q(svc)} --no-pager -n 60 2>&1`;\n} else {\n  statusCmd = `hostname; ss -tlnp 2>/dev/null | head -30; docker ps -a --format '{{.Names}}\\\\t{{.Status}}' 2>/dev/null | head -40`;\n  logsCmd = `journalctl -p err --since '-30 min' --no-pager -n 40 2>&1`;\n}\nconst diagCmd = [\n  `echo '### service status'`, `${statusCmd}`,\n  `echo; echo '### recent logs'`, `${logsCmd} | tail -60`,\n  `echo; echo '### host'`, `uptime`, `df -h -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | head -15`, `free -m 2>/dev/null`,\n  `systemctl --failed --no-pager --no-legend 2>/dev/null | head -15`,\n  `docker ps -a --filter status=exited --filter status=restarting --filter status=dead --format 'unhealthy-or-stopped: {{.Names}} {{.Status}}' 2>/dev/null | head -15`\n].join('\\n');\nconst hasTarget = config.hostIP !== 'UNKNOWN' && (known || isPrivateIp(config.hostIP));\nconst diagHost = hasTarget ? config.hostIP : JUMPHOST;\nconst genericDiagCmd = [\n  `echo '### host'`, `hostname`, `uptime`,\n  `echo; echo '### containers not healthy'`, `docker ps -a --format '{{.Names}}\\t{{.Status}}\\t{{.Ports}}' 2>/dev/null | grep -vE 'Up [^(]*$|\\\\(healthy\\\\)' | head -20`,\n  `echo; echo '### resources'`, `df -h -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | head -10`, `free -m 2>/dev/null`,\n  `systemctl --failed --no-pager --no-legend 2>/dev/null | head -10`\n].join('\\n');\n\n// ===== REBOOT GUARD (runs on the jumphost, ~150 s per round) =====\n// Remote state line: \"<uptime_s> <boot_id> <systemd_state> <containers_starting> <containers_restarting>\"\nconst b64 = t => Buffer.from(t, 'utf8').toString('base64');\nconst remoteState = `u=$(cut -d. -f1 /proc/uptime 2>/dev/null); b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); s=$(systemctl is-system-running 2>/dev/null); st=$(docker ps -q --filter health=starting 2>/dev/null | wc -l); rs=$(docker ps -q --filter status=restarting 2>/dev/null | wc -l); echo \"\\${u:--1} \\${b:-none} \\${s:-n/a} \\${st:-0} \\${rs:-0}\"`;\n// Domain-only monitors (behind Traefik): resolve the backend IP from Traefik's file routes.\nconst TRAEFIK = '192.0.2.60';\nconst resolveRemote = `f=$(grep -lF 'Host(\\`${monHost}\\`)' /opt/traefik/dynamic/*.yml 2>/dev/null | head -1); [ -n \"$f\" ] && grep -oE 'https?://[0-9]+(\\\\.[0-9]+){3}(:[0-9]+)?' \"$f\" | head -1 | sed 's#.*//##'`;\nconst SSHO = '-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR';\nconst aliasCase = 'case \"$H\" in ' + Object.entries(WG_ALIAS).map(([l, w]) => `${l}) A=${w};;`).join(' ') + ' *) A=;; esac';\n// Target preamble for the guard. Sets $H, or prints EXTERNAL / NO_REBOOT and exits.\n//  known service            -> its mapped host\n//  unknown, private IP      -> that IP\n//  unknown, public IP       -> EXTERNAL\n//  unknown, domain          -> Traefik backend, else DNS: private -> that IP, public/none -> EXTERNAL\nlet preamble;\nif (known) preamble = `H=${q(config.hostIP)}`;\nelse if (isIp(monHost)) preamble = isPrivateIp(monHost) ? `H=${q(monHost)}` : `echo \"EXTERNAL target=${monHost}\"; exit 0`;\nelse if (monHost) preamble = `B=$(ssh ${SSHO} root@${TRAEFIK} \"echo ${b64(resolveRemote)} | base64 -d | sh\" 2>/dev/null); H=\\${B%%:*}\nif [ -n \"$H\" ]; then echo \"BACKEND $B\"; else\n  R=$(getent hosts ${q(monHost)} | awk '{print $1; exit}')\n  case \"$R\" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) H=$R;; *) echo \"EXTERNAL target=${monHost} resolved=\\${R:-none}\"; exit 0;; esac\nfi`;\nelse preamble = '';\nconst rebootWaitCmd = !preamble ? `echo 'NO_REBOOT no target host'` : `${preamble}\n${aliasCase}\nif [ -n \"$A\" ] && ! ssh ${SSHO} root@$H true 2>/dev/null && ssh ${SSHO} root@$A true 2>/dev/null; then echo \"VIA_WG $H -> $A\"; H=$A; fi\nt0=$SECONDS; first=1\nwhile :; do\n  set -- $(ssh ${SSHO} root@$H \"echo ${b64(remoteState)} | base64 -d | sh\" 2>/dev/null)\n  up=\\${1:-}; boot=\\${2:-none}; sys=\\${3:-n/a}; starting=\\${4:-0}; restarting=\\${5:-0}\n  if [ \"$first\" = 1 ] && [ -n \"$up\" ] && { [ \"$up\" -lt 0 ] || [ \"$up\" -ge 900 ]; }; then echo \"NO_REBOOT host=$H uptime=\\${up}s\"; exit 0; fi\n  if [ \"$first\" = 1 ] && [ -z \"$up\" ] && ping -c2 -W2 \"$H\" >/dev/null 2>&1; then echo \"NO_REBOOT host=$H answers ping but not ssh - cannot inspect\"; exit 0; fi\n  first=0\n  probe=$(${probeOnce})\n  if [ -n \"$up\" ] && [ \"$up\" -ge 90 ] && { [ \"$((starting+restarting))\" = 0 ] || [ \"$up\" -ge 300 ]; } && case \"$sys\" in starting|initializing) false;; *) true;; esac && case \"$probe\" in PROBE_FAIL*) false;; *) true;; esac; then\n    echo \"STABLE host=$H boot=$boot uptime=\\${up}s waited=$((SECONDS-t0))s system=$sys\"; exit 0\n  fi\n  if [ $((SECONDS-t0)) -ge 150 ]; then\n    echo \"WAITING host=$H reachable=$([ -n \"$up\" ] && echo yes || echo no) uptime=\\${up:-?}s system=$sys starting=$starting restarting=$restarting probe=$probe\"; exit 0\n  fi\n  sleep 10\ndone`;\n\nconst externalCheckCmd = `w=0; for ip in 1.1.1.1 8.8.8.8 9.9.9.9; do ping -c2 -W2 $ip >/dev/null 2>&1 && w=$((w+1)); done\ngetent hosts example.com >/dev/null 2>&1 && dl=ok || dl=fail\n[ -n \"$(dig +short +time=3 +tries=1 @1.1.1.1 example.com A 2>/dev/null | head -1)\" ] && d1=ok || d1=fail\n[ -n \"$(dig +short +time=3 +tries=1 @9.9.9.9 example.com A 2>/dev/null | head -1)\" ] && d9=ok || d9=fail\nweb=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://www.google.com 2>/dev/null)\np=$(${probeOnce})\necho \"EXTCHECK wan_ping=$w/3 dns_local=$dl dns_1111=$d1 dns_9999=$d9 web=$web probe=$p\"`;\n\nreturn [{\n  json: {\n    skip: false,\n    known,\n    serviceName: serviceLabel,\n    hostIP: config.hostIP,\n    hostname: config.hostname,\n    serviceType: config.serviceType,\n    serviceName_systemd: svc,\n    port: config.port,\n    description: config.description,\n    expertCheck: config.expertCheck || '',\n    alertData,\n    monitor: { name: mon.name, type: mon.type, url: mon.url, hostname: monHost, port: monPort, interval: mon.interval, maxretries: mon.maxretries },\n    alertMsg: msg,\n    errorMsg: hb.msg || 'unknown',\n    alertTime: hb.localDateTime || 'unknown',\n    jumphost: JUMPHOST,\n    probeCmd: probeOnce,\n    verifyCmd,\n    rebootWaitCmd,\n    externalCheckCmd,\n    wgAlias: WG_ALIAS,\n    genericDiagCmd,\n    diagHost,\n    diagCmd: hasTarget ? diagCmd : `echo 'No target host could be derived from the monitor (${mon.url || monHost || 'no url'}). Identify it yourself.'`,\n    statusCmd, logsCmd\n  }\n}];\n"
+      }
+    },
+    {
+      "id": "612bb7a2-318d-4441-aca0-737f1c304491",
+      "name": "Is Down Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        224,
+        -176
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "skip-check",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d595af1a-f21b-4cea-a32a-aec97c66f116",
+      "name": "Get Status Page Monitors",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        448,
+        -176
+      ],
+      "parameters": {
+        "url": "https://status.example.net/api/status-page/monitors",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "f79f9812-d0aa-40f3-ab9a-87d97502fb11",
+      "name": "Get Status Page Heartbeats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        672,
+        -176
+      ],
+      "parameters": {
+        "url": "https://status.example.net/api/status-page/heartbeat/monitors",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "714a35e1-f7e2-4b9e-b64c-e54bf8d68065",
+      "name": "Analyze Status Page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        -176
+      ],
+      "parameters": {
+        "jsCode": "// Build a current outage snapshot from the public Uptime Kuma status page.\nconst original = $('Service Config').first().json;\nconst metadata = $('Get Status Page Monitors').first().json || {};\nconst heartbeatPayload = $input.first().json || {};\nconst monitors = (metadata.publicGroupList || []).flatMap(group => group.monitorList || []);\nconst heartbeatList = heartbeatPayload.heartbeatList || {};\nconst normalize = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');\nconst aliases = { bigfin: 'jellyfin', bitwarden: 'vaultwarden', homeassistanthaos: 'homeassistant', plexampspeakerkitchen: 'speakerkitchen', plexampspeakerlivingroom: 'speakerlivingroom' };\nconst latestById = {};\n// Only trust recent beats: a paused monitor keeps its last (possibly weeks-old) status on the page.\nconst FRESH_MS = 10 * 60 * 1000;\nconst beatAge = b => Date.now() - new Date(String(b.time || '').replace(' ', 'T') + 'Z').getTime();\nfor (const [id, beats] of Object.entries(heartbeatList)) {\n  if (Array.isArray(beats) && beats.length && beatAge(beats[beats.length - 1]) < FRESH_MS) latestById[id] = beats[beats.length - 1];\n}\nconst current = monitors.map(monitor => ({\n  id: String(monitor.id),\n  name: monitor.name,\n  status: latestById[String(monitor.id)]?.status,\n  time: latestById[String(monitor.id)]?.time\n}));\nconst known = current.filter(monitor => Number.isInteger(monitor.status));\nconst down = known.filter(monitor => monitor.status === 0);\nconst threshold = Math.max(5, Math.ceil(known.length * 0.15));\nconst widespread = down.length >= threshold;\nconst wanted = aliases[normalize(original.serviceName)] || normalize(original.serviceName);\nconst target = current.find(monitor => normalize(monitor.name) === wanted);\nif (target?.status === 1) {\n  return [{ json: { ...original, skip: true, reason: 'Status page shows the service has recovered', statusPage: { total: known.length, down: down.length, target } } }];\n}\nconst statusSummary = known.length\n  ? `status.example.net currently reports ${down.length} of ${known.length} public monitors down${down.length ? `: ${down.map(m => m.name).join(', ')}` : ''}.`\n  : 'status.example.net could not be read; continue cautiously using the original alert.';\nreturn [{ json: {\n  ...original,\n  widespread,\n  downCount: down.length,\n  monitoredCount: known.length,\n  statusSummary,\n  statusPage: { total: known.length, down: down.length, threshold, widespread, downServices: down.map(m => m.name), target }\n} }];"
+      }
+    },
+    {
+      "id": "7b95252d-e80d-43b4-86d3-48d3dd082c40",
+      "name": "Still Down?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        -176
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "status-page-skip-check",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a9b64caf-0363-4a54-8607-335fb99b002c",
+      "name": "Acquire Agent Lease",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        2240,
+        -80
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "CREATE TABLE IF NOT EXISTS automation_agent_throttle (workflow_key text NOT NULL, lease_id text NOT NULL, service_key text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, widespread boolean NOT NULL DEFAULT false, PRIMARY KEY (workflow_key, lease_id));\nWITH gate AS (SELECT pg_advisory_xact_lock(hashtext('uptime-kuma-ai-troubleshooter'))), admitted AS (\n  INSERT INTO automation_agent_throttle (workflow_key, lease_id, service_key, expires_at, widespread)\n  SELECT 'uptime-kuma-ai-troubleshooter', '{{ $execution.id }}', '{{ $(\"Analyze Status Page\").first().json.serviceName.replace(/'/g, \"''\") }}', now() + interval '30 minutes', {{ $(\"Analyze Status Page\").first().json.widespread ? 'true' : 'false' }}\n  FROM gate\n  WHERE NOT EXISTS (SELECT 1 FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND service_key = '{{ $(\"Analyze Status Page\").first().json.serviceName.replace(/'/g, \"''\") }}' AND started_at > now() - interval '15 minutes')\n    AND (SELECT count(*) FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND expires_at > now()) < 3\n    AND (NOT {{ $(\"Analyze Status Page\").first().json.widespread ? 'true' : 'false' }} OR NOT EXISTS (SELECT 1 FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND widespread AND started_at > now() - interval '15 minutes'))\n  RETURNING lease_id\n) SELECT true AS admitted, lease_id FROM admitted;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "14322212-7a22-4591-b786-b79ba674d58c",
+      "name": "Agent Slot Available?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2464,
+        -80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "lease-admitted",
+              "leftValue": "={{ $json.admitted }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "18de976b-2c10-471f-bb07-188234b11888",
+      "name": "AI Troubleshooter",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "retryOnFail": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        3632,
+        -80
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Build Prompts').first().json.userPrompt }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $('Build Prompts').first().json.systemPrompt }}",
+          "maxIterations": 40
+        }
+      }
+    },
+    {
+      "id": "73662902-b330-4c38-ad51-fa13460d13c1",
+      "name": "Homelab Knowledge",
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant",
+      "typeVersion": 1.3,
+      "position": [
+        3624,
+        152
+      ],
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Semantic search over the homelab docs: hosts, services, compose directories, dependencies, past incidents. Query with the service/host name plus the symptom.",
+        "qdrantCollection": {
+          "__rl": true,
+          "value": "Homelab",
+          "mode": "list",
+          "cachedResultName": "Homelab"
+        },
+        "options": {
+          "contentPayloadKey": "content"
+        }
+      },
+      "credentials": {
+        "qdrantApi": {
+          "id": "@@cred:qdrant@@",
+          "name": "Qdrant"
+        }
+      }
+    },
+    {
+      "id": "6b6a419b-5869-49f7-89d6-fae1f3305205",
+      "name": "Brave Search",
+      "type": "@brave/n8n-nodes-brave-search.braveSearchTool",
+      "typeVersion": 1,
+      "position": [
+        3912,
+        152
+      ],
+      "parameters": {
+        "query": "={{ $fromAI('query', 'Search query for troubleshooting information', 'string') }}",
+        "count": "={{ $fromAI('count', 'Number of results 1-5', 'number') || 3 }}",
+        "additionalParameters": {}
+      },
+      "credentials": {
+        "braveSearchApi": {
+          "id": "@@cred:brave@@",
+          "name": "Brave Search"
+        }
+      }
+    },
+    {
+      "id": "4c112b44-79a9-4d26-8f15-9d2e55990cf4",
+      "name": "Gotify Notification",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        4688,
+        -272
+      ],
+      "parameters": {
+        "message": "={{ $json.notification.message }}",
+        "additionalFields": {
+          "priority": "={{ $json.notification.priority }}",
+          "title": "={{ $json.notification.title }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    },
+    {
+      "id": "bf8b1c43-6673-43dd-bc10-22cec9c3fec9",
+      "name": "Documentation1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        368
+      ],
+      "parameters": {
+        "content": "## Uptime Kuma AI Troubleshooter v5\n1. Filter DOWN alerts, map service (or derive host from the monitor URL)\n2. status.example.net: drop already-recovered alerts, flag widespread outages\n3. **Reboot Guard**: target host (domain-only monitors resolved to their backend via Traefik file routes on 192.0.2.60) unreachable or up < 15 min -> wait (up to 3 x 150 s) until it is reachable, up >= 90 s, systemd past boot, no containers starting/restarting (ignored once up >= 5 min), and this monitor's check passes. Stable -> one \"rebooted, all clear\" Gotify per host+boot, no agent. Never settles -> agent, told about the reboot.\n4. Postgres lease (max 3 agents, 15 min per-service cooldown, 30 min expiry)\n5. Pre-flight: reproduce the Kuma check from the jumphost + status/logs/resources (no LLM)\n6. Agent repairs along a ladder, verifying each step (fallback model: direct-example 192.0.2.9)\n7. Verify Probe re-runs the Kuma check independently; agent errors still notify\n8. Gotify + **Record Incident**: incident stored in Qdrant Homelab KB now; kb_note goes to the review queue (/root/homelab/scripts/kb_record.py list|approve|reject)\n\n**Every DOWN alert ends in a Gotify message** except: short blips during a host-reboot window (covered by the all-clear), and later alerts for a host already cleared after a reboot. Lease refused -> 'not investigated' with the reason (cooldown / busy / widespread). Status page already up -> low-priority 'short outage'.\n\n**External targets** (public IP, or a domain that is neither in Traefik nor resolves to a private IP): no reboot guard, no agent. External Check tests our internet + DNS from the jumphost. Ours fine -> '🌍 External outage' (priority 4) and the matching Kuma UP later sends '🌍 back up'. Ours broken -> agent, told to fix our side. 198.51.100.x targets fall back to their WireGuard address when unreachable.",
+        "height": 340,
+        "width": 340
+      }
+    },
+    {
+      "id": "6f35fae4-8ec4-4723-acf4-bd4bf02734db",
+      "name": "Run commands over SSH",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        4040,
+        152
+      ],
+      "parameters": {
+        "description": "Run a shell command on a homelab host via the jumphost (logs in as the agent account, runs with sudo = root). host = bare IP, command = shell command (pipes, quotes and $() are fine). 170 s limit, 12 KB output cap. Commands the safety filter flags as dangerous are not refused any more: they wait for Robin's approval on the dashboard (up to 15 min) - the call blocks until he decides. If the result says REJECTED, do not retry variants; report it as a manual step.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/@@wf:lab-ssh-guard@@",
+          "cachedResultName": "lab-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', ``, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', ``, 'string') }}",
+            "agent": "kuma",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "={{ $('Service Config').first().json.serviceName || '' }}",
+            "force_approval": ""
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "6cf18cae-5f8d-407c-bb94-b0188d8f2e0c",
+      "name": "Parse Agent Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4464,
+        -80
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Build Prompts').first().json;\nconst agentJson = $('AI Troubleshooter').first().json || {};\nconst aiText = String(agentJson.output || '');\nconst agentError = !aiText ? String((agentJson.error && (agentJson.error.message || agentJson.error)) || 'agent returned no output') : '';\nconst verify = String($input.first().json.result || 'verification did not run').trim();\n\nfunction tryParse(s) { try { return JSON.parse(s); } catch (e) { return null; } }\nlet r = null;\nconst block = aiText.match(/```(?:json)?\\s*([\\s\\S]*?)\\s*```/i);\nif (block) r = tryParse(block[1]);\nif (!r) { const a = aiText.indexOf('{'), b = aiText.lastIndexOf('}'); if (a !== -1 && b > a) r = tryParse(aiText.slice(a, b + 1)); }\nconst parsed = !!r && typeof r === 'object';\nif (!parsed) r = {};\n\n// Accept the old shape too, in case the model falls back to it.\nconst fr = r.final_report || {};\nconst status = agentError ? 'agent_failed' : String(r.status || r.action_type || (r.action_taken && r.action_taken.type) || (parsed ? 'unknown' : 'unparsed')).toLowerCase();\nconst title = r.title || fr.title || (parsed ? 'Agent finished' : 'Agent output was not JSON');\nconst rootCause = r.root_cause || (r.investigation_summary && r.investigation_summary.root_cause) || '';\nconst actions = Array.isArray(r.actions) ? r.actions : (r.action_taken && r.action_taken.description ? [r.action_taken.description] : []);\nconst nextSteps = r.next_steps || '';\nconst kbNote = r.kb_note || '';\n\nconst up = /^PROBE_OK/m.test(verify);\nconst down = /^PROBE_FAIL/m.test(verify);\nlet icon, priority, verdict;\nif (up) {\n  verdict = 'UP - verified from the jumphost';\n  icon = '✅'; priority = status.includes('fixed') || status.includes('mitigated') ? 5 : 4;\n} else if (down) {\n  verdict = 'STILL DOWN - verification probe fails';\n  icon = '❌'; priority = 8;\n} else {\n  verdict = 'not independently verifiable (monitor type)';\n  icon = ['fixed', 'recovered_on_its_own'].includes(status) ? '✅' : '⚠️';\n  priority = icon === '✅' ? 6 : 8;\n}\nif (down && ['fixed', 'recovered_on_its_own'].includes(status)) verdict += ` (agent claimed \"${status}\")`;\n\nconst lines = [];\nlines.push(`**Status:** ${status.replace(/_/g, ' ')} - ${verdict}`);\nif (rootCause) lines.push(`\\n**Root cause:** ${rootCause}`);\nif (actions.length) lines.push(`\\n**Actions:**\\n${actions.map(a => `- ${typeof a === 'string' ? a : JSON.stringify(a)}`).join('\\n')}`);\nlines.push(`\\n**Verification:** ${verify.split('\\n').slice(-1)[0]}`);\nif (nextSteps) lines.push(`\\n**Next:** ${nextSteps}`);\nif (kbNote) lines.push(`\\n**KB note:** ${kbNote}`);\nif (agentError) lines.push(`\\n**Agent failed:** ${agentError.slice(0, 500)}\\nNo repair was attempted beyond the pre-flight checks.`);\nelse if (!parsed) lines.push(`\\n**Raw agent output:**\\n${aiText.slice(0, 3000)}`);\nif (kbNote) lines.push(`\\n_Lesson queued for review - ask the Matrix homelab agent \"kb review\"._`);\n\n// Incident record (stored in the KB right away) + proposed lesson (review queue only)\nconst b64 = t => Buffer.from(t, 'utf8').toString('base64');\nconst q = s => `'${String(s).replace(/'/g, `'\\\\''`)}'`;\nconst incident = [\n  `Monitor: ${c.monitor.name} (${c.monitor.url || `${c.monitor.hostname}:${c.monitor.port}`}). Alert: ${c.errorMsg} at ${c.alertTime}.`,\n  `Target: ${c.hostname} (${c.hostIP}) ${c.serviceType} ${c.serviceName_systemd}.`,\n  `Outcome: ${status}; independent check: ${up ? 'UP' : down ? 'STILL DOWN' : 'not verifiable'}.`,\n  rootCause && `Root cause (agent's assessment): ${rootCause}`,\n  actions.length && `Actions: ${actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' | ')}`,\n  nextSteps && `Open: ${nextSteps}`,\n  agentError && `Agent failed: ${agentError.slice(0, 300)}`\n].filter(Boolean).join('\\n');\nconst kb = '/root/homelab/scripts/kb_record.py';\nlet recordCmd = `echo ${b64(incident)} | base64 -d | python3 ${kb} incident ${q(c.serviceName)} uptime-kuma-troubleshooter`;\nif (kbNote) recordCmd += `; echo ${b64(kbNote)} | base64 -d | python3 ${kb} queue ${q(c.serviceName)} uptime-kuma-troubleshooter`;\n\nreturn [{ json: {\n  recordCmd,\n  ...r,\n  status, verified: up ? 'up' : down ? 'down' : 'unknown', verifyResult: verify,\n  notification: { title: `[${c.serviceName}] ${icon} ${agentError ? (up ? 'Agent failed, but the service answers again' : 'Agent failed - needs a human') : title}`.slice(0, 120), message: lines.join('\\n').slice(0, 6000), priority }\n} }];\n"
+      }
+    },
+    {
+      "id": "5a7765ab-acde-42bb-9ec7-96682bf8a4c3",
+      "name": "Release Agent Lease",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        4688,
+        -80
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE automation_agent_throttle SET expires_at = now() WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND lease_id = '{{ $execution.id }}' RETURNING lease_id;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "b5022879-1131-4f68-bef9-56fa3bcd7438",
+      "name": "llama.cpp",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "retryOnFail": true,
+      "position": [
+        3368,
+        152
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-local@@",
+          "name": "LLM local"
+        }
+      }
+    },
+    {
+      "id": "95a2bae8-7d85-47f5-b758-30d448de5a93",
+      "name": "Embeddings OpenAI",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        3704,
+        360
+      ],
+      "parameters": {
+        "model": "embeddinggemma",
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:embeddings@@",
+          "name": "Embeddings"
+        }
+      }
+    },
+    {
+      "id": "938da933-90b7-44a4-b613-d9edbc06d958",
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        3496,
+        152
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "09e74cab-a1d3-47ab-ab83-06697dc4a954",
+      "name": "Preflight Probe",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        2688,
+        -80
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Analyze Status Page').first().json.probeCmd }}",
+            "host": "={{ $('Analyze Status Page').first().json.jumphost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0fb2a81b-fe1d-4aa4-8d7c-dc2066eced35",
+      "name": "Preflight Diagnostics",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        2912,
+        -80
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Analyze Status Page').first().json.hostIP === 'UNKNOWN' && $('Classify Reboot Wait').first().json.targetHost ? $('Analyze Status Page').first().json.genericDiagCmd : $('Analyze Status Page').first().json.diagCmd }}",
+            "host": "={{ $('Classify Reboot Wait').first().json.targetHost || $('Analyze Status Page').first().json.diagHost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "701b6d0a-3d34-4091-999e-15176e1a388f",
+      "name": "Build Prompts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3136,
+        -80
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Analyze Status Page').first().json;\nlet reboot = '', resolved = '', backend = '';\ntry { const x = $('Classify External').first().json; if (x.extState === 'ours') reboot += `\\nTHE PROBLEM IS ON OUR SIDE OF THE INTERNET: the monitored target ${x.extTarget} is outside the homelab, but our own connectivity check failed: ${x.extResult}\\nRepair our side: router/firewall (198.51.100.1, OPNsense), the uplink, DNS (AdGuard, resolv.conf), WireGuard. Do NOT try to SSH to the external target.\\n`; } catch (e) {}\ntry { const g = $('Classify Reboot Wait').first().json; resolved = g.resolvedHost || ''; backend = g.backend || ''; if (g.rebootState === 'gaveup') reboot = `\\nHOST REBOOT: ${c.hostIP} rebooted recently and did not settle within ~7.5 min: ${g.rebootResult}\\n`; } catch (e) {}\nconst probe = String($('Preflight Probe').first().json.result || 'probe did not run').trim();\nconst diag = String($('Preflight Diagnostics').first().json.result || 'diagnostics did not run').trim();\nconst restarting = !c.widespread;\n\nconst systemPrompt = `You are the on-call SRE for Robin's homelab. An Uptime Kuma monitor just went DOWN. Your job is to GET IT BACK UP, not to write a report about it. You act through the SSH tool (host = IP, command = shell command; logs in as the agent account via the jumphost ${c.jumphost} and runs with sudo, i.e. as root). The service is ${c.serviceName}: ${c.description}.\n\nPRIME DIRECTIVES\n1. FIX IT. Never answer with \"you should run…\". If a fix is within the rules below, do it, then verify it.\n2. EVIDENCE FIRST, BUT FAST. Pre-flight evidence (the monitor check reproduced from the jumphost, plus status/logs/resources of the target) is already in the user message. Read it before running anything, and do not re-run the same commands.\n3. VERIFY EVERY ACTION. After each fix, re-run the probe command from the jumphost (host ${c.jumphost}) and check status/logs. A restart that \"succeeded\" but whose probe still fails is NOT a fix - keep going.\n4. ESCALATE THROUGH THE LADDER. Up to 4 distinct fix attempts. Stop as soon as the probe passes.\n5. BACK UP BEFORE CHANGING A FILE: cp <file> <file>.bak-$(date +%Y%m%d-%H%M%S). Revert if the change does not help.\n6. Be quick. Aim to finish within ~10 minutes and ~25 tool calls.\n\nREPAIR LADDER (go only as far as needed)\n a. Transient: probe already passes -> confirm with status/logs, report recovered_on_its_own. Do not restart a healthy service.\n b. Process down / crashed / unhealthy / hung -> restart the single service: docker restart <c> | cd <compose_dir> && docker compose up -d <svc> | systemctl restart <unit>. For a container stuck in Created/Exited after a compose change, docker compose up -d from its compose dir.\n c. Dependency down (database, redis, broker, NFS mount, upstream API, reverse proxy) -> fix the dependency first (restart it / remount with mount -a), then the service.\n d. Resource exhaustion -> disk full: journalctl --vacuum-size=200M, apt-get clean, docker image prune -f, docker builder prune -f, truncate -s0 runaway *.log files (never delete data). Memory/OOM: restart the offender; note it.\n e. Guest VM/LXC down or hung (ssh to it times out / ping fails) -> find it on the Proxmox hosts (192.0.2.7 pve, 192.0.2.10 hypervisor-example-a, 192.0.2.12 hypervisor-example-b; 198.51.100.16 example-cluster-b) with qm list / pct list, then qm start / pct start a stopped guest, or qm reboot / pct reboot a guest that is running but unresponsive. Wait ~60 s and verify.\n f. Clear config/cert/permission error named in the logs -> minimal, backed-up edit (one setting), restart, verify; revert on failure.\n g. Reverse proxy symptoms (502/504/404 at the URL while the backend is healthy) -> check Traefik on 192.0.2.60 (docker logs --tail 100 traefik 2>&1 | grep -i <service>, /opt/traefik/dynamic/) and test the backend directly with curl.\n\nHARD LIMITS (never, even if it would fix it)\n - No data deletion (volumes, databases, media, user files, docker volume/system prune -a), no DROP/DELETE/TRUNCATE SQL.\n - No firewall, routing, WireGuard or DNS changes; no reboot or shutdown of a Proxmox host or of the jumphost.\n - Never restart n8n, n8n_runner, n8n_postgres, n8n_redis or anything else on 192.0.2.81 - that is the system running you.\n - Never reboot container-node-example (192.0.2.23) or a storage host (192.0.2.11, 192.0.2.55); restarting individual containers/services on them is fine.\n - Never restart a shared component (Postgres, Traefik, Synapse, Qdrant, ...) as a guess. Only when it is itself the broken thing.\n - Don't prefix sudo (commands already run with sudo). Don't run commands that never exit (-f, watch, top); every command is killed after 170 s.\n${restarting ? '' : `\nWIDESPREAD OUTAGE: many monitors are down at once. Find and fix the SHARED cause (hypervisor, guest VM, network path, storage, reverse proxy, DNS). Do NOT restart individual downstream services one by one.`}\n\nTOOLS\n - SSH tool: host + command. Pipe large output through grep/tail/head. grep exit 1 = no match. Output is capped at 12 KB.\n - Homelab Knowledge: semantic search over the homelab docs (hosts, services, compose dirs, past incidents). Use it when the target, its dependencies or its config location are unclear; one or two searches, not more. The same docs are on the jumphost under /root/homelab (grep -ril <name> /root/homelab).\n - Brave Search: only for an unfamiliar error message.\n - LAN vs WireGuard: if a 198.51.100.x host does not answer over SSH, use its WireGuard address: ${Object.entries(c.wgAlias || {}).map(([l, w]) => `${l} -> ${w}`).join(', ')}.\n\nSERVICE NOTES\n${c.expertCheck || ' - none'}\n\nFINAL ANSWER - reply with ONLY this JSON object, no prose around it:\n{\"status\":\"fixed | recovered_on_its_own | mitigated | not_fixed | needs_human\",\n \"title\":\"<= 60 chars, e.g. 'Restarted immich_server after OOM'\",\n \"root_cause\":\"one or two sentences, evidence-based\",\n \"actions\":[\"each command that changed something, in order, with its result\"],\n \"verification\":\"the last probe/status result you saw\",\n \"next_steps\":\"what a human should do, or '' if nothing\",\n \"kb_note\":\"one line worth documenting for next time (e.g. what this monitor really points at), or ''\"}`;\n\nconst userPrompt = `SERVICE DOWN: ${c.serviceName}\nAlert: ${c.alertMsg}\nError: ${c.errorMsg}   (at ${c.alertTime})\nMonitor: type=${c.monitor.type || '?'} target=${c.monitor.url || `${c.monitor.hostname}:${c.monitor.port}`}  (Kuma retries ${c.monitor.maxretries ?? '?'} x ${c.monitor.interval ?? '?'} s before alerting)\nMapped target: ${c.known ? `${c.hostname} (${c.hostIP}), ${c.serviceType} ${c.serviceName_systemd}` : `NOT in the service map - ${resolved ? `Traefik routes ${c.monitor.hostname} to backend ${backend || resolved} (diagnostics below ran on ${resolved}; find what serves that port)` : `derived host: ${c.hostIP}`}`}\nFleet: ${c.statusSummary}${reboot}\n\nPROBE (run on ${c.jumphost}; re-run this exact command to verify a fix):\n${c.probeCmd}\n\nPRE-FLIGHT PROBE RESULT (just now, from the jumphost):\n${probe}\n\nPRE-FLIGHT DIAGNOSTICS (on ${resolved || c.diagHost}):\n${diag}\n\nFix it.`;\n\nreturn [{ json: { ...c, systemPrompt, userPrompt, preflightProbe: probe } }];\n"
+      }
+    },
+    {
+      "id": "d61f20da-cdb7-4722-b5c0-77a84e292613",
+      "name": "Verify Probe",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        4240,
+        -80
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Build Prompts').first().json.verifyCmd }}",
+            "host": "={{ $('Build Prompts').first().json.jumphost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "668c6be5-3505-4924-ab47-22ee58f94004",
+      "name": "Reboot Guard",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        1344,
+        -176
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Analyze Status Page').first().json.rebootWaitCmd }}",
+            "host": "={{ $('Analyze Status Page').first().json.jumphost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7b3b97a4-1043-451e-987e-7e34bdc3f5e1",
+      "name": "Classify Reboot Wait",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        -240
+      ],
+      "parameters": {
+        "jsCode": "// Decide what the reboot guard found. Loops back to the guard up to 3 rounds (~7.5 min).\nconst r = String($input.first().json.result || '').trim();\nconst last = r.split('\\n').filter(Boolean).slice(-1)[0] || r;\nconst kv = Object.fromEntries((last.match(/(\\w+)=(\\S+)/g) || []).map(p => p.split(/=(.*)/s).slice(0, 2)));\nlet state;\nif (last.startsWith('EXTERNAL')) state = 'external';\nelse if (last.startsWith('STABLE')) state = 'stable';\nelse if (last.startsWith('WAITING')) state = $runIndex < 2 ? 'wait' : 'gaveup';\nelse state = 'none';   // NO_REBOOT, or the guard itself failed: carry on to the agent\nconst c = $('Analyze Status Page').first().json;\nconst backend = (r.match(/^BACKEND (\\S+)/m) || [])[1] || '';\nreturn [{ json: { ...c, backend, rebootState: state, rebootResult: last, rebootRound: $runIndex + 1,\n  rebootHost: kv.host || c.hostIP, resolvedHost: (c.hostIP === 'UNKNOWN' && /^\\d+(\\.\\d+){3}$/.test(kv.host || '')) ? kv.host : '', targetHost: /^\\d+(\\.\\d+){3}$/.test(kv.host || '') ? kv.host : '', externalTarget: kv.target || '', viaWg: (r.match(/^VIA_WG (.*)$/m) || [])[1] || '', rebootBoot: kv.boot || 'none', rebootUptime: kv.uptime || '?', rebootWaited: kv.waited || '?' } }];\n"
+      }
+    },
+    {
+      "id": "c1b4ec00-f0ee-444c-9264-9f1aee4dc31c",
+      "name": "Host Stable After Reboot?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1792,
+        -240
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "93e717f6-951a-453f-8635-89fe2618e5ee",
+              "leftValue": "={{ $json.rebootState }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "stable"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "95b257d5-5325-4ca3-b7f4-2376d9b4dd3b",
+      "name": "Keep Waiting?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2016,
+        -80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "89600785-aca7-4bfb-978a-b8a72c67215f",
+              "leftValue": "={{ $json.rebootState }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "wait"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9b30444d-c1e5-472f-9f54-2168ad1a1418",
+      "name": "Reboot Notice Once",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        2016,
+        -272
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {},
+        "query": "CREATE TABLE IF NOT EXISTS automation_host_reboot_notice (host text NOT NULL, boot_id text NOT NULL, noticed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (host, boot_id));\nINSERT INTO automation_host_reboot_notice (host, boot_id) VALUES ('{{ $json.rebootHost.replace(/'/g, \"''\") }}', '{{ $json.rebootBoot.replace(/'/g, \"''\") }}') ON CONFLICT DO NOTHING RETURNING host, boot_id;"
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "0e11a271-1082-4236-8041-27bbfcf03b20",
+      "name": "First For This Boot?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2240,
+        -272
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "68e97e06-88ea-4ac8-aa81-40c12aa71603",
+              "leftValue": "={{ $json.host || '' }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "852a362f-f2d1-4261-8a44-a17dbc6c0821",
+      "name": "Gotify Reboot All Clear",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        2464,
+        -272
+      ],
+      "parameters": {
+        "message": "={{ 'Host ' + $('Classify Reboot Wait').first().json.hostname + ' (' + $('Classify Reboot Wait').first().json.rebootHost + ') rebooted; it is stable again (uptime ' + $('Classify Reboot Wait').first().json.rebootUptime + ', waited ' + $('Classify Reboot Wait').first().json.rebootWaited + ').\\n\\n' + 'Triggering alert: ' + $('Classify Reboot Wait').first().json.alertMsg + '\\nOther alerts from this host are re-checked individually and dropped once their service answers. No agent was started.' }}",
+        "additionalFields": {
+          "priority": 3,
+          "title": "={{ '🔄 [' + $('Classify Reboot Wait').first().json.hostname + '] rebooted - all clear' }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    },
+    {
+      "id": "84ad443a-d305-4e61-83ca-2674da8e696c",
+      "name": "Record Incident",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        4688,
+        112
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.recordCmd }}",
+            "host": "={{ $('Build Prompts').first().json.jumphost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "bebdf86b-648e-450b-8a6a-65510269404b",
+      "name": "Why Not Admitted",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        2684,
+        120
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (SELECT max(started_at) FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND service_key = '{{ $('Analyze Status Page').first().json.serviceName.replace(/'/g, \"''\") }}' AND started_at > now() - interval '15 minutes') AS last_run,\n(SELECT count(*)::int FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND expires_at > now()) AS active,\n(SELECT string_agg(service_key, ', ') FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND expires_at > now()) AS active_services,\nEXISTS (SELECT 1 FROM automation_agent_throttle WHERE workflow_key = 'uptime-kuma-ai-troubleshooter' AND widespread AND started_at > now() - interval '15 minutes') AS widespread_active;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "558fdcf9-2966-4ddb-b723-2dd6c0ff05bd",
+      "name": "Explain Not Admitted",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2904,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// The agent lease was refused. Say why, so no DOWN alert disappears silently.\nconst c = $('Analyze Status Page').first().json;\nconst w = $input.first().json || {};\nconst t = v => v ? new Date(v).toLocaleTimeString('da-DK', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit' }) : '?';\nlet title, message;\nif (w.last_run) {\n  title = `[${c.serviceName}] ⏳ Down again - not re-investigated (cooldown)`;\n  message = `An agent already worked on ${c.serviceName} at ${t(w.last_run)}. It is down again (${c.errorMsg}), but the 15-min per-service cooldown stops a second agent.\\n\\nCheck the earlier report; it may need a human. The next DOWN alert after the cooldown starts a new agent.`;\n} else if (c.widespread && w.widespread_active) {\n  title = `[${c.serviceName}] 🌐 Down - part of a widespread outage`;\n  message = `${c.statusSummary}\\n\\nOne agent is already investigating the shared cause (${w.active_services || '?'}). This alert was not given its own agent.`;\n} else {\n  title = `[${c.serviceName}] ⏸ Down - not investigated (agents busy)`;\n  message = `${c.errorMsg}\\n\\n${w.active || '3'} agents are already running (${w.active_services || '?'}). Re-alerting after they finish (or a new DOWN alert) will start one.`;\n}\nreturn [{ json: { notification: { title, message, priority: 7 } } }];\n"
+      }
+    },
+    {
+      "id": "e9e8aa75-e6e9-42c8-8c1f-1007ce2c445e",
+      "name": "Gotify Not Investigated",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        3124,
+        120
+      ],
+      "parameters": {
+        "message": "={{ $json.notification.message }}",
+        "additionalFields": {
+          "priority": "={{ $json.notification.priority }}",
+          "title": "={{ $json.notification.title }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    },
+    {
+      "id": "2044ac01-03df-485f-9cc2-622edb495268",
+      "name": "Recent Reboot?",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        1340,
+        24
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "CREATE TABLE IF NOT EXISTS automation_host_reboot_notice (host text NOT NULL, boot_id text NOT NULL, noticed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (host, boot_id));\nSELECT count(*)::int AS recent FROM automation_host_reboot_notice WHERE noticed_at > now() - interval '20 minutes';",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "92bb2ca7-981a-425d-a608-388ae8489132",
+      "name": "Outside Reboot Window?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        24
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5fa2d299-10d9-462b-a036-eaeb4339984a",
+              "leftValue": "={{ String($json.recent) }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "0"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fe0dc1a6-1720-4cd8-98b1-465137f184a7",
+      "name": "Describe Blip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        24
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Analyze Status Page').first().json;\nconst sp = c.statusPage || {};\nreturn [{ json: { notification: {\n  title: `[${c.serviceName}] ↕ Short outage - recovered before investigation`,\n  message: `Kuma reported DOWN (${c.errorMsg} at ${c.alertTime}), but status.example.net already shows it up again (last check ${sp.target && sp.target.time || '?'}). No agent was started.`,\n  priority: 2 } } }];\n"
+      }
+    },
+    {
+      "id": "7e489fbc-cefc-4d47-b245-4c5b8d9ad073",
+      "name": "Gotify Blip",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        2000,
+        24
+      ],
+      "parameters": {
+        "message": "={{ $json.notification.message }}",
+        "additionalFields": {
+          "priority": "={{ $json.notification.priority }}",
+          "title": "={{ $json.notification.title }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    },
+    {
+      "id": "4347c437-7dee-43a1-91ae-09cd1a2df2da",
+      "name": "External Target?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1678,
+        -660
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8ad7fead-bf06-4c89-b5e3-e54dd31dee78",
+              "leftValue": "={{ $json.rebootState }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "external"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "15dca6a4-d2d2-48ca-a830-35cdb6ae7171",
+      "name": "External Check",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "position": [
+        1898,
+        -660
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:ssh-jumphost-tool@@",
+          "mode": "list",
+          "cachedResultName": "SSH_jumphost_tool"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Analyze Status Page').first().json.externalCheckCmd }}",
+            "host": "={{ $('Analyze Status Page').first().json.jumphost }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d342ad16-60ec-4360-8705-f81549b49978",
+      "name": "Classify External",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2118,
+        -660
+      ],
+      "parameters": {
+        "jsCode": "// Target is outside the homelab. Decide: their outage (nothing to repair) or our connectivity (agent).\nconst c = $('Analyze Status Page').first().json;\nconst g = $('Classify Reboot Wait').first().json;\nconst r = String($input.first().json.result || '').trim();\nconst line = r.split('\\n').filter(l => l.startsWith('EXTCHECK')).slice(-1)[0] || r;\nconst kv = Object.fromEntries((line.match(/(\\w+)=(\\S+)/g) || []).map(p => p.split(/=(.*)/s).slice(0, 2)));\nconst wan = parseInt(String(kv.wan_ping || '0').split('/')[0], 10) || 0;\nconst webOk = /^[23]/.test(kv.web || '');\nconst internetOk = (wan >= 2 || webOk) && (kv.dns_1111 === 'ok' || kv.dns_9999 === 'ok');\nconst dnsLocalOk = kv.dns_local === 'ok';\nconst answersNow = /probe=PROBE_OK/.test(line);\nconst extState = internetOk && dnsLocalOk ? 'theirs' : 'ours';\nconst target = g.externalTarget || c.monitor.hostname || c.monitor.url;\nconst notification = {\n  title: `[${c.monitor.name || c.serviceName}] 🌍 External outage - nothing to repair here`,\n  message: `${c.monitor.name} (${c.monitor.url && c.monitor.url !== 'https://' ? c.monitor.url : target}) is outside the homelab and is down: ${c.errorMsg}.\\n\\n`\n    + `Our side is fine: ${wan}/3 public IPs answer ping, web ${kv.web || '?'}, local DNS ${kv.dns_local}, 1.1.1.1 DNS ${kv.dns_1111}, 9.9.9.9 DNS ${kv.dns_9999}.`\n    + (answersNow ? `\\nIt answers again from the jumphost right now (${(line.match(/probe=(.*)$/) || [])[1]}).` : '')\n    + `\\n\\nNo agent was started. You'll get a message when Kuma sees it back up.`,\n  priority: 4\n};\nreturn [{ json: { ...c, extState, extTarget: target, extResult: line, notification } }];\n"
+      }
+    },
+    {
+      "id": "9e3694cd-2393-42b4-a224-ae47bbd4d9d4",
+      "name": "Their Outage?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2338,
+        -660
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "dc959d7a-d979-4baf-a292-915de49a3a56",
+              "leftValue": "={{ $json.extState }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "theirs"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "455198ac-17c9-49e5-bbba-d95d05283711",
+      "name": "Gotify External Outage",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        2558,
+        -760
+      ],
+      "parameters": {
+        "message": "={{ $json.notification.message }}",
+        "additionalFields": {
+          "priority": "={{ $json.notification.priority }}",
+          "title": "={{ $json.notification.title }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    },
+    {
+      "id": "193a7d8b-8f8c-45db-a371-66346fe3563e",
+      "name": "Record External Outage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        2558,
+        -560
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "CREATE TABLE IF NOT EXISTS automation_external_outage (service text PRIMARY KEY, target text, since timestamptz NOT NULL DEFAULT now());\nINSERT INTO automation_external_outage (service, target) VALUES ('{{ $('Classify External').first().json.monitor.name.replace(/'/g, \"''\") }}', '{{ String($('Classify External').first().json.extTarget).replace(/'/g, \"''\") }}') ON CONFLICT (service) DO UPDATE SET since = now(), target = EXCLUDED.target;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "e16a2cd9-8fa8-4ce0-8176-f82619ce09d8",
+      "name": "Up Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        334,
+        124
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "96481abe-bba1-4f0e-ae74-e26eb82b7432",
+              "leftValue": "={{ $json.isUp }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "yes"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c10fdaff-4492-4732-939f-f05110f292a1",
+      "name": "Clear External Outage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [
+        554,
+        124
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "CREATE TABLE IF NOT EXISTS automation_external_outage (service text PRIMARY KEY, target text, since timestamptz NOT NULL DEFAULT now());\nDELETE FROM automation_external_outage WHERE service = '{{ ($json.upService || '').replace(/'/g, \"''\") }}' RETURNING service, since;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "ea99f7ea-5c0b-4ff3-8d29-d4c8be9d06b8",
+      "name": "Was External Outage?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        774,
+        124
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "833f137e-781f-4058-ba35-c7e0ec4006f0",
+              "leftValue": "={{ $json.service || '' }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3b145266-4e17-4aa2-8cf7-c2ae326bd1cf",
+      "name": "Describe Back Up",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        994,
+        124
+      ],
+      "parameters": {
+        "jsCode": "const row = $input.first().json || {};\nconst name = row.service || '?';\nconst since = row.since ? new Date(row.since) : null;\nconst mins = since ? Math.max(1, Math.round((Date.now() - since.getTime()) / 60000)) : null;\nconst msg = String($('Webhook').first().json.body?.msg || '');\nreturn [{ json: { notification: {\n  title: `[${name}] 🌍 External service back up`,\n  message: `${msg}\\n\\nIt was reported as an external outage${mins ? ` ${mins} min ago` : ''}.`,\n  priority: 3 } } }];\n"
+      }
+    },
+    {
+      "id": "ac3e2dd3-a5cc-4cea-997f-01e589196ebf",
+      "name": "Gotify External Back Up",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        1214,
+        124
+      ],
+      "parameters": {
+        "message": "={{ $json.notification.message }}",
+        "additionalFields": {
+          "priority": "={{ $json.notification.priority }}",
+          "title": "={{ $json.notification.title }}"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gotifyApi": {
+          "id": "@@cred:gotify@@",
+          "name": "Gotify"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Service Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Service Config": {
+      "main": [
+        [
+          {
+            "node": "Is Down Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Down Alert?": {
+      "main": [
+        [
+          {
+            "node": "Get Status Page Monitors",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Up Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Status Page Monitors": {
+      "main": [
+        [
+          {
+            "node": "Get Status Page Heartbeats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Status Page Heartbeats": {
+      "main": [
+        [
+          {
+            "node": "Analyze Status Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze Status Page": {
+      "main": [
+        [
+          {
+            "node": "Still Down?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still Down?": {
+      "main": [
+        [
+          {
+            "node": "Reboot Guard",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Recent Reboot?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acquire Agent Lease": {
+      "main": [
+        [
+          {
+            "node": "Agent Slot Available?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent Slot Available?": {
+      "main": [
+        [
+          {
+            "node": "Preflight Probe",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Why Not Admitted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Troubleshooter": {
+      "main": [
+        [
+          {
+            "node": "Verify Probe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Homelab Knowledge": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Brave Search": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run commands over SSH": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Agent Output": {
+      "main": [
+        [
+          {
+            "node": "Gotify Notification",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Release Agent Lease",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Record Incident",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "llama.cpp": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Homelab Knowledge",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Preflight Probe": {
+      "main": [
+        [
+          {
+            "node": "Preflight Diagnostics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preflight Diagnostics": {
+      "main": [
+        [
+          {
+            "node": "Build Prompts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompts": {
+      "main": [
+        [
+          {
+            "node": "AI Troubleshooter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Probe": {
+      "main": [
+        [
+          {
+            "node": "Parse Agent Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reboot Guard": {
+      "main": [
+        [
+          {
+            "node": "Classify Reboot Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Reboot Wait": {
+      "main": [
+        [
+          {
+            "node": "External Target?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Host Stable After Reboot?": {
+      "main": [
+        [
+          {
+            "node": "Reboot Notice Once",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Keep Waiting?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep Waiting?": {
+      "main": [
+        [
+          {
+            "node": "Reboot Guard",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acquire Agent Lease",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reboot Notice Once": {
+      "main": [
+        [
+          {
+            "node": "First For This Boot?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First For This Boot?": {
+      "main": [
+        [
+          {
+            "node": "Gotify Reboot All Clear",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Why Not Admitted": {
+      "main": [
+        [
+          {
+            "node": "Explain Not Admitted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explain Not Admitted": {
+      "main": [
+        [
+          {
+            "node": "Gotify Not Investigated",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recent Reboot?": {
+      "main": [
+        [
+          {
+            "node": "Outside Reboot Window?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outside Reboot Window?": {
+      "main": [
+        [
+          {
+            "node": "Describe Blip",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Describe Blip": {
+      "main": [
+        [
+          {
+            "node": "Gotify Blip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "External Target?": {
+      "main": [
+        [
+          {
+            "node": "External Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Host Stable After Reboot?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "External Check": {
+      "main": [
+        [
+          {
+            "node": "Classify External",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify External": {
+      "main": [
+        [
+          {
+            "node": "Their Outage?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Their Outage?": {
+      "main": [
+        [
+          {
+            "node": "Gotify External Outage",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Record External Outage",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acquire Agent Lease",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Up Alert?": {
+      "main": [
+        [
+          {
+            "node": "Clear External Outage",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Clear External Outage": {
+      "main": [
+        [
+          {
+            "node": "Was External Outage?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Was External Outage?": {
+      "main": [
+        [
+          {
+            "node": "Describe Back Up",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Describe Back Up": {
+      "main": [
+        [
+          {
+            "node": "Gotify External Back Up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true,
+    "binaryMode": "separate",
+    "saveExecutionProgress": true
+  },
+  "id": "@@wf:kuma-troubleshooter@@"
+}

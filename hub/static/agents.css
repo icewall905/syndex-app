@@ -1,0 +1,68 @@
+/* Agents page */
+.agentsmap .lede { margin: 6px 0 0; font-size: 14px; color: var(--muted); max-width: 62ch; }
+.agentsmap h4 { margin: 14px 0 6px; font: 700 10.5px/1 var(--mono, ui-monospace, monospace); letter-spacing: .09em; text-transform: uppercase; color: var(--muted); }
+.agentsmap code { font-size: 11.5px; }
+.agentsmap .muted { color: var(--muted); }
+
+a.nowitem { color: inherit; text-decoration: none; }
+
+/* agent cards */
+.amap { display: grid; gap: 14px; margin-top: 12px; }
+.acard { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--c); border-radius: 6px 14px 14px 6px; padding: clamp(14px, 2vw, 22px); min-width: 0; }
+.acard > header { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+.acard .ico { flex: none; width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; color: var(--c); background: color-mix(in srgb, var(--c) 13%, transparent); }
+.acard .ico svg { width: 22px; height: 22px; }
+.acard .hd { flex: 1 1 260px; min-width: 0; }
+.acard h3 { margin: 0; font-size: 18px; letter-spacing: -.01em; }
+.acard h3 a { color: inherit; text-decoration: none; } .acard h3 a:hover { text-decoration: underline; }
+.acard .meta { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 5px; font-size: 12px; color: var(--muted); }
+.acard .nums { display: flex; gap: 2px; }
+.acard .nums a { display: grid; padding: 4px 12px; border-radius: 9px; text-decoration: none; color: inherit; text-align: right; }
+.acard .nums a:hover { background: var(--surface-2); }
+.acard .nums b { font-size: 18px; font-variant-numeric: tabular-nums; }
+.acard .nums span { font-size: 11px; color: var(--muted); }
+.acard .does { margin: 12px 0 0; font-size: 14px; line-height: 1.5; max-width: 80ch; }
+.acard .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4px 28px; }
+.acard ul, .acard ol { margin: 0; padding: 0; }
+.acard .trig, .acard .calls { list-style: none; display: grid; gap: 6px; font-size: 13px; }
+.acard .trig li { padding-left: 14px; position: relative; }
+.acard .trig li::before { content: ""; position: absolute; left: 0; top: .55em; width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+.acard .steps { padding-left: 20px; display: grid; gap: 3px; font-size: 13px; color: var(--ink-2); }
+.acard .calls li { display: grid; grid-template-columns: 62px minmax(0, 1fr); column-gap: 8px; }
+.acard .calls .how { grid-row: span 2; font: 600 10.5px/1.9 var(--mono, monospace); color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.acard .calls .why { font-size: 12px; color: var(--muted); }
+.acard .calls li.muted { display: block; }
+.acard .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+
+/* shared workflows */
+.shared { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-top: 12px; }
+.swf { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; display: grid; gap: 6px; align-content: start; }
+.swf h3 { margin: 0; font-size: 14px; font-family: var(--mono, monospace); }
+.swf p { margin: 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.45; }
+.swf .by { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 12px; color: var(--muted); }
+
+@media (max-width: 900px) {
+  .acard .cols { grid-template-columns: minmax(0, 1fr); }
+  .acard .nums { width: 100%; justify-content: flex-start; }
+  .acard .nums a { text-align: left; padding-left: 0; }
+}
+
+/* wiring hero: text on top, the wide diagram below */
+.synhero.wide { grid-template-columns: minmax(0, 1fr); }
+.synhero.wide .say { display: flex; flex-wrap: wrap; align-items: end; column-gap: 32px; }
+.synhero.wide .say h1 { flex-basis: 100%; }
+.synhero.wide .say #synsay { flex: 1 1 380px; }
+.synhero.wide .say p { max-width: 62ch; }
+.synhero.wide .acts { margin-top: 12px; }
+.synhero.wide .mapwrap { margin-top: 10px; }
+.srun { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 10px 0 12px; color: var(--ink-2); }
+
+/* Coming up: ~10 items, so a wrapping grid (the overview's one-row strip squeezed them unreadable) */
+main.agentsmap .now { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 1px; padding: 0;
+  overflow: hidden; background: var(--grid); }
+main.agentsmap .nowitem { min-width: 0; border: 0; border-radius: 0; background: var(--surface); padding: 12px 14px; align-content: start; }
+main.agentsmap .nowitem .ab { justify-self: start; white-space: nowrap; }
+main.agentsmap .nowitem .l { line-height: 1.4; }
+.agents-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.agents-top h1 { margin: 0; font-size: 22px; }
+.agents-top .acts { display: flex; gap: 8px; }

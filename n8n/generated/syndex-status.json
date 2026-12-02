@@ -1,0 +1,339 @@
+{
+  "name": "syndex-status",
+  "nodes": [
+    {
+      "id": "19771299-5c4c-508b-9f14-1827d467eb63",
+      "name": "Every 2 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "829d620b-1505-5d30-b0fe-cf0367bdf51f",
+      "name": "Tick",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_status_tick() AS t;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "5a1ee29a-22dd-5a08-a754-85eb907dcf79",
+      "name": "Anything to write?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "58c6b356-8d8f-5b33-ad94-fb71ab071774",
+              "leftValue": "={{ (($json.t || {}).pending || []).length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7e0d049f-ce78-5e4c-b964-2f8bfd306dd3",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const p = ($('Tick').first().json.t || {}).pending || [];\nconst items = p.map(i => ({ id: i.id, phase: i.phase, components: i.components, impact: i.impact, current_title: i.title,\n  started_at: i.started_at, resolved_at: i.resolved_at, what_failed: i.check_result, cause: i.cause, earlier_updates: i.previous_updates }));\nreturn [{ json: { ids: p.map(i => i.id), system: \"You write the public status page for Robin's homelab (status.example.net), like a calm, competent ops team.\\nFor each incident item you get, write the newest update in plain English for the people who use these services.\\n\\nPhases:\\n- new: something just broke. Title (max 60 chars) naming what users notice, e.g. \\\"Jellyfin is unavailable\\\" or\\n  \\\"Several media services are down\\\". Text: 1-2 sentences: what is affected, that it is being investigated.\\n- identified: the cause is known (field \\\"cause\\\", from the investigating agent). Text: 1-2 sentences: the cause in\\n  everyday words, and that a fix is being worked on. No title.\\n- resolved: it works again. Text: 1 sentence that it is working normally again, with how long it lasted when started_at\\n  and resolved_at are given. No title.\\n\\nRules: no IP addresses, hostnames, ports, container or unit names, ticket numbers, commands or log text. No blame, no\\nguesses beyond the cause given, no promises of times. Don't repeat earlier updates word for word.\\nAnswer with JSON only: {\\\"items\\\": [{\\\"id\\\": <id>, \\\"title\\\": \\\"<only for phase new>\\\", \\\"text\\\": \\\"<update>\\\"}]}\", user: 'Incidents to write:\\n' + JSON.stringify(items, null, 1) } }];"
+      }
+    },
+    {
+      "id": "976daa48-4e35-5ccb-8000-b5b9293ae275",
+      "name": "Status writer",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": 3
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "df63513f-3288-5228-8f84-af6de2a50cca",
+      "name": "Parse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const ids = $('Build Prompt').first().json.ids;\nconst raw = String($input.first().json.output || '').trim().replace(/^```(json)?|```$/g, '');\nlet items = [];\ntry { const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); items = Array.isArray(j.items) ? j.items : []; } catch (e) {}\nconst clean = s => String(s || '').replace(/\\b\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?\\b/g, '').replace(/\\bINC-[A-Z]-\\d+\\b/g, '').replace(/\\s+/g, ' ').trim();\nconst byId = Object.fromEntries(items.map(i => [Number(i.id), i]));\n// every pending id goes back, worded or not, so lab_status_write clears it\nreturn [{ json: { items: ids.map(id => ({ id, title: clean((byId[id] || {}).title), text: clean((byId[id] || {}).text) })) } }];"
+      }
+    },
+    {
+      "id": "5ec51588-fca7-5bfa-8e40-3849f86f4292",
+      "name": "Write",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_status_write($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "b181e866-1e3f-5023-8e87-7803cecc6ba0",
+      "name": "currentmodel (status)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        780,
+        320
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-status",
+          "mode": "list",
+          "cachedResultName": "syndex-status"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true
+    },
+    {
+      "id": "6496de08-5eff-50a4-a867-802a69bd4f48",
+      "name": "Fallback LLM",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        900,
+        320
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "2d32a1b6-ceb0-59ac-a6c6-e69ecda17d58",
+      "name": "Think",
+      "type": "@n8n/n8n-nodes-langchain.toolThink",
+      "typeVersion": 1.1,
+      "position": [
+        1020,
+        320
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "1360360f-dd39-5f8b-88f8-9d239bb38d06",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -100
+      ],
+      "parameters": {
+        "content": "## syndex-status\nStatus agent for https://status.example.net (page: hub/static/status.html, data: sql/status.sql).\n\n- Every 2 min `lab_status_tick()`: open INC-H incidents that hit a status component become status incidents; Dispatcher done -> identified; INC-H resolved -> resolved.\n- New updates get template text first; the model rewrites them for the public page, `lab_status_write()` stores them (pending cleared even if the model fails).\n- No host access. Replaces the Uptime Kuma troubleshooter.",
+        "height": 260,
+        "width": 440
+      }
+    }
+  ],
+  "connections": {
+    "Every 2 min": {
+      "main": [
+        [
+          {
+            "node": "Tick",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tick": {
+      "main": [
+        [
+          {
+            "node": "Anything to write?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to write?": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Status writer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status writer": {
+      "main": [
+        [
+          {
+            "node": "Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse": {
+      "main": [
+        [
+          {
+            "node": "Write",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "currentmodel (status)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Status writer",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fallback LLM": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Status writer",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Think": {
+      "ai_tool": [
+        [
+          {
+            "node": "Status writer",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": false,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  },
+  "id": "@@wf:syndex-status@@"
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=Agents CMDB topology refresh (writes relationships)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# site config (tools/siteconf.py reads it from $CREDENTIALS_DIRECTORY; the unit cannot read /etc/agents-cmdb itself)
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+Type=oneshot
+# Installed on the jumphost (jumphost.ssh in the site config): runs as root, reads PVE nodes, the router and Traefik over SSH
+# directly with /root/.ssh/id_rsa, hosts via the agent login with /root/.ssh/agent_key, and keeps its
+# NIC MAC cache in /root/.cache/agents. /etc/agents-cmdb.env holds LAB_TOKEN only (mode 600).
+User=root
+EnvironmentFile=/etc/agents-cmdb.env
+Environment=LAB_JUMP= LAB_SSH_KEY=/root/.ssh/id_rsa
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/topology_refresh.py --apply
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+Nice=10
+TimeoutStartSec=1800

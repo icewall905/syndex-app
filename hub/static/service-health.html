@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="darkreader-lock"><title>CMDB · Syndex</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- moved into the CMDB app; kept so old links (incident tickets, Android, bookmarks) still land -->
+<script>
+const q = new URLSearchParams(location.search), h = new URLSearchParams();
+let v = 'health';
+location.replace('/cmdb.html#/' + v + (String(h) ? '?' + h : ''));
+</script></head><body><a href="/cmdb.html">Open the CMDB</a></body></html>

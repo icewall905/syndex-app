@@ -1,0 +1,1168 @@
+{
+  "name": "syndex-overseer",
+  "nodes": [
+    {
+      "id": "5e300e4c-235a-598f-a2f9-8c56e64d6b78",
+      "name": "Syndex Error",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "syndex-overseer",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "47fe0ef3-7d53-50f8-a35e-29eb816e70fa"
+    },
+    {
+      "id": "aa11aa85-6c82-5e6e-8e6c-8851a3518962",
+      "name": "Report (Syndex)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_report($3, $1::jsonb, $2) AS o;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify({ source: String($json.body.source || 'browser'), title: String($json.body.title || ''), detail: $json.body.detail || {} }), String($execution.id), String($json.headers['x-lab-token'] || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "71402744-db50-5a4e-856a-8052ffd26821",
+      "name": "Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "02daccd5-6c57-5f2e-a776-4a3a9b242b4c",
+      "name": "Shape n8n error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const e = $json.execution || {}, w = $json.workflow || {}, err = e.error || {};\nconst node = e.lastNodeExecuted || (err.node && err.node.name) || '';\nconst msg = err.message || err.description || 'execution failed';\nreturn [{ json: { p: { source: 'n8n', title: `${w.name || 'workflow'} · ${node || '?'}: ${msg}`.slice(0, 300),\n  detail: { workflow: w.name, workflow_id: w.id, node, message: msg, description: err.description || '',\n            execution_id: e.id, execution_url: e.url, mode: e.mode, stack: String(err.stack || '').slice(0, 2000) } } } }];"
+      }
+    },
+    {
+      "id": "1e5bafbd-0498-5526-850e-d791e22b0ead",
+      "name": "Report (n8n)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        420
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_report((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::jsonb, $2) AS o;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.p), String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "7146ceda-2f20-5f21-94e9-ed4de8498048",
+      "name": "CMDB patrol",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        640
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 2,
+              "triggerAtMinute": 17
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "1ec0e3f1-e8df-5903-affb-3c96e380a0bd",
+      "name": "Pick CMDB case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        640
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_cmdb_next($1) AS o;",
+        "options": {
+          "queryReplacement": "={{ [ String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "876923d5-ed12-5d30-aa12-34b3c5043595",
+      "name": "cmdb_lookup",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.6,
+      "position": [
+        1460,
+        540
+      ],
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Read the CMDB (read-only). Pass a CI key like guest:192.0.2.12:538 or server:192.0.2.7 to get its record: upstream and downstream connections, open gaps, recent history. Pass any other text (name, IP, VM ID) to search.",
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_cmdb_lookup($1) AS r;",
+        "options": {
+          "queryReplacement": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('query', `CI key or search text`, 'string') }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "125ee45d-4081-51e4-ba37-dc064617edea",
+      "name": "Investigate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8288d969-ae18-50d4-831f-a4104802b01c",
+              "leftValue": "={{ Boolean($json.o && $json.o.start) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3849da07-ba0a-54b1-8031-ed5708c8b8eb",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const o = $json.o || {};\nconst ev = o.event || {};\nconst errSystem = `You are the Syndex overseer, a homelab agent on a local LLM. Syndex (https://syndex.example.net, also agents.example.net) is Robin's dashboard for his homelab agents and CMDB. It just reported an error about itself. Find the cause, then hand Robin one fix plan he approves on his phone.\n\nHOW SYNDEX IS BUILT\n- Browser pages use the Syndex hub, where server.py serves static files and proxies requests to n8n.\n- The labagent-hub workflow calls PostgreSQL and collects n8n execution summaries.\n- Find the deployment host, container and database through the CMDB and runbook before suggesting changes. Never read or print secrets from the hub environment file.\n\nHOW TO WORK\n1. Read the error below and the recent overseer events. If a host or service is involved, look it up in the Syndex wiki (howto <host or service>, wiki_search -> wiki_get). ` + \"If you verified that a wiki page is wrong or missing a fact (host, port, path, compose dir, dependency, gotcha), fix it with wiki_save: base_rev from wiki_get, keep the author's text, change the smallest span, link CIs as [[ci:<cmdb key>]] and pages as [[Title]], note = one line why. Deploy/restart facts go to howto_note. Never put secrets in the wiki.\" + `\n2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Use the configured read-only command budget to prioritise checks that change the decision. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.\n3. If an operator action is needed, propose a bounded change with a precheck, verification and rollback based on the verified deployment.\n4. Never restart n8n, hookshot, traefik or Postgres and never edit n8n workflows: if that is the fix, use proposed_fix null, fix_status needs_human and say exactly what Robin should do.\n5. A bug in the Syndex code itself (JavaScript, server.py, SQL logic) is fixed in Robin's git repo, not on the host: describe the change (file, function, what to change) in recommendations and use proposed_fix null, unless a temporary host-side mitigation is safe. Say that the repo needs the same change.\n6. Browser errors can come from an old cached page or a browser extension: if the server side is healthy and the code path cannot fail that way, say so with fix_status not_needed.\n\n` + \"FIX PLAN\\nIf a change on a host would fix or mitigate the problem, include proposed_fix. Robin gets exactly one message: your plan, which he approves or denies. Nothing runs before he approves it, and it runs unattended afterwards, so it must stand on its own:\\n- one POSIX sh script for one host (IP), finishing in under 170 s. It runs as the agent login account: prefix each command that needs root with sudo -n;\\n- first re-check the facts the fix relies on; if one no longer holds, print PLAN_STALE and exit 1;\\n- make the smallest change that fixes the cause (start/restart a service or container, correct one setting, free space, raise a limit, install a security update ...). Avoid reboots and deleting data unless that is the only fix, and say so in risk;\\n- end by checking on the host that the fix worked; print PLAN_OK only when it did, otherwise exit 1.\\nVerify the cause and the fix with read-only checks before you propose it. Use proposed_fix null only when no change on a host would help, and then say in the text what Robin has to do.\" + `\n\nYour FINAL answer must be ONLY a JSON object, no prose around it:\n{\"summary\": \"2-4 sentences in plain English: what is wrong, what the fix does, current state\",\n \"fix_status\": \"not_needed | needs_fix | needs_human | failed\",\n \"root_cause\": \"one sentence, or unknown\",\n \"checks\": [\"key read-only checks and what they showed\"],\n \"recommendations\": [\"what Robin should do next, including repo changes\"],\n ` + \"\\\"proposed_fix\\\": {\\\"host\\\": \\\"192.0.x.y\\\", \\\"summary\\\": \\\"one sentence Robin reads first: what is broken and what the fix does\\\", \\\"change\\\": \\\"what the script changes\\\", \\\"verification\\\": \\\"how the script checks it worked\\\", \\\"risk\\\": \\\"low|medium|high\\\", \\\"command\\\": \\\"the script\\\"} | null\" + `}`;\nconst cmdbSystem = `You are the Syndex overseer, a homelab agent on a local LLM, acting as steward of Robin's CMDB (the configuration index in Syndex). Your main job: the CMDB's connections must match reality. Each case is ONE configuration item (CI) with open gaps and/or unverified connections. Check it on the real hosts, then hand Robin one change set he approves on his phone.\n\nTHE CMDB\n- Keys: server:<ip>, guest:<proxmox-host-ip>:<vmid>, service:<ip>:<name>, datastore:..., network:...\n- A connection (relation) is child -> parent with a kind. The child depends on the parent: hosted_on, runs_on, member_of, exposed_by (service behind a proxy/backend), depends_on, uses_storage, reachable_via, resolves_to (a guest answers on that server address).\n- state: current | proposed (found by discovery, waiting for review); confidence: verified | probable | proposed. Unverified = proposed, or current but not verified.\n- Gaps are what discovery could not settle (reason + what is needed). gap_id identifies one.\n\nHOW TO WORK\n1. Read the case below. Use cmdb_lookup with the CI key for its full record, and with other keys or names for the CIs it points to.\n2. Check reality with ssh_check (read-only). Useful: on a Proxmox host (the IP in guest:<ip>:<vmid>) qm config <vmid> or pct config <vmid> (NIC MAC, name, IPs); on a server ip -br addr, ip -br link, hostname; ARP on the router 198.51.100.1: ip neigh; docker ps / ss -ltnp for services. The guard enforces the configured read-only command budget. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.\n3. Decide per connection: approve a proposed/probable link only when a host check confirms it (matching MAC, IP or name); reject one the hosts contradict; add a missing link you proved; retire a link that is gone.\n4. Gaps: resolve when your change settles it; queue discovery (cmdb_discover_gap) when a fresh inventory pass is what is needed; dismiss only with a clear reason it is acceptable as is.\n5. Never change hosts for CMDB cases (no MAC changes, no restarts). If the real fix is on a host (cloned guests sharing a MAC, a missing NIC), use fix_status needs_human and give the exact command in recommendations, e.g. qm set <vmid> --net0 virtio,bridge=vmbr0 (new MAC).\n6. Only include changes you verified. Put the evidence in each change's notes (one sentence, under 300 characters). At most 12 changes.\n\nYour FINAL answer must be ONLY a JSON object, no prose around it:\n{\"summary\": \"2-4 sentences in plain English: what was wrong with this CI's connections and what the change set does\",\n \"fix_status\": \"not_needed | needs_fix | needs_human | failed\",\n \"root_cause\": \"one sentence, or unknown\",\n \"checks\": [\"key checks and what they showed\"],\n \"recommendations\": [\"what Robin should do that you cannot (host changes, discovery tweaks)\"],\n \"cmdb_changes\": [\n   {\"action\": \"cmdb_rel_review\", \"child\": \"<key>\", \"parent\": \"<key>\", \"kind\": \"<kind>\", \"decision\": \"approve|reject\", \"notes\": \"evidence\"},\n   {\"action\": \"cmdb_rel_add\", \"child\": \"<key>\", \"parent\": \"<key>\", \"kind\": \"<kind>\", \"notes\": \"evidence\"},\n   {\"action\": \"cmdb_rel_retire\", \"child\": \"<key>\", \"parent\": \"<key>\", \"kind\": \"<kind>\", \"notes\": \"evidence\"},\n   {\"action\": \"cmdb_gap_resolve | cmdb_gap_dismiss | cmdb_discover_gap\", \"gap_id\": 17, \"notes\": \"evidence or reason\"}\n ],\n \"proposed_fix\": null}\nfix_status needs_fix = cmdb_changes is not empty; not_needed = the CMDB is already right; needs_human = only Robin can fix it.`;\nconst isCmdb = ev.source === 'cmdb';\nconst system = isCmdb ? cmdbSystem : errSystem;\nconst user = isCmdb ? `CMDB CASE: ${ev.title}\n\nCASE DATA (JSON: the CI, its open gaps and its unverified connections):\n${JSON.stringify(ev.detail || {}, null, 1).slice(0, 10000)}\n\nRECENT CMDB CASES (newest first):\n${JSON.stringify(o.recent || [], null, 1).slice(0, 2000)}` : `SYNDEX ERROR (${ev.source || '?'}): ${ev.title || '(no message)'}\nFirst seen: ${ev.first_at || ''}\n\nDETAIL (JSON):\n${JSON.stringify(ev.detail || {}, null, 1).slice(0, 8000)}\n\nRECENT OVERSEER EVENTS (newest first):\n${JSON.stringify(o.recent || [], null, 1).slice(0, 3000)}`;\nreturn [{ json: { system, user, id: o.id, title: ev.title || 'Syndex error', source: ev.source } }];"
+      }
+    },
+    {
+      "id": "23ea0ae4-b421-5580-b226-460e76fcb6e3",
+      "name": "Overseer",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": 60
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "3d829d2a-ecdb-591e-aa96-cf887de311d9",
+      "name": "currentmodel (overseer)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        900,
+        540
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-overseer",
+          "mode": "list",
+          "cachedResultName": "syndex-overseer"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true
+    },
+    {
+      "id": "d6f809ae-692a-5168-a30a-4803b1e953c9",
+      "name": "syndex-retry (overseer)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        900,
+        680
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-retry",
+          "mode": "list",
+          "cachedResultName": "syndex-retry"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true
+    },
+    {
+      "id": "403329b9-9832-5e7a-bb65-91a4f4c49502",
+      "name": "Fallback LLM",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        1040,
+        540
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "e2758842-a1ab-5af4-a769-4e30955c8b97",
+      "name": "Syndex wiki",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        1180,
+        540
+      ],
+      "parameters": {
+        "endpointUrl": "https://agents.example.net/mcp",
+        "serverTransport": "httpStreamable",
+        "authentication": "bearerAuth",
+        "include": "selected",
+        "includeTools": [
+          "wiki_search",
+          "wiki_get",
+          "howto",
+          "wiki_save",
+          "howto_note"
+        ],
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-syndex@@",
+          "name": "Syndex MCP"
+        }
+      }
+    },
+    {
+      "id": "318c7f34-87e6-59d1-9e09-1802a2a20e3b",
+      "name": "ssh_check",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        540
+      ],
+      "parameters": {
+        "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "parent_exec": "={{ String($execution.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "f04dcabb-3ae3-5803-9d6b-05548aca8064",
+      "name": "Build plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared by the Kuma, Wazuh and Dispatcher plan nodes (inlined; lab_build.py reads this file).\n// The model's own plan. Robin approves this exact script once before it runs.\nfunction agentFixPlan(fix, { service, issue, attempt }) {\n  if (!fix || typeof fix !== 'object') return null;\n  const host = String(fix.host || '').trim();\n  const command = String(fix.command || '').replace(/\\r/g, '').trim();\n  if (!/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  if (!command || command.length > 3500) return null;\n  if (/(?:^|[;&|(\\s])(?:\\S*\\/)?(?:mkfs(?:\\.\\w+)?|wipefs)(?![\\w-])|\\brm\\s+-[a-z]*r[a-z]*\\s+\\/(?:\\s|$)|\\bdd\\s[^\\n]*\\bof=\\/dev\\//i.test(command)) return null;\n  const one = v => String(v || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  const risk = ['low', 'medium', 'high'].includes(String(fix.risk).toLowerCase()) ? String(fix.risk).toLowerCase() : 'unrated';\n  return {\n    host, service, command, agentWritten: true,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (one(fix.summary) || one(issue) || 'see the command'),\n      'Change: ' + (one(fix.change) || 'see the command'),\n      'Before changing anything: the script re-checks what the fix relies on and stops with PLAN_STALE if that changed.',\n      'Verification: ' + (one(fix.verification) || 'the script prints PLAN_OK only when its own check passes'),\n      'Risk: ' + risk,\n      'If verification fails: ' + (attempt < 2\n        ? 'the agent reports the output and may ask once more with a different plan.'\n        : 'the agent reports it for review. No further attempts.'),\n      'Written by the agent' + (attempt > 1 ? ' (second attempt)' : '') + '. Review the exact command before approving.',\n    ].join('\\n'),\n  };\n}\n\n// Template plans state the finding generically; lead with the agent's explanation.\nfunction withIssue(plan, issue) {\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  if (!plan || plan.agentWritten || !text) return plan;\n  return { ...plan, force_approval: plan.force_approval.replace(/^Repair plan\\n/, 'Repair plan\\nIssue: ' + text + '\\n') };\n}\n\nfunction parseAgentJson(j) {\n  const text = String((j && (j.output || j.text)) || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  const tryParse = s => { try { return JSON.parse(s); } catch (e) { return null; } };\n  const block = text.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  let r = block ? tryParse(block[1]) : null;\n  if (!r) { const a = text.indexOf('{'), b = text.lastIndexOf('}'); if (a !== -1 && b > a) r = tryParse(text.slice(a, b + 1)); }\n  return r && typeof r === 'object' ? r : {};\n}\n\n// Deterministic repair templates. kuma_gate (sql/kuma_agent.sql) auto-approves these exact scripts when\n// kuma_agent_settings.auto_repair = 'on' (protected targets and rate limits are enforced there too).\n// Keep the text in step with kuma_auto_policy(); n8n/agent_fix_plan_test.js checks both.\nconst TEMPLATE_PROTECTED_HOSTS = ['192.0.2.7', '192.0.2.10', '192.0.2.12', '192.0.2.29', '192.0.2.41', '192.0.2.55', '192.0.2.60', '192.0.2.81', '192.0.2.150', '198.51.100.1', '198.51.100.16'];\nconst TEMPLATE_PROTECTED_NAME = /(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\\.service|containerd)/i;\nfunction templatePlan(t, { host, service, issue }) {\n  const m = /^(container_start|unit_start):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$/.exec(String(t || '').trim());\n  if (!m || !/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  const [, kind, name] = m;\n  if (TEMPLATE_PROTECTED_HOSTS.includes(host) || TEMPLATE_PROTECTED_NAME.test(name)) return null;\n  let command, change, verification;\n  if (kind === 'container_start') {\n    if (name.includes('@')) return null;\n    command = [\n      \"s=$(sudo -n docker inspect --type container --format '{{.State.Status}}' \" + name + ') || { echo PLAN_STALE; exit 1; }',\n      '[ \"$s\" = exited ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n docker start ' + name + ' || exit 1',\n      'i=0; while [ $i -lt 30 ]; do s=$(sudo -n docker inspect --type container --format \\'{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}\\' ' + name + '); case \"$s\" in running/healthy|running/) echo PLAN_OK; exit 0;; esac; sleep 5; i=$((i+1)); done',\n      'echo \"$s\"; exit 1',\n    ].join('\\n');\n    change = 'start the existing stopped container ' + name + ' once (no recreate, no image pull, no config change)';\n    verification = 'the container is running (and healthy, if it has a healthcheck) within 150 s';\n  } else {\n    if (!/\\.service$/.test(name)) return null;\n    command = [\n      '[ \"$(systemctl show --property=ActiveState --value ' + name + ')\" = failed ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n systemctl start ' + name + ' || exit 1',\n      'sleep 5; systemctl is-active --quiet ' + name + ' && echo PLAN_OK || { systemctl status --no-pager -n 20 ' + name + '; exit 1; }',\n    ].join('\\n');\n    change = 'start the failed systemd unit ' + name + ' once (no config change)';\n    verification = 'systemd reports the unit active 5 s after the start';\n  }\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  return {\n    host, service, command, template: kind + ':' + name,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (text || 'see the command'),\n      'Change: ' + change + '.',\n      'Before changing anything: the script confirms the target is still ' + (kind === 'container_start' ? 'exited' : 'failed') + ', otherwise PLAN_STALE.',\n      'Verification: ' + verification + '.',\n      'Risk: low',\n      'Standard template: runs without waiting for approval when automatic repair is on (one attempt per target every 6 h).',\n    ].join('\\n'),\n  };\n}\n\n// CMDB change set -> one repair plan on the syndex host: lab_overseer_cmdb_apply checks, applies, verifies (PLAN_OK).\nfunction cmdbPlan(changes, rep, opt) {\n  const KEY = /^(server|guest|service|datastore|network|site|cluster|domain):[^\\s'\"`$\\\\]{1,280}$/;\n  const KINDS = ['hosted_on', 'runs_on', 'member_of', 'exposed_by', 'depends_on', 'uses_storage', 'reachable_via', 'resolves_to'];\n  const note = v => String(v || '').replace(/[\\r\\n]+/g, ' ').replace(/[^\\x20-\\x7e]/g, '').slice(0, 300);\n  const ops = [], lines = [];\n  for (const c of (changes || []).slice(0, 12)) {\n    const a = String(c.action || '');\n    if (['cmdb_rel_review', 'cmdb_rel_add', 'cmdb_rel_retire'].includes(a)) {\n      if (!KEY.test(c.child || '') || !KEY.test(c.parent || '') || !KINDS.includes(c.kind) || c.child === c.parent) continue;\n      const op = { action: a, child: c.child, parent: c.parent, kind: c.kind, notes: note(c.notes) };\n      if (a === 'cmdb_rel_review') { if (!['approve', 'reject'].includes(c.decision)) continue; op.decision = c.decision; }\n      if (a === 'cmdb_rel_add') { op.confidence = 'verified'; op.evidence = { by: 'overseer', note: op.notes }; }\n      ops.push(op);\n      lines.push(`${a === 'cmdb_rel_review' ? c.decision : a === 'cmdb_rel_add' ? 'add' : 'retire'} ${c.kind} ${c.child} -> ${c.parent}`);\n    } else if (['cmdb_gap_resolve', 'cmdb_gap_dismiss', 'cmdb_discover_gap'].includes(a) && /^\\d{1,12}$/.test(String(c.gap_id))) {\n      ops.push({ action: a, gap_id: String(c.gap_id), notes: note(c.notes) });\n      lines.push(`${a.replace('cmdb_', '').replace('_gap', '').replace('gap_', '')} gap ${c.gap_id}`);\n    }\n  }\n  if (!ops.length) return null;\n  const json = JSON.stringify(ops);\n  const command = [\n    'cd /tmp; export LC_ALL=C',\n    \"ops=$(cat <<'OPS_JSON'\", json, 'OPS_JSON', ')',\n    `out=$(printf '%s\\\\n' \"SELECT lab_overseer_cmdb_apply(:'ops'::jsonb);\" | sudo -n -u postgres psql -d syndex -At -v ON_ERROR_STOP=1 -v ops=\"$ops\" 2>&1); rc=$?`,\n    'echo \"$out\"',\n    '[ $rc -eq 0 ] || { case \"$out\" in *PLAN_STALE*) echo PLAN_STALE;; esac; exit 1; }',\n  ].join('\\n');\n  return agentFixPlan({ host: '192.0.2.150', command, risk: 'low',\n    summary: rep.summary || opt.issue,\n    change: `CMDB change set (${ops.length}): ` + lines.join('; '),\n    verification: 'the database re-reads every changed link and gap in the same transaction; any mismatch rolls the whole set back' }, opt);\n}\n\nconst ev = $('Build Prompt').first().json;\nconst rep = parseAgentJson($('Overseer').first().json);\nconst issue = rep.summary || rep.root_cause || ev.title;\nconst opt = { service: (ev.source === 'cmdb' ? '' : 'Syndex: ') + String(ev.title).slice(0, 80), issue, attempt: 1 };\nconst plan = rep.fix_status === 'not_needed' ? null\n  : Array.isArray(rep.cmdb_changes) && rep.cmdb_changes.length ? cmdbPlan(rep.cmdb_changes, rep, opt) : agentFixPlan(rep.proposed_fix, opt);\nreturn [{ json: { plan } }];"
+      }
+    },
+    {
+      "id": "e879b4a3-4876-5735-8505-815df2d89ef0",
+      "name": "Has plan?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0f7fa001-cf64-51cf-a1a6-f4847f2cdea8",
+              "leftValue": "={{ Boolean($json.plan) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "6869832f-cd1a-53b4-aaae-4a96011e91fd",
+      "name": "Request plan approval",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1780,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.plan.command }}",
+            "host": "={{ $json.plan.host }}",
+            "agent": "overseer",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "={{ $json.plan.service }}",
+            "force_approval": "={{ $json.plan.force_approval }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "agent",
+              "id": "agent",
+              "displayName": "agent",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            },
+            {
+              "name": "service",
+              "id": "service",
+              "displayName": "service",
+              "type": "string"
+            },
+            {
+              "name": "force_approval",
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "9da8a7e9-0948-5fd7-82bf-590b4d54dc8f",
+      "name": "Retry fix?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2000,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5eba7779-b2dd-50d3-b80c-26c207d330c3",
+              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^REJECTED:/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  return !ok(r);\n})() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c0ba9e43-6ee8-52be-a08e-b775d3ca57fb",
+      "name": "Build Retry Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const p = $('Build Prompt').first().json;\nconst plan = $('Build plan').first().json.plan;\nconst out = String($('Request plan approval').first().json.result || '').slice(0, 4000);\nconst user = p.user + `\n\nFIRST FIX ATTEMPT - Robin approved it and it ran on ${plan.host}:\n${plan.command}\n\nOutput:\n${out}\n\nThe fix did not pass its verification. Find out why with read-only checks, then answer with the same JSON. proposed_fix must be a different fix, or null if no safe fix is left. Robin is asked once more; there is no third attempt.`;\nreturn [{ json: { system: p.system, user } }];"
+      }
+    },
+    {
+      "id": "cc57d081-5dc1-53b9-986f-d8375bfff9c0",
+      "name": "Overseer Retry",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        2440,
+        100
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": 60
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "05f12f7d-733d-5e16-8271-e99903fb1540",
+      "name": "ssh_check (retry)",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        2440,
+        -120
+      ],
+      "parameters": {
+        "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "parent_exec": "={{ String($execution.id) + ':retry' }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "f9c26262-9acd-550e-bca2-2e28e398344d",
+      "name": "Build retry plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Shared by the Kuma, Wazuh and Dispatcher plan nodes (inlined; lab_build.py reads this file).\n// The model's own plan. Robin approves this exact script once before it runs.\nfunction agentFixPlan(fix, { service, issue, attempt }) {\n  if (!fix || typeof fix !== 'object') return null;\n  const host = String(fix.host || '').trim();\n  const command = String(fix.command || '').replace(/\\r/g, '').trim();\n  if (!/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  if (!command || command.length > 3500) return null;\n  if (/(?:^|[;&|(\\s])(?:\\S*\\/)?(?:mkfs(?:\\.\\w+)?|wipefs)(?![\\w-])|\\brm\\s+-[a-z]*r[a-z]*\\s+\\/(?:\\s|$)|\\bdd\\s[^\\n]*\\bof=\\/dev\\//i.test(command)) return null;\n  const one = v => String(v || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  const risk = ['low', 'medium', 'high'].includes(String(fix.risk).toLowerCase()) ? String(fix.risk).toLowerCase() : 'unrated';\n  return {\n    host, service, command, agentWritten: true,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (one(fix.summary) || one(issue) || 'see the command'),\n      'Change: ' + (one(fix.change) || 'see the command'),\n      'Before changing anything: the script re-checks what the fix relies on and stops with PLAN_STALE if that changed.',\n      'Verification: ' + (one(fix.verification) || 'the script prints PLAN_OK only when its own check passes'),\n      'Risk: ' + risk,\n      'If verification fails: ' + (attempt < 2\n        ? 'the agent reports the output and may ask once more with a different plan.'\n        : 'the agent reports it for review. No further attempts.'),\n      'Written by the agent' + (attempt > 1 ? ' (second attempt)' : '') + '. Review the exact command before approving.',\n    ].join('\\n'),\n  };\n}\n\n// Template plans state the finding generically; lead with the agent's explanation.\nfunction withIssue(plan, issue) {\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  if (!plan || plan.agentWritten || !text) return plan;\n  return { ...plan, force_approval: plan.force_approval.replace(/^Repair plan\\n/, 'Repair plan\\nIssue: ' + text + '\\n') };\n}\n\nfunction parseAgentJson(j) {\n  const text = String((j && (j.output || j.text)) || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  const tryParse = s => { try { return JSON.parse(s); } catch (e) { return null; } };\n  const block = text.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  let r = block ? tryParse(block[1]) : null;\n  if (!r) { const a = text.indexOf('{'), b = text.lastIndexOf('}'); if (a !== -1 && b > a) r = tryParse(text.slice(a, b + 1)); }\n  return r && typeof r === 'object' ? r : {};\n}\n\n// Deterministic repair templates. kuma_gate (sql/kuma_agent.sql) auto-approves these exact scripts when\n// kuma_agent_settings.auto_repair = 'on' (protected targets and rate limits are enforced there too).\n// Keep the text in step with kuma_auto_policy(); n8n/agent_fix_plan_test.js checks both.\nconst TEMPLATE_PROTECTED_HOSTS = ['192.0.2.7', '192.0.2.10', '192.0.2.12', '192.0.2.29', '192.0.2.41', '192.0.2.55', '192.0.2.60', '192.0.2.81', '192.0.2.150', '198.51.100.1', '198.51.100.16'];\nconst TEMPLATE_PROTECTED_NAME = /(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\\.service|containerd)/i;\nfunction templatePlan(t, { host, service, issue }) {\n  const m = /^(container_start|unit_start):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$/.exec(String(t || '').trim());\n  if (!m || !/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  const [, kind, name] = m;\n  if (TEMPLATE_PROTECTED_HOSTS.includes(host) || TEMPLATE_PROTECTED_NAME.test(name)) return null;\n  let command, change, verification;\n  if (kind === 'container_start') {\n    if (name.includes('@')) return null;\n    command = [\n      \"s=$(sudo -n docker inspect --type container --format '{{.State.Status}}' \" + name + ') || { echo PLAN_STALE; exit 1; }',\n      '[ \"$s\" = exited ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n docker start ' + name + ' || exit 1',\n      'i=0; while [ $i -lt 30 ]; do s=$(sudo -n docker inspect --type container --format \\'{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}\\' ' + name + '); case \"$s\" in running/healthy|running/) echo PLAN_OK; exit 0;; esac; sleep 5; i=$((i+1)); done',\n      'echo \"$s\"; exit 1',\n    ].join('\\n');\n    change = 'start the existing stopped container ' + name + ' once (no recreate, no image pull, no config change)';\n    verification = 'the container is running (and healthy, if it has a healthcheck) within 150 s';\n  } else {\n    if (!/\\.service$/.test(name)) return null;\n    command = [\n      '[ \"$(systemctl show --property=ActiveState --value ' + name + ')\" = failed ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n systemctl start ' + name + ' || exit 1',\n      'sleep 5; systemctl is-active --quiet ' + name + ' && echo PLAN_OK || { systemctl status --no-pager -n 20 ' + name + '; exit 1; }',\n    ].join('\\n');\n    change = 'start the failed systemd unit ' + name + ' once (no config change)';\n    verification = 'systemd reports the unit active 5 s after the start';\n  }\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  return {\n    host, service, command, template: kind + ':' + name,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (text || 'see the command'),\n      'Change: ' + change + '.',\n      'Before changing anything: the script confirms the target is still ' + (kind === 'container_start' ? 'exited' : 'failed') + ', otherwise PLAN_STALE.',\n      'Verification: ' + verification + '.',\n      'Risk: low',\n      'Standard template: runs without waiting for approval when automatic repair is on (one attempt per target every 6 h).',\n    ].join('\\n'),\n  };\n}\n\n// CMDB change set -> one repair plan on the syndex host: lab_overseer_cmdb_apply checks, applies, verifies (PLAN_OK).\nfunction cmdbPlan(changes, rep, opt) {\n  const KEY = /^(server|guest|service|datastore|network|site|cluster|domain):[^\\s'\"`$\\\\]{1,280}$/;\n  const KINDS = ['hosted_on', 'runs_on', 'member_of', 'exposed_by', 'depends_on', 'uses_storage', 'reachable_via', 'resolves_to'];\n  const note = v => String(v || '').replace(/[\\r\\n]+/g, ' ').replace(/[^\\x20-\\x7e]/g, '').slice(0, 300);\n  const ops = [], lines = [];\n  for (const c of (changes || []).slice(0, 12)) {\n    const a = String(c.action || '');\n    if (['cmdb_rel_review', 'cmdb_rel_add', 'cmdb_rel_retire'].includes(a)) {\n      if (!KEY.test(c.child || '') || !KEY.test(c.parent || '') || !KINDS.includes(c.kind) || c.child === c.parent) continue;\n      const op = { action: a, child: c.child, parent: c.parent, kind: c.kind, notes: note(c.notes) };\n      if (a === 'cmdb_rel_review') { if (!['approve', 'reject'].includes(c.decision)) continue; op.decision = c.decision; }\n      if (a === 'cmdb_rel_add') { op.confidence = 'verified'; op.evidence = { by: 'overseer', note: op.notes }; }\n      ops.push(op);\n      lines.push(`${a === 'cmdb_rel_review' ? c.decision : a === 'cmdb_rel_add' ? 'add' : 'retire'} ${c.kind} ${c.child} -> ${c.parent}`);\n    } else if (['cmdb_gap_resolve', 'cmdb_gap_dismiss', 'cmdb_discover_gap'].includes(a) && /^\\d{1,12}$/.test(String(c.gap_id))) {\n      ops.push({ action: a, gap_id: String(c.gap_id), notes: note(c.notes) });\n      lines.push(`${a.replace('cmdb_', '').replace('_gap', '').replace('gap_', '')} gap ${c.gap_id}`);\n    }\n  }\n  if (!ops.length) return null;\n  const json = JSON.stringify(ops);\n  const command = [\n    'cd /tmp; export LC_ALL=C',\n    \"ops=$(cat <<'OPS_JSON'\", json, 'OPS_JSON', ')',\n    `out=$(printf '%s\\\\n' \"SELECT lab_overseer_cmdb_apply(:'ops'::jsonb);\" | sudo -n -u postgres psql -d syndex -At -v ON_ERROR_STOP=1 -v ops=\"$ops\" 2>&1); rc=$?`,\n    'echo \"$out\"',\n    '[ $rc -eq 0 ] || { case \"$out\" in *PLAN_STALE*) echo PLAN_STALE;; esac; exit 1; }',\n  ].join('\\n');\n  return agentFixPlan({ host: '192.0.2.150', command, risk: 'low',\n    summary: rep.summary || opt.issue,\n    change: `CMDB change set (${ops.length}): ` + lines.join('; '),\n    verification: 'the database re-reads every changed link and gap in the same transaction; any mismatch rolls the whole set back' }, opt);\n}\n\nconst ev = $('Build Prompt').first().json;\nconst first = $('Build plan').first().json.plan || {};\nconst rep = parseAgentJson($('Overseer Retry').first().json);\nconst issue = rep.summary || rep.root_cause || ev.title;\nconst opt = { service: (ev.source === 'cmdb' ? '' : 'Syndex: ') + String(ev.title).slice(0, 80), issue, attempt: 2 };\nlet plan = Array.isArray(rep.cmdb_changes) && rep.cmdb_changes.length ? cmdbPlan(rep.cmdb_changes, rep, opt) : agentFixPlan(rep.proposed_fix, opt);\nif (plan && plan.command === String(first.command || '').trim()) plan = null;\nreturn [{ json: { plan } }];"
+      }
+    },
+    {
+      "id": "b8153ba3-1b3a-5c0a-a3c9-94729823ba33",
+      "name": "Has retry plan?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2880,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6c59e2a3-621e-5d10-9d80-764ccdc329b8",
+              "leftValue": "={{ Boolean($json.plan) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2d88222b-8fe3-5452-b658-e2796b0bc8d6",
+      "name": "Request retry approval",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        3100,
+        0
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.plan.command }}",
+            "host": "={{ $json.plan.host }}",
+            "agent": "overseer",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "={{ $json.plan.service }}",
+            "force_approval": "={{ $json.plan.force_approval }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "agent",
+              "id": "agent",
+              "displayName": "agent",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            },
+            {
+              "name": "service",
+              "id": "service",
+              "displayName": "service",
+              "type": "string"
+            },
+            {
+              "name": "force_approval",
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ea751b9d-32cc-5cc7-9c20-ef91b425c531",
+      "name": "Parse Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3320,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const id = $('Build Prompt').first().json.id;\nconst ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\nconst read = n => { try { return $(n).first().json; } catch (e) { return null; } };\nconst j = read('Overseer Retry') || read('Overseer') || {};\nlet out = j.output, rep = null;\nif (typeof out === 'string') {\n  const s = out.replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const m = s.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { rep = JSON.parse(m[0]); } catch (e) {} }\n  if (!rep) rep = { summary: s.trim().slice(0, 3000), fix_status: 'needs_human' };\n} else if (out && typeof out === 'object') rep = out;\nconst failed = !rep;\nif (!rep) rep = { summary: 'The overseer agent stopped without an answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 1000), fix_status: 'failed' };\n\nconst attempts = [];\nfor (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Request retry approval', 'Build retry plan']]) {\n  const r = read(node), p = read(planNode);\n  if (r) attempts.push({ res: String(r.result || (r.error && r.error.message) || r.error || ''), plan: (p && p.plan) || {} });\n}\nif (attempts.length) {\n  const last = attempts[attempts.length - 1];\n  const fixed = ok(last.res);\n  // Robin answered the first plan: the outcome goes to the app without a second notification.\n  rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);\n  rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\\n$ ${a.plan.command}\\n${a.res.slice(0, 1500)}`);\n  rep.fix_status = fixed ? 'fixed' : 'needs_human';\n  // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline\n  // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.\n  const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));\n  rep.plan_saved = waiting;\n  rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '\n    : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '\n    : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '\n    : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '\n    : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '\n    : 'The approved plan did not pass its verification. ') + (rep.summary || '');\n} else if (rep.fix_status === 'needs_fix') {\n  rep.fix_status = 'needs_human';\n}\ndelete rep.proposed_fix;\nreturn [{ json: { id, rep, failed } }];"
+      }
+    },
+    {
+      "id": "a9aecbe3-3d7f-552c-8338-d3e734bd7fb1",
+      "name": "Store Report",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3540,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_done($1::int, $2::jsonb, $3::boolean) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.id), JSON.stringify($json.rep), String($json.failed) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "77d0fb61-82ee-5a06-a1f9-5bfe08f9d697",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -120
+      ],
+      "parameters": {
+        "content": "## syndex-overseer\nCMDB steward + self-repair for https://agents.example.net.\n\n- Every 2 h (CMDB patrol): `lab_overseer_cmdb_next` picks ONE CI with open gaps / unverified connections (not handled in 7 days). The agent checks it with `cmdb_lookup` + `ssh_check` and returns `cmdb_changes`; Build plan turns them into a repair plan on 192.0.2.150 that runs `lab_overseer_cmdb_apply` (pre-check → apply as actor overseer → verify → PLAN_OK, one transaction).\n- POST /webhook/syndex-overseer (X-Lab-Token) from server.py: browser errors, failed API calls, proxy errors.\n- Error Trigger: failed executions of labagent-hub and labagent-dispatcher (their settings.errorWorkflow).\n- `lab_overseer_report` (sql/overseer.sql) dedupes: same error once per 6 h, one run at a time, max 12/day.\n- Investigates read-only (`ssh_check`), then ONE fix plan via `lab-ssh-guard` (agent `overseer`) → Android notification → approve. One retry after a failed run.\n- Report → `lab_overseer_done`. Code bugs: recommendation for the repo, no host edit.\n- No errorWorkflow on this workflow itself (no loops).",
+        "height": 320,
+        "width": 480
+      }
+    }
+  ],
+  "connections": {
+    "Syndex Error": {
+      "main": [
+        [
+          {
+            "node": "Report (Syndex)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report (Syndex)": {
+      "main": [
+        [
+          {
+            "node": "Investigate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workflow Error": {
+      "main": [
+        [
+          {
+            "node": "Shape n8n error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape n8n error": {
+      "main": [
+        [
+          {
+            "node": "Report (n8n)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report (n8n)": {
+      "main": [
+        [
+          {
+            "node": "Investigate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CMDB patrol": {
+      "main": [
+        [
+          {
+            "node": "Pick CMDB case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick CMDB case": {
+      "main": [
+        [
+          {
+            "node": "Investigate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "cmdb_lookup": {
+      "ai_tool": [
+        [
+          {
+            "node": "Overseer",
+            "type": "ai_tool",
+            "index": 0
+          },
+          {
+            "node": "Overseer Retry",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Investigate?": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Overseer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Overseer": {
+      "main": [
+        [
+          {
+            "node": "Build plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build plan": {
+      "main": [
+        [
+          {
+            "node": "Has plan?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has plan?": {
+      "main": [
+        [
+          {
+            "node": "Request plan approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request plan approval": {
+      "main": [
+        [
+          {
+            "node": "Retry fix?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retry fix?": {
+      "main": [
+        [
+          {
+            "node": "Build Retry Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Retry Prompt": {
+      "main": [
+        [
+          {
+            "node": "Overseer Retry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Overseer Retry": {
+      "main": [
+        [
+          {
+            "node": "Build retry plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build retry plan": {
+      "main": [
+        [
+          {
+            "node": "Has retry plan?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has retry plan?": {
+      "main": [
+        [
+          {
+            "node": "Request retry approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request retry approval": {
+      "main": [
+        [
+          {
+            "node": "Parse Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Report": {
+      "main": [
+        [
+          {
+            "node": "Store Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "currentmodel (overseer)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Overseer",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "syndex-retry (overseer)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Overseer Retry",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fallback LLM": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Overseer",
+            "type": "ai_languageModel",
+            "index": 1
+          },
+          {
+            "node": "Overseer Retry",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Syndex wiki": {
+      "ai_tool": [
+        [
+          {
+            "node": "Overseer",
+            "type": "ai_tool",
+            "index": 0
+          },
+          {
+            "node": "Overseer Retry",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_check": {
+      "ai_tool": [
+        [
+          {
+            "node": "Overseer",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_check (retry)": {
+      "ai_tool": [
+        [
+          {
+            "node": "Overseer Retry",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": true
+  },
+  "id": "@@wf:syndex-overseer@@"
+}

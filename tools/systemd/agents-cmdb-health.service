@@ -1,0 +1,23 @@
+[Unit]
+Description=Syndex health checks (typed checks from site/health/checks + legacy TCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# site config (tools/siteconf.py reads it from $CREDENTIALS_DIRECTORY; the unit cannot read /etc/agents-cmdb itself)
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/agents-cmdb/worker.env
+UnsetEnvironment=WAZUH_AGENT_TOKEN DASHBOARD_USER DASHBOARD_PASSWORD
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/cmdb_worker.py health
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=180
+# read-only SSH key for container state (tools/ro_probe.sh); known_hosts lives in /var/lib/agents-cmdb
+LoadCredential=ro_key:/etc/agents-cmdb/ro_key
+# secrets for ${NAME} placeholders in site/health/checks headers (KEY=value lines, root 600; optional)
+LoadCredential=health_env:/etc/agents-cmdb/health.env
+StateDirectory=agents-cmdb

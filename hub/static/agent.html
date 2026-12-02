@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent · Syndex</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='%23101113'/><circle cx='12' cy='12' r='3' fill='%234cc38a'/></svg>">
+<link rel="stylesheet" href="/common.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+<main>
+  <section class="agent" id="hero" style="cursor:default"></section>
+  <section class="kpis" id="kpis"></section>
+  <div class="grid3">
+    <div class="card"><h2>Runs per day</h2><p class="sub">Last 30 days</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
+    <div class="card"><h2>Tools it reached for</h2><p class="sub">All time</p><div class="chart"><canvas id="cTools"></canvas></div></div>
+    <div class="card"><h2>Hosts it ran commands on</h2><p class="sub">All time</p><div class="chart"><canvas id="cHosts"></canvas></div></div>
+  </div>
+  <div class="card">
+    <h2 id="every">Every run</h2><p class="sub">Click one to see the request, every tool call with its output, and the answer. ▶ Replay plays it back.</p>
+    <div class="toolbar"><div class="chips" id="chips"></div><input class="search" id="q" placeholder="Search…"></div>
+    <div class="tablewrap"><table><thead><tr><th>When</th><th>Request</th><th class="num">Tools</th><th class="num">Time</th><th>Status</th></tr></thead><tbody id="runs"></tbody></table></div>
+  </div>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script>
+const slug = new URLSearchParams(location.search).get('slug') || 'matrix';
+shell(slug);
+let data = null, filter = 'all';
+async function refresh(fresh) {
+  try { data = await view('agent', slug, fresh); LAB.last = Date.now(); LAB.failed = false; render(); } catch (e) { LAB.failed = true; oops(e, 'Agent page ' + slug); }
+}
+LAB.refresh = refresh; LAB.redraw = () => data && render();
+function render() {
+  const a = Object.assign({}, agentBy(slug), data.agent || {}), m = a.meta || {}, k = data.kpi;
+  document.title = a.name + ' · Syndex';
+  $('#hero').style.setProperty('--c', `var(${a.color})`);
+  $('#hero').innerHTML = `<div class="head"><div class="ico">${ICONS[a.icon] || ICONS.bot}</div><div style="flex:1"><h3>${esc(a.name)}</h3><p class="desc">${esc(a.description || '')}</p></div></div>
+    <div class="meta"><span class="pill ${m.active ? 'on' : 'off'}">${m.active ? 'active' : 'inactive'}</span>${(m.running || []).length ? `<span class="pill run">${m.running.length} running now</span>` : ''}
+    ${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}${(m.tools || []).map(x => `<span class="pill">${esc(x)}</span>`).join('')}
+    <span>workflow <a href="${esc(n8nHref('/workflow/' + a.workflow_id))}" target="_blank" rel="noopener">${esc(m.name || a.workflow_id)}</a> · ${m.node_count || '?'} nodes · synced ${ago(a.last_sync)}</span></div>`;
+  $('#kpis').innerHTML = [
+    ['Runs', num(k.runs), num(k.runs_24h) + ' in the last 24 h'],
+    ['Tool calls', num(k.tool_calls), `in ${num(data.runs.filter(r => r.tool_count).length)} runs · ${num(k.tool_errors)} failed or blocked`],
+    ['Median run time', dur(k.median_secs), 'local LLM, incl. tool calls'],
+    ['Failed runs', num(k.failed), num(k.failed_open) + ' not acknowledged', k.failed_open > 0],
+    ['Fallback model', num(k.fallback), 'runs where the primary was down'],
+  ].map(([l, v, n, al], i) => `<a class="kpi ${al ? 'alert' : ''}" href="${['#f=all', '#f=tools', '#f=all', '#f=failed', '#f=fallback'][i]}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+  bars('cDaily', data.daily.map(x => dayLabel(x.day)), [{ label: 'OK', data: data.daily.map(x => x.ok), backgroundColor: css(a.color) }, { label: 'Failed', data: data.daily.map(x => x.failed), backgroundColor: css('--critical') }], { stacked: true });
+  legend('lDaily', [['OK', a.color], ['Failed', '--critical']]);
+  bars('cTools', data.tools.slice(0, 10).map(t => t.tool), [{ label: 'Calls', data: data.tools.slice(0, 10).map(t => t.n - t.err), backgroundColor: css(a.color) }, { label: 'Failed', data: data.tools.slice(0, 10).map(t => t.err), backgroundColor: css('--critical') }], { horizontal: true });
+  LAB.charts.cTools.options.scales.x.stacked = LAB.charts.cTools.options.scales.y.stacked = true; LAB.charts.cTools.update();
+  bars('cHosts', data.hosts.map(h => h.host), [{ label: 'Commands', data: data.hosts.map(h => h.n), backgroundColor: css('--s1') }], { horizontal: true });
+  renderRuns();
+}
+function renderRuns() {
+  const q = $('#q').value.toLowerCase();
+  $('#chips').innerHTML = [['all', 'All'], ['tools', 'Used tools'], ['failed', 'Failed'], ['fallback', 'Fallback model']].map(([kk, l]) => `<button class="chip" data-k="${kk}" aria-pressed="${filter === kk}">${l}</button>`).join('');
+  $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderRuns(); });
+  const rows = data.runs.filter(r => (filter === 'all' || (filter === 'tools' && r.tool_count) || (filter === 'failed' && r.status !== 'success') || (filter === 'fallback' && r.fallback)) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
+  $('#runs').innerHTML = rows.map(r => `<tr class="click" data-id="${r.id}"><td class="mono small" style="white-space:nowrap">${clock(r.at)}</td>
+    <td><div>${esc((r.trigger || (r.error ? 'failed in ' + r.error_node : '—')).slice(0, 180))}</div><div class="small">${esc(agentOutput(r.output).slice(0, 160))}</div></td>
+    <td class="num">${r.tool_count}</td><td class="num mono">${dur(r.secs)}</td>
+    <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : '--critical'})">${esc(r.status)}</span>${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" style="grid:none" data-th="1">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No runs yet.</td></tr>';
+  $('#runs').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => e.target.closest('[data-th]') ? openTheater(slug, tr.dataset.id) : openRun(slug, tr.dataset.id));
+}
+$('#q').oninput = () => data && renderRuns();
+function applyHash() {
+  const h = decodeURIComponent(location.hash), f = h.match(/^#f=(\w+)/), r = h.match(/^#run(\d+)/);
+  if (f && data) { filter = f[1]; renderRuns(); $("#every").scrollIntoView({ behavior: 'smooth' }); }
+  else if (h === '#every') $("#every").scrollIntoView({ behavior: 'smooth' });
+  if (r) openRun(slug, r[1]);
+}
+window.addEventListener('hashchange', applyHash);
+bootAgents().then(async () => { await refresh(); applyHash(); });
+setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#theater')) refresh(); }, 15000);
+</script>
+</body>
+</html>

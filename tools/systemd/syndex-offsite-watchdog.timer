@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Syndex readiness every minute from off-site
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

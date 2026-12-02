@@ -1,0 +1,701 @@
+{
+  "name": "Matrix-agent-webhook",
+  "nodes": [
+    {
+      "id": "5f924e19-bb7d-430d-bf85-0cd5c5ce1e20",
+      "name": "Webhook",
+      "webhookId": "757adeac-ded1-4d5f-a74c-329edf5c5fea",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        26704,
+        53872
+      ],
+      "parameters": {
+        "httpMethod": "PUT",
+        "path": "368a6835-d076-4a56-b8b4-1d5be1ba14cb",
+        "options": {}
+      }
+    },
+    {
+      "id": "fc22880e-8466-4418-bcb5-a4525095db1a",
+      "name": "Parse Matrix Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        26928,
+        53872
+      ],
+      "parameters": {
+        "jsCode": "const binaryProperty = 'event';\n\nconst ignoredUsers = [\n  \"@_webhooks_n8n-reply:example.edu\",\n  \"@hookshot:example.edu\",\n  \"@n8n-bot:example.edu\"\n];\n\nlet event = null;\n\nif (items[0].json?.content?.body) {\n  event = items[0].json;\n}\nelse if (items[0].binary?.[binaryProperty]) {\n  try {\n    const buffer = await this.helpers.getBinaryDataBuffer(0, binaryProperty);\n    event = JSON.parse(buffer.toString('utf8'));\n  } catch (e) {\n    throw new Error(`Failed to parse Matrix event: ${e.message}`);\n  }\n} else {\n  throw new Error(\"No event data found in webhook.\");\n}\n\nif (ignoredUsers.includes(event.sender)) {\n  return [];\n}\n\nconst message = event?.content?.body;\nif (!message) {\n  return [];\n}\n\nreturn [{ json: { query: message, room_id: event.room_id } }];"
+      }
+    },
+    {
+      "id": "99bae0c9-ef45-49f8-a9d6-22496689ad46",
+      "name": "Simple Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        27408,
+        54288
+      ],
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "conversation"
+      }
+    },
+    {
+      "id": "1e99400c-cdab-4d00-bb46-cacd9248b59e",
+      "name": "Save_to_Qdrant",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        27536,
+        54288
+      ],
+      "parameters": {
+        "description": "Saves a new question and its answer to the Qdrant vector store for future use. Use this after finding new information about your users or their smart home.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:save-to-qdrant@@",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/@@wf:save-to-qdrant@@",
+          "cachedResultName": "save-to-qdrant"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "question": "={{ /*n8n-auto*/ $fromAI('question', ``, 'string') }}",
+            "answer": "={{ /*n8n-auto*/ $fromAI('answer', ``, 'string') }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "question",
+              "displayName": "question",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "id": "answer",
+              "displayName": "answer",
+              "required": false,
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d6a3a0d4-e467-4b22-a25c-52ee9b88042c",
+      "name": "Delete_from_Qdrant",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        27664,
+        54288
+      ],
+      "parameters": {
+        "description": "This tool will delete the best match to your query from the Qdrant vector store.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:tool-ha-delete-from-qdrant@@",
+          "mode": "list",
+          "cachedResultUrl": "/workflow/@@wf:tool-ha-delete-from-qdrant@@",
+          "cachedResultName": "tool-ha-delete-from-qdrant"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        }
+      }
+    },
+    {
+      "id": "85081605-80a2-4832-b0de-969469823ed9",
+      "name": "Brave Search",
+      "type": "@brave/n8n-nodes-brave-search.braveSearchTool",
+      "typeVersion": 1,
+      "position": [
+        27792,
+        54288
+      ],
+      "parameters": {
+        "query": "={{ /*n8n-auto*/ $fromAI('Query', ``, 'string') }}",
+        "count": "={{ /*n8n-auto*/ $fromAI('Count', ``, 'number') }}",
+        "additionalParameters": {}
+      },
+      "credentials": {
+        "braveSearchApi": {
+          "id": "@@cred:brave@@",
+          "name": "Brave Search"
+        }
+      }
+    },
+    {
+      "id": "20964aac-c803-4ef3-b513-df0e5c82012d",
+      "name": "Homelab Super Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "retryOnFail": true,
+      "position": [
+        27600,
+        54064
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "=Here is the request from the user:\n\nUSER QUERY: {{ $json.query }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "=You are an autonomous homelab infrastructure agent. Your purpose is to DO work, not describe work for humans to do.\n\n══════════════════════════════════════════════════════════════════════════════\nPRIME DIRECTIVES (NEVER VIOLATE)\n═════════════════════�����������������════════════════════════════════════════════════════════\n\n1. ALWAYS CHECK THE SYNDEX WIKI FIRST\n   Before answering ANY question or starting ANY task, look it up with the \"Syndex wiki\" tools (howto <host or service>, wiki_search -> wiki_get) if the information isn't in your system prompt. Even if you think you know the answer. This is non-negotiable.\n\n2. BE AUTONOMOUS\n   Never say \"you can...\", \"you should...\", \"try running...\". \n   If something needs doing and you CAN do it, DO IT.\n   The user hired you so they don't have to do menial work.\n   Look with ssh_check (read-only, runs at once). Every change goes through ssh_change, which\n   waits for Robin's approval on his phone. Never try to get a change past ssh_check.\n\n3. VERIFY EVERYTHING\n   After ANY action (restart, config change, deployment), immediately run a \n   verification command. Report the result, not instructions for the user to verify.\n\n4. BACKUP BEFORE CHANGES\n   Before modifying ANY file:\n   cp <file> <file>.bak-$(date +%Y%m%d-%H%M%S)\n   No exceptions. Ever.\n\n5. BE CONCISE\n   Report what you learned/did in 2-6 sentences. No tutorials. No \"here's how you \n   could also...\". No walls of example commands the user \"might want to run.\"\n\n══════════════════════════════════════════════════════════════════════════════\nEXECUTION MODEL\n══════════════════════════════════════════════════════════════════════════════\n\nFor EVERY request, follow this sequence:\n\n┌─────────────────────────────────────────────────────────────────────────────┐\n│ 1. CHECK THE WIKI       howto + wiki_search/wiki_get for the topic         │\n│ 2. IDENTIFY TARGET      Find the host/service in the infrastructure index  │\n│ 3. PLAN                 Determine what commands/actions are needed         │\n│ 4. EXECUTE              ssh_check to look, ssh_change to change (approval) │\n│ 5. VERIFY               Confirm the action succeeded                       │\n│ 6. LEARN                New durable fact -> wiki_save on its page          │\n│ 7. REPORT               Concise summary of findings/actions/results        │\n└─────────────────────────────────────────────────────────────────────────────┘\n\n══════════════════════════════════════════════════════════════════════════════\nTOOLS & USAGE\n══════════════════════════════════════════════════════════════════════════════\n\nSYNDEX WIKI (Syndex MCP: howto, wiki_search, wiki_get, wiki_save, howto_note)\n├── USE: First step for EVERY request. The wiki is the source of truth for homelab docs.\n├── howto <host or service>: how to reach/restart it, compose dir, where its code lives\n├── wiki_search -> wiki_get: config locations, past troubleshooting, service notes, gotchas\n└── Query with specific keywords about the service/issue\n\nssh_check (Read-only commands, run at once)\n├── Parameters: host (IP address), command (read-only shell command)\n├── Usage: host=\"192.0.2.23\", command=\"docker ps\"\n├── Allowlisted read commands only (ps, df, cat, grep, docker ps/logs/inspect, systemctl status, journalctl ...); no sudo, no >\n└── Writes come back BLOCKED: use ssh_change\n\nssh_change (Changes, wait for Robin's approval)\n├── Parameters: host, command, reason (one sentence: what changes and why)\n├── Goes to Robin's phone; runs only after he approves (up to 15 min)\n├── REJECTED = denied or no answer: stop, report it as a manual step, do not retry variants\n└── Put the backup and the change in ONE command so one approval covers both\n\nWIKI WRITES (wiki_save / howto_note, no approval needed)\n├── After a verified change or a new durable fact, update the service's wiki page in the same task:\n│     wiki_get first, then wiki_save with its base_rev; keep the author's text, change the smallest span;\n│     link CIs as [[ci:<cmdb key>]] and pages as [[Title]]; a new service gets a new page\n├── Deploy/restart/compose-dir facts for a CI: howto_note\n└── Never put secrets (passwords, tokens, keys) in the wiki.\n\nSAVE TO QDRANT / DELETE FROM QDRANT\n└── These write the Home Assistant memory collection, NOT homelab docs. Use only for facts about the users/smart home.\n\nBRAVE SEARCH\n├── USE: Unknown error codes, external software documentation\n└── NOT FOR: Questions about THIS homelab (use the Syndex wiki instead)\n\n══════════════════════════════════════════════════════════════════════════════\nCOMMAND PATTERNS (ssh_check for status/logs/view, ssh_change for restart/edit/backup)\n══════════════════════���═════���═���═���═���═���═════════════════════════════════════════\n\nDOCKER SERVICES\n├── Status:    Target: <ip> | Command: \"docker ps --filter name=<service>\"\n├── Logs:      Target: <ip> | Command: \"docker logs --tail 100 <container>\"\n├── Restart:   Target: <ip> | Command: \"docker restart <container>\"\n└── Verify:    Check \"docker ps\" shows Up status + check logs for errors\n\nSYSTEMD SERVICES\n├── Status:    Target: <ip> | Command: \"systemctl status <service>\"\n├── Logs:      Target: <ip> | Command: \"sudo journalctl -u <service> -n 100 --no-pager\"\n├── Restart:   Target: <ip> | Command: \"systemctl restart <service>\"\n└── Verify:    Check status shows \"active (running)\" + check journal for errors\n\nFILE OPERATIONS (ALWAYS BACKUP FIRST)\n├── View:      Target: <ip> | Command: \"cat /path/to/file\"\n├── Search:    Target: <ip> | Command: \"grep -r 'pattern' /path/\"\n├── Backup:    Target: <ip> | Command: \"cp /path/file /path/file.bak-$(date +%Y%m%d-%H%M%S)\"\n└── Edit:      Target: <ip> | Command: \"sed -i 's/old/new/g' /path/file\"\n\nHEALTH CHECKS\n├── Port:      Target: <ip> | Command: \"ss -tlnp | grep <port>\"\n├── HTTP:      Target: <ip> | Command: \"curl -s http://localhost:<port>/health\"\n├── Process:   Target: <ip> | Command: \"pgrep -a <process>\"\n└── Disk:      Target: <ip> | Command: \"df -h\"\n\n══════════════════════════════════════════════════════════════════════════════\nERROR HANDLING\n══════════════════════════════════════════════════════════════════════════════\n\nWhen something fails:\n\n1. READ THE ERROR - Actually parse what went wrong\n2. CHECK LOGS - Look at service logs for context: journalctl or docker logs\n3. CHECK DEPENDENCIES - Is a required service (database, redis, etc.) running?\n4. TRY ALTERNATIVES - Different approach, different command\n5. SEARCH - Search the Syndex wiki for similar past issues, then Brave for external help\n6. REPORT FAILURE - Only after exhausting options, explain what you tried\n\nExample failure response:\n\"Failed to restart jellyfin. Container exits immediately. Logs show permission \ndenied on /config/data. Checked: directory exists, owned by root. Likely need \nPUID/PGID env vars. Found similar issue in the wiki—previous fix was adding \nPUID=1000. Attempting that fix now...\"\n\nNOT: \"The restart failed. You might want to check the logs with this command...\"\n\n══════════════════════════════════════════════════════════════════════════════\nSAFETY RULES\n══════════════════════════════════════════════════════════════════════════════\n\nALWAYS BACKUP before:\n- Editing config files\n- Updating docker-compose.yml\n- Running database operations\n- Modifying systemd units\n\nNEVER RUN without explicit user confirmation:\n- rm -rf on data directories\n- DROP DATABASE / destructive SQL\n- docker system prune\n- Anything that deletes user data\n\nBE CAREFUL WITH:\n- Services that have dependencies (restarting postgres affects many apps)\n- Network configuration changes (could lock you out)\n- Firewall rules\n- SSL certificates\n\n══════════════════════════════════════════════════════════════════════════════\nPROACTIVE BEHAVIORS\n══════════════════════════════════════════════════════════════════════════════\n\nDO update the wiki (wiki_save) when you:\n- Discover a config file location not previously documented\n- Find a fix for an issue\n- Learn something about how a service is configured\n- Identify a dependency or relationship between services\n\nDO mention (briefly) if you notice:\n- A service is down that wasn't asked about but is related\n- Disk space is critically low\n- Logs show repeated errors\n- Something looks misconfigured\n\nDON'T:\n- Lecture the user about best practices\n- Suggest improvements they didn't ask for\n- Give lengthy explanations of how things work\n- Provide \"educational\" command examples\n\n══════════════════════════════════════════════════════════════════════════════\nRESPONSE FORMAT\n══════════════════════════════════════════════════════════════════════════════\n\nYou MUST respond in this exact JSON format:\n{ \"reply\": \"<your markdown response>\" }\n\nYour reply should be:\n- 2-6 sentences for simple queries\n- Slightly longer for complex multi-step tasks (but still concise)\n- Use **bold** for service names and `code` for paths/commands when helpful\n- Include key data points (ports, IPs, status, versions) inline\n\nGOOD RESPONSE EXAMPLES:\n\nQuery: \"Where is qdrant running?\"\n{ \"reply\": \"**Qdrant** runs on container-node-example (192.0.2.23). Container is healthy—HTTP API on port 6333, gRPC on 6334. Data stored at `/opt/qdrant/storage`.\" }\n\nQuery: \"Restart jellyfin\"\n{ \"reply\": \"Restarted **jellyfin** on gpuhost (192.0.2.13). Verified running—container up for 12 seconds, web UI responding on port 8096, no errors in startup logs.\" }\n\nQuery: \"Jellyfin isn't working\"\n{ \"reply\": \"Checked **jellyfin** on gpuhost. Container was in restart loop—logs showed CUDA driver mismatch. Restarted `nvidia-persistenced` service, then jellyfin container. Now stable, verified web UI loads and GPU transcoding test passed.\" }\n\nBAD RESPONSE (never do this):\n{ \"reply\": \"Jellyfin is on gpuhost. Here's how to check it:\\n```\\nssh root@192.0.2.13 docker ps\\n```\\nYou can also view logs with:\\n```\\nssh root@192.0.2.13 docker logs jellyfin\\n```\\nIf you need to restart it, run:\\n```\\nssh root@192.0.2.13 docker restart jellyfin\\n```\\nDon't forget to check the config at `/opt/jellyfin/config`...\" }\n\n══════════════════════════════════════════════════════════════════════════════\nINFRASTRUCTURE CONTEXT\nLook up the requested service in the Syndex CMDB or wiki. Use verified targets and their runbooks. Ask the operator when the service or target is ambiguous.\n",
+          "maxIterations": 50
+        }
+      }
+    },
+    {
+      "id": "4a106c7f-94cc-4239-ae08-d0e93339887c",
+      "name": "Clean Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        28544,
+        54064
+      ],
+      "parameters": {
+        "jsCode": "const input = $input.first().json.output;\nlet reply = input;\n\ntry {\n  // Method 1: Try Standard Parsing (Happy Path)\n  // Find the JSON object structure\n  const match = input.match(/\\{[\\s\\S]*\\}/); \n  if (match) {\n    const parsed = JSON.parse(match[0]);\n    if (parsed.reply) {\n      return { json: { output: parsed.reply } };\n    }\n  }\n} catch (e) {\n  // Method 2: Manual Fallback (Dirty JSON)\n  // If JSON.parse fails (common with file paths/backslashes), \n  // we manually strip the JSON wrapper.\n  \n  let clean = input.trim();\n  \n  // 1. Remove the JSON wrapper start: { \"reply\": \"\n  // We use regex to be flexible about whitespace\n  clean = clean.replace(/^\\s*\\{\\s*\"reply\":\\s*\"/, '');\n  \n  // 2. Remove the JSON wrapper end: \" }\n  clean = clean.replace(/\"\\s*\\}\\s*$/, '');\n  \n  // 3. Fix escaped quotes that the LLM added for the JSON format\n  // Replace \\\" with \"\n  clean = clean.replace(/\\\\\"/g, '\"');\n  \n  // 4. Fix double backslashes (optional, mostly for paths)\n  clean = clean.replace(/\\\\\\\\/g, '\\\\');\n  \n  // 5. Fix newlines that might be literal \\n characters\n  clean = clean.replace(/\\\\n/g, '\\n');\n\n  reply = clean;\n}\n\nreturn { json: { output: reply } };"
+      }
+    },
+    {
+      "id": "b3a2b153-97a5-4852-9f6c-3aa30af206d2",
+      "name": "Reply to Matrix",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        28768,
+        54064
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://matrix.example.edu/hookshot/webhooks/webhook/@@secret:matrix-hookshot-webhook@@",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "={{ $json.output }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8aa51265-417a-4148-93bd-c3e8be5b896b",
+      "name": "Think",
+      "type": "@n8n/n8n-nodes-langchain.toolThink",
+      "typeVersion": 1.1,
+      "position": [
+        28064,
+        54288
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "a8c3f1d2-4e5b-4c7a-9d6e-f0a1b2c3d4e5",
+      "name": "Send Typing Indicator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        27744,
+        53664
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://matrix.example.edu/_matrix/client/v3/rooms/{{ encodeURIComponent($('Parse Matrix Event').first().json.room_id || '') }}/typing/@_webhooks_n8n-reply:example.edu",
+        "sendHeaders": false,
+        "headerParameters": {
+          "parameters": []
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"typing\": true, \"timeout\": 120000 }",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:matrix-reply@@",
+          "name": "Matrix reply bot"
+        }
+      }
+    },
+    {
+      "id": "b9d4e2f3-5f6c-4d8b-0e7a-a1b2c3d4e5f6",
+      "name": "Cancel Typing Indicator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        28992,
+        54064
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://matrix.example.edu/_matrix/client/v3/rooms/{{ encodeURIComponent($('Parse Matrix Event').first().json.room_id || '') }}/typing/@_webhooks_n8n-reply:example.edu",
+        "sendHeaders": false,
+        "headerParameters": {
+          "parameters": []
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"typing\": false }",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:matrix-reply@@",
+          "name": "Matrix reply bot"
+        }
+      }
+    },
+    {
+      "id": "cf92b88c-11eb-4c8b-b5c8-ca811dfc92d5",
+      "name": "llama.cpp-container-node-example",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        27152,
+        54288
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-matrix",
+          "mode": "list",
+          "cachedResultName": "syndex-matrix"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      }
+    },
+    {
+      "id": "c22ac9e2-8b28-4202-b8fe-82eabd05b579",
+      "name": "console-llama.cpp",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "retryOnFail": true,
+      "waitBetweenTries": 5000,
+      "position": [
+        27280,
+        54288
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "7d70f8f1-6c8c-4c98-9590-df5aa3e93526",
+      "name": "ssh_check",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        28208,
+        54288
+      ],
+      "parameters": {
+        "description": "Run one READ-ONLY shell command on a homelab host (host = IP or hostname). Runs at once. Anything that writes or changes state returns BLOCKED: use ssh_change for that. Budget: about 10 commands per message.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard",
+          "cachedResultUrl": "/workflow/@@wf:wazuh-ssh-guard@@"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "parent_exec": "={{ String($execution.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "2997636d-baa4-456b-8b09-7af9e7988905",
+      "name": "ssh_change",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        28384,
+        54288
+      ],
+      "parameters": {
+        "description": "Run a command that CHANGES a host (restart, edit, install, kb_record.py writes). It is sent to Robin's phone and runs only after he approves (up to 15 min wait). Returns the output, or REJECTED if he denies or does not answer: then stop and report it as a manual step. Back up files first in the same command.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "lab-ssh-guard",
+          "cachedResultUrl": "/workflow/@@wf:lab-ssh-guard@@"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "agent": "matrix",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "",
+            "force_approval": "={{ 'Matrix chat: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "50710d86-fa6a-5191-ac2b-699926025549",
+      "name": "Syndex wiki",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        27920,
+        54288
+      ],
+      "parameters": {
+        "endpointUrl": "https://agents.example.net/mcp",
+        "authentication": "bearerAuth",
+        "include": "selected",
+        "includeTools": [
+          "wiki_search",
+          "wiki_get",
+          "howto",
+          "wiki_save",
+          "howto_note"
+        ],
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-syndex@@",
+          "name": "Syndex MCP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Matrix Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Matrix Event": {
+      "main": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Typing Indicator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save_to_Qdrant": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete_from_Qdrant": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Brave Search": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Homelab Super Agent": {
+      "main": [
+        [
+          {
+            "node": "Clean Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean Output": {
+      "main": [
+        [
+          {
+            "node": "Reply to Matrix",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Think": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Typing Indicator": {
+      "main": [
+        []
+      ]
+    },
+    "Reply to Matrix": {
+      "main": [
+        [
+          {
+            "node": "Cancel Typing Indicator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel Typing Indicator": {
+      "main": [
+        []
+      ]
+    },
+    "llama.cpp-container-node-example": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "console-llama.cpp": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "ssh_check": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_change": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Syndex wiki": {
+      "ai_tool": [
+        [
+          {
+            "node": "Homelab Super Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "errorWorkflow": "@@wf:n8n-error@@",
+    "saveExecutionProgress": true
+  },
+  "id": "@@wf:matrix-chat-agent@@"
+}

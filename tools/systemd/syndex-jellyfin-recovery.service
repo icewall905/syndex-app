@@ -1,0 +1,18 @@
+[Unit]
+Description=Recover Jellyfin after a confirmed recent OOM stop
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+LoadCredential=syndex-read:/etc/syndex-recovery/syndex-read
+StateDirectory=syndex-jellyfin-recovery
+StateDirectoryMode=0700
+# Needs tools/siteconf.py and the site config next to the script (/usr/local/lib/syndex/siteconf.py + syndex.toml);
+# on the worker host /usr/local/lib/agents-cmdb/siteconf.py and /etc/agents-cmdb/syndex.toml (tools/deploy.sh worker) do.
+ExecStart=/usr/bin/python3 /usr/local/lib/syndex/jellyfin_recovery.py --apply
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+TimeoutStartSec=150

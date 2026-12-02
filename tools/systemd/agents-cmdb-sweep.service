@@ -1,0 +1,18 @@
+[Unit]
+Description=Agents CMDB daily discovery sweep (every primary server that answers SSH)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# site config (tools/siteconf.py reads it from $CREDENTIALS_DIRECTORY; the unit cannot read /etc/agents-cmdb itself)
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+Type=oneshot
+# Runs as root: the collectors SSH through the jumphost (jumphost.ssh in the site config) with root's keys (no DynamicUser here).
+User=root
+EnvironmentFile=/etc/agents-cmdb/worker.env
+UnsetEnvironment=WAZUH_AGENT_TOKEN DASHBOARD_USER DASHBOARD_PASSWORD
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/cmdb_worker.py discover --sweep
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+TimeoutStartSec=1800

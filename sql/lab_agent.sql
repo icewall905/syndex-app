@@ -1,0 +1,974 @@
+-- Labagent hub: registry of homelab agents + generic per-execution activity log (syndex). Idempotent.
+CREATE TABLE IF NOT EXISTS lab_settings (key text PRIMARY KEY, value text NOT NULL);
+INSERT INTO lab_settings VALUES ('webhook_token', md5(random()::text) || md5(random()::text)) ON CONFLICT DO NOTHING;
+-- new INC-H incidents go to the Dispatcher on their own (lab_health_auto_dispatch in sql/health.sql)
+INSERT INTO lab_settings VALUES ('health_auto_dispatch', 'true'), ('health_auto_dispatch_per_hour', '4') ON CONFLICT DO NOTHING;
+INSERT INTO lab_settings VALUES ('dispatcher_health_fast_path', 'off') ON CONFLICT DO NOTHING;
+-- Scout findings (the rest of the Scout lives in sql/scout.sql); here because lab_attention (LANGUAGE sql) reads it
+CREATE TABLE IF NOT EXISTS lab_scout_finding (
+  id serial PRIMARY KEY, run_id int, kind text NOT NULL CHECK (kind IN ('new','missing','back','removal','retired','polished')),
+  subject text NOT NULL, title text NOT NULL, detail jsonb NOT NULL DEFAULT '{}',
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','approved','dismissed','done')),
+  created_at timestamptz NOT NULL DEFAULT now(), decided_at timestamptz, decided_by text, note text);
+CREATE UNIQUE INDEX IF NOT EXISTS lab_scout_finding_open ON lab_scout_finding (kind, subject) WHERE status = 'open';
+-- changed: a known address answers with another MAC, opened ports or changed OS (sql/scout_inventory.sql)
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'lab_scout_finding_kind_check' AND pg_get_constraintdef(oid) LIKE '%changed%') THEN
+    ALTER TABLE lab_scout_finding DROP CONSTRAINT IF EXISTS lab_scout_finding_kind_check;
+    ALTER TABLE lab_scout_finding ADD CONSTRAINT lab_scout_finding_kind_check
+      CHECK (kind IN ('new','missing','back','removal','retired','polished','changed'));
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS lab_agent (
+  slug         text PRIMARY KEY,
+  workflow_id  text NOT NULL UNIQUE,
+  name         text NOT NULL,
+  kind         text NOT NULL DEFAULT 'generic',  -- generic | kuma | wazuh
+  description  text,
+  color        text NOT NULL DEFAULT '--s1',      -- CSS token for identity
+  icon         text NOT NULL DEFAULT 'bot',
+  agent_only   boolean NOT NULL DEFAULT false,    -- record only executions in which an agent node ran
+  enabled      boolean NOT NULL DEFAULT true,
+  sort         int NOT NULL DEFAULT 100,
+  last_exec_id bigint NOT NULL DEFAULT 0,
+  last_sync    timestamptz
+);
+ALTER TABLE lab_agent ADD COLUMN IF NOT EXISTS meta jsonb NOT NULL DEFAULT '{}';  -- active, schedules, running (from the collector)
+
+INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
+  ('wazuh', 'pending:wazuh', 'Wazuh alert agent', 'wazuh', 'Triages Wazuh security alerts (level >= 10) and recommends fixes', '--s7', 'shield', true, 10),
+  ('kuma', 'pending:kuma', 'Uptime Kuma troubleshooter', 'kuma', 'Investigates Uptime Kuma DOWN alerts over SSH and reports back', '--s2', 'pulse', false, 20),
+  ('matrix', 'pending:matrix', 'Homelab chat agent', 'generic', 'Matrix homelab super agent: answers chat requests, runs SSH and searches the KB', '--s3', 'chat', true, 30)
+ON CONFLICT (slug) DO NOTHING;
+-- Assistant page (/assistant.html, n8n syndex-assistant built by lab_build.py)
+INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
+  ('assistant', 'pending:assistant', 'Syndex Assistant', 'generic', 'Chat on the Assistant page: the whole lab loaded into context (~64k tokens), Syndex MCP and wiki, SSH checks and approved changes', '--s4', 'chat', true, 35)
+ON CONFLICT (slug) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS lab_activity (
+  slug        text NOT NULL REFERENCES lab_agent(slug) ON DELETE CASCADE,
+  exec_id     bigint NOT NULL,
+  started_at  timestamptz NOT NULL,
+  stopped_at  timestamptz,
+  status      text NOT NULL,             -- n8n execution status
+  trigger     text,                      -- what started it (user message, alert line)
+  output      text,                      -- final agent answer
+  tools       jsonb NOT NULL DEFAULT '[]',
+  tool_count  int NOT NULL DEFAULT 0,
+  tool_errors int NOT NULL DEFAULT 0,
+  llm_calls   int NOT NULL DEFAULT 0,
+  fallback    boolean NOT NULL DEFAULT false,
+  agent_ran   boolean NOT NULL DEFAULT false,
+  error       text,
+  error_node  text,
+  ack_at      timestamptz,
+  PRIMARY KEY (slug, exec_id)
+);
+CREATE INDEX IF NOT EXISTS lab_activity_started ON lab_activity (started_at DESC);
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS path jsonb;            -- [{n, type, t, ms, s}] node execution order
+CREATE OR REPLACE FUNCTION lab_run_recovered(a lab_activity) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT a.error_node IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM lab_activity b
+      WHERE b.slug = a.slug AND b.started_at > coalesce(a.stopped_at, a.started_at) AND b.status = 'success'
+        AND b.path @> jsonb_build_array(jsonb_build_object('n', a.error_node, 's', 'success')))
+    OR (coalesce(a.error, '') ~* '(connection timed out|host is unreachable|no route to host|connection refused|ETIMEDOUT|EHOSTUNREACH|ECONNREFUSED)'
+      AND EXISTS (SELECT 1 FROM lab_health_check c JOIN lab_health_state h ON h.check_id = c.id
+        WHERE c.id = lab_site('network.recovery_agent_checks')->a.slug->>a.error_node
+          AND c.enabled AND h.status = 'up' AND h.oks >= 2
+          AND h.since > coalesce(a.stopped_at, a.started_at)
+          AND h.checked_at > now() - make_interval(secs => 3 * c.interval_s)))
+  );
+$$;
+
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS models jsonb;          -- [{node, t, ms, in, out, text}] one per LLM call
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS tokens_in int NOT NULL DEFAULT 0;
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS tokens_out int NOT NULL DEFAULT 0;
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS model_ms bigint NOT NULL DEFAULT 0;
+
+-- "Dispatch agent" from the hub: a generic local-LLM agent sent at one attention item with Robin's instructions
+CREATE TABLE IF NOT EXISTS lab_dispatch (
+  id           serial PRIMARY KEY,
+  source_slug  text NOT NULL,
+  ref          text NOT NULL,
+  title        text,
+  context      jsonb NOT NULL DEFAULT '{}',
+  instructions text,
+  status       text NOT NULL DEFAULT 'queued',   -- queued | running | done | failed | skipped
+  exec_id      bigint,
+  report       jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  finished_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS lab_dispatch_ref ON lab_dispatch (source_slug, ref);
+ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS started_at timestamptz;
+ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS investigation_started_at timestamptz;
+ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS evidence_ready_at timestamptz;
+ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS decision_at timestamptz;
+ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS fast_assessment jsonb;
+
+-- Earlier versions reported closed-before-start health investigations as failures.
+UPDATE lab_dispatch d SET status = 'skipped',
+  report = d.report || jsonb_build_object('summary', CASE h.resolution
+    WHEN 'recovered' THEN 'The check recovered before the investigation started.'
+    WHEN 'check removed' THEN 'The check was removed before the investigation started.'
+    ELSE 'The health incident closed before the investigation started.' END)
+FROM lab_health_incident h
+WHERE d.source_slug = 'health' AND d.ref = h.id::text AND d.status = 'failed'
+  AND d.started_at IS NULL AND d.exec_id IS NULL
+  AND d.report->>'summary' = 'dropped: the incident resolved before an agent was free to look at it';
+
+-- ---------------------------------------------------------------- shared fix-agent queue (Dispatcher + Wazuh fix agent)
+CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS $$
+  -- Do this before expiring waiting jobs: a closed check no longer needs automatic investigation.
+  UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
+    report = jsonb_build_object('summary', CASE h.resolution
+      WHEN 'recovered' THEN 'The check recovered before the investigation started.'
+      WHEN 'check removed' THEN 'The check was removed before the investigation started.'
+      ELSE 'The health incident closed before the investigation started.' END)
+  FROM lab_health_incident h
+  WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
+    AND h.id::text = d.ref AND h.resolved_at IS NOT NULL;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_fix_sweep() RETURNS void LANGUAGE sql AS $$
+  SELECT lab_fix_skip_recovered();
+  UPDATE lab_dispatch SET status = 'failed', finished_at = now(), report = jsonb_build_object('summary', 'never finished (timed out after 90 min)')
+  WHERE status = 'running' AND coalesce(started_at, created_at) < now() - interval '90 minutes';
+  UPDATE lab_dispatch SET status = 'failed', finished_at = now(), report = jsonb_build_object('summary', 'waited in the queue for 12 h and was dropped')
+  WHERE status = 'queued' AND created_at < now() - interval '12 hours';
+  UPDATE wazuh_remediation SET status = 'failed', finished_at = now(), summary = 'waited in the queue for 12 h and was dropped'
+  WHERE status = 'queued' AND requested_at < now() - interval '12 hours';
+$$;
+
+CREATE OR REPLACE FUNCTION lab_fix_busy() RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM lab_dispatch WHERE status = 'running' AND coalesce(started_at, created_at) > now() - interval '90 minutes')
+      OR EXISTS (SELECT 1 FROM wazuh_remediation WHERE status = 'running' AND requested_at > now() - interval '60 minutes');
+$$;
+
+-- waiting jobs, oldest first
+CREATE OR REPLACE FUNCTION lab_fix_queue() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(q || jsonb_build_object('position', n) ORDER BY n), '[]') FROM (
+    SELECT q, row_number() OVER (ORDER BY q->>'at') n FROM (
+      SELECT jsonb_build_object('kind', 'dispatch', 'id', id, 'slug', 'dispatcher', 'source', source_slug, 'ref', ref, 'title', title, 'at', created_at) q
+        FROM lab_dispatch WHERE status = 'queued'
+      UNION ALL
+      SELECT jsonb_build_object('kind', 'wazuh', 'id', r.id, 'slug', 'wazuh', 'source', 'wazuh', 'ref', r.group_id::text,
+        'title', coalesce(g.display_description, g.description), 'at', r.requested_at)
+        FROM wazuh_remediation r JOIN wazuh_alert_group g ON g.id = r.group_id WHERE r.status = 'queued') x) y;
+$$;
+
+-- called when a fix agent finishes (and every 2 min by the hub): claim the next job if nothing is running
+CREATE OR REPLACE FUNCTION lab_fix_next() RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q jsonb; maintenance boolean;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+  PERFORM kuma_sweep();   -- keep run cleanup on the scheduled tick even when no Overview is open
+  PERFORM lab_fix_sweep();
+  IF lab_fix_busy() THEN RETURN jsonb_build_object('kind', 'none', 'why', 'busy'); END IF;
+  maintenance := lab_maintenance_active();
+  IF NOT maintenance THEN PERFORM lab_health_dispatch_due(); END IF;
+  SELECT job INTO q FROM jsonb_array_elements(lab_fix_queue()) AS queue(job)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM lab_dispatch d WHERE job->>'kind' = 'dispatch' AND d.id = (job->>'id')::bigint
+      AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
+      AND (maintenance OR EXISTS (
+        SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
+          AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp()))))
+  ORDER BY (job->>'position')::int LIMIT 1;
+  IF q IS NULL THEN RETURN jsonb_build_object('kind', 'none', 'why', CASE WHEN maintenance THEN 'maintenance window' ELSE 'empty' END); END IF;
+  IF q->>'kind' = 'dispatch' THEN
+    -- An Overview poll can sweep a recovered incident between selection and claim.
+    UPDATE lab_dispatch d SET status = 'running', started_at = now()
+    WHERE d.id = (q->>'id')::int AND d.status = 'queued'
+      AND NOT (d.source_slug = 'health' AND d.instructions LIKE 'Auto:%' AND EXISTS (
+        SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
+          AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp())));
+    IF NOT FOUND THEN RETURN jsonb_build_object('kind', 'none', 'why', 'dispatch no longer queued'); END IF;
+    RETURN jsonb_build_object('kind', 'dispatch', 'id', q->>'id');
+  END IF;
+  UPDATE wazuh_remediation SET status = 'running', requested_at = now() WHERE id = (q->>'id')::bigint;
+  RETURN jsonb_build_object('kind', 'wazuh', 'id', q->>'id', 'group_id', q->>'ref', 'token', wazuh_setting('webhook_token'));
+END $$;
+
+
+
+CREATE OR REPLACE FUNCTION lab_token_ok(tok text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT coalesce(tok, '') <> '' AND tok = (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+$$;
+
+-- Replay Theater reads lab_activity only: a run has a replay iff the collector stored it.
+-- Every payload that renders a replay link carries 'replay' from this, so pages never show a dead link.
+CREATE OR REPLACE FUNCTION lab_replay_ok(s text, e text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT e ~ '^[0-9]{1,18}$' AND EXISTS (SELECT 1 FROM lab_activity WHERE slug = s AND exec_id = e::bigint);
+$$;
+
+-- Collector: which agents to poll. have = runs already stored above the watermark (the watermark trails
+-- by an hour so long runs, which n8n's execution list hides while they run, are not skipped).
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'lab_agents_due' AND NOT 'have' = ANY (coalesce(proargnames, '{}'))) THEN
+    DROP FUNCTION lab_agents_due();
+  END IF;
+END $$;
+CREATE OR REPLACE FUNCTION lab_agents_due() RETURNS TABLE (slug text, workflow_id text, kind text, agent_only boolean, last_exec_id bigint, have bigint[])
+LANGUAGE sql STABLE AS $$
+  SELECT g.slug, g.workflow_id, g.kind, g.agent_only, g.last_exec_id,
+         coalesce((SELECT array_agg(a.exec_id) FROM lab_activity a WHERE a.slug = g.slug AND a.exec_id > g.last_exec_id), '{}')
+  FROM lab_agent g WHERE g.enabled AND g.workflow_id NOT LIKE 'pending:%' ORDER BY g.sort;   -- pending: workflow not pushed yet (tools/push_workflow.py --register)
+$$;
+
+-- Collector: store one agent's batch. p = {slug, watermark, runs:[...], kuma:[[exec, payload], ...]}
+CREATE OR REPLACE FUNCTION lab_ingest(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r jsonb; k jsonb; n int := 0; s text := p->>'slug';
+BEGIN
+  FOR r IN SELECT * FROM jsonb_array_elements(coalesce(p->'runs', '[]')) LOOP
+    INSERT INTO lab_activity (slug, exec_id, started_at, stopped_at, status, trigger, output, tools, tool_count, tool_errors,
+                              llm_calls, fallback, agent_ran, error, error_node, path, models, tokens_in, tokens_out, model_ms)
+    VALUES (s, (r->>'id')::bigint, (r->>'started')::timestamptz, (r->>'stopped')::timestamptz, r->>'status',
+            lab_left(r->>'trigger', 2000), lab_left(r->>'output', 8000), coalesce(r->'tools', '[]'),
+            coalesce((r->>'tool_count')::int, 0), coalesce((r->>'tool_errors')::int, 0), coalesce((r->>'llm_calls')::int, 0),
+            coalesce((r->>'fallback')::boolean, false), coalesce((r->>'agent_ran')::boolean, false),
+            lab_left(r->>'error', 2000), r->>'error_node', r->'path', r->'models',
+            coalesce((r->>'tokens_in')::int, 0), coalesce((r->>'tokens_out')::int, 0), coalesce((r->>'model_ms')::bigint, 0))
+    ON CONFLICT (slug, exec_id) DO UPDATE SET stopped_at = EXCLUDED.stopped_at, status = EXCLUDED.status,
+      trigger = EXCLUDED.trigger, output = EXCLUDED.output, tools = EXCLUDED.tools, tool_count = EXCLUDED.tool_count,
+      tool_errors = EXCLUDED.tool_errors, llm_calls = EXCLUDED.llm_calls, fallback = EXCLUDED.fallback,
+      agent_ran = EXCLUDED.agent_ran, error = EXCLUDED.error, error_node = EXCLUDED.error_node,
+      path = EXCLUDED.path, models = EXCLUDED.models, tokens_in = EXCLUDED.tokens_in, tokens_out = EXCLUDED.tokens_out,
+      model_ms = EXCLUDED.model_ms;
+    n := n + 1;
+  END LOOP;
+  FOR k IN SELECT * FROM jsonb_array_elements(coalesce(p->'kuma', '[]')) LOOP
+    PERFORM kuma_log(k->>0, k->1);
+  END LOOP;
+  UPDATE lab_agent SET last_sync = now(), meta = coalesce(p->'meta', meta),
+    last_exec_id = greatest(last_exec_id, coalesce((p->>'watermark')::bigint, 0)) WHERE slug = s;
+  DELETE FROM lab_activity WHERE started_at < now() - interval '180 days';
+  RETURN jsonb_build_object('slug', s, 'stored', n);
+END $$;
+
+-- tool args as an object: langchain tools wrap them as {"query": "<json string>"}
+CREATE OR REPLACE FUNCTION lab_tool_args(i jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF jsonb_typeof(i -> 'query') = 'string' AND left(ltrim(i ->> 'query'), 1) = '{' THEN
+    BEGIN RETURN (i ->> 'query')::jsonb; EXCEPTION WHEN others THEN RETURN i; END;
+  END IF;
+  RETURN coalesce(i, '{}');
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_run_row(a lab_activity) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('slug', a.slug, 'id', a.exec_id, 'at', a.started_at,
+    'secs', round(extract(epoch FROM a.stopped_at - a.started_at)), 'status', a.status,
+    'trigger', lab_left(a.trigger, 240), 'output', lab_left(a.output, 240), 'tool_count', a.tool_count, 'tool_errors', a.tool_errors,
+    'tools_used', (SELECT coalesce(jsonb_agg(DISTINCT t->>'tool'), '[]') FROM jsonb_array_elements(a.tools) t),
+    'llm_calls', a.llm_calls, 'fallback', a.fallback, 'error', lab_left(a.error, 300), 'error_node', a.error_node,
+    'ack', a.ack_at IS NOT NULL, 'tokens_in', a.tokens_in, 'tokens_out', a.tokens_out, 'has_path', a.path IS NOT NULL);
+$$;
+
+-- Resource alert names from a health check detail. Two formats: the engine's list diff
+-- ('HTTP 200, alerts: A, B; no longer alerts: C') and the older dump ('alerts = ["A", "B"], expected [...]').
+CREATE OR REPLACE FUNCTION lab_health_alert_items(detail text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN detail ~ '(^|, )alerts: ' THEN string_to_array(substring(detail FROM '(?:^|, )alerts: ([^;]*)'), ', ')
+    WHEN detail ~ 'alerts = \[' THEN
+      string_to_array(replace(substring(detail FROM 'alerts = \[([^\]]*)'), '"', ''), ', ')
+  END;
+$$;
+
+-- One resource alert ('GuestMemory 302', 'FilesystemCapacity /') in plain words; guests get their CMDB name.
+CREATE OR REPLACE FUNCTION lab_health_alert_phrase(entity text, item text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  kind text := split_part(item, ' ', 1);
+  arg text := nullif(substr(item, length(split_part(item, ' ', 1)) + 2), '');
+  vmid text := split_part(arg, ' ', 1);
+  rest text := nullif(substr(arg, length(split_part(arg, ' ', 1)) + 2), '');
+  guest text;
+BEGIN
+  IF kind LIKE 'Guest%' THEN
+    guest := coalesce(lab_cmdb_node('guest:' || split_part(entity, ':', 2) || ':' || vmid)->>'name', 'guest') || ' (' || vmid || ')';
+  END IF;
+  RETURN CASE kind
+    WHEN 'FilesystemCapacity' THEN 'disk ' || coalesce(arg, '') || ' nearly full'
+    WHEN 'GuestFilesystemCapacity' THEN guest || ' disk ' || coalesce(rest, '') || ' nearly full'
+    WHEN 'ProxmoxDatastoreCapacity' THEN 'datastore ' || coalesce(arg, '') || ' nearly full'
+    WHEN 'HostCpu' THEN 'CPU maxed out'
+    WHEN 'HostMemory' THEN 'memory nearly full'
+    WHEN 'GuestCpu' THEN guest || ' CPU maxed out'
+    WHEN 'GuestMemory' THEN guest || ' memory nearly full'
+    WHEN 'HostTemperature' THEN CASE WHEN arg = 'Tctl' THEN 'CPU (Tctl)' ELSE coalesce(arg, 'a') || ' sensor' END || ' running hot'
+    WHEN 'DriveTemperature' THEN 'drive ' || coalesce(arg, '') || ' running hot'
+    WHEN 'SmartFailure' THEN 'drive ' || coalesce(arg, '') || ' failing its SMART health check'
+    ELSE item
+  END;
+END $$;
+
+-- Current value of one resource alert from the detail's 'readings: A=93.2, B=91' part, with its unit.
+CREATE OR REPLACE FUNCTION lab_health_alert_reading(detail text, item text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT r.v || CASE WHEN item ~ 'Temperature' THEN ' °C' ELSE '%' END
+  FROM (SELECT split_part(x, '=', 2) AS v
+          FROM unnest(string_to_array(substring(detail FROM 'readings: ([^;]*)'), ', ')) x
+         WHERE split_part(x, '=', 1) = item LIMIT 1) r
+  WHERE r.v ~ '^-?[0-9.]+$';
+$$;
+
+-- Why a network attempt failed, in plain words (Python/OS error text from the health engine).
+CREATE OR REPLACE FUNCTION lab_health_net_reason(r text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN r ILIKE '%connection refused%' THEN 'nothing is listening on that port'
+    WHEN r ILIKE '%no route to host%' OR r ILIKE '%host is unreachable%' OR r ILIKE '%network is unreachable%' THEN 'the host is unreachable'
+    WHEN r ILIKE '%handshake%timed out%' THEN 'the secure (TLS) handshake timed out'
+    WHEN r ILIKE '%timed out%' OR r ILIKE '%timeout%' THEN 'it timed out'
+    WHEN r ILIKE '%no address associated%' OR r ILIKE '%name or service not known%' OR r ILIKE '%nodename nor servname%'
+      OR r ILIKE '%temporary failure in name resolution%' THEN 'the hostname does not resolve (DNS)'
+    WHEN r ILIKE '%certificate_verify_failed%' OR r ILIKE '%certificate verify failed%' THEN 'the certificate is not trusted'
+    WHEN r ILIKE '%connection reset%' THEN 'the connection was cut off (reset)'
+    WHEN r ILIKE '%permission denied%' THEN 'login was refused (permission denied)'
+    ELSE r
+  END;
+$$;
+
+-- An HTTP status code with what it usually means.
+CREATE OR REPLACE FUNCTION lab_http_code_text(code text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT 'HTTP ' || code || coalesce(' (' || CASE code
+    WHEN '400' THEN 'bad request' WHEN '401' THEN 'login required' WHEN '403' THEN 'access denied'
+    WHEN '404' THEN 'not found' WHEN '429' THEN 'rate limited' WHEN '500' THEN 'server error'
+    WHEN '502' THEN 'bad gateway: the app behind the proxy is not answering'
+    WHEN '503' THEN 'service unavailable' WHEN '504' THEN 'gateway timeout: the app behind the proxy took too long'
+  END || ')', '');
+$$;
+
+-- What a failing health check means, in plain words (Inbox text, titles, the CMDB health line; the raw
+-- detail stays the evidence). One rule per message in tools/health_engine.py; first match wins.
+CREATE OR REPLACE FUNCTION lab_health_detail_text(entity text, detail text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE m text[];
+BEGIN
+  IF detail IS NULL OR detail = '' THEN RETURN detail; END IF;
+  -- resource alerts from the metrics endpoint
+  IF lab_health_alert_items(detail) IS NOT NULL THEN
+    RETURN (SELECT string_agg(lab_health_alert_phrase(entity, it) || coalesce(' (' || lab_health_alert_reading(detail, it) || ')', ''), '; ' ORDER BY ord)
+              FROM unnest(lab_health_alert_items(detail)) WITH ORDINALITY u(it, ord) WHERE it <> '')
+      || CASE WHEN detail ~ 'no longer alerts: ' THEN ' (an accepted alert has cleared: '
+           || substring(detail FROM 'no longer alerts: ([^;]*)') || ')' ELSE '' END;
+  END IF;
+  -- the check could not look (SSH probe / worker side)
+  m := regexp_match(detail, '^host (\S+) unreachable over SSH \((.*)\)$');
+  IF m IS NOT NULL THEN RETURN 'could not check: host ' || m[1] || ' is not reachable over SSH (' || lab_health_net_reason(m[2]) || ')'; END IF;
+  IF detail ~ 'needs? syndex-ro v2' THEN RETURN 'could not check: the read-only probe (syndex-ro) is not installed on this host'; END IF;
+  m := regexp_match(detail, '^secret (\S+) is not set');
+  IF m IS NOT NULL THEN RETURN 'could not check: the secret ' || m[1] || ' is missing on the health worker'; END IF;
+  m := regexp_match(detail, '^cannot read (.*?): (.*)$');
+  IF m IS NOT NULL THEN RETURN 'could not check: reading ' || m[1] || ' failed (' || lab_health_net_reason(m[2]) || ')'; END IF;
+  IF detail ~ '^check crashed: ' THEN RETURN 'could not check: the check itself crashed (' || substring(detail FROM '^check crashed: (.*)$') || ')'; END IF;
+  IF detail ~ '^invalid check: ' THEN RETURN 'could not check: the check definition is invalid (' || substring(detail FROM '^invalid check: (.*)$') || ')'; END IF;
+  -- HTTP
+  m := regexp_match(detail, '^no HTTP answer: (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the web service is not answering: ' || lab_health_net_reason(m[1]); END IF;
+  m := regexp_match(detail, '^HTTP ([0-9]{3}), expected (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the web service answered ' || lab_http_code_text(m[1]) || ' instead of ' || CASE WHEN m[2] ~ '^200-[34]99$' THEN 'a normal answer (' || m[2] || ')' ELSE m[2] END; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3} but keyword ''(.*)'' not in the page$');
+  IF m IS NOT NULL THEN RETURN 'the page loaded but does not contain “' || m[1] || '”'; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3} and the page contains ''(.*)''$');
+  IF m IS NOT NULL THEN RETURN CASE WHEN m[1] ILIKE '%404 page not found%' THEN 'no route: the proxy answered “404 page not found”'
+                                    ELSE 'the page shows “' || m[1] || '”' END; END IF;
+  IF detail ~ '^HTTP [0-9]{3} but the body is not JSON' THEN RETURN 'the service answered, but not with the expected JSON'; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3} but JSON has no (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the service answered, but the field “' || m[1] || '” is missing'; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3} in ([0-9]+) ms \(slower than ([0-9]+) ms\)$');
+  IF m IS NOT NULL THEN RETURN 'slow: answered in ' || m[1] || ' ms (limit ' || m[2] || ' ms)'; END IF;
+  m := regexp_match(detail, '^HTTP [0-9]{3}, (\S+) = (.*), expected (.*)$');
+  IF m IS NOT NULL THEN RETURN '“' || m[1] || '” is ' || m[2] || ', expected ' || m[3]; END IF;
+  -- TCP
+  IF detail ~ '^TCP connection failed and no container' THEN RETURN 'the port is closed, and the container no longer exists on the host'; END IF;
+  m := regexp_match(detail, '^TCP connection failed \((.*)\)$');
+  IF m IS NOT NULL THEN RETURN 'cannot connect: ' || lab_health_net_reason(m[1]); END IF;
+  -- TLS
+  m := regexp_match(detail, '^(unverified )?certificate for (\S+) expires ([0-9-]+) \((-?[0-9]+) days\)');
+  IF m IS NOT NULL THEN RETURN CASE WHEN m[4]::int < 0 THEN 'the certificate for ' || m[2] || ' expired ' || abs(m[4]::int) || ' days ago (' || m[3] || ')'
+                                    ELSE 'the certificate for ' || m[2] || ' expires in ' || m[4] || ' days (' || m[3] || ')' END
+                              || CASE WHEN m[1] IS NOT NULL THEN ', and it is not trusted (self-signed or unknown issuer)' ELSE '' END; END IF;
+  m := regexp_match(detail, '^certificate invalid for (\S+): (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the certificate for ' || m[1] || ' is not valid: ' || m[2]; END IF;
+  m := regexp_match(detail, '^TLS handshake failed: (.*)$');
+  IF m IS NOT NULL THEN RETURN 'secure (TLS) connection failed: ' || lab_health_net_reason(m[1]); END IF;
+  m := regexp_match(detail, '^([0-9]+) of ([0-9]+) hostnames: (.*)$');
+  IF m IS NOT NULL THEN RETURN m[1] || ' of ' || m[2] || ' certificates expired, expire within days or are invalid: ' || m[3]; END IF;
+  -- DNS
+  m := regexp_match(detail, '^no DNS answer from (\S+): (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the DNS server ' || m[1] || ' did not answer (' || lab_health_net_reason(m[2]) || ')'; END IF;
+  m := regexp_match(detail, '^DNS (NXDOMAIN|SERVFAIL|REFUSED|FORMERR|NOTIMP|[0-9]+) for (.*)$');
+  IF m IS NOT NULL THEN RETURN CASE m[1] WHEN 'NXDOMAIN' THEN 'the name ' || m[2] || ' does not exist in DNS'
+                                         WHEN 'SERVFAIL' THEN 'the DNS server failed to look up ' || m[2]
+                                         WHEN 'REFUSED' THEN 'the DNS server refused to look up ' || m[2]
+                                         ELSE 'DNS error ' || m[1] || ' for ' || m[2] END || ' (' || m[1] || ')'; END IF;
+  m := regexp_match(detail, '^(\S+) returned no (\S+) record for (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the DNS server ' || m[1] || ' has no ' || m[2] || ' record for ' || m[3]; END IF;
+  m := regexp_match(detail, '^(\S+) -> (.*), expected one of (.*)$');
+  IF m IS NOT NULL THEN RETURN m[1] || ' resolves to ' || m[2] || ', expected ' || m[3]; END IF;
+  -- containers and services
+  m := regexp_match(detail, '^no container named (\S+) on (\S+)');
+  IF m IS NOT NULL THEN RETURN 'the container ' || m[1] || ' does not exist on ' || m[2] || ' (removed or renamed?)'; END IF;
+  m := regexp_match(detail, '^container restarting in a loop \(last exit (-?[0-9]+)\)');
+  IF m IS NOT NULL THEN RETURN 'the container keeps crashing and restarting (last exit code ' || m[1] || ')'; END IF;
+  m := regexp_match(detail, '^container (\w+) \(exit code (-?[0-9]+)\) since (\S+ \S+) UTC');
+  IF m IS NOT NULL THEN RETURN 'the container stopped on ' || m[3] || ' UTC (' ||
+    CASE m[2] WHEN '0' THEN 'it exited normally, exit code 0' WHEN '137' THEN 'killed: out of memory or stopped by force, exit code 137'
+              WHEN '143' THEN 'stopped by a shutdown signal, exit code 143' ELSE 'it crashed, exit code ' || m[2] END || ')'; END IF;
+  m := regexp_match(detail, '^container running but (.*)$');
+  IF m IS NOT NULL THEN RETURN 'the container is running but reports itself ' || m[1]; END IF;
+  IF detail ~ '^container running, healthcheck starting' THEN RETURN 'the container is still starting up'; END IF;
+  m := regexp_match(detail, '^(\S+) (failed|inactive|activating|deactivating|reloading) \((\S+?)(, result (\S+))?\)$');
+  IF m IS NOT NULL THEN RETURN 'the service ' || m[1] || ' ' || CASE m[2] WHEN 'failed' THEN 'has failed' WHEN 'inactive' THEN 'is not running'
+    WHEN 'activating' THEN 'is still starting' ELSE 'is ' || m[2] END || coalesce(' (' || nullif(m[5], 'success') || ')', ''); END IF;
+  -- disks and backups
+  m := regexp_match(detail, '^(\S+) filesystem is ([0-9]+)% full$');
+  IF m IS NOT NULL THEN RETURN 'disk ' || CASE m[1] WHEN 'root' THEN '/' ELSE m[1] END || ' is ' || m[2] || '% full'; END IF;
+  IF detail ~ 'latest complete snapshot is [0-9.]+ hours old' THEN
+    RETURN 'last complete backup' || coalesce(' of ' || substring(detail FROM '^\S+ ([^:]+):'), '') || ' is '
+      || CASE WHEN substring(detail FROM 'is ([0-9.]+) hours')::numeric < 48
+              THEN round(substring(detail FROM 'is ([0-9.]+) hours')::numeric) || ' hours'
+              ELSE round(substring(detail FROM 'is ([0-9.]+) hours')::numeric / 24) || ' days' END
+      || ' old' || coalesce(' (limit ' || trim_scale(round(substring(detail FROM 'limit ([0-9]+) h')::numeric / 24, 1)) || ' days)', '');
+  END IF;
+  m := regexp_match(detail, '^\S+ ([^:]+): no complete snapshot');
+  IF m IS NOT NULL THEN RETURN 'there is no complete backup of ' || m[1]; END IF;
+  m := regexp_match(detail, '^\S+ ([^:]+): latest snapshot failed PBS verification');
+  IF m IS NOT NULL THEN RETURN 'the latest backup of ' || m[1] || ' failed its verification (it may not restore)'; END IF;
+  m := regexp_match(detail, '^\S+ ([^:]+): no snapshot passed PBS verification within ([0-9]+) hours');
+  IF m IS NOT NULL THEN RETURN 'no backup of ' || m[1] || ' has been verified in the last ' || m[2] || ' hours'; END IF;
+  IF detail ~ '^the last restore test failed or none has run' THEN RETURN 'the monthly restore test failed, or has not run yet'; END IF;
+  m := regexp_match(detail, '^(\S+): no matching backup');
+  IF m IS NOT NULL THEN RETURN 'no backup found for ' || m[1]; END IF;
+  -- collected data (patches, certificates, inventory)
+  m := regexp_match(detail, '^patch data is (.*) old');
+  IF m IS NOT NULL THEN RETURN 'no fresh update data: the daily sweep last reached this host ' || m[1] || ' ago (offline?)'; END IF;
+  IF detail ~ '^no patch data for this host yet' THEN RETURN 'no update data yet: the daily sweep has not reached this host'; END IF;
+  IF detail ~ '^(no certificate data|certificate data is stale)' THEN RETURN 'no fresh certificate data (the certificate sweep has not run)'; END IF;
+  IF detail ~ '^[0-9]+ failed: ' THEN
+    RETURN split_part(detail, ' ', 1) || ' failed services or containers: ' || substring(detail FROM '^[0-9]+ failed: (.*)$');
+  END IF;
+  RETURN detail;
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_health_alert_title(i lab_health_incident) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ' · ' || CASE
+      WHEN i.kind = 'tls' AND i.first_detail ~ 'expires .* \(-[0-9]+ days?\)' THEN 'TLS certificate expired'
+      WHEN coalesce(i.last_detail, i.first_detail) LIKE 'no container named %' THEN 'container missing on ' || split_part(i.entity, ':', 2)
+      WHEN lab_health_alert_items(coalesce(i.last_detail, i.first_detail)) IS NOT NULL   -- resource alerts: the check name adds nothing
+        THEN lab_left(lab_health_detail_text(i.entity, coalesce(i.last_detail, i.first_detail)), 110)
+      ELSE i.check_name || ': ' || lab_left(lab_health_detail_text(i.entity, coalesce(i.last_detail, i.first_detail)), 100)
+    END;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_kuma_alert_title(k kuma_agent_run) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce(k.monitor, k.target, 'Kuma monitor') || ' · ' ||
+    CASE k.monitor_type WHEN 'http' THEN 'HTTP' WHEN 'port' THEN 'TCP' WHEN 'ping' THEN 'ping'
+      WHEN 'dns' THEN 'DNS' WHEN 'keyword' THEN 'HTTP keyword' ELSE 'monitor' END || ' check: ' ||
+    CASE WHEN k.alert_msg ~* 'status code [0-9]{3}' THEN 'HTTP ' || substring(lower(k.alert_msg) FROM 'status code ([0-9]{3})')
+      WHEN k.alert_msg ~* 'timed out|timeout|ETIMEDOUT' THEN 'timed out'
+      WHEN k.alert_msg ~* 'connection refused|ECONNREFUSED' THEN 'connection refused'
+      ELSE coalesce(lab_left(nullif(k.alert_msg, ''), 90), 'probe failed') END;
+$$;
+
+-- Agents sometimes put their whole JSON report into "summary": unwrap it (also when truncated) to the inner text.
+CREATE OR REPLACE FUNCTION lab_report_summary(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  IF t IS NULL OR t !~ '^\s*\{' THEN RETURN t; END IF;
+  BEGIN
+    RETURN coalesce(t::jsonb->>'summary', t);
+  EXCEPTION WHEN others THEN
+    RETURN coalesce(replace(replace(substring(t FROM '"summary"\s*:\s*"((?:[^"\\]|\\.)*)'), '\"', '"'), '\n', ' '), t);
+  END;
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_report_summary(d.report->>'summary'), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
+    'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
+    'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
+    'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
+    'position', (SELECT (q->>'position')::int FROM jsonb_array_elements(lab_fix_queue()) q WHERE q->>'kind' = 'dispatch' AND (q->>'id')::int = d.id))
+  FROM lab_dispatch d WHERE d.source_slug = src AND d.ref = r ORDER BY d.id DESC LIMIT 1;
+$$;
+
+-- Attention items across all agents, each tagged with its agent slug and with what is needed to decide
+-- Wazuh findings that share a bundle key (wazuh_bundle_key: CVE package / rule) come as one 'wazuh_bundle' row
+-- carrying the member ids; each member row names its bundle so the clients fold it under the bundle card.
+-- Resolve Scout inventory helpers at call time because that schema loads later.
+CREATE OR REPLACE FUNCTION lab_attention() RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (WITH wp AS (   -- a finding with a saved plan ready to approve stands on its own, never inside a bundle
+    SELECT g.*, wazuh_saved_plan(g.id) saved_plan FROM wazuh_inbox_open() g),
+  wz AS (
+    SELECT g.*, CASE WHEN g.saved_plan IS NULL THEN wazuh_bundle_key(g.description, g.rule_id) ELSE 'plan:' || g.id END bkey,
+           count(*) OVER (PARTITION BY CASE WHEN g.saved_plan IS NULL THEN wazuh_bundle_key(g.description, g.rule_id) ELSE 'plan:' || g.id END) bn,
+           substring(g.description FROM '^(CVE-[0-9]+-[0-9]+) affects ') cve, substring(g.description FROM '^CVE-[0-9]+-[0-9]+ affects (.+)$') pkg,
+           g.analysis->>'host_reachable' = 'false' unreachable
+    FROM wp g)
+  SELECT coalesce(jsonb_agg(x ORDER BY x->>'at' DESC), '[]') FROM (
+    SELECT jsonb_build_object('slug', c.agent, 'ref', c.id::text, 'at', c.requested_at, 'kind', 'approval',
+      'title', (CASE WHEN c.class = 'repair_plan' THEN 'Review repair plan for ' ELSE 'Approve command on ' END)
+        || coalesce(c.host, '?') || ' (' || coalesce(c.service, '?') || ')', 'detail', c.command, 'host', c.host) x
+    FROM kuma_command c WHERE c.status = 'pending'
+    UNION ALL
+    SELECT jsonb_build_object('slug', 'wazuh', 'ref', g.id::text, 'exec_id', g.exec_id, 'replay', lab_replay_ok('wazuh', g.exec_id::text), 'at', coalesce(g.analyzed_at, g.first_seen), 'title', coalesce(g.display_description, g.description),
+      'detail', coalesce(g.summary, ''), 'severity', g.severity, 'host', g.agent, 'kind', g.status, 'count', g.count,
+      'can_prepare_repair', wazuh_can_prepare_repair(g.id), 'recommendation', g.recommendations->0, 'root_cause', lab_left(g.root_cause, 600),
+      'fixing', EXISTS (SELECT 1 FROM wazuh_remediation m WHERE m.group_id = g.id AND m.status = 'running'),
+      'bundle', CASE WHEN g.bn > 1 THEN g.bkey END, 'unreachable', g.unreachable, 'saved_plan', g.saved_plan,
+      'patch_available', CASE g.analysis->>'patch_available' WHEN 'true' THEN true WHEN 'false' THEN false END,
+      'plan_decided', g.analysis->>'plan_decided' = 'true',
+      -- the newest repair/mitigation plan outcome, so the Inbox can say what ran and why it did not close the finding
+      'analysis_summary', lab_left(g.analysis->>'summary', 600), 'mitigation_applied_at', g.mitigation_applied_at,
+      'last_plan', (SELECT jsonb_build_object('at', a.ts, 'verified', coalesce((a.data->>'verified')::boolean, false),
+                      'change', g.analysis->>'cve_change', 'text', lab_left(a.text, 1500))
+                    FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.data->>'repair_plan' = 'true'
+                    ORDER BY a.ts DESC LIMIT 1)) x
+    FROM wz g
+    UNION ALL
+    SELECT jsonb_build_object('slug', 'wazuh', 'kind', 'wazuh_bundle', 'ref', b.bkey, 'at', max(coalesce(b.analyzed_at, b.first_seen)),
+      'title', CASE WHEN max(b.pkg) IS NOT NULL THEN count(DISTINCT b.cve) || ' CVE' || CASE WHEN count(DISTINCT b.cve) = 1 THEN '' ELSE 's' END || ' in ' || max(b.pkg)
+                    ELSE count(*) || ' × ' || coalesce(CASE WHEN count(DISTINCT coalesce(b.display_description, b.description)) = 1
+                         THEN max(coalesce(b.display_description, b.description)) END, max(b.description)) END
+               || CASE WHEN count(DISTINCT b.agent) = 1 THEN ' on ' || max(b.agent) ELSE ' on ' || count(DISTINCT b.agent) || ' hosts' END,
+      'count', count(*), 'ids', jsonb_agg(b.id ORDER BY b.id), 'package', max(b.pkg),
+      'hosts', jsonb_agg(DISTINCT b.agent), 'host', CASE WHEN count(DISTINCT b.agent) = 1 THEN max(b.agent) END,
+      'cves', coalesce(jsonb_agg(DISTINCT b.cve) FILTER (WHERE b.cve IS NOT NULL), '[]'),
+      'severity', (array_agg(b.severity ORDER BY wazuh_sev_rank(b.severity) DESC))[1],
+      'errors', count(*) FILTER (WHERE b.status = 'error'),
+      'plan_decided', count(*) FILTER (WHERE b.analysis->>'plan_decided' = 'true'),
+      'unreachable', count(*) FILTER (WHERE b.unreachable),
+      'no_patch', count(*) FILTER (WHERE b.analysis->>'patch_available' = 'false'),
+      'detail', mode() WITHIN GROUP (ORDER BY b.recommendations->0->>'action')) x
+    FROM wz b WHERE b.bn > 1 GROUP BY b.bkey
+    UNION ALL
+    SELECT jsonb_build_object('slug', 'kuma', 'ref', r.exec_id::text, 'at', r.received_at,
+      'title', CASE WHEN r.alert_status = 0 THEN lab_kuma_alert_title(r) ELSE coalesce(r.title, r.monitor) END, 'report_title', r.title,
+      'detail', coalesce(r.alert_msg, ''), 'host', r.monitor, 'monitor', r.monitor, 'kind', r.outcome,
+      'agent_status', r.agent_status, 'verified', r.verified, 'next_steps', lab_left(r.next_steps, 600), 'error', lab_left(r.error, 300),
+      'dispatch', lab_dispatch_state('kuma', r.exec_id::text), 'replay', lab_replay_ok('kuma', r.exec_id::text),
+      'now_up', kuma_monitor_up(r.monitor))
+    FROM kuma_agent_run r WHERE r.attention AND r.ack_at IS NULL
+    UNION ALL
+    SELECT jsonb_build_object('slug', a.slug, 'ref', a.exec_id::text, 'at', a.started_at,
+      -- a crashed execution (n8n restart / out of memory) has no failing node and no error: say so instead of "failed in ?"
+      'title', CASE WHEN a.error_node IS NOT NULL THEN 'Run failed in ' || a.error_node
+                    WHEN a.status = 'crashed' THEN 'Run crashed' ELSE 'Run stopped without an error' END
+               || coalesce(': ' || lab_left(w.title, 80), ''),
+      'detail', coalesce(lab_left(a.trigger, 300), w.title, ''), 'kind', 'error', 'run_status', a.status, 'working_on', w.title,
+      'error', lab_left(a.error, 400), 'error_node', a.error_node, 'dispatch', lab_dispatch_state(a.slug, a.exec_id::text), 'replay', true,
+      'later_ok', false)
+    FROM lab_activity a JOIN lab_agent g USING (slug)
+      LEFT JOIN LATERAL (SELECT d.title FROM lab_dispatch d WHERE a.slug = 'dispatcher' AND d.exec_id = a.exec_id LIMIT 1) w ON true
+    WHERE g.kind = 'generic' AND a.status IN ('error', 'crashed') AND a.ack_at IS NULL AND NOT lab_run_recovered(a)
+    UNION ALL
+    SELECT jsonb_build_object('slug', 'scout', 'ref', f.id::text, 'at', f.created_at, 'kind', 'scout_' || f.kind,
+      'title', coalesce(d.info->>'identity_title', f.title), 'detail', coalesce(d.info->>'text', ''), 'host', f.subject, 'scout', d.info,
+      'dispatch', CASE WHEN f.kind = 'changed' THEN lab_dispatch_state('scout', f.id::text) END)
+    FROM lab_scout_finding f
+    CROSS JOIN LATERAL (SELECT CASE WHEN f.kind = 'new' THEN lab_scout_new_context(f.subject, f.detail, f.created_at)
+                               ELSE f.detail END AS info) d
+    WHERE f.status = 'open' AND f.kind IN ('new', 'missing', 'removal', 'changed')
+  UNION ALL   -- native health incidents awaiting acknowledgment or newly escalated
+    SELECT jsonb_build_object('slug', 'health', 'ref', i.id::text, 'at', i.opened_at, 'kind', 'health_down',
+      'title', lab_health_alert_title(i),
+      'detail', i.last_detail, 'summary', lab_health_detail_text(i.entity, i.last_detail), 'host', split_part(i.entity, ':', 2), 'entity', i.entity, 'ticket', 'INC-H-' || i.id,
+      'check', i.check_name, 'check_kind', i.kind, 'fails', i.fails, 'escalated_at', i.escalated_at,
+      'carried', (SELECT count(*) FROM lab_health_incident c WHERE c.suppressed_by = i.id AND c.resolved_at IS NULL),
+      'dispatch', lab_dispatch_state('health', i.id::text))
+    FROM lab_health_incident i WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL
+      AND (i.ack_at IS NULL OR i.ack_at < i.escalated_at)
+      AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())
+  ) s);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_overview(tok text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE out jsonb;
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  PERFORM kuma_sweep();
+  PERFORM lab_fix_sweep();
+  SELECT jsonb_build_object(
+    'generated', now(),
+    'agents', (SELECT jsonb_agg(jsonb_build_object(
+        'slug', g.slug, 'name', g.name, 'kind', g.kind, 'description', g.description, 'color', g.color, 'icon', g.icon,
+        'workflow_id', g.workflow_id, 'last_sync', g.last_sync, 'meta', g.meta,
+        'runs_24h', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '24 hours'),
+        'runs_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '7 days'),
+        'errors_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.status IN ('error', 'crashed') AND a.started_at > now() - interval '7 days'),
+        'tools_7d', (SELECT coalesce(sum(tool_count), 0) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '7 days'),
+        'fallback_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.fallback AND a.started_at > now() - interval '7 days'),
+        'last_run', (SELECT max(started_at) FROM lab_activity a WHERE a.slug = g.slug),
+        'headline', CASE g.kind
+          WHEN 'wazuh' THEN (SELECT jsonb_build_object(
+              'Alert groups', count(*), 'Needs action', count(*) FILTER (WHERE status IN ('needs_action', 'error') AND snoozed_until IS NULL AND recheck_requested_at IS NULL),
+              'Not an issue', count(*) FILTER (WHERE status = 'false_positive'),
+              'Alerts 24h', (SELECT count(*) FROM wazuh_alert_event WHERE received_at > now() - interval '24 hours')) FROM wazuh_alert_group)
+          WHEN 'kuma' THEN (SELECT jsonb_build_object(
+              'Alerts', count(*), 'Agent runs', count(*) FILTER (WHERE outcome IN ('agent_report', 'agent_error', 'no_outcome')),
+              'Verified fixed', count(*) FILTER (WHERE outcome = 'agent_report' AND verified = 'up'),
+              'Down now', (SELECT count(*) FROM (SELECT DISTINCT ON (monitor) kuma_up_event(alert_status, outcome, verified) AS up FROM kuma_agent_run
+                            WHERE alert_status IN (0, 1) ORDER BY monitor, received_at DESC) l WHERE NOT up)) FROM kuma_agent_run)
+          ELSE (SELECT jsonb_build_object('Requests', count(*) FILTER (WHERE agent_ran OR status IN ('error', 'crashed')), 'Tool calls', coalesce(sum(tool_count), 0),
+              'SSH commands', coalesce(sum((SELECT count(*) FROM jsonb_array_elements(tools) t WHERE t->>'tool' ILIKE '%ssh%')), 0),
+              'Failed', count(*) FILTER (WHERE status IN ('error', 'crashed'))) FROM lab_activity a WHERE a.slug = g.slug)
+          END
+      ) ORDER BY g.sort) FROM lab_agent g WHERE g.enabled),
+    'attention', lab_attention(),
+    'pending', kuma_pending_plans(),
+    'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),
+    'late_plans', kuma_late_plans(),
+    -- the phone's watchdog alerts when this stops moving (health worker or its feed stopped)
+    'health_last_check', (SELECT max(checked_at) FROM lab_health_state),
+    'critical_recovery', (SELECT jsonb_build_object(
+      'open', count(*) FILTER (WHERE i.resolved_at IS NULL),
+      'recovered', count(*) FILTER (WHERE i.resolution = 'recovered' AND i.resolved_at >= now() - interval '7 days'),
+      'without_approval', count(*) FILTER (WHERE i.resolution = 'recovered'
+        AND i.resolved_at >= now() - interval '7 days' AND NOT EXISTS (
+          SELECT 1 FROM lab_dispatch d JOIN kuma_command k ON k.exec_id = d.exec_id AND k.agent = 'dispatcher'
+          WHERE d.source_slug = 'health' AND d.ref = i.id::text AND k.status = 'approved' AND k.decided_at <= i.resolved_at)),
+      'median_minutes', round((percentile_cont(0.5) WITHIN GROUP (
+        ORDER BY extract(epoch FROM (i.resolved_at - i.opened_at)) / 60
+      ) FILTER (WHERE i.resolution = 'recovered' AND i.resolved_at >= now() - interval '7 days'))::numeric, 1)
+    ) FROM lab_health_incident i JOIN lab_health_check c ON c.id = i.check_id
+      WHERE (c.spec->'critical' = 'true'::jsonb OR i.escalated_at IS NOT NULL) AND i.suppressed_by IS NULL),
+    'daily', (WITH days AS (
+        SELECT (now() AT TIME ZONE 'UTC')::date AS today
+      ), by_day AS (
+        SELECT (started_at AT TIME ZONE 'UTC')::date AS day, slug, count(*) AS n
+        FROM lab_activity CROSS JOIN days
+        WHERE started_at >= ((today - 29)::timestamp AT TIME ZONE 'UTC')
+          AND started_at < ((today + 1)::timestamp AT TIME ZONE 'UTC')
+          AND (agent_ran OR slug = 'kuma')
+        GROUP BY 1, 2
+      ), buckets AS (
+        SELECT day, jsonb_object_agg(slug, n) AS agents FROM by_day GROUP BY day
+      )
+      SELECT jsonb_agg(jsonb_build_object('day', (today - 29 + offset_days)::text,
+        'agents', coalesce(b.agents, '{}')) ORDER BY offset_days)
+      FROM days CROSS JOIN generate_series(0, 29) AS day_series(offset_days)
+      LEFT JOIN buckets b ON b.day = today - 29 + offset_days),
+    'status', (SELECT coalesce(jsonb_object_agg(status, n), '{}') FROM (SELECT status, count(*) n FROM lab_activity
+               WHERE started_at > now() - interval '30 days' GROUP BY 1) q),
+    'tools', (SELECT coalesce(jsonb_agg(jsonb_build_object('tool', tool, 'n', n) ORDER BY n DESC), '[]') FROM (
+        SELECT t->>'tool' tool, count(*) n FROM lab_activity a, jsonb_array_elements(a.tools) t
+        WHERE a.started_at > now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC LIMIT 12) q),
+    'tokens', (SELECT jsonb_build_object('in', coalesce(sum(tokens_in), 0), 'out', coalesce(sum(tokens_out), 0),
+        'model_secs', round(coalesce(sum(model_ms), 0) / 1000.0), 'calls', coalesce(sum(llm_calls), 0))
+        FROM lab_activity WHERE started_at > now() - interval '30 days'),
+    'fix_queue', lab_fix_queue(),
+    'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'slug', d.source_slug, 'ref', d.ref,
+        'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
+                      WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE d.title END, 'status', d.status,
+        'exec_id', d.exec_id, 'summary', coalesce(d.report->>'summary', d.report->>'error'),
+        'fix_status', d.report->>'fix_status', 'at', d.created_at,
+        'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
+        'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
+        'health_state', CASE WHEN i.id IS NOT NULL THEN CASE WHEN i.resolved_at IS NULL THEN 'open'
+                             ELSE coalesce(i.resolution, 'closed') END END,
+        'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
+        -- no "dispatch finished" notification when the plan waits in Approvals (plan_saved) or a late-plan
+        -- follow-up found the problem gone
+        'plan_decided', coalesce((d.report->>'plan_decided')::boolean, false) OR coalesce((d.report->>'plan_saved')::boolean, false)
+          OR (d.instructions LIKE 'Auto: late plan follow-up.%' AND d.report->>'fix_status' = 'not_needed')) ORDER BY d.id DESC), '[]')
+        FROM (SELECT * FROM lab_dispatch ORDER BY id DESC LIMIT 10) d
+        LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND d.ref = i.id::text
+        LEFT JOIN kuma_agent_run k ON d.source_slug = 'kuma' AND d.ref = k.exec_id::text),
+    'tools_by_agent', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (
+        SELECT slug, sum(tool_count) n FROM lab_activity WHERE started_at > now() - interval '30 days' GROUP BY 1) q),
+    'recent', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
+        SELECT * FROM lab_activity WHERE agent_ran OR status IN ('error', 'crashed') OR slug = 'kuma'
+        ORDER BY started_at DESC LIMIT 60) a)
+  ) INTO out;
+  RETURN out;
+END $$;
+
+-- Shared header data, kept read-only for page loads and polling.
+CREATE OR REPLACE FUNCTION lab_header() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'agents', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'slug', g.slug, 'name', g.name, 'color', g.color, 'icon', g.icon,
+        'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running', g.meta->'running')
+      ) ORDER BY g.sort), '[]') FROM lab_agent g WHERE g.enabled),
+    'attention_by_slug', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (
+      SELECT coalesce(item->>'slug', 'null') AS slug, count(*) AS n
+      FROM jsonb_array_elements(lab_attention()) item
+      WHERE item->>'kind' IS DISTINCT FROM 'wazuh_bundle' GROUP BY 1
+    ) counts),
+    'pending', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'agent', c.agent, 'requested_at', c.requested_at, 'command', c.command
+      ) ORDER BY c.id), '[]') FROM kuma_command c WHERE c.status = 'pending'),
+    'fix_queue', lab_fix_queue(),
+    'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
+                      WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE d.title END,
+        'status', d.status, 'exec_id', d.exec_id, 'at', d.created_at
+      ) ORDER BY d.id DESC), '[]')
+      FROM (SELECT * FROM lab_dispatch ORDER BY id DESC LIMIT 10) d
+      LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND d.ref = i.id::text
+      LEFT JOIN kuma_agent_run k ON d.source_slug = 'kuma' AND d.ref = k.exec_id::text)
+  );
+$$;
+
+-- Generic agent page (any slug); kuma also gets kuma_stats via its own call
+CREATE OR REPLACE FUNCTION lab_agent_view(tok text, s text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE out jsonb;
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  SELECT jsonb_build_object(
+    'generated', now(),
+    'agent', (SELECT to_jsonb(g) - 'last_exec_id' FROM lab_agent g WHERE g.slug = s),
+    'kpi', (SELECT jsonb_build_object('runs', count(*) FILTER (WHERE agent_ran OR status IN ('error', 'crashed') OR s = 'kuma'), 'runs_24h', count(*) FILTER (WHERE (agent_ran OR status IN ('error', 'crashed') OR s = 'kuma') AND started_at > now() - interval '24 hours'),
+        'tool_calls', coalesce(sum(tool_count), 0), 'tool_errors', coalesce(sum(tool_errors), 0),
+        'failed', count(*) FILTER (WHERE status IN ('error', 'crashed')), 'failed_open', count(*) FILTER (WHERE status IN ('error', 'crashed') AND ack_at IS NULL),
+        'tokens_in', coalesce(sum(tokens_in), 0), 'tokens_out', coalesce(sum(tokens_out), 0), 'model_secs', round(coalesce(sum(model_ms), 0) / 1000.0),
+        'fallback', count(*) FILTER (WHERE fallback), 'median_secs', (percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM stopped_at - started_at)) FILTER (WHERE agent_ran))::int,
+        'first', min(started_at)) FROM lab_activity WHERE slug = s),
+    'daily', (SELECT coalesce(jsonb_agg(x ORDER BY x->>'day'), '[]') FROM (
+        SELECT jsonb_build_object('day', d::date::text,
+          'ok', (SELECT count(*) FROM lab_activity WHERE slug = s AND agent_ran AND status = 'success' AND (started_at AT TIME ZONE 'UTC')::date = d::date),
+          'failed', (SELECT count(*) FROM lab_activity WHERE slug = s AND status IN ('error', 'crashed') AND (started_at AT TIME ZONE 'UTC')::date = d::date),
+          'tools', (SELECT coalesce(sum(tool_count), 0) FROM lab_activity WHERE slug = s AND (started_at AT TIME ZONE 'UTC')::date = d::date)) x
+        FROM generate_series((now() AT TIME ZONE 'UTC')::date - 29, (now() AT TIME ZONE 'UTC')::date, interval '1 day') d) q),
+    'tools', (SELECT coalesce(jsonb_agg(jsonb_build_object('tool', tool, 'n', n, 'err', e) ORDER BY n DESC), '[]') FROM (
+        SELECT t->>'tool' tool, count(*) n, count(*) FILTER (WHERE t->>'ok' = 'false') e FROM lab_activity a, jsonb_array_elements(a.tools) t
+        WHERE a.slug = s GROUP BY 1) q),
+    'hosts', (SELECT coalesce(jsonb_agg(jsonb_build_object('host', h, 'n', n) ORDER BY n DESC), '[]') FROM (
+        SELECT coalesce(nullif(lab_tool_args(t->'input')->>'host', ''), '(default)') h, count(*) n FROM lab_activity a, jsonb_array_elements(a.tools) t
+        WHERE a.slug = s AND lab_tool_args(t->'input') ? 'command' GROUP BY 1 ORDER BY 2 DESC LIMIT 10) q),
+    'runs', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
+        SELECT * FROM lab_activity WHERE slug = s AND (agent_ran OR status IN ('error', 'crashed') OR s = 'kuma')
+        ORDER BY started_at DESC LIMIT 300) a)
+  ) INTO out;
+  RETURN out;
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_action(tok text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE act text := a->>'action'; s text := a->>'slug'; e bigint := CASE WHEN a->>'id' ~ '^[0-9]{1,18}$' THEN (a->>'id')::bigint END; n int; r lab_activity;   -- health_* ids are text (<entity>#<name>)
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('ok', false, 'error', 'unauthorized'); END IF;
+  IF left(act, 5) = 'cmdb_' THEN RETURN lab_cmdb_operation(a);
+  ELSIF left(act, 7) = 'health_' THEN RETURN lab_health_action(a);   -- sql/health.sql
+  ELSIF left(act, 6) = 'patch_' THEN RETURN lab_patch_action(a);     -- sql/patching.sql
+  ELSIF left(act, 5) = 'wiki_' THEN RETURN lab_wiki_action(a);       -- sql/wiki.sql
+  ELSIF act = 'history' THEN
+    RETURN lab_history(a);
+  ELSIF act = 'run' THEN
+    SELECT * INTO r FROM lab_activity WHERE slug = s AND exec_id = e;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
+    RETURN jsonb_build_object('ok', true, 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
+      'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models),
+      'graph', (SELECT meta->'graph' FROM lab_agent WHERE slug = s),
+      'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
+  ELSIF act = 'dispatch' THEN
+    RETURN lab_dispatch_create(s, a->>'ref', a->>'instructions');
+  ELSIF act = 'ack' THEN
+    UPDATE lab_activity SET ack_at = now() WHERE slug = s AND exec_id = e AND ack_at IS NULL; GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'unack' THEN
+    UPDATE lab_activity SET ack_at = NULL WHERE slug = s AND exec_id = e; GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'scout_decide' THEN RETURN lab_scout_decide(a);        -- sql/scout.sql
+  ELSIF act = 'scout_restore' THEN RETURN lab_scout_restore(a);
+  ELSIF act = 'settings_set' THEN RETURN lab_settings_set(a);
+  ELSIF act = 'kuma_stats' THEN
+    RETURN kuma_stats((SELECT value FROM kuma_agent_settings WHERE key = 'webhook_token'));
+  ELSIF act LIKE 'kuma_%' THEN
+    RETURN kuma_action((SELECT value FROM kuma_agent_settings WHERE key = 'webhook_token'), a || jsonb_build_object('action', substr(act, 6)));
+  ELSE
+    RETURN jsonb_build_object('ok', false, 'error', 'unknown action');
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'changed', n);
+END $$;
+
+-- lab_view (the one GET endpoint for the hub) lives in sql/agent_api.sql, applied last.
+
+
+-- Build the context the Dispatcher gets for one attention item
+CREATE OR REPLACE FUNCTION lab_dispatch_create(src text, ref text, instr text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE ctx jsonb; ttl text; k kuma_agent_run; a lab_activity; i int; sf lab_scout_finding; hi lab_health_incident;
+BEGIN
+  IF EXISTS (SELECT 1 FROM lab_dispatch WHERE source_slug = src AND lab_dispatch.ref = lab_dispatch_create.ref AND status IN ('queued', 'running')) THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'an agent is already working on this');
+  END IF;
+  SELECT * INTO a FROM lab_activity WHERE slug = src AND exec_id::text = ref;
+  IF src = 'kuma' THEN
+    SELECT * INTO k FROM kuma_agent_run WHERE exec_id::text = ref;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'alert not found'); END IF;
+    ttl := CASE WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE coalesce(k.title, k.monitor) END;
+    ctx := jsonb_build_object('source', 'Uptime Kuma troubleshooter (monitors homelab services)',
+      'monitor', k.monitor, 'monitor_type', k.monitor_type, 'target', k.target, 'kuma_message', k.alert_msg,
+      'alert_time', k.received_at, 'outcome', kuma_outcome_group(k.outcome), 'previous_agent_status', k.agent_status,
+      'independent_probe_after_previous_agent', k.verified, 'previous_report', lab_left(k.message, 4000),
+      'previous_root_cause', k.root_cause, 'open_next_steps', k.next_steps, 'error', k.error,
+      'monitor_is_up_now', kuma_monitor_up(k.monitor),
+      'notes_from_robin', (SELECT coalesce(jsonb_agg(body ORDER BY created_at DESC), '[]') FROM kuma_agent_note WHERE monitor = k.monitor),
+      'recent_history', (SELECT coalesce(jsonb_agg(jsonb_build_object('at', received_at, 'what', coalesce(title, alert_msg)) ORDER BY received_at DESC), '[]')
+                         FROM (SELECT * FROM kuma_agent_run WHERE monitor = k.monitor ORDER BY received_at DESC LIMIT 8) h));
+  ELSIF src = 'health' THEN   -- a native health check incident INC-H-<n> (sql/health.sql)
+    SELECT * INTO hi FROM lab_health_incident WHERE id::text = ref;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'incident not found'); END IF;
+    ttl := lab_health_alert_title(hi);
+    ctx := jsonb_build_object('source', 'Syndex native health check (health/checks in the agents repo)', 'ticket', 'INC-H-' || hi.id,
+      'ci', hi.entity, 'check', (SELECT spec FROM lab_health_check WHERE id = hi.check_id), 'opened_at', hi.opened_at,
+      'first_result', hi.first_detail, 'latest_result', hi.last_detail, 'consecutive_failures', hi.fails,
+      'resolved_at', hi.resolved_at, 'other_checks_of_this_ci', lab_health_view('health_ci', hi.entity)->'checks',
+      'carried_incidents', (SELECT coalesce(jsonb_agg(jsonb_build_object('ci', entity, 'check', check_name, 'detail', last_detail)), '[]')
+                            FROM lab_health_incident WHERE suppressed_by = hi.id AND resolved_at IS NULL));
+  ELSIF src = 'ci' THEN   -- "Send agent" on a degraded/down CMDB item with no open INC-H (lab_health_action 'health_dispatch')
+    IF lab_cmdb_node(ref) IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'CMDB item not found'); END IF;
+    ttl := coalesce(lab_cmdb_node(ref)->>'name', ref) || ' is ' || coalesce((SELECT status FROM lab_cmdb_health WHERE entity = ref), 'unhealthy')
+      || coalesce(': ' || lab_left((SELECT detail FROM lab_cmdb_health WHERE entity = ref), 90), '');
+    ctx := jsonb_build_object('source', 'Syndex CMDB health (the owner pressed Send agent on this item)', 'ci', ref,
+      'ci_node', lab_cmdb_node(ref), 'health', (SELECT to_jsonb(h) FROM lab_cmdb_health h WHERE h.entity = ref),
+      'checks', lab_health_view('health_ci', ref)->'checks',
+      'recent_incidents', (SELECT coalesce(jsonb_agg(jsonb_build_object('ticket', 'INC-H-' || id, 'check', check_name, 'opened_at', opened_at,
+                             'resolved_at', resolved_at, 'detail', last_detail) ORDER BY opened_at DESC), '[]')
+                           FROM (SELECT * FROM lab_health_incident WHERE entity = ref ORDER BY opened_at DESC LIMIT 5) x));
+  ELSIF src = 'scout' THEN   -- a Scout "changed" case: look at the device (sql/scout_inventory.sql)
+    SELECT * INTO sf FROM lab_scout_finding WHERE id::text = ref;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'finding not found'); END IF;
+    ttl := sf.title;
+    ctx := jsonb_build_object('source', 'Syndex Scout (network inventory): a known device changed', 'finding', sf.title,
+      'detail', sf.detail, 'device', CASE WHEN sf.detail ? 'device_id' THEN lab_scout_devices(sf.detail->>'device_id') END);
+  ELSE
+    IF a.exec_id IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'run not found'); END IF;
+    ttl := CASE WHEN a.error_node IS NOT NULL THEN 'Run failed in ' || a.error_node WHEN a.status = 'crashed' THEN 'Run crashed' ELSE 'Run stopped without an error' END;
+    ctx := jsonb_build_object('source', (SELECT name || ': ' || coalesce(description, '') FROM lab_agent WHERE slug = src),
+      'request', a.trigger, 'answer', lab_left(a.output, 3000), 'error', a.error, 'failed_node', a.error_node, 'when', a.started_at);
+  END IF;
+  IF a.exec_id IS NOT NULL THEN
+    ctx := ctx || jsonb_build_object('previous_tool_calls', (SELECT coalesce(jsonb_agg(jsonb_build_object('tool', t->>'tool', 'input', t->'input',
+      'output', lab_left(t->>'output', 600))), '[]') FROM (SELECT t FROM jsonb_array_elements(a.tools) t LIMIT 20) q));
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+  PERFORM lab_fix_sweep();
+  INSERT INTO lab_dispatch (source_slug, ref, title, context, instructions)
+  VALUES (src, ref, ttl, ctx, nullif(lab_left(trim(coalesce(instr, '')), 2000), '')) RETURNING id INTO i;
+  -- one fix agent at a time: wait behind a running Dispatcher / Wazuh fix and anything queued earlier
+  IF lab_fix_busy() OR jsonb_array_length(lab_fix_queue()) > 1 THEN
+    RETURN jsonb_build_object('ok', true, 'run', 'queued', 'dispatch_id', i,
+      'position', (SELECT (q->>'position')::int FROM jsonb_array_elements(lab_fix_queue()) q WHERE q->>'kind' = 'dispatch' AND (q->>'id')::int = i));
+  END IF;
+  UPDATE lab_dispatch SET status = 'running', started_at = now() WHERE id = i;
+  RETURN jsonb_build_object('ok', true, 'run', 'dispatch', 'dispatch_id', i);
+END $$;
+
+-- Fetch current, exact-key evidence at the start of investigation. The original trigger context remains in the dispatch row.
+CREATE OR REPLACE FUNCTION lab_dispatch_health_evidence(incident_ref text) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'incident', i.id, 'ci', i.entity, 'check_id', i.check_id, 'kind', i.kind,
+    'resolved_at', i.resolved_at, 'resolution', i.resolution, 'suppressed_by', i.suppressed_by,
+    'check', c.spec, 'enabled', c.enabled, 'interval_s', c.interval_s,
+    'current', jsonb_build_object('status', s.status, 'detail', lab_left(s.detail, 700),
+      'at', coalesce(s.observed_at, s.checked_at), 'since', s.since, 'fails', s.fails),
+    'other_open', (SELECT count(*) FROM lab_health_incident j WHERE j.resolved_at IS NULL
+      AND j.id <> i.id AND (j.entity = i.entity OR j.suppressed_by = i.id)),
+    'other_unhealthy', (SELECT count(*) FROM lab_health_check sibling JOIN lab_health_state sample ON sample.check_id = sibling.id
+      WHERE sibling.entity = i.entity AND sibling.id <> i.check_id AND sibling.enabled
+        AND sample.status IN ('down','degraded','error')),
+    'dependencies', (SELECT coalesce(jsonb_agg(to_jsonb(dep)), '[]') FROM (
+      SELECT r.kind, r.parent AS ci, r.confidence, h.status, h.checked_at
+      FROM lab_cmdb_relation r LEFT JOIN lab_cmdb_health h ON h.entity = r.parent
+      WHERE r.child = i.entity AND r.state = 'current'
+        AND r.kind IN ('hosted_on','runs_on','depends_on','uses_storage','resolves_to','reachable_via')
+      ORDER BY (h.status IS NOT NULL AND h.status <> 'up') DESC, r.kind, r.parent LIMIT 9
+    ) dep),
+    'wiki', (SELECT coalesce(jsonb_agg(to_jsonb(wiki)), '[]') FROM (
+      SELECT p.slug, p.rev, p.title, lab_left(p.body, 750) AS excerpt
+      FROM lab_wiki_link l JOIN lab_wiki_page p ON p.slug = l.from_slug
+      WHERE l.target = 'ci:' || i.entity AND p.deleted_at IS NULL
+      ORDER BY p.updated_at DESC, p.slug LIMIT 2
+    ) wiki),
+    'history', (SELECT coalesce(jsonb_agg(to_jsonb(previous) ORDER BY previous.opened_at DESC), '[]') FROM (
+      SELECT j.id, j.opened_at, j.resolution, lab_left(j.last_detail, 250) AS detail,
+        (SELECT lab_left(d.report->>'summary', 500) FROM lab_dispatch d
+          WHERE d.source_slug = 'health' AND d.ref = j.id::text AND d.report IS NOT NULL
+          ORDER BY d.id DESC LIMIT 1) AS previous_report
+      FROM lab_health_incident j WHERE j.entity = i.entity AND j.check_id = i.check_id AND j.id <> i.id
+      ORDER BY j.opened_at DESC LIMIT 3
+    ) previous))
+  FROM lab_health_incident i LEFT JOIN lab_health_check c ON c.id = i.check_id AND c.entity = i.entity
+  LEFT JOIN lab_health_state s ON s.check_id = c.id
+  WHERE i.id = CASE WHEN incident_ref ~ '^[0-9]{1,18}$' THEN incident_ref::bigint END;
+$$;
+
+-- Dispatcher workflow: bind the job to its execution once, then assemble current evidence.
+CREATE OR REPLACE FUNCTION lab_dispatch_start(did int, exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; evidence jsonb; fast_mode text;
+BEGIN
+  UPDATE lab_dispatch SET started_at = coalesce(started_at, now()), exec_id = nullif(exec, '')::bigint,
+    investigation_started_at = coalesce(investigation_started_at, clock_timestamp())
+  WHERE id = did AND status = 'running' AND (exec_id IS NULL OR exec_id = nullif(exec, '')::bigint)
+  RETURNING * INTO d;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF d.source_slug = 'health' THEN
+    evidence := lab_dispatch_health_evidence(d.ref);
+    SELECT value INTO fast_mode FROM lab_settings WHERE key = 'dispatcher_health_fast_path';
+  END IF;
+  UPDATE lab_dispatch SET evidence_ready_at = coalesce(evidence_ready_at, clock_timestamp()) WHERE id = d.id;
+  RETURN jsonb_build_object('id', d.id, 'title', d.title, 'source', d.source_slug, 'ref', d.ref,
+    'context', d.context, 'instructions', d.instructions, 'evidence', evidence, 'fast_mode', fast_mode);
+END $$;
+
+-- Publish the first decision before waiting for a repair approval. Repeated publication keeps the original timing.
+CREATE OR REPLACE FUNCTION lab_dispatch_publish(did int, exec bigint, decision jsonb) RETURNS boolean LANGUAGE sql AS $$
+  WITH published AS (
+    UPDATE lab_dispatch SET decision_at = clock_timestamp(), report = decision
+    WHERE id = did AND exec_id = exec AND status = 'running' AND decision_at IS NULL
+    RETURNING 1
+  ) SELECT EXISTS (SELECT FROM published);
+$$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_record_fast(did int, exec bigint, assessment jsonb) RETURNS boolean LANGUAGE sql AS $$
+  WITH recorded AS (
+    UPDATE lab_dispatch SET fast_assessment = assessment || jsonb_build_object('at', clock_timestamp())
+    WHERE id = did AND exec_id = exec AND status = 'running' AND fast_assessment IS NULL
+    RETURNING 1
+  ) SELECT EXISTS (SELECT FROM recorded);
+$$;
+
+-- Dispatcher workflow: store the report; a verified fix closes the item it was sent for
+CREATE OR REPLACE FUNCTION lab_dispatch_done(did int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; fixed boolean := NOT failed AND lower(coalesce(rep->>'fix_status', '')) IN ('fixed', 'not_needed');
+BEGIN
+  UPDATE lab_dispatch SET status = CASE WHEN failed THEN 'failed' ELSE 'done' END, report = rep, finished_at = now(),
+    decision_at = coalesce(decision_at, clock_timestamp())
+  WHERE id = did RETURNING * INTO d;
+  IF fixed AND d.source_slug = 'kuma' THEN
+    UPDATE kuma_agent_run SET ack_at = now(), ack_note = 'resolved by dispatcher #' || did WHERE exec_id::text = d.ref AND ack_at IS NULL;
+  ELSIF fixed AND d.source_slug = 'health' THEN
+    UPDATE lab_health_incident SET ack_at = now(),
+      ack_note = CASE WHEN lower(rep->>'fix_status') = 'fixed' THEN 'fixed by dispatcher #'
+                      ELSE 'verified by dispatcher #' END || did
+    WHERE id::text = d.ref AND ack_at IS NULL;
+  ELSIF fixed THEN
+    UPDATE lab_activity SET ack_at = now() WHERE slug = d.source_slug AND exec_id::text = d.ref AND ack_at IS NULL;
+  END IF;
+  RETURN jsonb_build_object('id', did, 'title', d.title, 'fixed', fixed,
+    'gotify_title', CASE WHEN failed THEN '⚠ Dispatcher failed · ' ELSE CASE WHEN fixed THEN '✅ Dispatcher fixed · ' ELSE '🧭 Dispatcher report · ' END END || lab_left(coalesce(d.title, ''), 80),
+    'gotify_message', lab_left(coalesce(rep->>'summary', rep->>'error', '(no summary)'), 2000) || E'\n\n' || coalesce(lab_site_text('site.hub_url'), '') || '/agent.html?slug=dispatcher#run' || coalesce(d.exec_id::text, ''));
+END $$;
+
+
+-- History: every agent run across all agents, filterable (agent, period, status, search), newest first
+CREATE OR REPLACE FUNCTION lab_history(a jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH p AS (SELECT nullif(a->>'slug', '') slug, coalesce(nullif(a->>'period', ''), '7d') period, coalesce(nullif(a->>'f', ''), 'all') f,
+                    lower(nullif(a->>'q', '')) q, least(coalesce((a->>'limit')::int, 200), 1000) lim),
+  base AS (
+    SELECT x.* FROM lab_activity x, p
+    WHERE (p.slug IS NULL OR x.slug = p.slug)
+      AND x.started_at > now() - CASE p.period WHEN '24h' THEN interval '24 hours' WHEN '7d' THEN interval '7 days' WHEN '30d' THEN interval '30 days' ELSE interval '100 years' END
+      AND (p.q IS NULL OR lower(coalesce(x.trigger, '') || ' ' || coalesce(x.output, '') || ' ' || coalesce(x.error, '') || ' ' || x.tools::text) LIKE '%' || p.q || '%')),
+  f AS (
+    SELECT b.* FROM base b, p WHERE CASE p.f WHEN 'failed' THEN b.status IN ('error', 'crashed') WHEN 'tools' THEN b.tool_count > 0
+      WHEN 'ssh' THEN b.tools::text ILIKE '%ssh%' WHEN 'fallback' THEN b.fallback WHEN 'llm' THEN b.llm_calls > 0 OR b.tool_count > 0 WHEN 'open' THEN b.status IN ('error', 'crashed') AND b.ack_at IS NULL ELSE true END)
+  SELECT jsonb_build_object('ok', true,
+    'total', (SELECT count(*) FROM f),
+    'counts', jsonb_build_object('all', (SELECT count(*) FROM base), 'failed', (SELECT count(*) FROM base WHERE status IN ('error', 'crashed')),
+       'tools', (SELECT count(*) FROM base WHERE tool_count > 0), 'ssh', (SELECT count(*) FROM base WHERE tools::text ILIKE '%ssh%'),
+       'fallback', (SELECT count(*) FROM base WHERE fallback), 'llm', (SELECT count(*) FROM base WHERE llm_calls > 0 OR tool_count > 0), 'open', (SELECT count(*) FROM base WHERE status IN ('error', 'crashed') AND ack_at IS NULL)),
+    'by_agent', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (SELECT slug, count(*) n FROM f GROUP BY slug) s),
+    'tokens', (SELECT coalesce(sum(tokens_in + tokens_out), 0) FROM f),
+    'tool_calls', (SELECT coalesce(sum(tool_count), 0) FROM f),
+    'daily', (SELECT coalesce(jsonb_agg(jsonb_build_object('day', d, 'agents', ag) ORDER BY d), '[]') FROM (
+        SELECT started_at::date::text d, jsonb_object_agg(slug, n) ag FROM (SELECT started_at::date AS started_at, slug, count(*) n FROM f GROUP BY 1, 2) z GROUP BY 1) y),
+    'runs', (SELECT coalesce(jsonb_agg(lab_run_row(r) ORDER BY r.started_at DESC), '[]') FROM (SELECT * FROM f ORDER BY started_at DESC LIMIT (SELECT lim FROM p)) r))
+$$;

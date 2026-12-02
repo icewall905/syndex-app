@@ -1,0 +1,572 @@
+-- Uptime Kuma agent run log + dashboard API (syndex). Idempotent.
+CREATE TABLE IF NOT EXISTS kuma_agent_settings (key text PRIMARY KEY, value text NOT NULL);
+INSERT INTO kuma_agent_settings VALUES ('webhook_token', md5(random()::text) || md5(random()::text)) ON CONFLICT DO NOTHING;
+INSERT INTO kuma_agent_settings VALUES ('no_outcome_minutes', '45') ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS kuma_agent_run (
+  exec_id      bigint PRIMARY KEY,
+  received_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  monitor      text,
+  monitor_type text,
+  target       text,
+  alert_status int,            -- Kuma heartbeat: 0 down, 1 up, 2 pending, 3 maintenance
+  alert_msg    text,
+  outcome      text NOT NULL DEFAULT 'running',
+  title        text,
+  message      text,
+  priority     int,
+  agent_status text,
+  verified     text,
+  root_cause   text,
+  actions      jsonb,
+  next_steps   text,
+  kb_note      text,
+  error        text,
+  attention    boolean NOT NULL DEFAULT false,
+  ack_at       timestamptz,
+  ack_note     text
+);
+CREATE INDEX IF NOT EXISTS kuma_agent_run_recv ON kuma_agent_run (received_at DESC);
+CREATE INDEX IF NOT EXISTS kuma_agent_run_mon ON kuma_agent_run (monitor, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS kuma_agent_note (
+  id         serial PRIMARY KEY,
+  monitor    text NOT NULL,
+  exec_id    bigint,
+  body       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS kuma_mute (
+  monitor    text PRIMARY KEY,
+  until      timestamptz,              -- NULL = forever
+  reason     text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- Is a monitor up, judged from its latest DOWN/UP event? Kuma sends no UP after a blip or a reboot recovery,
+-- and an agent run whose independent probe passed also means it is up again.
+CREATE OR REPLACE FUNCTION kuma_up_event(st int, outcome text, verified text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT st = 1 OR coalesce(outcome, '') IN ('blip', 'reboot_window', 'reboot_all_clear', 'reboot_dup', 'external_back_up', 'recovered') OR coalesce(verified, '') = 'up';
+$$;
+CREATE OR REPLACE FUNCTION kuma_monitor_up(m text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT kuma_up_event(alert_status, outcome, verified) FROM kuma_agent_run WHERE monitor = m AND alert_status IN (0, 1) ORDER BY received_at DESC LIMIT 1;
+$$;
+CREATE OR REPLACE FUNCTION kuma_muted(m text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM kuma_mute WHERE monitor = m AND (until IS NULL OR until > now()));
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_token_ok(tok text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT coalesce(tok, '') <> '' AND tok = (SELECT value FROM kuma_agent_settings WHERE key = 'webhook_token');
+$$;
+
+-- Called from the Kuma workflow: once on receipt ('received'), once per outcome node.
+CREATE OR REPLACE FUNCTION kuma_log(exec text, p jsonb) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  k text := coalesce(p->>'kind', 'received');
+  e bigint := exec::bigint;
+  pri int := nullif(p->>'priority', '')::int;
+BEGIN
+  IF k = 'received' THEN
+    INSERT INTO kuma_agent_run (exec_id, received_at, monitor, monitor_type, target, alert_status, alert_msg, outcome)
+    VALUES (e, coalesce((p->>'at')::timestamptz, now()), p->>'monitor', p->>'monitor_type', p->>'target',
+            nullif(p->>'alert_status', '')::int, lab_left(p->>'alert_msg', 1000),
+            CASE nullif(p->>'alert_status', '')::int WHEN 0 THEN 'running' WHEN 1 THEN 'recovered' ELSE 'other' END)
+    ON CONFLICT (exec_id) DO UPDATE SET
+      monitor = EXCLUDED.monitor, monitor_type = EXCLUDED.monitor_type, target = EXCLUDED.target,
+      alert_status = EXCLUDED.alert_status, alert_msg = EXCLUDED.alert_msg, received_at = EXCLUDED.received_at;
+    RETURN 'ok';
+  END IF;
+  INSERT INTO kuma_agent_run (exec_id, outcome) VALUES (e, k) ON CONFLICT (exec_id) DO NOTHING;
+  UPDATE kuma_agent_run SET
+    outcome      = k,
+    updated_at   = coalesce((p->>'at')::timestamptz, now()),
+    title        = coalesce(lab_left(p->>'title', 300), title),
+    message      = coalesce(lab_left(p->>'message', 8000), message),
+    priority     = coalesce(pri, priority),
+    agent_status = coalesce(p->>'agent_status', agent_status),
+    verified     = coalesce(p->>'verified', verified),
+    root_cause   = coalesce(lab_left(p->>'root_cause', 3000), root_cause),
+    actions      = coalesce(CASE WHEN jsonb_typeof(p->'actions') = 'array' THEN p->'actions' END, actions),
+    next_steps   = coalesce(lab_left(p->>'next_steps', 3000), next_steps),
+    kb_note      = coalesce(lab_left(p->>'kb_note', 3000), kb_note),
+    error        = coalesce(lab_left(p->>'error', 2000), error),
+    -- the agent's own Gotify priority is the urgency signal: >=7 means "a human should look"
+    attention    = CASE WHEN k = 'investigating' THEN false
+                        ELSE coalesce(pri, priority, 0) >= 7 OR k IN ('no_outcome', 'agent_error') END
+  WHERE exec_id = e;
+  -- muted monitors never ask for attention (ack instead of unflag, so the history stays honest)
+  UPDATE kuma_agent_run SET ack_at = now(), ack_note = 'muted: ' || coalesce((SELECT reason FROM kuma_mute WHERE monitor = kuma_agent_run.monitor), '')
+  WHERE exec_id = e AND attention AND ack_at IS NULL AND kuma_muted(monitor);
+  RETURN 'ok';
+END $$;
+
+-- Down alerts that never reached an outcome node (LLM error, crash) become 'no_outcome'.
+CREATE OR REPLACE FUNCTION kuma_sweep() RETURNS int LANGUAGE sql AS $$
+  WITH u AS (
+    UPDATE kuma_agent_run SET outcome = 'no_outcome', attention = true, updated_at = now(),
+      title = coalesce(title, '[' || coalesce(monitor, '?') || '] no report - the run ended without an outcome')
+    WHERE outcome IN ('running', 'investigating')
+      AND received_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'no_outcome_minutes'))
+    RETURNING 1)
+  SELECT count(*)::int FROM u;
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_outcome_group(o text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN o IN ('agent_report') THEN 'Agent investigated'
+    WHEN o IN ('agent_error', 'no_outcome') THEN 'Agent failed'
+    WHEN o IN ('not_investigated') THEN 'Not investigated'
+    WHEN o IN ('blip', 'reboot_window') THEN 'Short blip'
+    WHEN o IN ('reboot_all_clear', 'reboot_dup') THEN 'Host reboot'
+    WHEN o IN ('external_outage', 'external_back_up') THEN 'External outage'
+    WHEN o IN ('recovered') THEN 'Back up'
+    WHEN o IN ('running', 'investigating') THEN 'In progress'
+    ELSE 'Other' END;
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_run_row(r kuma_agent_run) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'id', r.exec_id, 'at', r.received_at, 'done', r.updated_at, 'monitor', r.monitor, 'type', r.monitor_type,
+    'status', r.alert_status, 'msg', lab_left(r.alert_msg, 200), 'outcome', r.outcome, 'group', kuma_outcome_group(r.outcome),
+    'title', r.title, 'priority', r.priority, 'agent_status', r.agent_status, 'verified', r.verified,
+    'attention', r.attention, 'ack', r.ack_at IS NOT NULL, 'ack_note', r.ack_note, 'replay', lab_replay_ok('kuma', r.exec_id::text),
+    'next_steps', lab_left(r.next_steps, 400), 'error', lab_left(r.error, 300), 'muted', kuma_muted(r.monitor),
+    'secs', CASE WHEN r.outcome IN ('agent_report', 'agent_error') THEN round(extract(epoch FROM r.updated_at - r.received_at)) END);
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_stats(tok text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE out jsonb;
+BEGIN
+  IF NOT kuma_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  PERFORM kuma_sweep();
+  WITH last AS (
+    SELECT DISTINCT ON (monitor) monitor, alert_status, received_at, outcome, kuma_up_event(alert_status, outcome, verified) AS up
+    FROM kuma_agent_run WHERE monitor IS NOT NULL AND alert_status IN (0, 1)
+    ORDER BY monitor, received_at DESC)
+  SELECT jsonb_build_object(
+    'generated', now(),
+    'kpi', (SELECT jsonb_build_object(
+        'runs', count(*),
+        'runs_24h', count(*) FILTER (WHERE received_at > now() - interval '24 hours'),
+        'down_alerts', count(*) FILTER (WHERE alert_status = 0),
+        'agent_runs', count(*) FILTER (WHERE outcome IN ('agent_report', 'agent_error', 'no_outcome')),
+        'agent_ok', count(*) FILTER (WHERE outcome = 'agent_report' AND (verified = 'up' OR agent_status IN ('fixed', 'recovered_on_its_own', 'mitigated'))),
+        'agent_failed', count(*) FILTER (WHERE outcome IN ('agent_error', 'no_outcome')),
+        'handled_without_agent', count(*) FILTER (WHERE outcome IN ('blip', 'reboot_window', 'reboot_all_clear', 'reboot_dup', 'external_outage', 'not_investigated')),
+        'attention', count(*) FILTER (WHERE attention AND ack_at IS NULL),
+        'median_agent_secs', (percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM updated_at - received_at))
+                              FILTER (WHERE outcome = 'agent_report'))::int,
+        'down_now', (SELECT count(*) FROM last WHERE NOT up),
+        'first', min(received_at)) FROM kuma_agent_run),
+    'down_now', (SELECT coalesce(jsonb_agg(jsonb_build_object('monitor', monitor, 'since', received_at, 'outcome', outcome) ORDER BY received_at), '[]') FROM last WHERE NOT up),
+    'daily', (SELECT coalesce(jsonb_agg(x ORDER BY x->>'day'), '[]') FROM (
+        SELECT jsonb_build_object('day', d::date::text, 'groups', coalesce((
+          SELECT jsonb_object_agg(g, n) FROM (SELECT kuma_outcome_group(outcome) g, count(*) n FROM kuma_agent_run
+            WHERE (received_at AT TIME ZONE 'UTC')::date = d::date GROUP BY 1) q), '{}')) x
+        FROM generate_series((now() AT TIME ZONE 'UTC')::date - 29, (now() AT TIME ZONE 'UTC')::date, interval '1 day') d) s),
+    'hours', (SELECT jsonb_agg(coalesce(n, 0) ORDER BY h) FROM generate_series(0, 23) h LEFT JOIN (
+        SELECT extract(hour FROM received_at AT TIME ZONE 'UTC')::int hh, count(*) n FROM kuma_agent_run
+        WHERE alert_status = 0 GROUP BY 1) q ON q.hh = h),
+    'outcomes', (SELECT coalesce(jsonb_object_agg(g, n), '{}') FROM (SELECT kuma_outcome_group(outcome) g, count(*) n FROM kuma_agent_run GROUP BY 1) q),
+    'agent_results', (SELECT coalesce(jsonb_object_agg(g, n), '{}') FROM (
+        SELECT CASE WHEN outcome <> 'agent_report' THEN 'Failed / no report'
+                    WHEN verified = 'up' THEN 'Verified up'
+                    WHEN verified = 'down' THEN 'Still down'
+                    WHEN agent_status IN ('fixed', 'recovered_on_its_own', 'mitigated') THEN 'Claimed fixed'
+                    ELSE 'Needs a human' END g, count(*) n
+        FROM kuma_agent_run WHERE outcome IN ('agent_report', 'agent_error', 'no_outcome') GROUP BY 1) q),
+    'monitors', (SELECT coalesce(jsonb_agg(m ORDER BY (m->>'down')::int DESC, m->>'monitor'), '[]') FROM (
+        SELECT jsonb_build_object('monitor', r.monitor, 'type', max(r.monitor_type), 'target', max(r.target),
+          'down', count(*) FILTER (WHERE r.alert_status = 0),
+          'agent', count(*) FILTER (WHERE r.outcome IN ('agent_report', 'agent_error', 'no_outcome')),
+          'attention', count(*) FILTER (WHERE r.attention AND r.ack_at IS NULL),
+          'last_at', max(r.received_at),
+          'state', (SELECT CASE WHEN up THEN 'up' ELSE 'down' END FROM last WHERE last.monitor = r.monitor),
+          'notes', (SELECT count(*) FROM kuma_agent_note n WHERE n.monitor = r.monitor)) m
+        FROM kuma_agent_run r WHERE r.monitor IS NOT NULL GROUP BY r.monitor) s),
+    'attention', (SELECT coalesce(jsonb_agg(kuma_run_row(r) || jsonb_build_object('now_up', l.up) ORDER BY r.received_at DESC), '[]')
+                  FROM kuma_agent_run r LEFT JOIN last l ON l.monitor = r.monitor WHERE r.attention AND r.ack_at IS NULL),
+    'runs', (SELECT coalesce(jsonb_agg(kuma_run_row(r) ORDER BY r.received_at DESC), '[]') FROM (
+        SELECT * FROM kuma_agent_run ORDER BY received_at DESC LIMIT 400) r),
+    'approval_mode', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode'),
+    'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),
+    'pending', (SELECT coalesce(jsonb_agg(to_jsonb(c) || jsonb_build_object('snooze', kuma_snooze_target(c)) ORDER BY c.id), '[]') FROM kuma_command c WHERE c.status = 'pending'),
+    'commands', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.id DESC), '[]') FROM (SELECT * FROM kuma_command ORDER BY id DESC LIMIT 100) c),
+    'muted', (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at DESC), '[]') FROM kuma_mute m WHERE m.until IS NULL OR m.until > now())
+  ) INTO out;
+  RETURN out;
+END $$;
+
+-- What "Snooze 1 day / 7 days" on an approval card silences: the open health incident or the Kuma monitor the plan is for.
+-- NULL when the plan has no such source (Wazuh has its own snooze, overseer plans are one-offs).
+CREATE OR REPLACE FUNCTION kuma_snooze_target(c kuma_command) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(
+    (SELECT CASE d.source_slug
+       WHEN 'health' THEN (SELECT jsonb_build_object('kind', 'health', 'ref', h.id::text, 'label', h.check_name || ' check', 'until', h.snoozed_until)
+                           FROM lab_health_incident h WHERE h.id::text = d.ref AND h.resolved_at IS NULL)
+       WHEN 'kuma' THEN (SELECT jsonb_build_object('kind', 'kuma', 'ref', k.monitor, 'label', 'Kuma monitor ' || k.monitor)
+                         FROM kuma_agent_run k WHERE k.exec_id::text = d.ref) END
+     FROM lab_dispatch d WHERE c.exec_id IS NOT NULL AND d.exec_id = c.exec_id ORDER BY d.id DESC LIMIT 1),
+    (SELECT jsonb_build_object('kind', 'kuma', 'ref', k.monitor, 'label', 'Kuma monitor ' || k.monitor)
+     FROM kuma_agent_run k WHERE c.agent = 'kuma' AND k.exec_id = c.exec_id));
+$$;
+
+-- Only retain plans with a stale-state exit and a current target. The execution path
+-- and the Inbox share this predicate so old links cannot run superseded plans.
+CREATE OR REPLACE FUNCTION kuma_saved_plan_current(c kuma_command) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT c.status = 'expired' AND c.class = 'repair_plan' AND c.agent <> 'wazuh'
+    AND position('PLAN_STALE' in c.command) > 0
+    AND NOT EXISTS (SELECT 1 FROM lab_dispatch d JOIN lab_health_incident h ON h.id::text = d.ref
+                    WHERE d.exec_id = c.exec_id AND d.source_slug = 'health'
+                      AND (h.resolved_at IS NOT NULL OR h.snoozed_until > now()))
+    AND NOT EXISTS (SELECT 1 FROM kuma_command n WHERE n.class = 'repair_plan' AND n.id > c.id
+           AND n.host = c.host AND n.service IS NOT DISTINCT FROM c.service AND n.status <> 'preapproved');
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_action(tok text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE lc kuma_command;
+  tgt jsonb; snooze_until timestamptz;
+  act text := a->>'action';
+  e bigint := nullif(a->>'id', '')::bigint;
+  mon text := nullif(a->>'monitor', '');
+  n int;
+  ids jsonb;
+  rr kuma_agent_run;
+BEGIN
+  IF NOT kuma_token_ok(tok) THEN RETURN jsonb_build_object('ok', false, 'error', 'unauthorized'); END IF;
+  IF act = 'detail' THEN
+    SELECT * INTO rr FROM kuma_agent_run WHERE exec_id = e;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
+    RETURN jsonb_build_object('ok', true, 'run', to_jsonb(rr) || kuma_run_row(rr),
+      'history', (SELECT coalesce(jsonb_agg(kuma_run_row(h) ORDER BY h.received_at DESC), '[]') FROM (
+          SELECT * FROM kuma_agent_run WHERE monitor = rr.monitor AND exec_id <> rr.exec_id ORDER BY received_at DESC LIMIT 30) h),
+      'notes', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'body', body, 'at', created_at, 'exec_id', exec_id) ORDER BY created_at DESC), '[]')
+                FROM kuma_agent_note WHERE monitor = rr.monitor),
+      'commands', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.id), '[]') FROM kuma_command c WHERE c.exec_id = rr.exec_id),
+      'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'instructions', d.instructions,
+                       'summary', d.report->>'summary', 'fix_status', d.report->>'fix_status', 'at', d.created_at) ORDER BY d.id DESC), '[]')
+                     FROM lab_dispatch d WHERE d.source_slug = 'kuma' AND d.ref = rr.exec_id::text));
+  ELSIF act = 'monitor' THEN
+    RETURN jsonb_build_object('ok', true, 'monitor', mon,
+      'runs', (SELECT coalesce(jsonb_agg(kuma_run_row(h) ORDER BY h.received_at DESC), '[]') FROM (
+          SELECT * FROM kuma_agent_run WHERE monitor = mon ORDER BY received_at DESC LIMIT 60) h),
+      'notes', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'body', body, 'at', created_at, 'exec_id', exec_id) ORDER BY created_at DESC), '[]')
+                FROM kuma_agent_note WHERE monitor = mon));
+  ELSIF act = 'ack' THEN
+    UPDATE kuma_agent_run SET ack_at = now(), ack_note = nullif(lab_left(a->>'note', 1000), '') WHERE exec_id = e AND ack_at IS NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'unack' THEN
+    UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL WHERE exec_id = e;
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'ack_monitor' THEN
+    WITH u AS (UPDATE kuma_agent_run SET ack_at = now(), ack_note = coalesce(nullif(lab_left(a->>'note', 1000), ''), 'bulk acknowledge')
+      WHERE monitor = mon AND attention AND ack_at IS NULL RETURNING exec_id)
+    SELECT count(*), coalesce(jsonb_agg(exec_id), '[]') INTO n, ids FROM u;
+  ELSIF act = 'ack_all_up' THEN
+    -- acknowledge every open item whose monitor is up again (alias t: "r" would clash with nothing now, but stay explicit)
+    WITH u AS (UPDATE kuma_agent_run t SET ack_at = now(), ack_note = 'monitor is up again'
+      WHERE t.attention AND t.ack_at IS NULL AND kuma_monitor_up(t.monitor)
+      RETURNING t.exec_id)
+    SELECT count(*), coalesce(jsonb_agg(exec_id), '[]') INTO n, ids FROM u;
+  ELSIF act = 'unack_ids' THEN
+    UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL
+    WHERE exec_id IN (SELECT (x #>> '{}')::bigint FROM jsonb_array_elements(coalesce(a->'ids', '[]')) x);
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'mute' THEN
+    IF mon IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'monitor required'); END IF;
+    INSERT INTO kuma_mute (monitor, until, reason) VALUES (mon,
+      CASE WHEN coalesce(a->>'days', '') IN ('', '0', 'forever') THEN NULL ELSE now() + make_interval(days => (a->>'days')::int) END,
+      nullif(lab_left(a->>'reason', 500), ''))
+    ON CONFLICT (monitor) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason, created_at = now();
+    WITH u AS (UPDATE kuma_agent_run SET ack_at = now(), ack_note = 'muted: ' || coalesce(nullif(a->>'reason', ''), 'no reason')
+      WHERE monitor = mon AND attention AND ack_at IS NULL RETURNING exec_id)
+    SELECT count(*), coalesce(jsonb_agg(exec_id), '[]') INTO n, ids FROM u;
+  ELSIF act = 'unmute' THEN
+    DELETE FROM kuma_mute WHERE monitor = mon;
+    UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL WHERE monitor = mon AND ack_note LIKE 'muted:%';
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act IN ('approve', 'deny') THEN
+    UPDATE kuma_command SET status = CASE act WHEN 'approve' THEN 'approved' ELSE 'denied' END, decided_at = now(),
+      note = nullif(lab_left(a->>'note', 1000), '')
+    WHERE id = (a->>'command_id')::int AND status = 'pending'
+      AND requested_at + make_interval(mins => coalesce(
+        (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15
+      )) > now();
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n = 0 THEN
+      -- No approval deadline for repair plans that re-check their own preconditions (PLAN_STALE): once the agent has
+      -- stopped waiting, Approve runs the saved script (run_late) and Deny dismisses it.
+      UPDATE kuma_command SET status = 'expired', decided_at = now(), note = coalesce(note, 'no decision in time')
+       WHERE id = (a->>'command_id')::int AND status = 'pending' AND class = 'repair_plan'
+         AND requested_at < now() - make_interval(mins => coalesce(
+           (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15));
+      IF EXISTS (SELECT 1 FROM kuma_command c WHERE c.id = (a->>'command_id')::int AND c.late_status IS NULL AND kuma_saved_plan_current(c)) THEN
+        RETURN kuma_action(tok, a || jsonb_build_object('action', CASE act WHEN 'approve' THEN 'run_late' ELSE 'dismiss_late' END));
+      END IF;
+      RETURN jsonb_build_object('ok', false, 'error', 'not pending any more (expired or already decided)');
+    END IF;
+  ELSIF act = 'run_late' THEN
+    -- Run an expired repair plan now (Inbox "Run now"): pre-approve the exact saved script once; labagent-hub runs it
+    -- through lab-ssh-guard (kuma_gate matches the preapproved row) and stores the outcome with kuma_late_result.
+    SELECT c.* INTO lc FROM kuma_command c WHERE c.id = (a->>'command_id')::int
+       AND c.late_status IS NULL AND kuma_saved_plan_current(c) FOR UPDATE;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'this saved plan is no longer actionable'); END IF;
+    INSERT INTO kuma_command (agent, service, host, command, class, reason, status, note)
+    VALUES (lc.agent, lc.service, lc.host, lc.command, lc.class, lc.reason, 'preapproved', 'approved late from the Inbox (plan #' || lc.id || ')');
+    UPDATE kuma_command SET late_status = 'running', late_at = now() WHERE id = lc.id;
+    RETURN jsonb_build_object('ok', true, 'run', 'late_plan', 'command_id', lc.id, 'host', lc.host, 'command', lc.command,
+      'agent', lc.agent, 'service', coalesce(lc.service, ''), 'force_approval', lc.reason);
+  ELSIF act = 'dismiss_late' THEN
+    UPDATE kuma_command SET late_status = 'dismissed', late_at = now()
+     WHERE id = (a->>'command_id')::int AND status = 'expired' AND class = 'repair_plan' AND (late_status IS NULL OR late_status = 'failed');
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'snooze' THEN
+    -- Approval card "Snooze 1 day / 7 days": decline this plan and leave its source alone until then (no new
+    -- automatic investigation, no Inbox item). A pending plan is denied, an expired one dismissed.
+    IF coalesce(a->>'days', '') NOT IN ('1', '7') THEN RETURN jsonb_build_object('ok', false, 'error', 'choose one day or seven days'); END IF;
+    SELECT * INTO lc FROM kuma_command WHERE id = (a->>'command_id')::int
+       AND (status = 'pending' OR (status = 'expired' AND class = 'repair_plan' AND (late_status IS NULL OR late_status = 'failed'))) FOR UPDATE;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not waiting any more (already decided or dismissed)'); END IF;
+    tgt := kuma_snooze_target(lc);
+    IF tgt IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'this plan is not for a health check or Kuma monitor, so there is nothing to snooze'); END IF;
+    snooze_until := now() + make_interval(days => (a->>'days')::int);
+    IF tgt->>'kind' = 'health' THEN
+      UPDATE lab_health_incident SET snoozed_until = greatest(snooze_until, snoozed_until), updated_at = now()
+       WHERE id = (tgt->>'ref')::bigint RETURNING snoozed_until INTO snooze_until;
+      UPDATE lab_dispatch SET status = 'skipped', finished_at = now(),
+             report = jsonb_build_object('summary', 'Snoozed from the approval card before it started.')
+       WHERE source_slug = 'health' AND ref = tgt->>'ref' AND status = 'queued';
+    ELSE
+      INSERT INTO kuma_mute (monitor, until, reason) VALUES (tgt->>'ref', snooze_until, 'snoozed from approval #' || lc.id)
+      ON CONFLICT (monitor) DO UPDATE SET until = CASE WHEN kuma_mute.until IS NULL THEN NULL ELSE greatest(kuma_mute.until, EXCLUDED.until) END,
+        reason = coalesce(kuma_mute.reason, EXCLUDED.reason), created_at = now()
+      RETURNING until INTO snooze_until;
+      UPDATE kuma_agent_run SET ack_at = now(), ack_note = 'muted: snoozed from approval #' || lc.id
+       WHERE monitor = tgt->>'ref' AND attention AND ack_at IS NULL;
+    END IF;
+    UPDATE kuma_command SET status = 'denied', decided_at = now(),
+           note = 'Snoozed for ' || (a->>'days') || ' day(s): do not run this now and do not propose another plan for it. '
+                  || coalesce(nullif(lab_left(a->>'note', 800), ''), 'Robin will pick it up later.')
+     WHERE id = lc.id AND status = 'pending';
+    UPDATE kuma_command SET late_status = 'dismissed', late_at = now() WHERE id = lc.id AND status = 'expired';
+    RETURN jsonb_build_object('ok', true, 'changed', 1, 'until', snooze_until, 'label', tgt->>'label');
+  ELSIF act = 'set_mode' THEN
+    IF a->>'mode' NOT IN ('ask', 'block') THEN RETURN jsonb_build_object('ok', false, 'error', 'bad mode'); END IF;
+    UPDATE kuma_agent_settings SET value = a->>'mode' WHERE key = 'approval_mode';
+    n := 1;
+  ELSIF act = 'add_note' THEN
+    IF mon IS NULL OR coalesce(trim(a->>'body'), '') = '' THEN RETURN jsonb_build_object('ok', false, 'error', 'monitor and body required'); END IF;
+    INSERT INTO kuma_agent_note (monitor, exec_id, body) VALUES (mon, e, lab_left(trim(a->>'body'), 2000));
+    n := 1;
+  ELSIF act = 'delete_note' THEN
+    DELETE FROM kuma_agent_note WHERE id = (a->>'note_id')::int;
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSE
+    RETURN jsonb_build_object('ok', false, 'error', 'unknown action');
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'changed', coalesce(n, 0), 'ids', coalesce(ids, '[]'));
+END $$;
+
+-- ---------------------------------------------------------------- approval gate (kuma-ssh-guard)
+INSERT INTO kuma_agent_settings VALUES ('approval_mode', 'ask') ON CONFLICT DO NOTHING;   -- ask (dangerous commands wait for approval) | block (old behaviour)
+UPDATE kuma_agent_settings SET value = 'ask' WHERE key = 'approval_mode' AND value NOT IN ('ask', 'block');
+INSERT INTO kuma_agent_settings VALUES ('approval_timeout_minutes', '15') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS kuma_command (
+  id           serial PRIMARY KEY,
+  exec_id      bigint,
+  service      text,
+  host         text,
+  command      text NOT NULL,
+  class        text NOT NULL,          -- dangerous | invalid
+  reason       text,
+  status       text NOT NULL,          -- auto | pending | approved | denied | expired | blocked | preapproved (Inbox "Approve and run", used once by kuma_gate)
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  decided_at   timestamptz,
+  note         text
+);
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS agent text NOT NULL DEFAULT 'kuma';  -- shared by every agent's SSH guard
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
+-- expired repair plans the Inbox offers to run later: NULL (available for approval) | running | ok | failed | dismissed
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_status text;
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_at timestamptz;
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_output text;
+CREATE INDEX IF NOT EXISTS kuma_command_exec ON kuma_command (exec_id);
+CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE status = 'pending';
+
+-- Automatic repair: deterministic template scripts (n8n/agent_fix_plan.js templatePlan, overseer cmdbPlan) run without
+-- waiting for Robin when auto_repair = 'on'. The script must equal the template text rebuilt here; protected targets
+-- never qualify; one automatic attempt per host+script every 6 h and at most 6 per hour overall.
+INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'off') ON CONFLICT DO NOTHING;   -- on | off
+
+CREATE OR REPLACE FUNCTION kuma_auto_policy(p_agent text, p_host text, p_command text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE n text; c text := replace(coalesce(p_command, ''), E'\r', '');
+BEGIN
+  IF coalesce((SELECT value FROM kuma_agent_settings WHERE key = 'auto_repair'), 'off') <> 'on' THEN RETURN NULL; END IF;
+  IF p_host IS NULL OR NOT lab_site_addr_ok(p_host) THEN RETURN NULL; END IF;
+  -- Overseer CMDB change set: lab_overseer_cmdb_apply checks and rolls back in one transaction (database metadata only).
+  IF p_agent = 'overseer' AND p_host = lab_site_text('db.host')
+     AND c ~ ('^cd /tmp; export LC_ALL=C\nops=\$\(cat <<''OPS_JSON''\n\[[^\n]*\]\nOPS_JSON\n\)\n'
+              || 'out=\$\(printf ''%s\\n'' "SELECT lab_overseer_cmdb_apply\(:''ops''::jsonb\);" \| sudo -n -u postgres psql -d ' || lab_site_re(lab_site_text('db.name')) || ' -At -v ON_ERROR_STOP=1 -v ops="\$ops" 2>&1\); rc=\$\?\n'
+              || 'echo "\$out"\n\[ \$rc -eq 0 \] \|\| \{ case "\$out" in \*PLAN_STALE\*\) echo PLAN_STALE;; esac; exit 1; \}$') THEN
+    RETURN 'cmdb_change_set';
+  END IF;
+  -- syndex.toml ssh.protected_hosts: the same list lab_build.py puts into templatePlan (n8n/agent_fix_plan.js)
+  IF p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN
+    RETURN NULL;
+  END IF;
+  n := substring(c FROM '^s=\$\(sudo -n docker inspect --type container --format ''\{\{\.State\.Status\}\}'' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\)');
+  IF n IS NOT NULL AND n !~* '(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd)'
+     AND c = concat_ws(E'\n',
+       format('s=$(sudo -n docker inspect --type container --format ''{{.State.Status}}'' %s) || { echo PLAN_STALE; exit 1; }', n),
+       '[ "$s" = exited ] || { echo PLAN_STALE; exit 1; }',
+       format('sudo -n docker start %s || exit 1', n),
+       format('i=0; while [ $i -lt 30 ]; do s=$(sudo -n docker inspect --type container --format ''{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}'' %s); case "$s" in running/healthy|running/) echo PLAN_OK; exit 0;; esac; sleep 5; i=$((i+1)); done', n),
+       'echo "$s"; exit 1') THEN
+    RETURN 'container_start';
+  END IF;
+  n := substring(c FROM '^\[ "\$\(systemctl show --property=ActiveState --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)" = failed \]');
+  IF n IS NOT NULL AND n !~* '(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd)'
+     AND c = concat_ws(E'\n',
+       format('[ "$(systemctl show --property=ActiveState --value %s)" = failed ] || { echo PLAN_STALE; exit 1; }', n),
+       format('sudo -n systemctl start %s || exit 1', n),
+       format('sleep 5; systemctl is-active --quiet %s && echo PLAN_OK || { systemctl status --no-pager -n 20 %s; exit 1; }', n, n)) THEN
+    RETURN 'unit_start';
+  END IF;
+  RETURN NULL;
+END $$;
+
+-- lab-ssh-guard: a command the safety filter flagged. p = {exec, agent, service, host, command, class, reason}
+-- Returns {decision: wait|deny, id}. Commands the filter passes never reach this.
+CREATE OR REPLACE FUNCTION kuma_gate(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE mode text := (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode');
+        st text; i int; pol text;
+BEGIN
+  st := CASE WHEN p->>'class' = 'invalid' OR mode = 'block' THEN 'blocked' ELSE 'pending' END;
+  -- Robin approved this exact repair script in advance (Inbox "Approve and run" on a plan that expired
+  -- unanswered): use that approval once. A different script falls through to a normal approval request.
+  IF st = 'pending' AND p->>'class' = 'repair_plan' AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb THEN
+    UPDATE kuma_command SET status = 'expired', decided_at = now(), note = 'advance approval not used within 30 minutes'
+     WHERE status = 'preapproved' AND requested_at < now() - interval '30 minutes';
+    SELECT id INTO i FROM kuma_command
+     WHERE status = 'preapproved' AND agent = coalesce(nullif(p->>'agent', ''), 'kuma') AND host IS NOT DISTINCT FROM p->>'host'
+       AND md5(command) = md5(lab_left(p->>'command', 4000))
+     ORDER BY id DESC LIMIT 1 FOR UPDATE;
+    IF FOUND THEN
+      UPDATE kuma_command SET status = 'approved', requested_at = now(), decided_at = now(), exec_id = nullif(p->>'exec', '')::bigint,
+             service = coalesce(nullif(p->>'service', ''), service), reason = coalesce(p->>'reason', reason)
+       WHERE id = i;
+      RETURN jsonb_build_object('decision', 'wait', 'id', i, 'status', 'approved', 'preapproved', true,
+        'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
+    END IF;
+  END IF;
+  -- Automatic repair (kuma_auto_policy): a standard template runs without waiting, within the rate limits.
+  IF st = 'pending' AND p->>'class' = 'repair_plan' AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb
+    AND length(p->>'command') <= 4000 THEN
+    pol := kuma_auto_policy(coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'host', p->>'command');
+    IF pol IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM kuma_command WHERE note LIKE 'auto:%' AND host = p->>'host'
+                        AND md5(command) = md5(p->>'command') AND requested_at > now() - interval '6 hours')
+       AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6 THEN
+      INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)
+      VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
+              p->>'command', 'repair_plan', p->>'reason', 'approved', now(), 'auto: ' || pol || ' (standard template, auto_repair on)')
+      RETURNING id INTO i;
+      RETURN jsonb_build_object('decision', 'wait', 'id', i, 'status', 'approved', 'auto', pol,
+        'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
+    END IF;
+  END IF;
+  INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status)
+  VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
+          lab_left(p->>'command', 4000), coalesce(p->>'class', 'dangerous'), p->>'reason', st)
+  RETURNING id INTO i;
+  RETURN jsonb_build_object('decision', CASE st WHEN 'pending' THEN 'wait' ELSE 'deny' END, 'id', i, 'status', st,
+    'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
+END $$;
+
+CREATE OR REPLACE FUNCTION kuma_poll(cid int) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE c kuma_command; reply_status text;
+BEGIN
+  UPDATE kuma_command SET status = 'expired', decided_at = now(), note = coalesce(note, 'no decision in time')
+  WHERE id = cid AND status = 'pending'
+    AND requested_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
+  SELECT * INTO c FROM kuma_command WHERE id = cid;
+  reply_status := c.status;
+  IF c.class = 'repair_plan' AND c.status = 'approved' THEN
+    UPDATE kuma_command SET claimed_at = now()
+    WHERE id = cid AND status = 'approved' AND claimed_at IS NULL
+      AND requested_at + make_interval(mins => coalesce(
+        (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15
+      )) > now();
+    IF NOT FOUND THEN reply_status := 'already_claimed_or_expired'; END IF;
+  END IF;
+  RETURN jsonb_build_object('status', reply_status, 'note', coalesce(c.note, ''), 'command', c.command, 'host', c.host);
+END $$;
+
+-- ---------------------------------------------------------------- expired plans, run later from the Inbox
+-- The agent stops waiting after approval_timeout_minutes, but a repair plan that re-checks its own preconditions
+-- stays in Approvals (kuma_pending_plans, saved = true) until it is answered or its problem is gone.
+-- kuma_late_plans lists only saved plans that are running now or failed with no follow-up agent.
+CREATE OR REPLACE FUNCTION kuma_late_plans() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(to_jsonb(c) - 'late_output' || jsonb_build_object('late_output', lab_left(c.late_output, 1500), 'snooze', kuma_snooze_target(c)) ORDER BY c.id DESC), '[]')
+  FROM kuma_command c
+  WHERE kuma_saved_plan_current(c)
+    AND c.late_status IN ('running', 'failed');
+$$;
+
+-- Approvals feed (web + phone): live requests plus saved repair plans nobody has answered yet. No deadline on the saved ones.
+CREATE OR REPLACE FUNCTION kuma_pending_plans() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(to_jsonb(c) - 'late_output' || jsonb_build_object('snooze', kuma_snooze_target(c), 'saved', c.status = 'expired') ORDER BY c.id), '[]')
+  FROM kuma_command c
+  WHERE c.status = 'pending' OR (c.status = 'expired' AND c.late_status IS NULL AND kuma_saved_plan_current(c));
+$$;
+
+-- labagent-hub stores what a late run printed. ok: a line starting with PLAN_OK, no nonzero exit code, not rejected.
+-- stale: the script's own re-check found the problem gone (PLAN_STALE), so there is nothing left to do and it leaves the Inbox.
+CREATE OR REPLACE FUNCTION kuma_late_status(output text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN coalesce(output, '') ~ '(^|\n)PLAN_OK\M' AND coalesce(output, '') !~ '\[exit code [1-9][0-9]*' AND coalesce(output, '') !~ '^REJECTED:' THEN 'ok'
+    WHEN coalesce(output, '') ~ 'PLAN_STALE' THEN 'stale'
+    ELSE 'failed' END;
+$$;
+CREATE OR REPLACE FUNCTION kuma_late_result(cid int, output text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE st text := kuma_late_status(output); f jsonb;
+BEGIN
+  UPDATE kuma_command SET late_status = st, late_at = now(), late_output = lab_left(coalesce(output, ''), 4000)
+   WHERE id = cid AND late_status = 'running';
+  IF FOUND THEN f := kuma_late_followup(cid, st, output); END IF;
+  RETURN jsonb_build_object('ok', st = 'ok', 'status', st, 'followup', f);
+END $$;
+
+-- After a late run of a Dispatcher plan. ok: acknowledge the health incident. stale / failed while the problem is still
+-- open: queue the Dispatcher again on the same item to find out why and, if a change is still needed, propose a corrected
+-- plan (late_status 'followup' takes the card off the page). Problem already gone: nothing to tell.
+CREATE OR REPLACE FUNCTION kuma_late_followup(cid int, st text, output text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE c kuma_command; d lab_dispatch; r jsonb;
+BEGIN
+  SELECT * INTO c FROM kuma_command WHERE id = cid;
+  SELECT * INTO d FROM lab_dispatch WHERE c.exec_id IS NOT NULL AND exec_id = c.exec_id ORDER BY id DESC LIMIT 1;
+  IF d.id IS NULL THEN RETURN jsonb_build_object('ok', false, 'why', 'no dispatch behind this plan'); END IF;
+  IF d.source_slug = 'health' AND NOT EXISTS (SELECT 1 FROM lab_health_incident WHERE id::text = d.ref AND resolved_at IS NULL) THEN
+    RETURN jsonb_build_object('ok', true, 'why', 'incident already resolved');
+  END IF;
+  IF st = 'ok' THEN
+    IF d.source_slug = 'health' THEN
+      UPDATE lab_health_incident SET ack_at = now(), ack_note = 'fixed by approved plan #' || cid WHERE id::text = d.ref AND ack_at IS NULL;
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'why', 'fixed');
+  END IF;
+  r := lab_dispatch_create(d.source_slug, d.ref,
+    'Auto: late plan follow-up. Your fix plan #' || cid || ' waited for approval and ran later. '
+    || CASE st WHEN 'stale' THEN 'It stopped at its own precondition check (PLAN_STALE) without changing anything.'
+               ELSE 'It ran but did not pass its own verification.' END
+    || E'\nIts output:\n' || lab_left(coalesce(output, ''), 1200)
+    || E'\nCheck the host now. If the problem is gone, report fix_status not_needed. If a change is still needed, propose one corrected fix plan.');
+  IF r->>'run' = 'dispatch' THEN   -- created as running; the queue starts it (one fix agent at a time)
+    UPDATE lab_dispatch SET status = 'queued', started_at = NULL WHERE id = (r->>'dispatch_id')::int;
+  END IF;
+  IF coalesce((r->>'ok')::boolean, false) THEN UPDATE kuma_command SET late_status = 'followup' WHERE id = cid; END IF;
+  RETURN r;
+END $$;
+-- re-grade runs stored before 'stale' existed
+UPDATE kuma_command SET late_status = kuma_late_status(late_output) WHERE late_status = 'failed' AND kuma_late_status(late_output) <> 'failed';

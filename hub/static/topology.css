@@ -1,0 +1,59 @@
+.topology-header { display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:end; margin-bottom:16px; }
+.topology-header h1 { margin:0 0 6px; }
+.topology-header p { margin:0; }
+.topology-modes, .topology-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.topology-modes [aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
+.topology-controls { display:flex; align-items:end; flex-wrap:wrap; gap:12px; }
+.topology-controls label { display:grid; gap:5px; }
+.topology-controls[hidden], .topology-controls [hidden], [data-map][hidden], [data-impact][hidden] { display:none; }
+.topology-controls .topology-search { flex:1 1 220px; }
+.topology-controls .topology-checkbox { display:flex; align-items:center; gap:6px; min-height:34px; }
+.topology-controls select, .topology-controls input { max-width:100%; }
+.topology-status { color:var(--ink-2); margin:12px 0; }
+.topology-layout { display:grid; grid-template-columns:minmax(0, 3fr) minmax(260px, 1fr); gap:14px; align-items:start; }
+.topology-canvas { overflow:auto; max-height:70vh; border:1px solid var(--border); border-radius:10px; background:var(--surface); }
+.topology-map { display:grid; grid-auto-columns:minmax(180px, 230px); grid-auto-flow:column; gap:48px; align-items:start; min-width:max-content; width:100%; padding:18px; position:relative; }
+.topology-map canvas { position:absolute; inset:0; pointer-events:none; }
+.topology-lane { position:relative; z-index:1; display:grid; align-content:start; gap:7px; min-width:0; }
+.topology-lane h3 { font-size:13px; color:var(--ink-2); margin:0 0 4px; }
+.topology-node { display:grid; gap:4px; text-align:left; border:1px solid var(--border); border-radius:8px; background:var(--surface-2); color:var(--ink); padding:9px 11px; cursor:pointer; width:100%; overflow-wrap:anywhere; }
+.topology-node[aria-pressed=true] { border-color:var(--accent); box-shadow:inset 3px 0 var(--accent); }
+.topology-node small { color:var(--ink-2); }
+.topology-node .topology-state { font-size:12px; }
+.topology-state[data-state=up] { color:var(--ok, var(--accent)); }
+.topology-state[data-state=down], .topology-severity[data-state=confirmed_down] { color:var(--critical); }
+.topology-severity[data-state=expected_impact] { color:var(--warn, var(--ink)); }
+.topology-detail { min-width:0; overflow-wrap:anywhere; }
+.topology-detail h2, .topology-impact h2 { margin-top:0; }
+.topology-evidence { margin-top:10px; }
+.topology-evidence pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:220px; overflow:auto; }
+.topology-summary { display:flex; gap:12px 20px; flex-wrap:wrap; margin:14px 0; }
+.topology-summary span { padding-left:9px; border-left:2px solid var(--border); }
+.topology-table td { vertical-align:top; }
+.topology-table td small { display:block; color:var(--ink-2); }
+.topology-table td details { margin-top:4px; }
+.topology-path { margin-bottom:0; padding-left:22px; }
+.topology-path li + li { margin-top:5px; }
+.topology-gap-list { padding-left:20px; }
+.topology-gap-list li + li { margin-top:10px; }
+.topology-table td, .topology-table th { white-space:normal; overflow-wrap:anywhere; }
+.topology-table td:first-child { min-width:10rem; }
+@media(max-width:850px) { .topology-layout { grid-template-columns:minmax(0, 1fr); } }
+
+.topology-trail { position:relative; display:flex; gap:8px; align-items:center; overflow:auto; padding:4px 0; }
+.topology-trail[hidden] { display:none; }
+.topology-trail button { flex:none; }
+.topology-trail [aria-current] { color:var(--ink-2); }
+.topology-connection-group { margin-top:16px; }
+.topology-connection-group h3 { font-size:14px; margin:0 0 6px; }
+.topology-connection { border-bottom:1px solid var(--border); padding:7px 0; }
+.topology-connection:last-child { border-bottom:0; }
+.topology-connection button { background:none; border:0; padding:3px 0; color:var(--accent); text-align:left; font:inherit; font-weight:650; cursor:pointer; overflow-wrap:anywhere; }
+.topology-connection button:hover { text-decoration:underline; }
+.topology-connection summary { color:var(--ink-2); cursor:pointer; font-size:12px; }
+
+.topology-impact-filters { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:end; margin:12px 0; }
+.topology-impact-filters label { display:grid; gap:4px; }
+.topology-impact-filters label:first-child { flex:1 1 220px; }
+.topology-impact-filters input { width:100%; }
+.topology-impact-filters [role=status] { color:var(--ink-2); }

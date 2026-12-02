@@ -1,0 +1,10 @@
+groups:
+  - name: syndex-resource-alerts
+    rules:
+      - alert: SmartFailure
+        expr: (syndex_probe_smart_passed == 0) or (syndex_probe_smart_nvme_critical_warning > 0)
+        for: 2m
+        labels:
+          syndex_resource: "true"
+        annotations:
+          syndex_policy: '[{"match": {}, "condition": "SMART reports failure or NVMe has a critical warning"}]'

@@ -1,0 +1,1175 @@
+-- Wazuh alert agent: schema + logic. Idempotent. Applied to syndex on 192.0.2.150.
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS wazuh_agent_settings (
+  key text PRIMARY KEY,
+  value text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO wazuh_agent_settings (key, value) VALUES
+  ('auto_remediate', 'false'),
+  ('max_analyses_per_hour', '12'),
+  ('max_concurrent', '2'),
+  ('reanalyze_after_hours', '24'),
+  ('notify_min_severity', 'high'),
+  ('notify_cooldown_minutes', '60'),
+  ('max_notifications_per_hour', '6'),
+  ('dashboard_url', coalesce(lab_site_text('wazuh.dashboard_url'), '')),   -- syndex.toml wazuh.dashboard_url
+  ('webhook_token', md5(random()::text || clock_timestamp()::text) || md5(random()::text))
+ON CONFLICT (key) DO NOTHING;
+
+UPDATE wazuh_agent_settings SET value = 'false' WHERE key = 'auto_remediate';
+
+CREATE TABLE IF NOT EXISTS wazuh_alert_group (
+  id bigserial PRIMARY KEY,
+  fingerprint text NOT NULL UNIQUE,
+  agent text NOT NULL,
+  rule_id text NOT NULL,
+  rule_level int NOT NULL,
+  max_level int NOT NULL,
+  description text,
+  display_description text,
+  srcip text NOT NULL DEFAULT '',
+  rule_groups text[],
+  first_seen timestamptz NOT NULL DEFAULT now(),
+  last_seen timestamptz NOT NULL DEFAULT now(),
+  count int NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'new',
+  verdict text,
+  severity text,
+  confidence numeric,
+  summary text,
+  root_cause text,
+  recommendations jsonb,
+  analysis jsonb,
+  analysis_started_at timestamptz,
+  analyzed_at timestamptz,
+  analyzed_level int,
+  notified_at timestamptz,
+  resolved_at timestamptz,
+  exec_id text,
+  fp_rule_id bigint
+);
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS snoozed_until timestamptz;
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS display_description text;
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS mitigation_applied_at timestamptz;
+-- Re-investigate from the Incidents page: queued here, drained by wazuh_claim_snoozed within the hourly budget.
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS recheck_requested_at timestamptz;
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS recheck_note text;
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS maintenance_deferred_at timestamptz;
+-- A temporary CVE mitigation in place: what it changed and the script that removes it after patching.
+-- Kept apart from analysis, which every new analysis replaces.
+ALTER TABLE wazuh_alert_group ADD COLUMN IF NOT EXISTS mitigation jsonb;
+CREATE INDEX IF NOT EXISTS wazuh_alert_group_snoozed_idx ON wazuh_alert_group (snoozed_until)
+  WHERE snoozed_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS wazuh_alert_group_status_idx ON wazuh_alert_group (status, last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS wazuh_alert_event (
+  id bigserial PRIMARY KEY,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  alert_ts timestamptz,
+  group_id bigint REFERENCES wazuh_alert_group(id) ON DELETE CASCADE,
+  agent text,
+  rule_id text,
+  level int,
+  description text,
+  srcip text,
+  disposition text NOT NULL,
+  raw jsonb
+);
+CREATE INDEX IF NOT EXISTS wazuh_alert_event_received_idx ON wazuh_alert_event (received_at DESC);
+CREATE INDEX IF NOT EXISTS wazuh_alert_event_group_idx ON wazuh_alert_event (group_id, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS wazuh_false_positive (
+  id bigserial PRIMARY KEY,
+  rule_id text NOT NULL,
+  agent text,            -- NULL = any agent
+  srcip text,            -- NULL = any source
+  match_pattern text,    -- optional case-insensitive regex on full_log
+  reason text,
+  created_by text NOT NULL DEFAULT 'agent',
+  source_group_id bigint,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  hits int NOT NULL DEFAULT 0,
+  last_hit timestamptz,
+  active boolean NOT NULL DEFAULT true
+);
+CREATE INDEX IF NOT EXISTS wazuh_false_positive_rule_idx ON wazuh_false_positive (rule_id) WHERE active;
+
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_tool_calls', '25') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS wazuh_tool_calls (exec_id text PRIMARY KEY, n int NOT NULL DEFAULT 0, last_at timestamptz NOT NULL DEFAULT now());
+CREATE OR REPLACE FUNCTION wazuh_tool_tick(p_exec text) RETURNS int LANGUAGE sql AS $$
+  INSERT INTO wazuh_tool_calls (exec_id, n) VALUES (coalesce(nullif(p_exec,''),'unknown'), 1)
+  ON CONFLICT (exec_id) DO UPDATE SET n = wazuh_tool_calls.n + 1, last_at = now()
+  RETURNING n $$;
+
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_fix_tool_calls', '20') ON CONFLICT DO NOTHING;
+-- One row per "Take action" request. A running row whose exec_id matches the calling n8n
+-- execution is what lets wazuh-ssh-guard pass write commands for that one fix run.
+CREATE TABLE IF NOT EXISTS wazuh_remediation (
+  id bigserial PRIMARY KEY,
+  group_id bigint NOT NULL REFERENCES wazuh_alert_group(id) ON DELETE CASCADE,
+  exec_id text,
+  note text,
+  status text NOT NULL DEFAULT 'running',   -- planning | awaiting_approval | rejected | expired | queued | running | fixed | partially_fixed | not_fixed | not_needed | failed
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz,
+  summary text,
+  result jsonb
+);
+CREATE INDEX IF NOT EXISTS wazuh_remediation_group_idx ON wazuh_remediation (group_id, requested_at DESC);
+-- Plan-then-execute: "Take action" first runs the fix agent read-only (status planning) to write a plan,
+-- Robin approves it once (awaiting_approval -> queued/running), then the execute run works on its own.
+ALTER TABLE wazuh_remediation ADD COLUMN IF NOT EXISTS plan jsonb;
+ALTER TABLE wazuh_remediation ADD COLUMN IF NOT EXISTS approved_at timestamptz;
+
+-- dashboard_url left empty (first install before the site settings were loaded) falls back to wazuh.dashboard_url
+CREATE OR REPLACE FUNCTION wazuh_setting(k text) RETURNS text
+LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif((SELECT value FROM wazuh_agent_settings WHERE key = k), ''),
+  CASE WHEN k = 'dashboard_url' THEN lab_site_text('wazuh.dashboard_url') END,
+  (SELECT value FROM wazuh_agent_settings WHERE key = k)) $$;
+
+CREATE OR REPLACE FUNCTION wazuh_sev_rank(s text) RETURNS int
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE lower(coalesce(s,'')) WHEN 'critical' THEN 4 WHEN 'high' THEN 3
+         WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_token_ok(tok text) RETURNS boolean
+LANGUAGE sql STABLE AS $$ SELECT coalesce(tok,'') <> '' AND tok = wazuh_setting('webhook_token') $$;
+
+-- Inbox bundles: CVE findings bundle by affected package (any host), other findings by rule.
+CREATE OR REPLACE FUNCTION wazuh_bundle_key(p_desc text, p_rule text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce('pkg:' || substring(p_desc FROM '^CVE-[0-9]+-[0-9]+ affects (.+)$'), 'rule:' || coalesce(p_rule, '?')) $$;
+
+-- Evidence-gated, additive labels. Raw Wazuh text and fingerprints remain
+-- canonical for provenance and CVE/package grouping.
+CREATE OR REPLACE FUNCTION wazuh_display_description(p_rule text, p_raw jsonb)
+RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE
+    WHEN p_rule = '40101'
+      AND p_raw->>'full_log' ~* ' bazarr su\[[0-9]+\]: .*session opened for user nobody\(uid=65534\) by \(uid=0\)'
+      THEN 'Bazarr switched from root to nobody via su'
+    WHEN p_rule = '87702' AND p_raw->>'location' LIKE '%opnsense_syslog.log'
+      AND p_raw->>'full_log' ~ 'filterlog\[[0-9]+\]: .*[,](block|reject),'
+      THEN CASE WHEN p_raw#>>'{data,dstip}' = lab_site_text('wazuh.manager') AND p_raw#>>'{data,dstport}' = '1514'
+                THEN 'OPNsense blocked Wazuh agent traffic from ' || coalesce(nullif(p_raw#>>'{data,srcip}', ''), 'an unknown source')
+                ELSE 'OPNsense blocked traffic from ' || coalesce(nullif(p_raw#>>'{data,srcip}', ''), 'an unknown source') END
+    ELSE NULL
+  END $$;
+
+-- ---------------------------------------------------------------- ingest
+-- Human context: per host (agent name) and a per-group timeline of notes, checks, analyses, fixes.
+CREATE TABLE IF NOT EXISTS wazuh_host_context (
+  agent text PRIMARY KEY,
+  context text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS wazuh_group_activity (
+  id bigserial PRIMARY KEY,
+  group_id bigint NOT NULL REFERENCES wazuh_alert_group(id) ON DELETE CASCADE,
+  ts timestamptz NOT NULL DEFAULT now(),
+  kind text NOT NULL,          -- note | investigation | analysis | fix | status
+  actor text NOT NULL,         -- human | agent
+  text text,
+  status text,                 -- investigations: running | done | failed
+  exec_id text,
+  data jsonb
+);
+CREATE INDEX IF NOT EXISTS wazuh_group_activity_group_idx ON wazuh_group_activity (group_id, ts DESC);
+CREATE INDEX IF NOT EXISTS wazuh_group_activity_recheck_idx ON wazuh_group_activity (ts)
+  WHERE kind = 'snooze_recheck';
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_concurrent_checks', '2') ON CONFLICT DO NOTHING;
+
+-- Everything the agents should know beyond the alert: host context, Robin's notes, recent checks and fixes.
+CREATE OR REPLACE FUNCTION wazuh_group_context(p_gid bigint) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'host_context', (SELECT c.context FROM wazuh_host_context c JOIN wazuh_alert_group g ON g.agent = c.agent WHERE g.id = p_gid),
+    'notes', (SELECT coalesce(jsonb_agg(jsonb_build_object('ts', ts, 'text', text) ORDER BY ts), '[]')
+                FROM wazuh_group_activity WHERE group_id = p_gid AND kind IN ('note','status') AND actor = 'human' AND coalesce(text,'') <> ''),
+    'checks', (SELECT coalesce(jsonb_agg(jsonb_build_object('ts', ts, 'question', text, 'answer', lab_left(data->>'answer', 1500)) ORDER BY ts), '[]')
+                FROM (SELECT * FROM wazuh_group_activity WHERE group_id = p_gid AND kind = 'investigation' AND status = 'done' ORDER BY ts DESC LIMIT 4) x),
+    'fixes', (SELECT coalesce(jsonb_agg(jsonb_build_object('ts', requested_at, 'status', status, 'note', note, 'summary', summary) ORDER BY requested_at), '[]')
+                FROM (SELECT * FROM wazuh_remediation WHERE group_id = p_gid ORDER BY requested_at DESC LIMIT 3) x)) $$;
+
+-- The triage prompt payload (shared by alert ingest and the dashboard's Re-analyse).
+-- A legacy group can contain multiple CVEs. Rechecks of a CVE-specific group
+-- must use the matching event even if its historical events include other CVEs.
+CREATE OR REPLACE FUNCTION wazuh_latest_group_alert(p_gid bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT e.raw FROM wazuh_alert_event e JOIN wazuh_alert_group g ON g.id = e.group_id
+   WHERE g.id = p_gid AND (
+     g.fingerprint NOT LIKE '%|CVE-%' OR g.fingerprint LIKE '%|' || upper(e.raw#>>'{data,vulnerability,cve}'))
+   ORDER BY e.received_at DESC, e.id DESC LIMIT 1;
+$$;
+
+-- A saved, unanswered repair plan can be approved
+-- and run from the Inbox: the saved verdict rebuilds the same script, which re-checks its preconditions.
+CREATE OR REPLACE FUNCTION wazuh_saved_plan(p_gid bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('command_id', c.id, 'at', c.requested_at, 'host', c.host, 'plan', lab_left(c.reason, 3000), 'command', c.command)
+  FROM wazuh_alert_group g
+  CROSS JOIN LATERAL (SELECT * FROM kuma_command k WHERE k.agent = 'wazuh' AND k.class = 'repair_plan' AND k.status <> 'preapproved'
+                        AND k.service ~ ('Wazuh group #' || g.id || '$') ORDER BY k.id DESC LIMIT 1) c
+  WHERE g.id = p_gid AND g.status = 'needs_action' AND g.analysis->>'guarded_plan_ready' = 'true'
+    AND c.status = 'expired' AND (g.snoozed_until IS NULL OR g.snoozed_until <= now())
+    AND NOT EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = g.id
+                    AND a.data->>'approved_saved_plan' = c.id::text);
+$$;
+
+CREATE OR REPLACE FUNCTION wazuh_can_prepare_repair(p_gid bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT wazuh_saved_plan(p_gid) IS NOT NULL OR coalesce((
+    SELECT g.status = 'needs_action' AND g.snoozed_until IS NULL AND g.analysis->>'verdict' = 'needs_action'
+      AND g.agent = ANY (lab_site_list('wazuh.oom_repair_hosts')) AND e.raw->>'full_log' ~ 'Memory cgroup out of memory: Killed process [0-9]+'
+    FROM wazuh_alert_group g
+    CROSS JOIN LATERAL (SELECT wazuh_latest_group_alert(g.id) AS raw) e
+    WHERE g.id = p_gid
+  ), false);
+$$;
+
+CREATE OR REPLACE FUNCTION wazuh_group_payload(p_gid bigint, p jsonb, p_prev_status text, p_prev_summary text) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'group_id', g.id, 'fingerprint', g.fingerprint, 'agent', g.agent, 'rule_id', g.rule_id,
+    'level', coalesce((p->'rule'->>'level')::int, g.max_level), 'description', g.description,
+    'display_description', g.display_description, 'srcip', g.srcip,
+    'group_count', g.count, 'first_seen', g.first_seen,
+    'previous_status', p_prev_status, 'previous_summary', p_prev_summary,
+    'mitigation_applied_at', g.mitigation_applied_at,
+    'mitigation', g.mitigation,
+    'events_24h', (SELECT count(*) FROM wazuh_alert_event WHERE group_id = g.id AND received_at > now() - interval '24 hours'),
+    'same_rule_other_agents_24h', (SELECT coalesce(jsonb_agg(DISTINCT agent), '[]') FROM wazuh_alert_event
+                                    WHERE rule_id = g.rule_id AND agent <> g.agent AND received_at > now() - interval '24 hours'),
+    'fp_rules_for_rule', (SELECT coalesce(jsonb_agg(jsonb_build_object('id',id,'agent',agent,'srcip',srcip,'pattern',match_pattern,'reason',reason)), '[]')
+                            FROM (SELECT * FROM wazuh_false_positive WHERE rule_id = g.rule_id ORDER BY created_at DESC LIMIT 5) x),
+    'auto_remediate', wazuh_setting('auto_remediate'),
+    'context', wazuh_group_context(g.id),
+    'alert', p)
+  FROM wazuh_alert_group g WHERE g.id = p_gid $$;
+
+CREATE OR REPLACE FUNCTION wazuh_analyses_last_hour() RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT (SELECT count(*) FROM wazuh_alert_event
+          WHERE disposition = 'analyzed' AND received_at > now() - interval '1 hour')
+       + (SELECT count(*) FROM wazuh_group_activity
+          WHERE kind = 'snooze_recheck' AND ts > now() - interval '1 hour');
+$$;
+
+-- A failed analysis gets one automatic retry before it asks Robin (wazuh_claim_snoozed).
+CREATE OR REPLACE FUNCTION wazuh_retry_pending(p_gid bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT coalesce((SELECT g.status = 'error' AND g.snoozed_until IS NULL AND g.recheck_requested_at IS NULL
+      AND g.analyzed_at > now() - interval '2 days'
+      AND NOT EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.kind = 'snooze_recheck'
+                        AND a.data->>'auto_retry' = 'true' AND a.ts > now() - interval '2 days')
+    FROM wazuh_alert_group g WHERE g.id = p_gid), false) $$;
+
+-- What the Inbox shows for Wazuh: unresolved, not snoozed, not queued for a re-investigation,
+-- plan not already answered, not waiting for its auto-retry.
+CREATE OR REPLACE FUNCTION wazuh_inbox_open() RETURNS SETOF wazuh_alert_group LANGUAGE sql STABLE AS $$
+  SELECT g.* FROM wazuh_alert_group g
+   -- a finding whose repair plan was answered but is still open (repair failed or denied) stays here:
+   -- the agent will not ask again, so Robin has to close it (Inbox shows it as plan_decided)
+   WHERE g.status IN ('needs_action', 'error') AND g.snoozed_until IS NULL AND g.recheck_requested_at IS NULL
+     AND NOT wazuh_retry_pending(g.id) $$;
+
+-- The scheduler claims one due finding per execution. Alert ingest and manual
+-- re-analysis use the same lock and analysis state.
+CREATE OR REPLACE FUNCTION wazuh_claim_snoozed(p_exec text) RETURNS TABLE (r jsonb) LANGUAGE plpgsql AS $$
+DECLARE g wazuh_alert_group; v_alert jsonb; v_retry boolean; maintenance boolean;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_analyses_last_hour() >= wazuh_setting('max_analyses_per_hour')::int
+     OR (SELECT count(*) FROM wazuh_alert_group WHERE status = 'analyzing'
+         AND analysis_started_at > now() - interval '30 minutes') >= wazuh_setting('max_concurrent')::int THEN
+    RETURN;
+  END IF;
+  maintenance := lab_maintenance_active();
+  SELECT * INTO g FROM wazuh_alert_group
+   WHERE (recheck_requested_at IS NOT NULL AND status NOT IN ('analyzing', 'remediating')
+          AND (snoozed_until IS NULL OR snoozed_until <= now()))
+      OR (NOT maintenance AND (
+            (snoozed_until <= now() AND status IN ('needs_action', 'error'))
+         OR (status = 'error' AND analyzed_at < now() - interval '30 minutes' AND wazuh_retry_pending(id))
+         OR (maintenance_deferred_at IS NOT NULL AND snoozed_until IS NULL
+             AND status NOT IN ('analyzing', 'remediating', 'known')
+             AND (resolved_at IS NULL OR resolved_at < maintenance_deferred_at))))
+   -- a re-check of an open finding (Inbox / bulk re-investigate) goes before re-checks of closed ones and snooze expiries
+   ORDER BY (recheck_requested_at IS NOT NULL AND status IN ('needs_action', 'error')) DESC,
+            coalesce(recheck_requested_at, snoozed_until, maintenance_deferred_at, analyzed_at + interval '30 minutes'), id LIMIT 1 FOR UPDATE;
+  IF NOT FOUND THEN RETURN; END IF;
+  v_retry := g.status = 'error' AND g.recheck_requested_at IS NULL AND g.snoozed_until IS NULL AND g.maintenance_deferred_at IS NULL;
+
+  v_alert := wazuh_latest_group_alert(g.id);
+  IF v_alert IS NULL THEN
+    UPDATE wazuh_alert_group SET snoozed_until = NULL, recheck_requested_at = NULL, recheck_note = NULL, maintenance_deferred_at = NULL, status = 'error', analyzed_at = now(), exec_id = p_exec,
+      summary = 'Scheduled recheck could not start because the original alert is unavailable.'
+    WHERE id = g.id;
+    RETURN;
+  END IF;
+  UPDATE wazuh_alert_group SET snoozed_until = NULL, recheck_requested_at = NULL, recheck_note = NULL, status = 'analyzing',
+    maintenance_deferred_at = NULL, resolved_at = CASE WHEN g.maintenance_deferred_at IS NOT NULL THEN NULL ELSE resolved_at END,
+    analysis_started_at = now(), exec_id = p_exec, notified_at = NULL WHERE id = g.id;
+  IF g.recheck_requested_at IS NOT NULL THEN
+    -- the note goes in as a human status line so wazuh_group_context hands it to the analyst
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (g.id, 'status', 'human', g.recheck_note, '{"to":"re-analyse"}');
+  END IF;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+  VALUES (g.id, 'snooze_recheck', 'agent',
+    CASE WHEN g.recheck_requested_at IS NOT NULL THEN 'Re-investigation requested from Incidents started.'
+         WHEN g.maintenance_deferred_at IS NOT NULL AND g.snoozed_until IS NULL THEN 'Investigation deferred by the maintenance window started.'
+         WHEN v_retry THEN 'The last investigation failed (' || lab_left(coalesce(g.summary, '?'), 120) || '). Automatic retry started.'
+         ELSE 'Snooze expired. Scheduled recheck started.' END, p_exec,
+    CASE WHEN v_retry THEN '{"auto_retry":true}'::jsonb END);
+  RETURN QUERY SELECT wazuh_group_payload(g.id, v_alert, g.status, g.summary);
+END $$;
+
+-- ---------------------------------------------------------------- vulnerability shortcuts (no LLM run)
+-- Three patterns that made up most Wazuh agent spend (gap review 2026-11-29) are decided here, before the
+-- analyst is called. Each writes a normal verdict with analysis.policy so the UI and the brief show why.
+-- 1 kernel_in_container: a linux-image/headers/modules CVE on a host whose running kernel is a Proxmox
+--   -pve kernel (CMDB) is an LXC container: it never boots that package; the node's own agent covers the kernel.
+-- 2 covered_by: another CVE in the same package version on the same host already has an open finding
+--   (needs_action) whose CVE Wazuh rates at least as severe - it joins that finding as 'known' until the version changes.
+-- 3 same_cve_version: the same CVE in the same package version was judged a false positive (LLM verdict,
+--   confidence >= 0.8, patch_available not false) on another host in the last 30 days. Kernel packages
+--   qualify only when this host is running that kernel ABI.
+CREATE OR REPLACE FUNCTION wazuh_vuln_shortcut(p_group bigint, p jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  g wazuh_alert_group;
+  o wazuh_alert_group;
+  v_cve text := upper(p#>>'{data,vulnerability,cve}');
+  v_pkg text := p#>>'{data,vulnerability,package,name}';
+  v_ver text := p#>>'{data,vulnerability,package,version}';
+  v_sev text := lower(coalesce(p#>>'{data,vulnerability,severity}', ''));
+  v_kernel text;
+  v_kpkg boolean;
+  v_level int := coalesce((p->'rule'->>'level')::int, 0);
+  v_policy text; v_summary text; v_status text; v_conf numeric := 1;
+BEGIN
+  IF coalesce(p->'rule'->>'id', '') NOT IN ('23503', '23504', '23505', '23506', '23507')
+     OR coalesce(v_cve, '') !~ '^CVE-[0-9]{4}-[0-9]+$' OR coalesce(v_pkg, '') = '' OR coalesce(v_ver, '') = '' THEN
+    RETURN NULL;
+  END IF;
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND OR g.mitigation_applied_at IS NOT NULL OR g.recheck_requested_at IS NOT NULL THEN RETURN NULL; END IF;
+  SELECT substring(e.details->>'description' FROM 'kernel Linux ([^ ,)]+)') INTO v_kernel
+    FROM lab_cmdb_entity e
+   WHERE e.entity IN ('server:' || g.agent, 'server:' || coalesce(p->'agent'->>'ip', '')) LIMIT 1;
+  v_kpkg := v_pkg ~ '^linux-(image|headers|modules)(-|$)';
+
+  IF v_kpkg AND v_kernel ~ '-pve$' AND v_pkg !~ 'pve' THEN
+    v_policy := 'kernel_in_container'; v_status := 'false_positive';
+    v_summary := format('%s %s is installed in a container: this host runs the Proxmox node kernel %s and never boots this package, so %s does not apply here. The node''s own agent reports kernel CVEs.',
+                        v_pkg, v_ver, v_kernel, v_cve);
+  END IF;
+
+  IF v_policy IS NULL THEN
+    -- like for like: Wazuh's own severity of the open finding's CVE must be at least this CVE's
+    SELECT og.* INTO o FROM wazuh_alert_group og
+      JOIN LATERAL (SELECT e.raw#>>'{data,vulnerability,package,version}' ver, lower(e.raw#>>'{data,vulnerability,severity}') sev
+                      FROM wazuh_alert_event e WHERE e.group_id = og.id ORDER BY e.id DESC LIMIT 1) le ON true
+     WHERE og.id <> g.id AND og.agent = g.agent AND og.rule_id LIKE '235%' AND og.status = 'needs_action'
+       AND og.description LIKE '% affects ' || v_pkg AND og.analyzed_at > now() - interval '30 days'
+       AND og.analysis->>'policy' IS NULL AND le.ver = v_ver
+       AND wazuh_sev_rank(le.sev) >= greatest(wazuh_sev_rank(v_sev), 1)
+     ORDER BY wazuh_sev_rank(le.sev) DESC, og.analyzed_at DESC LIMIT 1;
+    IF FOUND THEN
+      v_policy := 'covered_by'; v_status := 'known'; v_conf := o.confidence;
+      v_summary := format('Covered by finding #%s: %s %s on this host is already open there (%s). %s is another CVE in the same build and is fixed by the same update; it is re-analysed if the package version changes.',
+                          o.id, v_pkg, v_ver, coalesce(o.severity, '?'), v_cve);
+    END IF;
+  END IF;
+
+  IF v_policy IS NULL AND (NOT v_kpkg OR (v_kernel IS NOT NULL AND position(v_kernel IN v_pkg) > 0)) THEN
+    SELECT og.* INTO o FROM wazuh_alert_group og
+     WHERE og.id <> g.id AND og.agent <> g.agent AND og.status = 'false_positive' AND og.verdict = 'false_positive'
+       AND (og.fingerprint LIKE '%|' || v_cve OR og.description LIKE v_cve || ' affects %')
+       AND og.analyzed_at > now() - interval '30 days' AND og.analysis->>'policy' IS NULL
+       AND coalesce(og.confidence, 0) >= 0.8 AND coalesce(og.analysis->>'patch_available', '') <> 'false'
+       AND (SELECT e.raw#>>'{data,vulnerability,package,name}' || ' ' || (e.raw#>>'{data,vulnerability,package,version}')
+              FROM wazuh_alert_event e WHERE e.group_id = og.id ORDER BY e.id DESC LIMIT 1) = v_pkg || ' ' || v_ver
+     ORDER BY og.confidence DESC, og.analyzed_at DESC LIMIT 1;
+    IF FOUND THEN
+      v_policy := 'same_cve_version'; v_status := 'false_positive'; v_conf := o.confidence;
+      v_summary := format('Same build as %s (finding #%s), where %s was judged not applicable: %s', o.agent, o.id, v_cve, lab_left(o.summary, 600));
+    END IF;
+  END IF;
+
+  IF v_policy IS NULL THEN RETURN NULL; END IF;
+  UPDATE wazuh_alert_group SET status = v_status, verdict = CASE WHEN v_status = 'known' THEN 'needs_action' ELSE 'false_positive' END,
+         severity = CASE WHEN v_status = 'known' THEN coalesce(o.severity, 'medium') ELSE 'low' END,
+         confidence = v_conf, summary = v_summary, root_cause = v_summary,
+         analysis = jsonb_build_object('policy', v_policy, 'summary', v_summary, 'package', v_pkg, 'version', v_ver,
+                      'running_kernel', v_kernel, 'covered_by', CASE WHEN v_policy = 'covered_by' THEN o.id END,
+                      'reused_from', CASE WHEN v_policy = 'same_cve_version' THEN o.id END),
+         analyzed_at = now(), analyzed_level = greatest(coalesce(analyzed_level, 0), v_level),
+         snoozed_until = NULL, maintenance_deferred_at = NULL, resolved_at = NULL
+   WHERE id = g.id;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+  VALUES (g.id, 'analysis', 'agent', 'Decided without an LLM run (' || v_policy || '): ' || v_summary,
+          jsonb_build_object('policy', v_policy, 'ref', o.id));
+  RETURN jsonb_build_object('policy', v_policy, 'status', v_status, 'reason', v_policy || coalesce(' #' || o.id, ''));
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_ingest(p jsonb, p_exec text, p_token text) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_agent text := coalesce(nullif(p->'agent'->>'name',''), nullif(p->'agent'->>'ip',''), 'unknown');
+  v_rule  text := coalesce(p->'rule'->>'id', 'unknown');
+  v_level int  := coalesce((p->'rule'->>'level')::int, 0);
+  v_desc  text := coalesce(p->'rule'->>'description', '');
+  v_src   text := coalesce(p->'data'->>'srcip', p->'data'->>'src_ip', p->'data'->'win'->'eventdata'->>'ipAddress', '');
+  v_log   text := coalesce(p->>'full_log', '');
+  v_ts    timestamptz;
+  v_fp    text;
+  v_cve   text := upper(p#>>'{data,vulnerability,cve}');
+  g       wazuh_alert_group;
+  f       wazuh_false_positive;
+  v_disp  text;
+  v_reason text;
+  v_analyzed_hour int;
+  v_running int;
+  v_eligible boolean;
+  v_short jsonb;
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN
+    RETURN jsonb_build_object('analyze','no','rejected',true,'reason','bad token');
+  END IF;
+  IF p IS NULL OR p->'rule' IS NULL THEN
+    RETURN jsonb_build_object('analyze','no','rejected',true,'reason','no rule in payload');
+  END IF;
+  BEGIN v_ts := (p->>'timestamp')::timestamptz; EXCEPTION WHEN others THEN v_ts := now(); END;
+  v_fp := v_agent || '|' || v_rule || '|' || v_src;
+  IF v_cve ~ '^CVE-[0-9]{4}-[0-9]+$' THEN v_fp := v_fp || '|' || v_cve; END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+
+  INSERT INTO wazuh_alert_group AS t (fingerprint, agent, rule_id, rule_level, max_level, description, display_description, srcip, rule_groups, count)
+  VALUES (v_fp, v_agent, v_rule, v_level, v_level, v_desc, wazuh_display_description(v_rule, p), v_src,
+          ARRAY(SELECT jsonb_array_elements_text(coalesce(p->'rule'->'groups','[]'::jsonb))), 1)
+  ON CONFLICT (fingerprint) DO UPDATE
+    SET count = t.count + 1, last_seen = now(), rule_level = EXCLUDED.rule_level,
+        max_level = greatest(t.max_level, EXCLUDED.rule_level), description = EXCLUDED.description,
+        display_description = coalesce(EXCLUDED.display_description, t.display_description)
+  RETURNING * INTO g;
+
+  -- 1. known false positive?
+  SELECT * INTO f FROM wazuh_false_positive
+   WHERE active AND rule_id = v_rule
+     -- A broad rule-level FP must never suppress a CVE. CVE-specific rules
+     -- carry a pattern generated from the CVE id and remain eligible.
+     AND (v_cve IS NULL OR v_cve !~ '^CVE-[0-9]{4}-[0-9]+$'
+          OR match_pattern = '(^|[^[:alnum:]-])' || v_cve || '$')
+     AND (agent IS NULL OR agent = v_agent)
+     AND (srcip IS NULL OR srcip = v_src)
+     AND (match_pattern IS NULL OR concat_ws(E'\n', v_log, v_cve) ~* match_pattern)
+   ORDER BY (agent IS NOT NULL)::int + (srcip IS NOT NULL)::int + (match_pattern IS NOT NULL)::int DESC
+   LIMIT 1;
+  IF FOUND THEN
+    UPDATE wazuh_false_positive SET hits = hits + 1, last_hit = now() WHERE id = f.id;
+    UPDATE wazuh_alert_group SET status = 'false_positive', fp_rule_id = f.id, snoozed_until = NULL, maintenance_deferred_at = NULL
+     WHERE id = g.id AND status NOT IN ('analyzing');
+    v_disp := 'false_positive'; v_reason := 'matches false-positive rule #' || f.id;
+  ELSE
+    v_eligible := CASE
+      WHEN g.snoozed_until IS NOT NULL THEN false
+      WHEN g.status = 'known' AND g.analysis->>'policy' = 'covered_by' THEN true
+      WHEN g.status IN ('remediating','known') THEN false
+      WHEN g.status = 'analyzing' AND g.analysis_started_at > now() - interval '30 minutes' THEN false
+      WHEN g.status IN ('new','suppressed','analyzing') THEN true
+      WHEN g.status = 'resolved' THEN coalesce(v_ts, now()) > coalesce(g.resolved_at, '-infinity'::timestamptz)
+      WHEN v_level > coalesce(g.analyzed_level, 0) THEN true
+      WHEN g.analyzed_at < now() - make_interval(hours => wazuh_setting('reanalyze_after_hours')::int)
+           AND g.status IN ('benign','false_positive') THEN true
+      ELSE false END;
+    IF v_eligible THEN v_short := wazuh_vuln_shortcut(g.id, p); END IF;
+    IF NOT v_eligible THEN
+      v_disp := 'deduped'; v_reason := 'group ' || g.id || ' already ' || g.status;
+    ELSIF v_short IS NOT NULL THEN
+      v_disp := CASE WHEN v_short->>'status' = 'known' THEN 'deduped' ELSE 'false_positive' END;
+      v_reason := 'policy ' || (v_short->>'reason');
+    ELSIF lab_maintenance_active() THEN
+      v_disp := 'suppressed'; v_reason := 'maintenance window';
+      UPDATE wazuh_alert_group SET maintenance_deferred_at = coalesce(maintenance_deferred_at, now()) WHERE id = g.id;
+    ELSE
+      SELECT wazuh_analyses_last_hour() INTO v_analyzed_hour;
+      SELECT count(*) INTO v_running FROM wazuh_alert_group
+       WHERE status = 'analyzing' AND analysis_started_at > now() - interval '30 minutes';
+      IF v_analyzed_hour >= wazuh_setting('max_analyses_per_hour')::int THEN
+        v_disp := 'suppressed'; v_reason := 'hourly analysis budget used';
+      ELSIF v_running >= wazuh_setting('max_concurrent')::int THEN
+        v_disp := 'suppressed'; v_reason := 'agent busy';
+      ELSE
+        v_disp := 'analyzed';
+      END IF;
+      IF v_disp = 'suppressed' THEN
+        UPDATE wazuh_alert_group SET status = 'suppressed'
+         WHERE id = g.id AND status IN ('new','error','resolved','suppressed');
+      ELSE
+        UPDATE wazuh_alert_group SET status = 'analyzing', analysis_started_at = now(), exec_id = p_exec,
+               resolved_at = NULL, maintenance_deferred_at = NULL
+         WHERE id = g.id;
+      END IF;
+    END IF;
+  END IF;
+
+  INSERT INTO wazuh_alert_event (alert_ts, group_id, agent, rule_id, level, description, srcip, disposition, raw)
+  VALUES (v_ts, g.id, v_agent, v_rule, v_level, v_desc, v_src, v_disp, p);
+
+  RETURN jsonb_build_object(
+    'analyze', CASE WHEN v_disp = 'analyzed' THEN 'yes' ELSE 'no' END,
+    'disposition', v_disp, 'reason', v_reason) || wazuh_group_payload(g.id, p, g.status, g.summary);
+END $$;
+
+-- ---------------------------------------------------------------- verdict
+CREATE OR REPLACE FUNCTION wazuh_store_verdict(p_group bigint, p_exec text, r jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  g wazuh_alert_group;
+  v_verdict text := lower(coalesce(r->>'verdict',''));
+  v_sev text := lower(coalesce(r->>'severity','medium'));
+  v_conf numeric;
+  v_fp jsonb := r->'false_positive_rule';
+  v_fp_id bigint;
+  v_pat text;
+  v_notify boolean := false;
+  v_sent_hour int;
+  v_top text;
+  v_plan jsonb := r->'fix_plan';
+  v_rem bigint;
+  v_approval boolean := coalesce(r->>'guarded_plan_ready' = 'true', false);
+  v_cve_unpatched_evidence boolean := false;
+  v_fixed boolean := lower(coalesce(r->>'fix_status','')) = 'fixed'
+                     AND jsonb_typeof(r->'actions_taken') = 'array' AND jsonb_array_length(r->'actions_taken') > 0;
+  v_waiting boolean := false;  -- real CVE, no fix for this host yet, nothing for Robin to decide
+BEGIN
+  BEGIN v_conf := (r->>'confidence')::numeric; EXCEPTION WHEN others THEN v_conf := NULL; END;
+  IF v_verdict NOT IN ('false_positive','benign','needs_action') THEN v_verdict := 'error'; END IF;
+  IF v_sev NOT IN ('low','medium','high','critical') THEN v_sev := 'medium'; END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND THEN RETURN jsonb_build_object('notify','no','error','no group'); END IF;
+
+  IF g.status <> 'analyzing' OR g.exec_id IS DISTINCT FROM p_exec THEN
+    RETURN jsonb_build_object('notify','no','accepted',false);
+  END IF;
+
+  -- A CVE whose analysis says patch_available=false is affected with no fixed
+  -- build: never a false positive. Exposure limits belong in the summary; the
+  -- finding stays needs_action on the weekly patch check (v_waiting below).
+  v_cve_unpatched_evidence := g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+    AND lower(coalesce(r->>'patch_available', '')) = 'false';
+  IF v_verdict = 'false_positive' AND v_cve_unpatched_evidence THEN
+    v_verdict := 'needs_action';
+    v_fp := NULL;
+    r := (r - 'false_positive_rule') || jsonb_build_object('verdict', v_verdict,
+      'cve_false_positive_blocked', true,
+      'cve_false_positive_block_reason', 'patch_available is false: affected package, no fixed build');
+  END IF;
+
+  IF v_verdict = 'false_positive' AND coalesce(v_conf,0) >= 0.8 AND jsonb_typeof(v_fp) = 'object' THEN
+    v_pat := CASE WHEN g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+      THEN '(^|[^[:alnum:]-])' || substring(g.fingerprint FROM 'CVE-[0-9]{4}-[0-9]+$') || '$'
+      ELSE nullif(v_fp->>'pattern','') END;
+    IF v_pat IS NOT NULL THEN
+      BEGIN PERFORM '' ~* v_pat; EXCEPTION WHEN others THEN v_pat := NULL; END;
+    END IF;
+    SELECT id INTO v_fp_id FROM wazuh_false_positive
+     WHERE active AND rule_id = g.rule_id
+       AND agent IS NOT DISTINCT FROM (CASE WHEN v_fp->>'agent_scope' = 'any' THEN NULL ELSE g.agent END)
+       AND srcip IS NOT DISTINCT FROM (CASE WHEN v_fp->>'srcip_scope' = 'this' AND g.srcip <> '' THEN g.srcip ELSE NULL END)
+       AND match_pattern IS NOT DISTINCT FROM v_pat;
+    IF v_fp_id IS NULL THEN
+      INSERT INTO wazuh_false_positive (rule_id, agent, srcip, match_pattern, reason, created_by, source_group_id)
+      VALUES (g.rule_id,
+              CASE WHEN v_fp->>'agent_scope' = 'any' THEN NULL ELSE g.agent END,
+              CASE WHEN v_fp->>'srcip_scope' = 'this' AND g.srcip <> '' THEN g.srcip ELSE NULL END,
+              v_pat, coalesce(v_fp->>'reason', r->>'summary'), 'agent', g.id)
+      RETURNING id INTO v_fp_id;
+    END IF;
+  END IF;
+
+  -- auto-fix ON: triage (read-only) proposed a plan -> waits for Robin's single approval
+  IF v_verdict = 'needs_action' AND wazuh_setting('auto_remediate') = 'true' AND jsonb_typeof(v_plan) = 'object'
+     AND jsonb_typeof(v_plan->'steps') = 'array' AND jsonb_array_length(v_plan->'steps') > 0
+     AND NOT EXISTS (SELECT 1 FROM wazuh_remediation WHERE group_id = g.id AND status IN ('planning','queued','running')) THEN
+    UPDATE wazuh_remediation SET status = 'rejected', finished_at = now(), summary = coalesce(summary, 'replaced by a new plan')
+     WHERE group_id = g.id AND status = 'awaiting_approval';
+    v_plan := v_plan || jsonb_build_object('summary', coalesce(nullif(v_plan->>'summary',''), r->>'summary'), 'from', 'triage');
+    INSERT INTO wazuh_remediation (group_id, exec_id, note, status, plan, summary)
+    VALUES (g.id, p_exec, NULL, 'awaiting_approval', v_plan, lab_left(v_plan->>'summary', 2000)) RETURNING id INTO v_rem;
+  END IF;
+
+  v_waiting := v_verdict = 'needs_action' AND NOT v_approval AND v_rem IS NULL AND NOT v_fixed
+    AND g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$' AND g.mitigation_applied_at IS NULL
+    AND lower(coalesce(r->>'patch_available', '')) = 'false' AND wazuh_sev_rank(v_sev) < wazuh_sev_rank('high');
+  IF v_waiting THEN r := r || '{"awaiting_patch":true}'; END IF;
+
+  IF v_approval THEN
+    v_notify := false; -- the shared approval queue is the only prompt for this run
+  ELSIF v_waiting THEN
+    v_notify := false; -- no patch yet: checked again in 7 days, nothing to decide
+  ELSIF g.mitigation_applied_at IS NOT NULL THEN
+    v_notify := false; -- mitigated, no patch yet: expected; the next patch check is in 7 days
+  ELSIF v_rem IS NOT NULL THEN
+    -- a plan to approve: always tell Robin (hourly cap still applies), no cooldown / severity floor
+    SELECT count(*) INTO v_sent_hour FROM wazuh_alert_group WHERE notified_at > now() - interval '1 hour';
+    v_notify := v_sent_hour < wazuh_setting('max_notifications_per_hour')::int;
+  ELSIF v_verdict = 'needs_action' AND v_fixed THEN
+    -- fixed autonomously: tell Robin what changed (hourly cap still applies), no cooldown
+    SELECT count(*) INTO v_sent_hour FROM wazuh_alert_group WHERE notified_at > now() - interval '1 hour';
+    v_notify := v_sent_hour < wazuh_setting('max_notifications_per_hour')::int;
+  ELSIF v_verdict = 'needs_action'
+     AND wazuh_sev_rank(v_sev) >= wazuh_sev_rank(wazuh_setting('notify_min_severity'))
+     AND (g.notified_at IS NULL OR g.notified_at < now() - make_interval(mins => wazuh_setting('notify_cooldown_minutes')::int)) THEN
+    SELECT count(*) INTO v_sent_hour FROM wazuh_alert_group WHERE notified_at > now() - interval '1 hour';
+    v_notify := v_sent_hour < wazuh_setting('max_notifications_per_hour')::int;
+  END IF;
+
+  UPDATE wazuh_alert_group SET
+    status = CASE WHEN v_approval THEN 'remediating' WHEN v_fixed AND v_verdict = 'needs_action' THEN 'resolved' ELSE v_verdict END, verdict = v_verdict,
+    resolved_at = CASE WHEN v_fixed AND v_verdict = 'needs_action' THEN now() ELSE resolved_at END, severity = v_sev, confidence = v_conf,
+    summary = lab_left(r->>'summary', 2000), root_cause = lab_left(r->>'root_cause', 4000),
+    recommendations = CASE WHEN jsonb_typeof(r->'recommendations') = 'array' THEN r->'recommendations' ELSE '[]' END,
+    analysis = r, analyzed_at = now(), analyzed_level = g.max_level, exec_id = p_exec,
+    fp_rule_id = CASE WHEN r->>'cve_false_positive_blocked' = 'true' THEN NULL ELSE coalesce(v_fp_id, fp_rule_id) END,
+    notified_at = CASE WHEN v_notify THEN now() ELSE notified_at END,
+    snoozed_until = CASE WHEN (g.mitigation_applied_at IS NOT NULL OR v_waiting) AND NOT v_approval
+                         THEN now() + interval '7 days' ELSE snoozed_until END
+  WHERE id = g.id;
+
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+  VALUES (g.id, 'analysis', 'agent', lab_left(r->>'summary', 2000), p_exec,
+          jsonb_build_object('verdict', v_verdict, 'severity', v_sev, 'confidence', v_conf, 'fixed', v_fixed,
+                             'actions_taken', r->'actions_taken'));
+
+  SELECT coalesce(e->>'action','') || CASE WHEN e->>'command' IS NOT NULL THEN E'\n$ ' || (e->>'command') ELSE '' END
+    INTO v_top FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r->'recommendations')='array' THEN r->'recommendations' ELSE '[]' END) e LIMIT 1;
+
+  RETURN jsonb_build_object(
+    'notify', CASE WHEN v_notify THEN 'yes' ELSE 'no' END,
+    'accepted', true, 'verdict', v_verdict, 'fp_rule_id', v_fp_id,
+    'title', CASE WHEN v_rem IS NOT NULL THEN '📋 Fix plan ready' WHEN v_fixed AND v_verdict = 'needs_action' THEN '✅ auto-fixed' ELSE '🛡️' END || ' ' || upper(v_sev) || ' · ' || g.agent || ' · ' || lab_left(coalesce(g.display_description, g.description, ''), 80),
+    'message', coalesce(r->>'summary','(no summary)')
+               || CASE WHEN v_fixed THEN E'\n\nFixed by the agent:\n- ' || (SELECT string_agg(CASE WHEN jsonb_typeof(x) = 'string' THEN x #>> '{}' ELSE x::text END, E'\n- ') FROM jsonb_array_elements(r->'actions_taken') x) ELSE '' END
+               || CASE WHEN v_rem IS NOT NULL THEN E'\n\nFix plan (approve once, it runs on its own):\n'
+                         || (SELECT string_agg(n || '. ' || coalesce(st->>'action', st::text) || coalesce(' [' || (st->>'risk') || ']', ''), E'\n')
+                               FROM jsonb_array_elements(v_plan->'steps') WITH ORDINALITY x(st, n))
+                         || CASE WHEN v_plan->>'allows_power' = 'true' THEN E'\n⚠ includes a reboot/shutdown' ELSE '' END
+                       WHEN v_top IS NOT NULL THEN E'\n\nRecommended: ' || v_top ELSE '' END
+               || E'\n\nRule ' || g.rule_id || ' (level ' || g.max_level || '), seen ' || g.count || '×'
+               || E'\n' || wazuh_setting('dashboard_url') || '/#g' || g.id,
+    'priority', CASE v_sev WHEN 'critical' THEN 9 WHEN 'high' THEN 7 ELSE 5 END);
+END $$;
+
+-- Finalize only the run that opened this guarded repair. p_decided: Robin answered the plan,
+-- so a failed or denied repair stays on the Wazuh page without a second inbox notification.
+DROP FUNCTION IF EXISTS wazuh_finish_guarded_plan(bigint, text, boolean, text);
+CREATE OR REPLACE FUNCTION wazuh_finish_guarded_plan(p_group bigint, p_exec text, p_verified boolean, p_result text,
+                                                     p_decided boolean DEFAULT false)
+RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE wazuh_alert_group
+     SET status = CASE WHEN p_verified AND analysis->>'cve_change' IS DISTINCT FROM 'mitigate'
+                       THEN 'resolved' ELSE 'needs_action' END,
+         -- a verified mitigation stays open with a patch recheck in 7 days; a verified patch
+         -- (which also removed the mitigation) clears it
+         mitigation_applied_at = CASE
+           WHEN p_verified AND analysis->>'cve_change' = 'mitigate' THEN now()
+           WHEN p_verified AND analysis->>'cve_change' = 'patch' THEN NULL
+           ELSE mitigation_applied_at END,
+         mitigation = CASE
+           WHEN p_verified AND analysis->>'cve_change' = 'mitigate' THEN analysis->'mitigation'
+           WHEN p_verified AND analysis->>'cve_change' = 'patch' THEN NULL
+           ELSE mitigation END,
+         snoozed_until = CASE WHEN p_verified AND analysis->>'cve_change' = 'mitigate'
+                              THEN now() + interval '7 days'
+                              -- patch denied/failed while mitigated: keep the weekly patch check
+                              WHEN NOT p_verified AND mitigation_applied_at IS NOT NULL
+                              THEN now() + interval '7 days' ELSE NULL END,
+         resolved_at = CASE WHEN p_verified AND analysis->>'cve_change' IS DISTINCT FROM 'mitigate' THEN now() END,
+         summary = lab_left(p_result || E'\n\n' || coalesce(summary, ''), 2000),
+         analysis = analysis || jsonb_build_object('plan_decided', p_decided)
+   WHERE id = p_group AND exec_id = p_exec AND status = 'remediating'
+     AND analysis->>'guarded_plan_ready' = 'true';
+  IF NOT FOUND THEN RETURN false; END IF;
+
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+  VALUES (p_group, 'status', 'agent', p_result, p_exec,
+          jsonb_build_object('repair_plan', true, 'verified', p_verified, 'decided', p_decided));
+  RETURN true;
+END $$;
+
+-- ---------------------------------------------------------------- hourly digest + housekeeping
+CREATE OR REPLACE FUNCTION wazuh_hourly() RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_stuck int; v_pending int; v_supp int; v_fp int; v_events int; v_lines text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
+         analyzed_at = now(), analyzed_level = max_level
+   WHERE status = 'analyzing' AND analysis_started_at < now() - interval '30 minutes';
+  GET DIAGNOSTICS v_stuck = ROW_COUNT;
+  PERFORM wazuh_finish_guarded_plan(id, exec_id, false, 'Repair outcome unavailable. Verify the target before making changes.')
+    FROM wazuh_alert_group
+   WHERE status = 'remediating' AND analysis->>'guarded_plan_ready' = 'true'
+     AND analyzed_at < now() - interval '60 minutes';
+  UPDATE wazuh_group_activity SET status = 'failed', data = coalesce(data,'{}') || '{"answer":"check did not finish"}'
+   WHERE kind = 'investigation' AND status = 'running' AND ts < now() - interval '30 minutes';
+  WITH dead AS (
+    UPDATE wazuh_remediation SET status = 'failed', finished_at = now(), summary = coalesce(summary, 'fix run did not finish')
+     WHERE status IN ('running','planning') AND requested_at < now() - interval '60 minutes' RETURNING group_id)
+  UPDATE wazuh_alert_group SET status = 'needs_action' WHERE id IN (SELECT group_id FROM dead) AND status = 'remediating';
+
+  UPDATE wazuh_remediation SET status = 'expired', finished_at = now(), summary = coalesce(summary, '') || ' (plan never approved)'
+   WHERE status = 'awaiting_approval' AND requested_at < now() - interval '24 hours';
+
+  SELECT count(*), string_agg('• ' || upper(coalesce(severity,'?')) || ' ' || agent || ': ' || lab_left(coalesce(summary, description), 120), E'\n')
+    INTO v_pending, v_lines
+    FROM (SELECT * FROM wazuh_alert_group WHERE status = 'needs_action' AND notified_at IS NULL AND snoozed_until IS NULL ORDER BY wazuh_sev_rank(severity) DESC, last_seen DESC LIMIT 8) x;
+  UPDATE wazuh_alert_group SET notified_at = now() WHERE status = 'needs_action' AND notified_at IS NULL AND snoozed_until IS NULL;
+
+  SELECT count(*) FILTER (WHERE disposition = 'suppressed'),
+         count(*) FILTER (WHERE disposition = 'false_positive'), count(*)
+    INTO v_supp, v_fp, v_events
+    FROM wazuh_alert_event WHERE received_at > now() - interval '1 hour';
+
+  DELETE FROM wazuh_alert_event WHERE received_at < now() - interval '90 days';
+  DELETE FROM wazuh_tool_calls WHERE last_at < now() - interval '1 day';
+
+  RETURN jsonb_build_object(
+    'send', CASE WHEN v_pending > 0 OR v_supp >= 25 THEN 'yes' ELSE 'no' END,
+    'title', '🛡️ Wazuh digest: ' || v_pending || ' need action',
+    'message', coalesce(v_lines || E'\n\n', '') || 'Last hour: ' || v_events || ' alerts, '
+               || v_supp || ' suppressed (budget), ' || v_fp || ' known false positives, '
+               || v_stuck || ' stuck analyses reset.' || E'\n' || wazuh_setting('dashboard_url'),
+    'priority', 5);
+END $$;
+
+-- ---------------------------------------------------------------- dashboard API
+CREATE OR REPLACE FUNCTION wazuh_stats(p_token text) RETURNS jsonb
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN RETURN jsonb_build_object('error','unauthorized'); END IF;
+  RETURN jsonb_build_object(
+    'generated_at', now(),
+    'kpi', (SELECT jsonb_build_object(
+        'events_total', (SELECT count(*) FROM wazuh_alert_event),
+        'events_24h', (SELECT count(*) FROM wazuh_alert_event WHERE received_at > now() - interval '24 hours'),
+        'analyzed_24h', (SELECT count(*) FROM wazuh_alert_event WHERE disposition='analyzed' AND received_at > now() - interval '24 hours'),
+        'suppressed_24h', (SELECT count(*) FROM wazuh_alert_event WHERE disposition='suppressed' AND received_at > now() - interval '24 hours'),
+        'fp_events_24h', (SELECT count(*) FROM wazuh_alert_event WHERE disposition='false_positive' AND received_at > now() - interval '24 hours'),
+        'groups_total', (SELECT count(*) FROM wazuh_alert_group),
+        'needs_action', (SELECT count(*) FROM wazuh_alert_group WHERE status='needs_action' AND snoozed_until IS NULL AND recheck_requested_at IS NULL),
+        'recheck_queued', (SELECT count(*) FROM wazuh_alert_group WHERE recheck_requested_at IS NOT NULL AND status IN ('needs_action', 'error') AND snoozed_until IS NULL),
+        'remediating', (SELECT count(*) FROM wazuh_alert_group WHERE status='remediating'),
+        'known', (SELECT count(*) FROM wazuh_alert_group WHERE status='known'),
+        'checks_running', (SELECT count(*) FROM wazuh_group_activity WHERE kind='investigation' AND status='running'),
+        'fixes_7d', (SELECT count(*) FROM wazuh_remediation WHERE status='fixed' AND requested_at > now() - interval '7 days'),
+        'false_positive_groups', (SELECT count(*) FROM wazuh_alert_group WHERE status='false_positive'),
+        'fp_rules', (SELECT count(*) FROM wazuh_false_positive WHERE active))),
+    'daily', (SELECT coalesce(jsonb_agg(d ORDER BY d->>'day'), '[]') FROM (
+        SELECT jsonb_build_object('day', day::date::text,
+          'analyzed', count(*) FILTER (WHERE disposition='analyzed'),
+          'deduped', count(*) FILTER (WHERE disposition='deduped'),
+          'false_positive', count(*) FILTER (WHERE disposition='false_positive'),
+          'suppressed', count(*) FILTER (WHERE disposition='suppressed')) d
+        FROM generate_series(current_date - 13, current_date, interval '1 day') day
+        LEFT JOIN wazuh_alert_event e ON e.received_at >= day AND e.received_at < day + interval '1 day'
+        GROUP BY day) x),
+    'status', (SELECT coalesce(jsonb_object_agg(status, n), '{}') FROM (SELECT CASE WHEN snoozed_until IS NOT NULL THEN 'snoozed' WHEN recheck_requested_at IS NOT NULL AND status IN ('needs_action', 'error') THEN 'recheck' ELSE status END status, count(*) n FROM wazuh_alert_group GROUP BY 1) x),
+    'severity', (SELECT coalesce(jsonb_object_agg(coalesce(severity,'unrated'), n), '{}') FROM (SELECT severity, count(*) n FROM wazuh_alert_group WHERE status='needs_action' AND snoozed_until IS NULL GROUP BY 1) x),
+    'top_agents', (SELECT coalesce(jsonb_agg(jsonb_build_object('agent',agent,'n',n) ORDER BY n DESC), '[]') FROM
+        (SELECT agent, count(*) n FROM wazuh_alert_event WHERE received_at > now() - interval '14 days' GROUP BY 1 ORDER BY 2 DESC LIMIT 8) x),
+    'top_rules', (SELECT coalesce(jsonb_agg(jsonb_build_object('rule_id',rule_id,'description',description,'n',n) ORDER BY n DESC), '[]') FROM
+        (SELECT rule_id, max(description) description, count(*) n FROM wazuh_alert_event WHERE received_at > now() - interval '14 days' GROUP BY 1 ORDER BY 3 DESC LIMIT 10) x),
+    'groups', (SELECT coalesce(jsonb_agg((to_jsonb(x) - 'analysis')
+                 || jsonb_build_object('replay', x.exec_id IS NOT NULL AND (x.status = 'analyzing' OR lab_replay_ok('wazuh', x.exec_id)), 'evidence', x.analysis->'evidence', 'actions_taken', x.analysis->'actions_taken',
+                      'remediation', (SELECT to_jsonb(r) FROM wazuh_remediation r WHERE r.group_id = x.id ORDER BY requested_at DESC LIMIT 1),
+                      'notes_count', (SELECT count(*) FROM wazuh_group_activity a WHERE a.group_id = x.id AND a.kind = 'note'),
+                      'check_running', EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = x.id AND a.kind = 'investigation' AND a.status = 'running')) ORDER BY wazuh_sev_rank(x.severity) DESC, x.last_seen DESC), '[]') FROM
+        (SELECT * FROM wazuh_alert_group ORDER BY (status IN ('needs_action','remediating')) DESC, last_seen DESC LIMIT 150) x),
+    'fp_rules', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.created_at DESC), '[]') FROM
+        (SELECT f.*, (SELECT description FROM wazuh_alert_group WHERE rule_id = f.rule_id LIMIT 1) rule_description
+           FROM wazuh_false_positive f WHERE active) x),
+    'host_context', (SELECT coalesce(jsonb_object_agg(agent, context), '{}') FROM wazuh_host_context),
+    'settings', (SELECT jsonb_object_agg(key, value) FROM wazuh_agent_settings WHERE key <> 'webhook_token'));
+END $$;
+
+DROP FUNCTION IF EXISTS wazuh_action(text, jsonb);
+CREATE OR REPLACE FUNCTION wazuh_action(p_token text, a jsonb, p_exec text) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  g wazuh_alert_group; v_id bigint; v_key text; v_val text; v_gid bigint; v_txt text; v_raw jsonb; v_result jsonb;
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN RETURN jsonb_build_object('ok',false,'error','unauthorized'); END IF;
+  v_gid := nullif(a->>'group_id','')::bigint;
+  v_txt := lab_left(nullif(btrim(coalesce(a->>'note', a->>'reason', a->>'text', '')), ''), 4000);
+  IF v_gid IS NOT NULL THEN
+    SELECT * INTO g FROM wazuh_alert_group WHERE id = v_gid;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok',false,'error','no group'); END IF;
+  END IF;
+
+  CASE a->>'action'
+  -- ------------------------------------------------ read
+  WHEN 'detail' THEN
+    RETURN jsonb_build_object('ok', true,
+      'group', to_jsonb(g) || jsonb_build_object('can_prepare_repair', wazuh_can_prepare_repair(g.id), 'replay', g.exec_id IS NOT NULL AND (g.status = 'analyzing' OR lab_replay_ok('wazuh', g.exec_id))),
+      'host_context', (SELECT context FROM wazuh_host_context WHERE agent = g.agent),
+      'timeline', (SELECT coalesce(jsonb_agg(t ORDER BY t->>'ts' DESC), '[]') FROM (
+          SELECT jsonb_build_object('id', id, 'ts', ts, 'kind', kind, 'actor', actor, 'text', text, 'status', status, 'exec_id', exec_id, 'replay', exec_id IS NOT NULL AND (status = 'running' OR lab_replay_ok('wazuh', exec_id)), 'data', data) t
+            FROM wazuh_group_activity WHERE group_id = g.id
+          UNION ALL
+          SELECT jsonb_build_object('id', id, 'ts', requested_at, 'kind', 'fix', 'actor', 'agent', 'text', coalesce(summary, note), 'status', status,
+                                    'exec_id', exec_id, 'replay', exec_id IS NOT NULL AND (status = 'running' OR lab_replay_ok('wazuh', exec_id)), 'data', jsonb_build_object('note', note, 'result', result, 'finished_at', finished_at, 'plan', plan, 'approved_at', approved_at))
+            FROM wazuh_remediation WHERE group_id = g.id) x),
+      'events', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'received_at', received_at, 'level', level, 'disposition', disposition,
+                          'srcip', srcip, 'full_log', lab_left(raw->>'full_log', 1500), 'location', raw->>'location') ORDER BY received_at DESC), '[]')
+                   FROM (SELECT * FROM wazuh_alert_event WHERE group_id = g.id ORDER BY received_at DESC LIMIT 25) e),
+      'latest_alert', (SELECT raw FROM wazuh_alert_event WHERE group_id = g.id ORDER BY received_at DESC LIMIT 1),
+      'fp_rule', (SELECT to_jsonb(f) FROM wazuh_false_positive f WHERE f.id = g.fp_rule_id));
+
+  -- ------------------------------------------------ status changes (each logged on the timeline)
+  WHEN 'snooze' THEN
+    IF coalesce(a->>'days', '') NOT IN ('1', '7') THEN
+      RETURN jsonb_build_object('ok',false,'error','choose one day or one week');
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+    UPDATE wazuh_alert_group
+       SET snoozed_until = now() + make_interval(hours => 24 * (a->>'days')::int)
+     WHERE id = g.id AND status IN ('needs_action', 'error')
+    RETURNING * INTO g;
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ok',false,'error','only unresolved findings can be snoozed');
+    END IF;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (g.id, 'status', 'human', 'Snoozed until the next scheduled recheck.',
+            jsonb_build_object('snoozed_until', g.snoozed_until));
+    RETURN jsonb_build_object('ok',true,'snoozed_until',g.snoozed_until);
+  WHEN 'resolve' THEN
+    UPDATE wazuh_alert_group SET status='resolved', resolved_at=now(), snoozed_until=NULL, maintenance_deferred_at=NULL WHERE id=g.id;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"resolved"}');
+  WHEN 'reopen' THEN
+    UPDATE wazuh_alert_group SET status='needs_action', resolved_at=NULL, snoozed_until=NULL WHERE id=g.id;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"needs_action"}');
+  WHEN 'mark_known' THEN
+    UPDATE wazuh_alert_group SET status='known', resolved_at=NULL, snoozed_until=NULL, maintenance_deferred_at=NULL WHERE id=g.id;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"known"}');
+  WHEN 'mark_fp' THEN
+    INSERT INTO wazuh_false_positive (rule_id, agent, srcip, match_pattern, reason, created_by, source_group_id)
+    VALUES (g.rule_id, CASE WHEN a->>'scope'='any' THEN NULL ELSE g.agent END, NULL,
+            CASE WHEN g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+              THEN '(^|[^[:alnum:]-])' || substring(g.fingerprint FROM 'CVE-[0-9]{4}-[0-9]+$') || '$' END,
+            coalesce(v_txt, 'marked from dashboard'), 'human', g.id)
+    RETURNING id INTO v_id;
+    UPDATE wazuh_alert_group SET status='false_positive', verdict='false_positive', fp_rule_id=v_id, snoozed_until=NULL, maintenance_deferred_at=NULL
+     WHERE rule_id=g.rule_id AND (a->>'scope'='any' OR agent=g.agent) AND status NOT IN ('analyzing','remediating')
+       AND substring(fingerprint FROM '\|(CVE-[0-9]{4}-[0-9]+)$')
+           IS NOT DISTINCT FROM substring(g.fingerprint FROM '\|(CVE-[0-9]{4}-[0-9]+)$');
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (g.id, 'status', 'human', v_txt, jsonb_build_object('to','false_positive','scope',coalesce(a->>'scope','agent'),'fp_rule_id',v_id));
+  WHEN 'unfp' THEN
+    UPDATE wazuh_false_positive SET active=false WHERE id=(a->>'fp_id')::bigint;
+    UPDATE wazuh_alert_group SET status='new' WHERE fp_rule_id=(a->>'fp_id')::bigint AND status='false_positive';
+
+  -- ------------------------------------------------ context
+  WHEN 'add_note' THEN
+    IF v_txt IS NULL THEN RETURN jsonb_build_object('ok',false,'error','empty note'); END IF;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text) VALUES (g.id, 'note', 'human', v_txt);
+  WHEN 'delete_note' THEN
+    DELETE FROM wazuh_group_activity WHERE id=(a->>'activity_id')::bigint AND kind='note' AND actor='human';
+  WHEN 'set_host_context' THEN
+    IF coalesce(a->>'agent','') = '' THEN RETURN jsonb_build_object('ok',false,'error','no agent'); END IF;
+    IF v_txt IS NULL THEN
+      DELETE FROM wazuh_host_context WHERE agent = a->>'agent';
+    ELSE
+      INSERT INTO wazuh_host_context (agent, context) VALUES (a->>'agent', v_txt)
+      ON CONFLICT (agent) DO UPDATE SET context = EXCLUDED.context, updated_at = now();
+    END IF;
+
+  -- ------------------------------------------------ agent runs (n8n continues on r.run)
+  WHEN 'investigate' THEN
+    IF v_txt IS NULL THEN RETURN jsonb_build_object('ok',false,'error','ask a question'); END IF;
+    IF (SELECT count(*) FROM wazuh_group_activity WHERE kind='investigation' AND status='running' AND ts > now() - interval '30 minutes')
+       >= wazuh_setting('max_concurrent_checks')::int THEN
+      RETURN jsonb_build_object('ok',false,'error','too many checks running - wait a minute');
+    END IF;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, status, exec_id)
+    VALUES (g.id, 'investigation', 'human', v_txt, 'running', p_exec) RETURNING id INTO v_id;
+    SELECT raw INTO v_raw FROM wazuh_alert_event WHERE group_id = g.id ORDER BY received_at DESC LIMIT 1;
+    RETURN jsonb_build_object('ok',true,'run','investigate','activity_id',v_id,'question',v_txt,
+      'group', to_jsonb(g), 'context', wazuh_group_context(g.id), 'alert', v_raw);
+  WHEN 'approve_saved_plan' THEN   -- Inbox "Approve and run": pre-approve the expired script, rebuild it from the saved verdict
+    PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+    v_raw := wazuh_saved_plan(g.id);
+    IF v_raw IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no expired plan to approve - re-investigate instead'); END IF;
+    IF g.status IN ('analyzing','remediating') THEN RETURN jsonb_build_object('ok',false,'error','group is ' || g.status || ' - wait for it to finish'); END IF;
+    IF EXISTS (SELECT 1 FROM kuma_command WHERE agent = 'wazuh' AND status = 'preapproved' AND service ~ ('Wazuh group #' || g.id || '$')
+                 AND requested_at > now() - interval '30 minutes') THEN
+      RETURN jsonb_build_object('ok',false,'error','already approved - it is starting');
+    END IF;
+    v_result := wazuh_action(p_token, a || '{"action":"prepare_repair"}', p_exec);
+    IF v_result->>'run' IS DISTINCT FROM 'analyze' THEN RETURN v_result; END IF;
+    INSERT INTO kuma_command (agent, service, host, command, class, reason, status, note)
+    SELECT agent, service, host, command, class, reason, 'preapproved', 'approved from the Inbox after plan #' || id || ' expired'
+      FROM kuma_command WHERE id = (v_raw->>'command_id')::int;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (g.id, 'status', 'human', 'Approved the saved repair plan from the Inbox; it runs once its own checks pass.',
+            jsonb_build_object('approved_saved_plan', v_raw->>'command_id'));
+    RETURN v_result;
+  WHEN 'reanalyze', 'take_action', 'prepare_repair' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+    SELECT * INTO g FROM wazuh_alert_group WHERE id = v_gid;
+    IF g.status IN ('analyzing','remediating') THEN
+      RETURN jsonb_build_object('ok',false,'error','group is ' || g.status || ' - wait for it to finish');
+    END IF;
+    IF a->>'action' = 'prepare_repair' AND NOT wazuh_can_prepare_repair(g.id) THEN
+      RETURN jsonb_build_object('ok',false,'error','no supported repair can be prepared for this finding');
+    END IF;
+    v_raw := wazuh_latest_group_alert(g.id);
+    IF v_raw IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no alert stored for this group'); END IF;
+    UPDATE wazuh_alert_group SET status='analyzing', analysis_started_at=now(), exec_id=p_exec, notified_at=NULL, snoozed_until=NULL,
+      recheck_requested_at=NULL, recheck_note=NULL WHERE id=g.id;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (g.id, 'status', 'human', v_txt,
+      jsonb_build_object('to', CASE WHEN a->>'action' = 'prepare_repair' THEN 'prepare repair' ELSE 're-analyse' END));
+    RETURN jsonb_build_object('ok',true,'run','analyze','r', jsonb_build_object('analyze','yes')
+      || wazuh_group_payload(g.id, v_raw, g.status, g.summary)
+      || CASE WHEN a->>'action' = 'prepare_repair' THEN jsonb_build_object('repair_verdict', g.analysis) ELSE '{}'::jsonb END);
+  -- ------------------------------------------------ Inbox bundles: one decision for many findings
+  -- op: watch (snooze 7 days) | snooze (days 1|7) | unsnooze (undo) | known | reanalyze (queued, one at a time) | fp
+  WHEN 'bulk' THEN
+    RETURN wazuh_bulk(p_token, a, p_exec);
+  -- ------------------------------------------------ bulk re-investigate (Incidents page; sql/incidents.sql)
+  WHEN 'queue_recheck' THEN
+    RETURN lab_incident_reinvestigate(coalesce(a->'filters', '{}'::jsonb), v_txt);
+  WHEN 'cancel_recheck' THEN
+    UPDATE wazuh_alert_group SET recheck_requested_at = NULL, recheck_note = NULL
+     WHERE recheck_requested_at IS NOT NULL
+       AND id IN (SELECT value::bigint FROM jsonb_array_elements_text(coalesce(a->'ids', '[]'::jsonb)));
+    GET DIAGNOSTICS v_id = ROW_COUNT;
+    RETURN jsonb_build_object('ok', true, 'cancelled', v_id);
+  WHEN 'approve_plan' THEN
+    RETURN jsonb_build_object('ok',false,'error','This legacy plan cannot be executed. Re-investigate to request a new repair plan.');
+  WHEN 'reject_plan' THEN
+    UPDATE wazuh_remediation SET status = 'rejected', finished_at = now(), summary = coalesce('Rejected: ' || v_txt, 'Plan rejected')
+     WHERE group_id = g.id AND status = 'awaiting_approval' RETURNING id INTO v_id;
+    IF v_id IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no plan waiting for approval'); END IF;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"plan rejected"}');
+
+  WHEN 'approve_plan' THEN
+    RETURN jsonb_build_object('ok',false,'error','This legacy plan cannot be executed. Re-investigate to request a new repair plan.');
+  WHEN 'reject_plan' THEN
+    UPDATE wazuh_remediation SET status = 'rejected', finished_at = now(), summary = coalesce('Rejected: ' || v_txt, 'Plan rejected')
+     WHERE group_id = g.id AND status = 'awaiting_approval' RETURNING id INTO v_id;
+    IF v_id IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no plan waiting for approval'); END IF;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"plan rejected"}');
+
+  WHEN 'events' THEN   -- raw alert list behind the numbers (Alerts 24h, per host, per rule, per group)
+    RETURN jsonb_build_object('ok', true, 'events', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', e.id, 'at', e.received_at, 'agent', e.agent, 'rule_id', e.rule_id,
+        'level', e.level, 'description', e.description, 'srcip', e.srcip, 'disposition', e.disposition, 'group_id', e.group_id, 'group_status', g2.status,
+        'full_log', lab_left(e.raw->>'full_log', 600)) ORDER BY e.received_at DESC), '[]')
+      FROM (SELECT * FROM wazuh_alert_event e
+            WHERE e.received_at > now() - make_interval(hours => coalesce(nullif(a->>'hours', '')::int, 24))
+              AND (nullif(a->>'agent', '') IS NULL OR e.agent = a->>'agent') AND (nullif(a->>'rule_id', '') IS NULL OR e.rule_id = a->>'rule_id')
+              AND (nullif(a->>'disposition', '') IS NULL OR e.disposition = a->>'disposition') AND (v_gid IS NULL OR e.group_id = v_gid)
+            ORDER BY e.received_at DESC LIMIT 500) e LEFT JOIN wazuh_alert_group g2 ON g2.id = e.group_id));
+  WHEN 'start_queued' THEN
+    WITH retired AS (
+      UPDATE wazuh_remediation SET status='failed', finished_at=now(),
+          summary='Legacy queued repair retired. Re-investigate to request plan approval.'
+      WHERE id=(a->>'remediation_id')::bigint AND status='running'
+      RETURNING group_id
+    )
+    UPDATE wazuh_alert_group SET status='needs_action'
+    WHERE id IN (SELECT group_id FROM retired) AND status='remediating';
+    RETURN jsonb_build_object('ok',true,'run','retired');
+
+  -- ------------------------------------------------ settings
+  WHEN 'set_setting' THEN
+    v_key := a->>'key'; v_val := a->>'value';
+    IF v_key NOT IN ('auto_remediate','max_analyses_per_hour','notify_min_severity','max_notifications_per_hour','notify_cooldown_minutes','reanalyze_after_hours') THEN
+      RETURN jsonb_build_object('ok',false,'error','setting not editable');
+    END IF;
+    IF v_key = 'auto_remediate' AND v_val IS DISTINCT FROM 'false' THEN RETURN jsonb_build_object('ok',false,'error','repairs require plan approval'); END IF;
+    UPDATE wazuh_agent_settings SET value=v_val, updated_at=now() WHERE key=v_key;
+  ELSE
+    RETURN jsonb_build_object('ok',false,'error','unknown action');
+  END CASE;
+  RETURN jsonb_build_object('ok',true);
+END $$;
+
+COMMIT;
+
+CREATE OR REPLACE FUNCTION wazuh_bulk(p_token text, a jsonb, p_exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE v_op text := a->>'op'; v_ids bigint[]; v_done bigint[] := '{}'; v_skip int := 0; v_id bigint; v_r jsonb;
+  v_txt text := lab_left(nullif(btrim(coalesce(a->>'note', a->>'reason', '')), ''), 4000);
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN RETURN jsonb_build_object('ok',false,'error','unauthorized'); END IF;
+  SELECT array_agg(DISTINCT value::bigint) INTO v_ids FROM jsonb_array_elements_text(coalesce(a->'group_ids', '[]'::jsonb));
+  IF v_ids IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no findings selected'); END IF;
+  IF cardinality(v_ids) > 200 THEN RETURN jsonb_build_object('ok',false,'error','at most 200 at a time'); END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF v_op IN ('watch', 'snooze') THEN
+    IF v_op = 'snooze' AND coalesce(a->>'days', '') NOT IN ('1', '7') THEN RETURN jsonb_build_object('ok',false,'error','choose one day or one week'); END IF;
+    WITH u AS (UPDATE wazuh_alert_group SET snoozed_until = now() + make_interval(days => CASE WHEN v_op = 'watch' THEN 7 ELSE (a->>'days')::int END)
+                WHERE id = ANY(v_ids) AND status IN ('needs_action', 'error') AND snoozed_until IS NULL RETURNING id, snoozed_until)
+    , l AS (INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+            SELECT id, 'status', 'human', coalesce(v_txt, CASE WHEN v_op = 'watch' THEN 'Watching for a patch: checked again weekly.' ELSE 'Snoozed until the next scheduled recheck.' END),
+                   jsonb_build_object('snoozed_until', snoozed_until, 'bulk', true) FROM u RETURNING group_id)
+    SELECT coalesce(array_agg(group_id), '{}') INTO v_done FROM l;
+  ELSIF v_op = 'unsnooze' THEN
+    WITH u AS (UPDATE wazuh_alert_group SET snoozed_until = NULL WHERE id = ANY(v_ids) AND snoozed_until IS NOT NULL
+                 AND status IN ('needs_action', 'error') RETURNING id)
+    , l AS (INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) SELECT id, 'status', 'human', 'Snooze undone.', '{"bulk":true}' FROM u RETURNING group_id)
+    SELECT coalesce(array_agg(group_id), '{}') INTO v_done FROM l;
+  ELSIF v_op = 'known' THEN
+    WITH u AS (UPDATE wazuh_alert_group SET status = 'known', resolved_at = NULL, snoozed_until = NULL, maintenance_deferred_at = NULL
+                WHERE id = ANY(v_ids) AND status IN ('needs_action', 'error') RETURNING id)
+    , l AS (INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) SELECT id, 'status', 'human', v_txt, '{"to":"known","bulk":true}' FROM u RETURNING group_id)
+    SELECT coalesce(array_agg(group_id), '{}') INTO v_done FROM l;
+  ELSIF v_op = 'reopen' THEN   -- undo of known
+    WITH u AS (UPDATE wazuh_alert_group SET status = 'needs_action' WHERE id = ANY(v_ids) AND status = 'known' RETURNING id)
+    , l AS (INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) SELECT id, 'status', 'human', NULL, '{"to":"needs_action","bulk":true}' FROM u RETURNING group_id)
+    SELECT coalesce(array_agg(group_id), '{}') INTO v_done FROM l;
+  ELSIF v_op = 'reanalyze' THEN   -- queued like Incidents' bulk re-investigate; wazuh_claim_snoozed drains it
+    UPDATE wazuh_alert_group SET recheck_requested_at = clock_timestamp(), recheck_note = v_txt, snoozed_until = NULL
+     WHERE id = ANY(v_ids) AND recheck_requested_at IS NULL AND status NOT IN ('analyzing', 'remediating');
+    SELECT coalesce(array_agg(id), '{}') INTO v_done FROM wazuh_alert_group WHERE id = ANY(v_ids) AND recheck_requested_at IS NOT NULL;
+  ELSIF v_op = 'fp' THEN   -- one host-scoped rule per finding, same as the single button
+    IF v_txt IS NULL THEN RETURN jsonb_build_object('ok',false,'error','say why it is harmless'); END IF;
+    FOREACH v_id IN ARRAY v_ids LOOP
+      v_r := wazuh_action(p_token, jsonb_build_object('action', 'mark_fp', 'group_id', v_id, 'scope', 'agent', 'reason', v_txt), p_exec);
+      IF (v_r->>'ok')::boolean THEN v_done := v_done || v_id; END IF;
+    END LOOP;
+  ELSE
+    RETURN jsonb_build_object('ok',false,'error','unknown bulk op');
+  END IF;
+  v_skip := cardinality(v_ids) - cardinality(v_done);
+  RETURN jsonb_build_object('ok', true, 'op', v_op, 'changed', cardinality(v_done), 'ids', to_jsonb(v_done), 'skipped', v_skip,
+    'queue_total', CASE WHEN v_op = 'reanalyze' THEN (SELECT count(*) FROM wazuh_alert_group WHERE recheck_requested_at IS NOT NULL) END);
+END $$;
+
+-- ---------------------------------------------------------------- fix-run result (outside the main txn block is fine: idempotent)
+CREATE OR REPLACE FUNCTION wazuh_store_remediation(p_rem bigint, r jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  rem wazuh_remediation; g wazuh_alert_group;
+  v_out text := lower(coalesce(r->>'outcome',''));
+  v_plan boolean;
+BEGIN
+  SELECT * INTO rem FROM wazuh_remediation WHERE id = p_rem;
+  IF NOT FOUND THEN RETURN jsonb_build_object('error','no remediation'); END IF;
+  v_plan := rem.status = 'planning';
+  -- plan run: a plan with steps waits for Robin's single approval
+  IF v_plan AND v_out = 'plan' AND jsonb_typeof(r->'steps') = 'array' AND jsonb_array_length(r->'steps') > 0 THEN
+    UPDATE wazuh_remediation SET status = 'awaiting_approval', plan = r, summary = lab_left(r->>'summary', 2000) WHERE id = p_rem;
+    UPDATE wazuh_alert_group SET status = 'needs_action' WHERE id = rem.group_id RETURNING * INTO g;
+    RETURN jsonb_build_object(
+      'title', '📋 Fix plan ready · ' || g.agent || ' · ' || lab_left(coalesce(g.description,''), 60),
+      'message', coalesce(r->>'summary','') || E'\n\n'
+                 || (SELECT string_agg(n || '. ' || coalesce(st->>'action', st::text) || coalesce(' [' || (st->>'risk') || ']', ''), E'\n')
+                       FROM jsonb_array_elements(r->'steps') WITH ORDINALITY x(st, n))
+                 || CASE WHEN r->>'allows_power' = 'true' THEN E'\n⚠ includes a reboot/shutdown' ELSE '' END
+                 || E'\n\nApprove once and it runs on its own: ' || wazuh_setting('dashboard_url') || '/#g' || g.id,
+      'priority', 7);
+  END IF;
+  IF v_out NOT IN ('fixed','partially_fixed','not_fixed','not_needed') THEN v_out := 'failed'; END IF;
+  UPDATE wazuh_remediation SET status = v_out, finished_at = now(), summary = lab_left(r->>'summary', 2000),
+         result = CASE WHEN v_plan THEN result ELSE r END, plan = CASE WHEN v_plan THEN r ELSE plan END
+   WHERE id = p_rem;
+  UPDATE wazuh_alert_group SET
+    status = CASE WHEN v_out IN ('fixed','not_needed') THEN 'resolved' ELSE 'needs_action' END,
+    resolved_at = CASE WHEN v_out IN ('fixed','not_needed') THEN now() ELSE NULL END
+   WHERE id = rem.group_id
+  RETURNING * INTO g;
+  RETURN jsonb_build_object(
+    'title', CASE WHEN v_plan AND v_out <> 'not_needed' THEN '❌ No fix plan'
+                  ELSE CASE v_out WHEN 'fixed' THEN '✅ Fixed' WHEN 'not_needed' THEN '✅ Already OK' WHEN 'partially_fixed' THEN '⚠️ Partly fixed'
+                        ELSE '❌ Not fixed' END END || ' · ' || g.agent || ' · ' || lab_left(coalesce(g.description,''), 70),
+    'message', coalesce(r->>'summary','(no summary)')
+               || CASE WHEN r->>'follow_up' IS NOT NULL AND r->>'follow_up' <> '' THEN E'\n\nFollow-up: ' || (r->>'follow_up') ELSE '' END
+               || E'\n' || wazuh_setting('dashboard_url') || '/#g' || g.id,
+    'priority', CASE WHEN v_out IN ('fixed','not_needed') THEN 5 ELSE 7 END);
+END $$;
+
+
+CREATE OR REPLACE FUNCTION wazuh_store_investigation(p_act bigint, p_answer text, p_failed boolean) RETURNS jsonb
+LANGUAGE sql AS $$
+  UPDATE wazuh_group_activity SET status = CASE WHEN p_failed THEN 'failed' ELSE 'done' END,
+         data = coalesce(data, '{}') || jsonb_build_object('answer', lab_left(p_answer, 20000), 'finished_at', now())
+   WHERE id = p_act AND kind = 'investigation'
+  RETURNING jsonb_build_object('ok', true, 'id', id) $$;
+
+-- ---------------------------------------------------------------- CVE research cache + earlier analyses
+-- The CVE research bundle (MITRE record + SearXNG lookups) is fetched once per CVE and reused for 7 days, so
+-- the same CVE on twenty hosts costs one round of web lookups. Only useful bundles are cached (a published
+-- record or search results); a rate-limited or empty round is fetched again next time.
+CREATE TABLE IF NOT EXISTS wazuh_cve_research (
+  cve        text PRIMARY KEY,
+  variant    text NOT NULL,            -- full (patch + workaround lookups) | patch (patch lookup only)
+  entries    jsonb NOT NULL,
+  fetched_at timestamptz NOT NULL DEFAULT now(),
+  hits       int NOT NULL DEFAULT 0
+);
+
+CREATE OR REPLACE FUNCTION wazuh_cve_research_save(p_cve text, p_variant text, p_entries jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE v_useful boolean;
+BEGIN
+  IF p_cve !~ '^CVE-[0-9]{4}-[0-9]+$' OR jsonb_typeof(p_entries) <> 'array' THEN
+    RETURN jsonb_build_object('saved', false, 'reason', 'bad input');
+  END IF;
+  SELECT bool_or(e->>'status' IN ('published', 'results')) INTO v_useful FROM jsonb_array_elements(p_entries) e;
+  IF NOT coalesce(v_useful, false) THEN RETURN jsonb_build_object('saved', false, 'reason', 'nothing useful'); END IF;
+  INSERT INTO wazuh_cve_research (cve, variant, entries) VALUES (upper(p_cve), p_variant, p_entries)
+  -- a patch-only refresh never replaces a full bundle that is still fresh
+  ON CONFLICT (cve) DO UPDATE SET entries = EXCLUDED.entries, fetched_at = now(), variant = EXCLUDED.variant
+  WHERE NOT (wazuh_cve_research.variant = 'full' AND EXCLUDED.variant = 'patch'
+             AND wazuh_cve_research.fetched_at > now() - interval '7 days');
+  RETURN jsonb_build_object('saved', true);
+END $$;
+
+-- What the Analyst gets before it starts on a CVE group: the cached research bundle (if fresh) and what
+-- earlier runs concluded about the same CVE on other hosts, and about the same package version on this host.
+CREATE OR REPLACE FUNCTION wazuh_cve_context(p_cve text, p_group bigint) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  g wazuh_alert_group;
+  v_pkg text; v_ver text;
+  v_res wazuh_cve_research;
+BEGIN
+  IF coalesce(p_cve, '') !~ '^CVE-[0-9]{4}-[0-9]+$' THEN RETURN '{}'::jsonb; END IF;
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  SELECT e.raw#>>'{data,vulnerability,package,name}', e.raw#>>'{data,vulnerability,package,version}' INTO v_pkg, v_ver
+    FROM wazuh_alert_event e WHERE e.group_id = p_group ORDER BY e.id DESC LIMIT 1;
+  UPDATE wazuh_cve_research SET hits = hits + 1
+   WHERE cve = upper(p_cve) AND fetched_at > now() - interval '7 days' RETURNING * INTO v_res;
+  RETURN jsonb_build_object(
+    'package', v_pkg, 'version', v_ver,
+    'research', CASE WHEN v_res.cve IS NOT NULL THEN v_res.entries END,
+    'research_variant', v_res.variant,
+    'research_fetched_at', v_res.fetched_at,
+    'same_cve', coalesce((SELECT jsonb_agg(x ORDER BY x->>'analyzed_at' DESC) FROM (
+        SELECT jsonb_build_object('group', o.id, 'agent', o.agent, 'status', o.status, 'confidence', o.confidence,
+                 'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'),
+                 'package', ev.pkg, 'version', ev.ver, 'patch_available', o.analysis->>'patch_available',
+                 'summary', lab_left(o.summary, 450)) x
+          FROM wazuh_alert_group o
+          LEFT JOIN LATERAL (SELECT e.raw#>>'{data,vulnerability,package,name}' pkg, e.raw#>>'{data,vulnerability,package,version}' ver
+                               FROM wazuh_alert_event e WHERE e.group_id = o.id ORDER BY e.id DESC LIMIT 1) ev ON true
+         WHERE o.id <> p_group AND (o.fingerprint LIKE '%|' || upper(p_cve) OR o.description LIKE upper(p_cve) || ' affects %') AND o.analyzed_at > now() - interval '60 days'
+           AND o.summary IS NOT NULL AND o.status IN ('false_positive', 'benign', 'needs_action', 'resolved')
+         ORDER BY o.analyzed_at DESC LIMIT 4) s), '[]'::jsonb),
+    'same_package_here', coalesce((SELECT jsonb_agg(x) FROM (
+        SELECT jsonb_build_object('group', o.id, 'cve', substring(o.description FROM 'CVE-[0-9]{4}-[0-9]+'), 'status', o.status,
+                 'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'), 'summary', lab_left(o.summary, 300)) x
+          FROM wazuh_alert_group o
+         WHERE v_pkg IS NOT NULL AND o.id <> p_group AND o.agent = g.agent AND o.rule_id LIKE '235%'
+           AND o.description LIKE '% affects ' || v_pkg AND o.analyzed_at > now() - interval '30 days' AND o.summary IS NOT NULL
+           AND EXISTS (SELECT 1 FROM wazuh_alert_event e WHERE e.group_id = o.id
+                        AND e.raw#>>'{data,vulnerability,package,version}' = v_ver)
+         ORDER BY o.analyzed_at DESC LIMIT 3) s), '[]'::jsonb));
+END $$;

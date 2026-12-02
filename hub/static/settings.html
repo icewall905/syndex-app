@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/settings.css">
+</head>
+<body>
+<main class="settings">
+  <div class="sethead">
+    <div><h1>Settings</h1><p class="sub">Changes save as you make them and apply from the next run.</p></div>
+    <label class="setsearch"><span class="sr-only">Find a setting</span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input type="search" id="q" placeholder="Find a setting" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd></label>
+  </div>
+  <div id="err" class="card err" role="status" hidden></div>
+  <div class="setlayout">
+    <nav class="setside" id="setnav" aria-label="Settings sections"></nav>
+    <div id="sections"><p class="setempty" id="noresult" hidden></p></div>
+  </div>
+</main>
+<script src="/common.js"></script>
+<script src="/settings.js"></script>
+</body>
+</html>

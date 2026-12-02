@@ -1,0 +1,576 @@
+/* Settings: every agent knob (lab_syndex_setting, sql/scout.sql), accounts (hub/server.py /api/users) and your own
+   account. Agent settings save on change. A search box filters everything; the side list jumps between sections. */
+shell('settings');
+let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null;
+
+const SECTIONS = {
+  appearance: { group: 'You', title: 'Appearance', lede: 'Colors for this browser only. Pick a light and a dark theme; the ◐ button in the top bar switches between them.' },
+  llm: { group: 'Agents', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it without touching n8n. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
+  scout: { group: 'Agents', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
+  overseer: { group: 'Agents', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
+  kuma: { group: 'Agents', title: 'Uptime responder', slug: 'kuma', lede: 'Investigates Uptime Kuma DOWN alerts. These also apply to the Dispatcher and Overseer plans, which share the approval gate.' },
+  wazuh: { group: 'Agents', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
+  wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
+  maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Enter times in 24-hour format (HH:MM), using Copenhagen local time. The window can cross midnight.' },
+  ntfy: { group: 'Operations', title: 'ntfy notifications', lede: 'Get a summary when new approvals or Inbox items need your attention.', admin: true },
+  accounts: { group: 'People', title: 'Accounts', lede: 'Who can sign in to Syndex and the Android app. Admins can do everything; view-only accounts can look but not approve, change or run anything.', admin: true },
+  me: { group: 'You', title: 'My account', lede: '' },
+  tokens: { group: 'People', title: 'API tokens', lede: 'For shell agents and scripts: send Authorization: Bearer <token> to the /api/... endpoints, or add Syndex as an MCP server at /mcp. Read tokens see everything but change nothing; write tokens can also dispatch, acknowledge, add notes and close findings. No token can approve a repair plan or change settings or accounts.', admin: true },
+};
+const ROLE = { admin: 'Admin', viewer: 'View only' };
+const ICON_PEOPLE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.8c1.6.8 2.7 2.5 3 5.2"/></svg>';
+const ICON_ME = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4.2 4-6.5 8-6.5s7 2.3 8 6.5"/></svg>';
+const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.7-.8 1.7-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/></svg>';
+const ICON_CHIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>';
+const ICON_MAINTENANCE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>';
+
+async function load(fresh) {
+  try {
+    me = await LAB.meP || { user: '?', role: 'viewer' };
+    const [d, o, u, t] = await Promise.all([view('settings', null, fresh), bootAgents(), me.role === 'admin' ? api('/api/users') : null,
+      me.role === 'admin' ? api('/api/tokens').catch(() => null) : null]);
+    data = d; people = u && u.users; toks = t && t.tokens; LAB.last = Date.now(); LAB.failed = false; $('#err').hidden = true;
+    ntfy = null; ntfyError = null;
+    if (me.role === 'admin') {
+      try { ntfy = await api('/api/ntfy'); }
+      catch (e) { ntfyError = e; } // keep the rest of Settings usable if ntfy's GET fails
+      try { llm = await api('/api/llm'); llmError = null; }
+      catch (e) { llm = null; llmError = e; }
+    }
+    render(o);
+  } catch (e) {
+    LAB.failed = true; oops(e, 'Settings page');
+    $('#err').textContent = 'Could not load settings: ' + e.message; $('#err').hidden = false;
+  }
+}
+LAB.refresh = () => load(true);
+
+/* ---------------------------------------------------------------- agent settings */
+const sid = s => 'set-' + s.key.replace(/\W/g, '-');
+function control(s, ro) {
+  const id = sid(s), v = s.value, dis = ro ? 'disabled' : '';
+  if (s.kind === 'bool') return `<label class="switch"><input type="checkbox" role="switch" id="${id}" ${v ? 'checked' : ''} ${dis}><span aria-hidden="true"></span><b>${v ? 'On' : 'Off'}</b></label>`;
+  if (s.kind === 'int') return `<input type="number" id="${id}" inputmode="numeric" min="${s.opts.min}" max="${s.opts.max}" step="1" value="${esc(v)}" ${dis}>`;
+  if (s.kind === 'time') return `<input type="text" id="${id}" value="${esc(v)}" placeholder="HH:MM" pattern="${TIME_24_HOUR_PATTERN}" required autocomplete="off" spellcheck="false" ${dis}>`;
+  if (s.kind === 'enum') return `<div class="seg" role="radiogroup" id="${id}" aria-label="${esc(s.label)}">${s.opts.choices.map(([c, l]) =>
+    `<label><input type="radio" name="${id}" value="${esc(c)}" ${c === v ? 'checked' : ''} ${dis}><span>${esc(l)}</span></label>`).join('')}</div>`;
+  return `<textarea id="${id}" rows="${Math.min(8, Math.max(2, (v || []).length + 1))}" spellcheck="false" placeholder="${s.kind === 'cidrs' ? '198.51.100.0/24' : 'one per line'}" ${dis}>${esc((v || []).join('\n'))}</textarea>
+    ${ro ? '' : '<div class="ta-act"><button class="btn" type="button" data-save>Save list</button></div>'}`;
+}
+
+function row(s, ro) {
+  const who = s.updated_by ? `Changed ${ago(s.updated_at)} by ${esc(s.updated_by)}` : '';
+  const dflt = JSON.stringify(s.value) !== JSON.stringify(s.default) && s.kind !== 'list'
+    ? `<span>Default: ${esc(s.kind === 'enum' ? (s.opts.choices.find(c => c[0] === s.default) || [, s.default])[1] : s.kind === 'bool' ? (s.default ? 'on' : 'off') : Array.isArray(s.default) ? s.default.join(', ') : s.default)}</span>` : '';
+  return `<div class="setrow k-${s.kind}" data-key="${esc(s.key)}" data-find="${esc([s.label, s.help, s.key].join(' ').toLowerCase())}">
+    <div class="lbl"><label for="${sid(s)}">${esc(s.label)}</label><p>${esc(s.help)}</p><div class="meta">${dflt}${who ? `<span>${who}</span>` : ''}<span class="sv" role="status" aria-live="polite"></span></div></div>
+    <div class="ctl">${control(s, ro)}</div></div>`;
+}
+
+function scoutHead(ro) {
+  const b = data.scout || {}, r = b.last_run;
+  const sum = r ? Object.entries(r.summary || {}).map(([k, n]) => `${n} ${k}`).join(', ') : '';
+  const last = !r ? 'The Scout has not run yet.'
+    : r.status === 'running' ? `Running since ${clock(r.started_at)}.`
+    : `Last run ${ago(r.started_at)}${r.manual ? ' (manual)' : ''}: ${r.status === 'error' ? 'failed' : `${r.swept ?? '?'} addresses answered`}${sum ? '; ' + esc(sum) : ''}.`;
+  return `<div class="runbar"><div><b>${last}</b><span>${b.next_run ? 'Next nightly run ' + clock(b.next_run) + '.' : 'Nightly run is off.'} Findings land in the <a href="/#inbox">Inbox</a> and the <a href="/agents.html#scout">Scout log</a>.</span></div>
+    ${ro ? '' : `<button class="btn primary" id="runnow" type="button" ${b.running ? 'disabled' : ''}>${b.running ? 'Running…' : 'Run now'}</button>`}</div>`;
+}
+
+/* ---------------------------------------------------------------- accounts */
+function newPassword() {  // readable: three groups of four, no look-alike letters
+  const a = 'abcdefghjkmnpqrstuvwxyz23456789', r = crypto.getRandomValues(new Uint32Array(12));
+  return [0, 4, 8].map(i => Array.from(r.slice(i, i + 4), x => a[x % a.length]).join('')).join('-');
+}
+const roleSeg = (name, role, dis) => `<div class="seg" role="radiogroup" aria-label="Role of ${esc(name)}">${Object.entries(ROLE).map(([r, l]) =>
+  `<label><input type="radio" name="role-${esc(name)}" value="${r}" ${r === role ? 'checked' : ''} ${dis ? 'disabled' : ''}><span>${l}</span></label>`).join('')}</div>`;
+
+function accountsBody() {
+  const list = people || [];
+  return `<div class="acclist">${list.map(u => {
+    const self = u.name === me.user, lock = u.owner || self;
+    return `<div class="setrow acc" data-user="${esc(u.name)}" data-find="${esc([u.name, ROLE[u.role], 'account user password role'].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${esc(u.name)}${u.owner ? ' <span class="tag">owner</span>' : ''}${self ? ' <span class="tag">you</span>' : ''}</label>
+        <p>${u.owner ? 'Signs in with the password in the hub’s .env. Always an admin.' : `${u.last_login ? 'Last signed in ' + ago(u.last_login) : 'Has not signed in yet'} · added ${u.created_at ? ago(u.created_at) : '?'}${u.created_by ? ' by ' + esc(u.created_by) : ''}`}</p>
+        <div class="meta"><span class="sv" role="status" aria-live="polite"></span></div></div>
+      <div class="ctl">${roleSeg(u.name, u.role, lock)}${lock ? '' : `<div class="accbtns"><button class="btn sm" type="button" data-reset>Reset password</button><button class="btn sm danger" type="button" data-remove>Remove</button></div>`}</div></div>`;
+  }).join('')}</div>
+  <form class="setrow accadd" id="accadd" data-find="add account new user family password admin view only">
+    <div class="lbl"><label for="nu-name">Add an account</label><p>Give them the username and password. They sign in on the web or in the Android app, and can change the password under My account.</p></div>
+    <div class="ctl addgrid">
+      <input id="nu-name" name="name" placeholder="username" autocomplete="off" autocapitalize="none" spellcheck="false" required pattern="[a-z0-9][a-z0-9._\\-]{1,31}" title="2-32 lowercase letters, digits, dot, dash or underscore">
+      ${roleSeg('new', 'viewer', false).replace(/name="role-new"/g, 'name="role"')}
+      <div class="pwrow"><input id="nu-pw" name="password" type="text" minlength="8" placeholder="password" autocomplete="new-password" spellcheck="false" required><button class="btn sm" type="button" id="nu-gen">Generate</button></div>
+      <button class="btn primary" type="submit">Add account</button><span class="sv" role="status" aria-live="polite"></span></div>
+  </form>`;
+}
+
+const SCOPE = { read: 'Read', write: 'Read + write' };
+function tokensBody() {
+  return `<div class="toklist">${(toks || []).map(t => `<div class="setrow tok" data-tok="${esc(t.name)}" data-find="${esc([t.name, t.scope, 'api token mcp agent'].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${esc(t.name)} <span class="tag">${SCOPE[t.scope] || esc(t.scope)}</span></label>
+        <p>${t.last_used ? 'Last used ' + ago(t.last_used) : 'Not used yet'} · made ${t.created_at ? ago(t.created_at) : '?'}${t.created_by ? ' by ' + esc(t.created_by) : ''}</p>
+        <div class="meta"><span class="sv" role="status" aria-live="polite"></span></div></div>
+      <div class="ctl"><button class="btn sm danger" type="button" data-revoke>Revoke</button></div></div>`).join('')}</div>
+  <form class="setrow tokadd" id="tokadd" data-find="add api token mcp agent claude shell">
+    <div class="lbl"><label for="nt-name">New token</label><p>The token is shown once. MCP for Claude Code:<br><code class="mono">claude mcp add --scope user --transport http syndex ${esc(location.origin)}/mcp --header "Authorization: Bearer &lt;token&gt;"</code></p></div>
+    <div class="ctl addgrid">
+      <input id="nt-name" name="name" placeholder="name, e.g. claude-laptop" autocomplete="off" autocapitalize="none" spellcheck="false" required pattern="[a-z0-9][a-z0-9._\\-]{1,31}" title="2-32 lowercase letters, digits, dot, dash or underscore">
+      <div class="seg" role="radiogroup" aria-label="Token scope">${Object.entries(SCOPE).map(([k, l]) => `<label><input type="radio" name="scope" value="${k}" ${k === 'read' ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
+      <button class="btn primary" type="submit">Make token</button><span class="sv" role="status" aria-live="polite"></span></div>
+  </form>`;
+}
+function redrawTokens(shown) {
+  const s = $('#sec-tokens'); if (!s) return;
+  s.querySelectorAll('.toklist, #tokadd').forEach(x => x.remove());
+  s.insertAdjacentHTML('beforeend', tokensBody()); wireTokens(); filter();
+  if (shown) {
+    const st = s.querySelector(`.tok[data-tok="${CSS.escape(shown.name)}"] .sv`); if (!st) return;
+    const cmd = `claude mcp add --scope user --transport http syndex ${location.origin}/mcp --header "Authorization: Bearer ${shown.token}"`;
+    status(st, 'ok', 'Copy it now, it is not shown again: ');
+    st.insertAdjacentHTML('beforeend', `<code class="mono" style="user-select:all;word-break:break-all">${esc(shown.token)}</code>
+      <span class="accbtns"><button class="btn sm" type="button" data-copy="token">Copy token</button><button class="btn sm" type="button" data-copy="cmd">Copy Claude Code command</button></span>`);
+    st.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copyText(b.dataset.copy === 'cmd' ? cmd : shown.token, b));
+  }
+}
+async function copyText(text, btn) {
+  const label = btn.textContent;
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {   // no clipboard API (plain http): select-and-copy fallback
+    const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove();
+    if (!ok) { toast('Copy failed: select the text and copy it by hand', { err: true }); return; }
+  }
+  btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = label; }, 1500);
+}
+function wireTokens() {
+  document.querySelectorAll('.tok').forEach(el => el.querySelector('[data-revoke]').addEventListener('click', async () => {
+    const name = el.dataset.tok;
+    const ok = await ask(`Revoke ${name}?`, 'Anything using this token stops working at once.', '', 'Revoke', false, '', true);
+    if (ok == null) return;
+    try { await api('/api/tokens', { op: 'revoke', name }); toks = toks.filter(t => t.name !== name); toast(`${name} revoked`); redrawTokens(); }
+    catch (e) { status(el.querySelector('.sv'), 'bad', e.message); }
+  }));
+  const f = $('#tokadd'); if (!f) return;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const name = f.elements.name.value.trim().toLowerCase(), scope = f.querySelector('input[name=scope]:checked').value;
+    try { const r = await api('/api/tokens', { op: 'create', name, scope }); toks = (await api('/api/tokens')).tokens; redrawTokens(r); }
+    catch (err) { status(f.querySelector('.sv'), 'bad', err.message); }
+  };
+}
+
+function meBody() {
+  const owner = me.owner;
+  return `<div class="setrow" data-find="my account password sign out ${esc(me.user)}">
+      <div class="lbl"><label>Signed in as ${esc(me.user)}</label><p>${ROLE[me.role] || me.role}${me.role === 'viewer' ? ': you can look at everything, but not approve, change or run anything. Ask an admin if you need more.' : ': you can change anything, including who can sign in.'}</p></div>
+      <div class="ctl"><a class="btn" href="/logout">Sign out</a></div></div>
+    ${owner ? `<div class="setrow" data-find="password owner env"><div class="lbl"><label>Password</label><p>The owner password is DASHBOARD_PASSWORD in the hub’s .env. Changing it there signs everyone out.</p></div><div class="ctl"></div></div>`
+    : `<form class="setrow" id="mypw" data-find="change my password">
+      <div class="lbl"><label for="pw-cur">Change password</label><p>At least 8 characters. Your other sign-ins (another browser, the Android app) need the new one.</p></div>
+      <div class="ctl addgrid"><input id="pw-cur" name="current" type="password" placeholder="current password" autocomplete="current-password" required>
+        <input name="password" type="password" minlength="8" placeholder="new password" autocomplete="new-password" required>
+        <button class="btn primary" type="submit">Change password</button><span class="sv" role="status" aria-live="polite"></span></div></form>`}`;
+}
+
+/* ---------------------------------------------------------------- AI models (hub/server.py /api/llm, gateway at /v1) */
+let llmEdit = null;   // model id being edited, '' = new
+const llmStats = st => !st ? 'Not used yet.'
+  : `${st.calls} call${st.calls === 1 ? '' : 's'}${st.errors ? `, ${st.errors} failed` : ''}${st.fallbacks ? `, ${st.fallbacks} on the fallback` : ''} · last ${ago(st.last_at)}${st.last_ms != null ? ` (${decimal(st.last_ms / 1000, 1)} s)` : ''}${st.last_error ? ` · last error: ${st.last_error}` : ''}`;
+const llmName = id => ((llm.models || []).find(m => m.id === id) || {}).name || id || '–';
+function llmModelOpts(sel, none) {
+  return (none ? `<option value="" ${!sel ? 'selected' : ''}>None</option>` : '') + llm.models.map(m =>
+    `<option value="${esc(m.id)}" ${m.id === sel ? 'selected' : ''}>${esc(m.name)}${m.big ? ' (big)' : ''}</option>`).join('');
+}
+function llmForm() {
+  const m = llmEdit ? llm.models.find(x => x.id === llmEdit) || {} : {};
+  const isNew = !llmEdit;
+  return `<form class="setrow llmform" id="llmform" data-find="ai model llm add edit base url api key provider openai anthropic openrouter opencode go big model timeout">
+    <div class="lbl"><label for="lm-name">${isNew ? 'Add a model' : `Edit ${esc(m.name)}`}</label>
+      <p>Any OpenAI-compatible endpoint: llama.cpp, vLLM, Ollama (/v1), OpenAI, OpenRouter, Groq, Together, DeepSeek, or Anthropic's OpenAI-compatible endpoint. The API key stays on the Syndex server; the browser never sees it again.</p></div>
+    <div class="ctl llmgrid">
+      <label>Name<input id="lm-name" name="name" value="${esc(m.name || '')}" placeholder="e.g. Claude for hard tasks" required maxlength="80"></label>
+      <label>Id<input name="id" value="${esc(m.id || '')}" ${isNew ? '' : 'readonly'} placeholder="e.g. big" pattern="[a-z0-9][a-z0-9-]{0,31}" required title="1-32 lowercase letters, digits or dashes"></label>
+      <label class="wide">Base URL<input name="base_url" type="url" value="${esc(m.base_url || '')}" placeholder="https://openrouter.ai/api/v1" aria-describedby="lm-go" required><small id="lm-go">For OpenCode Go, use <code>https://opencode.ai/inference/go/openai/v1</code>.</small></label>
+      <label class="wide">API key <span class="tag">${m.has_key ? 'saved' : 'optional'}</span><input name="api_key" type="password" autocomplete="new-password" placeholder="${m.has_key ? 'Unchanged unless entered' : 'Leave empty for local servers'}"></label>
+      ${m.has_key ? '<label class="chk wide"><input type="checkbox" name="remove_key"> Remove the saved key</label>' : ''}
+      <label class="wide">Model name<span class="pwrow"><input name="model" list="lm-models" value="${esc(m.model || '')}" placeholder="e.g. anthropic/claude-sonnet-4.5" required><button class="btn sm" type="button" id="lm-fetch">List models</button></span><datalist id="lm-models"></datalist></label>
+      <label>Timeout (s)<input name="timeout" type="number" min="10" max="3600" value="${esc(m.timeout || 600)}"></label>
+      <label>At once<input name="max_concurrent" type="number" min="0" max="32" value="${esc(m.max_concurrent || 0)}" aria-describedby="lm-cap"><small id="lm-cap">Calls at once to this endpoint (host:port), across every role and every model on it. 0 = no limit.</small></label>
+      <label class="chk"><input type="checkbox" name="big" ${m.big ? 'checked' : ''}> Big model (for hard tasks)</label>
+      <div class="wide accbtns" style="justify-content:flex-start"><button class="btn primary" type="submit">${isNew ? 'Add model' : 'Save'}</button>${isNew ? '' : '<button class="btn" type="button" id="lm-cancel">Cancel</button>'}<span class="sv" role="status" aria-live="polite"></span></div>
+    </div></form>`;
+}
+function llmBody() {
+  if (llmError || !llm) return `<div class="setrow" data-find="ai model llm"><div class="lbl"><label>AI model settings unavailable</label><p>Could not load them. Reload the page to try again.</p></div>
+    <div class="ctl"><span class="sv bad" role="status">${esc(llmError ? llmError.message : 'Not loaded')}</span></div></div>`;
+  const base = `${location.origin}${llm.endpoint}`;
+  const roles = llm.roles.map(r => `<div class="setrow llmrole${r.slug === 'hard' ? ' hard' : ''}" data-role="${esc(r.slug)}" data-find="${esc(['ai model role', r.slug, r.label, r.help, llmName(r.primary), llmName(r.fallback)].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${esc(r.label)} <code class="tag mono">${esc(llm.role_prefix + r.slug)}</code></label><p>${esc(r.help)}</p>
+        <div class="meta"><span>${esc(llmStats(r.stats))}</span><span class="sv" role="status" aria-live="polite"></span></div></div>
+      <div class="ctl llmpick"><label>Primary<select data-k="primary">${llmModelOpts(r.primary)}</select></label>
+        <label>Fallback<select data-k="fallback">${llmModelOpts(r.fallback, true)}</select></label>
+        <button class="btn sm" type="button" data-test-role>Test</button>
+        <div class="llmlim" title="Keeps one role from taking the whole model endpoint">
+          <label>At once<input type="number" data-lim="max_concurrent" min="0" max="32" value="${esc(r.max_concurrent || 0)}" aria-describedby="lim-${esc(r.slug)}"></label>
+          <label class="llmlow"><input type="checkbox" data-lim="low_priority" ${r.low_priority ? 'checked' : ''}> Low priority</label>
+          <label>Wait up to<input type="number" data-lim="queue_seconds" min="5" max="3600" value="${esc(r.queue_seconds || 600)}"> s</label>
+          <small id="lim-${esc(r.slug)}">${r.in_flight ? esc(r.in_flight) + ' running now · ' : ''}0 = no limit. Low priority waits while any other role has a call running.</small></div></div></div>`).join('');
+  const models = llm.models.map(m => `<div class="setrow llmmodel" data-model="${esc(m.id)}" data-find="${esc(['ai model llm', m.id, m.name, m.base_url, m.model, m.big ? 'big hard' : ''].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${esc(m.name)}${m.big ? ' <span class="tag">big</span>' : ''}${m.has_key ? ' <span class="tag">key saved</span>' : ''}</label>
+        <p class="mono">${esc(m.model)} @ ${esc(m.base_url)}</p>
+        <div class="meta"><span>Used by ${esc(llm.roles.filter(r => r.primary === m.id || r.fallback === m.id).map(r => r.label + (r.fallback === m.id ? ' (fallback)' : '')).join(', ') || 'no role')}</span><span>${esc(llmStats(m.stats))}</span>${m.endpoint_cap ? `<span>Endpoint: ${esc(m.endpoint_cap)} at once${m.endpoint_in_flight ? ` · ${esc(m.endpoint_in_flight)} running now` : ''}</span>` : ''}<span class="sv" role="status" aria-live="polite"></span></div></div>
+      <div class="ctl"><div class="accbtns"><button class="btn sm" type="button" data-test>Test</button><button class="btn sm" type="button" data-edit>Edit</button><button class="btn sm danger" type="button" data-del>Delete</button></div></div></div>`).join('');
+  return `<div class="setrow" data-find="ai model llm gateway connect n8n credential openai base url token">
+      <div class="lbl"><label>How the agents connect</label><p>In n8n, the agents' OpenAI credential points at <code class="mono">${esc(base)}</code> ${SITE.hub_internal ? `(from inside the lab: <code class="mono">${esc(SITE.hub_internal)}/v1</code>) ` : ''}with a <b>write</b> API token as the key. Each model node asks for its role, e.g. <code class="mono">syndex-wazuh</code>; anything else uses Default.</p></div>
+      <div class="ctl"></div></div>
+    <h3 class="llmh">Roles</h3>${roles}
+    <h3 class="llmh">Models</h3>${models}${llmForm()}`;
+}
+function llmTestText(r) {
+  if (!r.ok) return [false, `Failed after ${decimal(r.ms / 1000, 1)} s: ${r.error}`];
+  return [true, `${r.fell_back ? `Primary failed (${r.primary_error}); fallback ${llmName(r.model_id)}` : llmName(r.model_id)} answered in ${decimal(r.ms / 1000, 1)} s: “${(r.reply || '').slice(0, 80)}”${r.served_by ? ` (${r.served_by})` : ''}`];
+}
+function redrawLlm() {
+  const s = $('#sec-llm'); if (!s) return;
+  s.querySelectorAll('.setrow, .llmh').forEach(x => x.remove());
+  s.insertAdjacentHTML('beforeend', llmBody()); wireLlm(); filter();
+}
+function wireLlm() {
+  const sec = $('#sec-llm'); if (!sec || !llm) return;
+  sec.querySelectorAll('.llmrole').forEach(el => {
+    const st = el.querySelector('.sv'), slug = el.dataset.role;
+    el.querySelectorAll('select').forEach(sel => sel.addEventListener('change', async () => {
+      status(st, '', 'Saving…');
+      try {
+        llm = await api('/api/llm', { op: 'set_role', role: slug, primary: el.querySelector('[data-k=primary]').value, fallback: el.querySelector('[data-k=fallback]').value || null });
+        redrawLlm(); const n = $(`#sec-llm .llmrole[data-role="${CSS.escape(slug)}"] .sv`); if (n) status(n, 'ok', 'Saved');
+      } catch (e) { status(st, 'bad', e.message); }
+    }));
+    el.querySelectorAll('[data-lim]').forEach(inp => inp.addEventListener('change', async () => {
+      status(st, '', 'Saving…');
+      const v = k => el.querySelector(`[data-lim=${k}]`);
+      try {
+        llm = await api('/api/llm', { op: 'set_limits', role: slug, max_concurrent: +v('max_concurrent').value || 0,
+                                      low_priority: v('low_priority').checked, queue_seconds: +v('queue_seconds').value || 600 });
+        status(st, 'ok', 'Saved');
+      } catch (e) { status(st, 'bad', e.message); }
+    }));
+    el.querySelector('[data-test-role]').addEventListener('click', async ev => {
+      ev.target.disabled = true; status(st, '', 'Asking the model…');
+      try { const [ok, t] = llmTestText(await api('/api/llm', { op: 'test', role: slug })); status(st, ok ? 'ok' : 'bad', t); }
+      catch (e) { status(st, 'bad', e.message); }
+      ev.target.disabled = false;
+    });
+  });
+  sec.querySelectorAll('.llmmodel').forEach(el => {
+    const st = el.querySelector('.sv'), id = el.dataset.model;
+    el.querySelector('[data-test]').addEventListener('click', async ev => {
+      ev.target.disabled = true; status(st, '', 'Asking the model…');
+      try { const [ok, t] = llmTestText(await api('/api/llm', { op: 'test', id })); status(st, ok ? 'ok' : 'bad', t); }
+      catch (e) { status(st, 'bad', e.message); }
+      ev.target.disabled = false;
+    });
+    el.querySelector('[data-edit]').addEventListener('click', () => { llmEdit = id; redrawLlm(); $('#llmform')?.scrollIntoView({ block: 'center' }); $('#lm-name')?.focus(); });
+    el.querySelector('[data-del]').addEventListener('click', async () => {
+      const ok = await ask(`Delete ${llmName(id)}?`, 'Roles that use it as their fallback lose the fallback. Its saved API key is deleted too.', '', 'Delete', false, '', true);
+      if (ok == null) return;
+      try { llm = await api('/api/llm', { op: 'delete_model', id }); toast(`${llmName(id)} deleted`); redrawLlm(); }
+      catch (e) { status(st, 'bad', e.message); }
+    });
+  });
+  const f = $('#llmform'); if (!f) return;
+  const fst = f.querySelector('.sv');
+  $('#lm-cancel')?.addEventListener('click', () => { llmEdit = null; redrawLlm(); });
+  $('#lm-fetch').addEventListener('click', async () => {
+    status(fst, '', 'Asking the server for its models…');
+    try {
+      const r = await api('/api/llm', { op: 'upstream_models', id: llmEdit || undefined, base_url: f.elements.base_url.value.trim(), api_key: f.elements.api_key.value });
+      $('#lm-models').innerHTML = r.models.map(n => `<option value="${esc(n)}">`).join('');
+      status(fst, 'ok', `${r.models.length} model${r.models.length === 1 ? '' : 's'} found: pick one in the Model name box.`);
+      f.elements.model.focus();
+    } catch (e) { status(fst, 'bad', e.message); }
+  });
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const el = f.elements, isNew = !llmEdit;
+    status(fst, '', 'Saving…');
+    try {
+      llm = await api('/api/llm', { op: 'save_model', new: isNew, api_key: el.api_key.value, remove_key: !!(el.remove_key && el.remove_key.checked),
+        model: { id: el.id.value.trim().toLowerCase(), name: el.name.value.trim(), base_url: el.base_url.value.trim(), model: el.model.value.trim(), timeout: Number(el.timeout.value) || 600, big: el.big.checked,
+          max_concurrent: Number(el.max_concurrent.value) || 0 } });
+      const id = el.id.value.trim().toLowerCase();
+      llmEdit = null; redrawLlm(); toast(isNew ? 'Model added. Test it, then pick it for a role.' : 'Model saved');
+      const n = $(`#sec-llm .llmmodel[data-model="${CSS.escape(id)}"] .sv`); if (n) status(n, 'ok', 'Saved');
+    } catch (err) { status(fst, 'bad', err.message); }
+  };
+}
+
+/* ---------------------------------------------------------------- ntfy notifications */
+function ntfyBody() {
+  if (ntfyError || !ntfy) return `<div class="setrow" data-find="ntfy notification server topic token enabled">
+    <div class="lbl"><label>ntfy settings unavailable</label><p>Could not load the ntfy configuration. Other settings are still available; reload this page to try again.</p></div>
+    <div class="ctl"><span class="sv bad" role="status">${esc(ntfyError ? ntfyError.message : 'Not loaded')}</span></div></div>`;
+  return `<form class="setrow ntfyform" id="ntfyform" data-find="ntfy notifications server url topic token password access automatic inbox summary test">
+    <div class="lbl"><label for="nt-server">Server URL</label><p>Enter the base URL of your ntfy server.</p></div>
+    <div class="ctl ntfyctl"><input id="nt-server" name="server" type="url" value="${esc(ntfy.server)}" autocomplete="url" required></div>
+    <div class="lbl"><label for="nt-topic">Topic</label><p>The ntfy topic to publish to.</p></div>
+    <div class="ctl ntfyctl"><input id="nt-topic" name="topic" type="text" value="${esc(ntfy.topic || '')}" autocomplete="off" spellcheck="false" required></div>
+    <div class="lbl"><label for="nt-enabled">Automatic notifications</label><p>Check for new approvals and Inbox items once a minute.</p></div>
+    <div class="ctl ntfyctl"><label class="switch"><input id="nt-enabled" name="enabled" type="checkbox" role="switch" ${ntfy.enabled ? 'checked' : ''}><span aria-hidden="true"></span><b>${ntfy.enabled ? 'On' : 'Off'}</b></label></div>
+    <div class="lbl"><label for="nt-token">Access token <span class="tag">optional</span></label><p class="ntfy-token-help">${ntfy.has_token ? 'A token is saved.' : 'No token is saved.'} Leave blank to keep the current token for this server. Changing the server clears it unless you enter a replacement; explicitly remove it below.</p></div>
+    <div class="ctl ntfyctl"><input id="nt-token" name="token" type="password" autocomplete="new-password" placeholder="Unchanged unless entered"><label class="nt-remove"><input id="nt-remove" type="checkbox"> Remove saved token</label></div>
+    <div class="lbl"><label>Apply</label><p>Save first, then test uses this saved server, topic and token. Automatic notifications may stay off while testing.</p></div>
+    <div class="ctl ntfyctl ntfy-actions"><button class="btn primary" type="submit" id="nt-save">Save</button><button class="btn" type="button" id="nt-test">Send test notification</button><span class="sv" id="nt-status" role="status" aria-live="polite"></span></div>
+  </form>`;
+}
+function wireNtfy() {
+  const f = $('#ntfyform'); if (!f) return;
+  const server = f.elements.server, enabled = f.elements.enabled, token = f.elements.token, remove = $('#nt-remove');
+  enabled.onchange = () => { f.querySelector('.switch b').textContent = enabled.checked ? 'On' : 'Off'; };
+  remove.onchange = () => { token.disabled = remove.checked; if (remove.checked) token.value = ''; };
+  const setBusy = busy => f.querySelectorAll('input, button').forEach(x => { x.disabled = busy || (x === token && remove.checked); });
+  const st = $('#nt-status');
+  f.onsubmit = async e => {
+    e.preventDefault();
+    if (!f.reportValidity()) return;
+    const body = { op: 'save', server: server.value.trim(), topic: f.elements.topic.value.trim(), enabled: enabled.checked };
+    if (remove.checked) body.token = ''; else if (token.value) body.token = token.value;
+    setBusy(true); status(st, '', 'Saving…');
+    try {
+      ntfy = await api('/api/ntfy', body);
+      status(st, 'ok', `Saved. Effective target: ${ntfy.server}/${ntfy.topic}`);
+      server.value = ntfy.server;
+      f.elements.topic.value = ntfy.topic || '';
+      enabled.checked = !!ntfy.enabled;
+      f.querySelector('.switch b').textContent = enabled.checked ? 'On' : 'Off';
+      f.querySelector('.ntfy-token-help').textContent = `${ntfy.has_token ? 'A token is saved.' : 'No token is saved.'} Leave blank to keep the current token for this server. Changing the server clears it unless you enter a replacement; explicitly remove it below.`;
+      token.value = ''; remove.checked = false;
+      setBusy(false);
+    } catch (e) { status(st, 'bad', e.message); setBusy(false); }
+  };
+  $('#nt-test').onclick = async () => {
+    setBusy(true); status(st, '', 'Sending test…');
+    try {
+      const r = await api('/api/ntfy', { op: 'test' });
+      status(st, r.ok ? 'ok' : 'bad', `${r.ok ? 'Test sent' : 'Test failed'}${r.server && r.topic ? `. Destination: ${r.server}/${r.topic}` : ''}`);
+    } catch (e) { status(st, 'bad', `Test failed: ${e.message}`); }
+    setBusy(false);
+  };
+}
+
+/* ---------------------------------------------------------------- appearance (localStorage, common.js THEMES) */
+const MODES = [[null, 'Match system'], ['light', 'Light'], ['dark', 'Dark']];
+function appearanceBody() {
+  const t = themeNow();
+  const card = (m, th) => `<button type="button" class="thcard" data-mode="${m}" data-id="${th.id}" aria-pressed="${t[m] === th.id}" title="${esc(th.name)} · ${esc(th.from)}">
+      <span class="thprev" data-palette="${th.id}" aria-hidden="true"><i class="bar"></i><i class="pane"><b></b><b></b><b></b></i><i class="dots">${[1, 2, 3, 4, 5, 6].map(n => `<em style="background:var(--s${n})"></em>`).join('')}</i></span>
+      <span class="thname">${esc(th.name)}</span><span class="thfrom">${esc(th.from)}</span></button>`;
+  const grid = m => `<div class="setrow throw" data-find="${esc(['theme color colour palette', m, ...THEMES[m].map(x => x.name + ' ' + x.from)].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${m === 'dark' ? 'Dark theme' : 'Light theme'}</label><p>Used ${m === 'dark' ? 'at night, or when the mode is Dark' : 'by day, or when the mode is Light'}.${t.mode === m ? ' <b>Showing now.</b>' : ''}</p></div>
+      <div class="thgrid" role="group" aria-label="${m} themes">${THEMES[m].map(th => card(m, th)).join('')}</div></div>`;
+  return `<div class="setrow k-enum" data-find="appearance mode light dark system theme">
+      <div class="lbl"><label>Mode</label><p>Match system follows your device’s light or dark setting.</p></div>
+      <div class="ctl"><div class="seg" role="radiogroup" aria-label="Color mode">${MODES.map(([v, l]) =>
+        `<label><input type="radio" name="thmode" value="${v || ''}" ${t.pref === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div></div>
+    ${grid('dark')}${grid('light')}`;
+}
+function redrawAppearance() {
+  const s = $('#sec-appearance'); if (!s) return;
+  s.querySelectorAll('.setrow').forEach(x => x.remove());
+  s.insertAdjacentHTML('beforeend', appearanceBody()); wireAppearance(); filter();
+}
+function wireAppearance() {
+  document.querySelectorAll('input[name=thmode]').forEach(i => i.addEventListener('change', () => setTheme(i.value || null)));
+  document.querySelectorAll('.thcard').forEach(b => b.addEventListener('click', () => {
+    const m = b.dataset.mode, t = themeNow();
+    setTheme(t.pref && t.pref !== m ? m : undefined, m, b.dataset.id);   // picking a theme of the other mode shows it, unless following the OS
+  }));
+}
+document.addEventListener('lab-theme', redrawAppearance);
+
+/* ---------------------------------------------------------------- page */
+function render(o) {
+  const ro = me.role !== 'admin';
+  const by = {};
+  data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
+  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' ? !ro : by[k]));
+  const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
+  const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
+  $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
+    `<a href="#f=${k}" data-sec="${k}"><span>${esc(SECTIONS[k].title)}</span><small data-n="${k}"></small></a>`).join('')}</div>`).join('');
+  $('#sections').innerHTML = (ro ? '<div class="card roinfo">This is a view-only account: you can see every setting, but only an admin can change them.</div>' : '')
+    + keys.map(k => {
+      const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
+      const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
+      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'ntfy' ? ntfyBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">
+        <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}</section>`;
+    }).join('') + '<p class="setempty" id="noresult" hidden></p>';
+  wire(); wireNtfy();
+  filter();
+  focusSection(true);
+}
+
+function readValue(s, rowEl) {
+  if (s.kind === 'bool') return rowEl.querySelector('input').checked;
+  if (s.kind === 'int') { const v = rowEl.querySelector('input').value.trim(); return /^-?\d+$/.test(v) ? Number(v) : v; }
+  if (s.kind === 'time') return rowEl.querySelector('input').value;
+  if (s.kind === 'enum') return (rowEl.querySelector('input:checked') || {}).value;
+  return rowEl.querySelector('textarea').value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
+}
+const status = (el, cls, txt) => { el.className = 'sv' + (cls ? ' ' + cls : ''); el.textContent = txt; };
+
+async function save(s, rowEl) {
+  const st = rowEl.querySelector('.sv'), value = readValue(s, rowEl);
+  if (s.kind === 'time') {
+    const time = rowEl.querySelector('input');
+    if (!time.validity.valid) {
+      time.setAttribute('aria-invalid', 'true');
+      status(st, 'bad', 'Use 24-hour time in HH:MM format, such as 23:00.');
+      return;
+    }
+    time.removeAttribute('aria-invalid');
+  }
+  status(st, '', 'Saving…');
+  try {
+    const r = await act({ action: 'settings_set', key: s.key, value, by: me.user });
+    s.value = r.value; s.updated_at = new Date().toISOString(); s.updated_by = me.user;
+    status(st, 'ok', 'Saved');
+    if (s.kind === 'bool') rowEl.querySelector('.switch b').textContent = r.value ? 'On' : 'Off';
+    if (s.kind === 'list' || s.kind === 'cidrs') rowEl.querySelector('textarea').value = (r.value || []).join('\n');
+    if (s.key.startsWith('scout.enabled') || s.key === 'scout.run_at') { data = await view('settings', null, true); const sec = $('#sec-scout .runbar'); if (sec) sec.outerHTML = scoutHead(false); wireRun(); }
+  } catch (e) {
+    if (s.section === 'maintenance') {
+      const input = rowEl.querySelector('input');
+      if (s.kind === 'bool') {
+        input.checked = s.value;
+        rowEl.querySelector('.switch b').textContent = s.value ? 'On' : 'Off';
+      } else {
+        input.value = s.value;
+      }
+    }
+    status(st, 'bad', e.message);
+  }
+}
+
+async function userOp(body, st, okMsg) {
+  if (st) status(st, '', 'Saving…');
+  try {
+    const r = await api('/api/users', body);
+    if (r.users && r.users.length) people = r.users;
+    toast(okMsg);
+    return true;
+  } catch (e) { if (st) status(st, 'bad', e.message); else toast(e.message, { err: true }); return false; }
+}
+function redrawAccounts() {
+  const s = $('#sec-accounts'); if (!s) return;
+  s.querySelectorAll('.acclist, #accadd').forEach(x => x.remove());
+  s.insertAdjacentHTML('beforeend', accountsBody()); wireAccounts(); filter();
+}
+
+function wireAccounts() {
+  document.querySelectorAll('.acc').forEach(el => {
+    const name = el.dataset.user, st = el.querySelector('.sv');
+    el.querySelectorAll('input[type=radio]').forEach(i => i.addEventListener('change', async () => {
+      if (await userOp({ op: 'role', name, role: i.value }, st, `${name} is now ${ROLE[i.value].toLowerCase()}. They need to sign in again.`)) redrawAccounts();
+    }));
+    el.querySelector('[data-reset]')?.addEventListener('click', async () => {
+      const asking = ask(`New password for ${name}`, 'At least 8 characters. They are signed out everywhere and use this one from now on.', 'new password', 'Set password', true);
+      $('#dlgi').value = newPassword();
+      const pw = await asking;
+      if (pw && await userOp({ op: 'password', name, password: pw.trim() }, st, `Password changed for ${name}`)) { status(st, 'ok', `New password: ${pw.trim()}`); }
+    });
+    el.querySelector('[data-remove]')?.addEventListener('click', async () => {
+      const ok = await ask(`Remove ${name}?`, `${name} is signed out and can no longer sign in. You can add them again later.`, '', 'Remove', false, '', true);
+      if (ok != null && await userOp({ op: 'delete', name }, st, `${name} removed`)) redrawAccounts();
+    });
+  });
+  const f = $('#accadd'); if (!f) return;
+  $('#nu-gen').onclick = () => { f.elements.password.value = newPassword(); f.elements.password.select(); };
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const name = f.elements.name.value.trim().toLowerCase(), pw = f.elements.password.value, role = f.querySelector('input[name=role]:checked').value;
+    if (await userOp({ op: 'create', name, role, password: pw }, f.querySelector('.sv'), `${name} added as ${ROLE[role].toLowerCase()}`)) {
+      redrawAccounts();
+      const st = document.querySelector(`.acc[data-user="${CSS.escape(name)}"] .sv`);
+      if (st) status(st, 'ok', `Added. Password: ${pw}`);
+    }
+  };
+}
+
+function wire() {
+  document.querySelectorAll('.setrow[data-key]').forEach(el => {
+    const s = data.settings.find(x => x.key === el.dataset.key);
+    if (s.kind === 'list' || s.kind === 'cidrs') {
+      el.querySelector('[data-save]')?.addEventListener('click', () => save(s, el));
+      el.querySelector('textarea').addEventListener('input', () => status(el.querySelector('.sv'), '', 'Not saved yet'));
+    } else {
+      el.querySelectorAll('input').forEach(i => i.addEventListener('change', () => save(s, el)));
+      if (s.kind === 'time') el.querySelector('input').addEventListener('keydown', e => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+      });
+    }
+  });
+  wireRun(); wireAccounts(); wireTokens(); wireAppearance(); wireLlm();
+  const pf = $('#mypw');
+  if (pf) pf.onsubmit = async e => {
+    e.preventDefault();
+    if (await userOp({ op: 'password', name: me.user, current: pf.elements.current.value, password: pf.elements.password.value }, pf.querySelector('.sv'), 'Password changed')) {
+      pf.reset(); status(pf.querySelector('.sv'), 'ok', 'Changed');
+    }
+  };
+  $('#setnav').querySelectorAll('a').forEach(a => a.onclick = e => { e.preventDefault(); history.replaceState(null, '', a.getAttribute('href')); focusSection(); });
+}
+
+function wireRun() {
+  const b = $('#runnow'); if (!b) return;
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Starting…';
+    try { await act({ action: 'scout_run' }); toast('Scout started. It takes a minute or two; findings appear in the Inbox.'); b.textContent = 'Running…'; setTimeout(() => load(true), 4000); }
+    catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; b.textContent = 'Run now'; }
+  };
+}
+
+/* ---------------------------------------------------------------- find */
+function filter() {
+  const q = $('#q').value.trim().toLowerCase(), words = q.split(/\s+/).filter(Boolean);
+  let total = 0;
+  document.querySelectorAll('.setsec').forEach(sec => {
+    const head = (sec.querySelector('header').textContent || '').toLowerCase();
+    const headHit = words.length && words.every(w => head.includes(w));
+    let n = 0;
+    sec.querySelectorAll('.setrow').forEach(r => {
+      const hit = !words.length || headHit || words.every(w => r.dataset.find.includes(w));
+      r.hidden = !hit; if (hit) n++;
+    });
+    const rb = sec.querySelector('.runbar'); if (rb) rb.hidden = !!words.length && !headHit;
+    sec.hidden = !!words.length && !n; total += n;
+    const c = document.querySelector(`[data-n="${sec.dataset.sec}"]`);
+    if (c) c.textContent = words.length ? n : '';
+    document.querySelector(`#setnav a[data-sec="${sec.dataset.sec}"]`)?.classList.toggle('none', !!words.length && !n);
+  });
+  const nr = $('#noresult');
+  nr.hidden = !words.length || total > 0;
+  nr.textContent = `Nothing matches “${q}”. Try a word from a setting's name, like “sweep”, “password” or “approval”.`;
+}
+$('#q').addEventListener('input', filter);
+$('#q').addEventListener('keydown', e => { if (e.key === 'Escape') { e.target.value = ''; filter(); } });
+document.addEventListener('keydown', e => {
+  if (e.key === '/' && !e.target.closest('input, textarea, select, [contenteditable]')) { e.preventDefault(); $('#q').focus(); }
+});
+
+/* the side list marks the section in view; #f=<section> jumps to it */
+function focusSection(initial) {
+  const m = location.hash.match(/f=(\w+)/), k = m && m[1];
+  if (k) mark(k);
+  if (k && $('#sec-' + k)) $('#sec-' + k).scrollIntoView({ block: 'start', behavior: initial || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+const mark = k => $('#setnav').querySelectorAll('a').forEach(a => a.setAttribute('aria-current', String(a.dataset.sec === k)));
+const spy = new IntersectionObserver(es => {
+  const vis = es.filter(e => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+  if (vis) mark(vis.target.dataset.sec);
+}, { rootMargin: '-80px 0px -60% 0px' });
+new MutationObserver(() => document.querySelectorAll('.setsec').forEach(s => spy.observe(s))).observe($('#sections'), { childList: true });
+window.addEventListener('hashchange', () => focusSection());
+load();

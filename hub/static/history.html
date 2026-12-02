@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>History · Syndex</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='%23101113'/><circle cx='12' cy='12' r='3' fill='%234cc38a'/></svg>">
+<link rel="stylesheet" href="/common.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h2>History</h2><p class="sub">Every run of every agent, newest first. Click a row for the request, each tool call and the answer; ▶ replays it on the workflow graph.</p>
+    <div class="hfilters">
+      <div class="row"><span class="lbl">Agent</span><div class="chips" id="fAgent"></div></div>
+      <div class="row"><span class="lbl">Period</span><div class="chips" id="fPeriod"></div></div>
+      <div class="row"><span class="lbl">Show</span><div class="chips" id="fShow"></div></div>
+      <div class="row"><span class="lbl">Search</span><input class="search" id="q" placeholder="host, monitor, command, error…" style="flex:1;min-width:200px"></div>
+    </div>
+  </div>
+  <section class="kpis" id="kpis"></section>
+  <div class="card"><h2>Runs per day</h2><p class="sub" id="chartsub">By agent, for the current filter</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
+  <div class="card">
+    <h2 id="list">Runs</h2>
+    <div class="hsum" id="hsum"></div>
+    <div class="tablewrap"><table><thead><tr><th>When</th><th>Agent</th><th>What happened</th><th class="num hide-sm">Tools</th><th class="num hide-sm">Tokens</th><th class="num">Time</th><th>Status</th></tr></thead><tbody id="runs"></tbody></table></div>
+    <div class="btnrow" id="more" style="justify-content:center;margin-top:10px"></div>
+  </div>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script>
+shell('history');
+const F = { agent: '', period: '7d', f: 'all', q: '', limit: 200 };
+const PERIODS = [['24h', 'Last 24 h'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time']];
+const SHOWS = [['all', 'All runs'], ['llm', 'Agent did work'], ['tools', 'Used tools'], ['ssh', 'Ran commands'], ['failed', 'Failed'], ['open', 'Failed, not acknowledged'], ['fallback', 'Fallback model']];
+let data = null, seq = 0;
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  F.agent = p.get('agent') || ''; F.period = p.get('period') || '7d'; F.f = p.get('f') || 'all'; F.q = p.get('q') || '';
+  $('#q').value = F.q;
+}
+function writeHash() {
+  const p = new URLSearchParams();
+  if (F.agent) p.set('agent', F.agent); if (F.period !== '7d') p.set('period', F.period); if (F.f !== 'all') p.set('f', F.f); if (F.q) p.set('q', F.q);
+  history.replaceState(null, '', location.pathname + (p.toString() ? '#' + p : ''));
+}
+async function load() {
+  const my = ++seq;
+  $('#runs').innerHTML = '<tr><td colspan="7" class="empty">Loading…</td></tr>';
+  try {
+    const d = await act({ action: 'history', slug: F.agent, period: F.period, f: F.f, q: F.q, limit: F.limit });
+    if (my !== seq) return;
+    data = d; LAB.last = Date.now(); LAB.failed = false; render();
+  } catch (e) { oops(e, 'History'); if (my === seq) { $('#runs').innerHTML = `<tr><td colspan="7" class="empty">Could not load: ${esc(e.message)}</td></tr>`; } }
+}
+function chips(el, items, cur, key, counts) {
+  $(el).innerHTML = items.map(([k, l, c]) => `<button class="chip" data-k="${k}" aria-pressed="${cur === k}" ${c ? `style="--c:var(${c})"` : ''}>${c ? '<span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--c);margin-right:5px"></span>' : ''}${esc(l)}${counts && counts[k] != null ? `<span class="n">${num(counts[k])}</span>` : ''}</button>`).join('');
+  $(el).querySelectorAll('.chip').forEach(b => b.onclick = () => { F[key] = b.dataset.k; F.limit = 200; writeHash(); load(); });
+}
+function what(r) {
+  if (r.status !== 'success' && r.error) return `failed in ${r.error_node || '?'}: ${r.error}`;
+  return r.trigger || '—';
+}
+function render() {
+  const d = data, total = d.counts.all;
+  const byAgent = d.by_agent || {};
+  chips('#fAgent', [['', 'All agents'], ...LAB.agents.map(a => [a.slug, a.name.replace(/ agent$| troubleshooter$/i, ''), a.color])], F.agent, 'agent', F.agent ? null : Object.assign({ '': d.total }, byAgent));
+  chips('#fPeriod', PERIODS, F.period, 'period');
+  chips('#fShow', SHOWS, F.f, 'f', d.counts);
+  const pl = PERIODS.find(p => p[0] === F.period)[1].toLowerCase();
+  $('#kpis').innerHTML = [
+    ['Runs', num(total), pl, 'all'],
+    ['Agent did work', num(d.counts.llm), 'called the local model or a tool', 'llm'],
+    ['Ran shell commands', num(d.counts.ssh), 'over SSH, through the approval guard', 'ssh'],
+    ['Failed', num(d.counts.failed), num(d.counts.open) + ' not acknowledged', 'failed', d.counts.open > 0],
+    ['Tokens', num(d.tokens), 'processed on the local GPU (this filter)', null],
+    ['Tool calls', num(d.tool_calls), 'this filter', 'tools'],
+  ].map(([l, v, n, k, al]) => `<a class="kpi ${al ? 'alert' : ''}" ${k ? `href="#" data-f="${k}"` : ''}><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+  $('#kpis').querySelectorAll('[data-f]').forEach(a => a.onclick = e => { e.preventDefault(); F.f = a.dataset.f; writeHash(); load(); });
+  const slugs = LAB.agents.map(a => a.slug).filter(s => d.daily.some(x => x.agents[s]));
+  bars('cDaily', d.daily.map(x => dayLabel(x.day)), slugs.map(s => ({ label: agentBy(s).name, data: d.daily.map(x => x.agents[s] || 0), backgroundColor: css(agentBy(s).color) })), { stacked: true });
+  legend('lDaily', slugs.map(s => [agentBy(s).name, agentBy(s).color]));
+  $('#hsum').innerHTML = `<span>Showing <b>${num(d.runs.length)}</b> of <b>${num(d.total)}</b> matching runs</span>` + Object.entries(byAgent).map(([s, n]) => `<span>${badge(s)} <b>${num(n)}</b></span>`).join('');
+  $('#runs').innerHTML = d.runs.map(r => `<tr class="click" data-slug="${esc(r.slug)}" data-id="${r.id}">
+    <td class="mono small" style="white-space:nowrap" title="${esc(r.at)}">${clock(r.at)}<div class="small">${ago(r.at)}</div></td>
+    <td>${badge(r.slug)}</td>
+    <td><div class="what">${esc(short(what(r), 170))}</div>${r.output ? `<div class="out">${esc(short(agentOutput(r.output), 170))}</div>` : ''}${(r.tools_used || []).length ? `<div class="toolpills">${r.tools_used.slice(0, 5).map(t => `<span>${esc(t)}</span>`).join('')}</div>` : ''}</td>
+    <td class="num hide-sm">${r.tool_count || ''}${r.tool_errors ? ` <span style="color:var(--critical)">(${r.tool_errors}✕)</span>` : ''}</td>
+    <td class="num mono hide-sm">${r.tokens_in + r.tokens_out ? num(r.tokens_in + r.tokens_out) : ''}</td>
+    <td class="num mono">${dur(r.secs)}</td>
+    <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : '--critical'})">${esc(r.status)}</span>${r.fallback ? ' <span class="tag">fallback</span>' : ''}${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" data-th="1" title="Replay on the workflow graph">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No runs match this filter.</td></tr>';
+  $('#runs').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => e.target.closest('[data-th]') ? openTheater(tr.dataset.slug, tr.dataset.id) : openRun(tr.dataset.slug, tr.dataset.id));
+  $('#more').innerHTML = d.total > d.runs.length ? `<button class="btn" id="morebtn">Show ${num(Math.min(d.total - d.runs.length, F.limit))} more</button>` : '';
+  if ($('#morebtn')) $('#morebtn').onclick = () => { F.limit = Math.min(F.limit * 2, 1000); load(); };
+}
+let qt; $('#q').oninput = () => { clearTimeout(qt); qt = setTimeout(() => { F.q = $('#q').value.trim(); writeHash(); load(); }, 350); };
+LAB.redraw = () => data && render();
+window.addEventListener('hashchange', () => { if (!location.hash) return writeHash(); if (/^#(replay|live|run)/.test(location.hash)) return; readHash(); load(); });
+readHash();
+bootAgents().then(load);
+</script>
+</body>
+</html>

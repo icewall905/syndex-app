@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Syndex</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='%23101113'/><circle cx='12' cy='12' r='3' fill='%234cc38a'/></svg>">
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/overview.css">
+<link rel="stylesheet" href="/syndicate.css">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&display=swap">
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+<main class="overview">
+  <header class="synhero" aria-labelledby="synh">
+    <div class="say"><h1 id="synh">Your syndicate</h1><div id="synsay" aria-live="polite"></div>
+      <div class="chips-syn" id="synchips"></div>
+      <div class="acts"><a class="btn" href="/agents.html">What are they doing</a><button class="btn" id="refresh-overview" type="button">Refresh</button></div></div>
+    <div class="mapwrap" id="synmap"></div>
+  </header>
+  <div id="overview-error" class="card err" role="status" hidden></div>
+  <section class="kpis" id="kpis" aria-label="Operational status"></section>
+
+  <section class="overview-queue" aria-label="Needs your attention">
+  <section id="apprsect">
+    <div class="sect-title"><h2 id="approvals">Waiting for your approval</h2><span class="sub" id="apprsub"></span></div>
+    <div id="appr" style="margin-top:12px"></div>
+  </section>
+
+  <section id="inboxsect">
+    <div class="sect-title"><h2 id="inbox">Inbox</h2><span class="sub" id="inboxsub"></span></div>
+    <div style="margin-top:12px"><div id="bulk"></div><div class="inbox" id="att"></div><div id="attmore"></div></div>
+  </section>
+
+  </section>
+
+  <section>
+    <div class="sect-title"><h2 id="agentsh">Agents</h2><a class="small" href="/agents.html">Triggers, workflows and schedule</a></div>
+    <div class="agents" id="agents" style="margin-top:12px"></div>
+  </section>
+
+  <div class="card" id="feedcard">
+    <h2>Recent activity <a class="small" href="/history.html" style="font-weight:500;margin-left:8px">Full history</a></h2>
+    <div class="toolbar"><div class="chips" id="feedchips"></div><input class="search" id="feedq" type="search" aria-label="Search recent activity" placeholder="Search triggers, answers, tools…"></div>
+    <div class="list" id="feed"></div>
+  </div>
+  <details class="overview-metrics card">
+    <summary>Run metrics and dispatcher history</summary>
+    <div class="kpis" id="more-kpis"></div>
+  <div class="grid21">
+    <div class="card"><h2>Dispatcher runs</h2><p class="sub">Agents you sent from the Inbox, newest first. Click to watch the replay.</p><div class="list" id="disps"></div></div>
+    <div class="card"><h2>Tool calls by agent</h2><p class="sub">Last 30 days: commands, searches, KB lookups</p><div class="chart sm"><canvas id="cToolsAgent"></canvas></div><div class="legend" id="lToolsAgent"></div></div>
+  </div>
+
+  <div class="grid3">
+    <div class="card"><h2>Agent activity per day</h2><p class="sub">Agent runs, last 30 days, stacked by agent</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
+    <div class="card"><h2>Most used tools</h2><p class="sub">Last 30 days</p><div class="chart"><canvas id="cTools"></canvas></div></div>
+    <div class="card"><h2>Run outcomes</h2><p class="sub">n8n execution status, last 30 days</p><div class="chart sm"><canvas id="cStatus"></canvas></div><div class="legend" id="lStatus"></div></div>
+  </div>
+
+  </details>
+</main>
+<script defer src="/common.js"></script>
+<script defer src="/replay.js"></script>
+<script defer src="/syndicate.js"></script>
+<script defer src="/overview.js"></script>
+</body>
+</html>

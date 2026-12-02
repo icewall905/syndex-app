@@ -1,0 +1,242 @@
+-- Public status page (status.example.net, hub/static/status.html) and the Status agent (n8n syndex-status, built by
+-- n8n/lab_build.py) that posts incidents to it. Replaces the Uptime Kuma status page + troubleshooter.
+--
+-- Components: one per published service (a example.net / example.edu name on the internal Traefik, from the route CIs and
+-- their route checks; Sablier routes fall back to backend availability) plus a short Infrastructure list (lab_status_infra).
+-- Their state is live: the page always shows what is down right now.
+-- Incidents: open, top-level availability INC-H records that hit a component become status incidents (investigating -> identified when
+-- its Dispatcher run finishes -> resolved when the INC-H resolves). lab_status_tick() moves them on and returns the ones
+-- whose newest update still has template text; the agent writes the human wording back with lab_status_write().
+-- Apply after sql/health.sql and sql/lab_agent.sql (tools/deploy.sh sql sql/status.sql).
+
+CREATE TABLE IF NOT EXISTS lab_status_infra (entity text PRIMARY KEY, name text NOT NULL, sort int NOT NULL DEFAULT 100);
+-- rows (which core systems a site lists) are site data: site/sql/
+
+CREATE TABLE IF NOT EXISTS lab_status_incident (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  health_incident bigint UNIQUE,                      -- the INC-H it follows
+  title           text NOT NULL,
+  impact          text NOT NULL DEFAULT 'minor',      -- minor | major
+  state           text NOT NULL DEFAULT 'investigating',  -- investigating | identified | resolved
+  components      text[] NOT NULL DEFAULT '{}',
+  updates         jsonb NOT NULL DEFAULT '[]',        -- [{at, state, text, by}]
+  started_at      timestamptz NOT NULL DEFAULT now(),
+  resolved_at     timestamptz,
+  dispatch_id     int,
+  pending         text                                -- new | identified | resolved: newest update waits for the agent's words
+);
+-- one status incident can follow several INC-H that hit the same services (a host incident clears and its children
+-- become separate incidents; a route and its backend alert in the same run ...)
+ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS health_incidents bigint[] NOT NULL DEFAULT '{}';
+UPDATE lab_status_incident SET health_incidents = ARRAY[health_incident] WHERE health_incidents = '{}' AND health_incident IS NOT NULL;
+
+-- service label of a Traefik rule: Host(`jellyfin.example.net`) -> jellyfin
+-- domains: syndex.toml site.domains, in order; a bare domain gets its label from status.apex_labels
+CREATE OR REPLACE FUNCTION lab_status_label(rule text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(
+    (SELECT substring(rule FROM 'Host\(`([a-z0-9-]+)\.' || lab_site_re(d) || '`\)')
+       FROM unnest(lab_site_list('site.domains')) WITH ORDINALITY t(d, i)
+      WHERE rule ~ ('Host\(`[a-z0-9-]+\.' || lab_site_re(d) || '`\)') ORDER BY i LIMIT 1),
+    (SELECT a.value FROM jsonb_each_text(coalesce(lab_site('status.apex_labels'), '{}')) a
+      WHERE rule ~ ('Host\(`' || lab_site_re(a.key) || '`\)') ORDER BY a.key LIMIT 1))
+$$;
+
+CREATE OR REPLACE FUNCTION lab_status_rank(st text) RETURNS int LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE st WHEN 'down' THEN 3 WHEN 'degraded' THEN 2 WHEN 'up' THEN 1 WHEN 'asleep' THEN 1 WHEN 'ignored' THEN 1 ELSE 0 END
+$$;
+
+-- Diagnostic checks stay in the private CMDB/Inbox, even when they use HTTP to transport their result.
+CREATE OR REPLACE FUNCTION lab_status_availability(kind text, check_name text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT kind IN ('http', 'tcp', 'dns', 'tls', 'container', 'systemd')
+     AND check_name NOT IN ('resource-metrics', 'resource-thresholds')
+$$;
+
+CREATE OR REPLACE VIEW lab_status_open_incidents AS
+  SELECT i.*
+  FROM lab_health_incident i LEFT JOIN lab_health_incident parent ON parent.id = i.suppressed_by
+  WHERE i.resolved_at IS NULL AND lab_status_availability(i.kind, i.check_name)
+    AND (parent.id IS NULL OR parent.resolved_at IS NOT NULL
+         OR NOT lab_status_availability(parent.kind, parent.check_name));
+
+CREATE OR REPLACE FUNCTION lab_status_components()
+RETURNS TABLE (grp text, ckey text, name text, host text, status text, since timestamptz, checks text[], entities text[], sort int)
+LANGUAGE sql STABLE AS $$
+  WITH availability AS (
+    SELECT c.entity, array_agg(c.id) AS checks,
+           max(lab_status_rank(s.status)) AS rank,
+           min(s.since) FILTER (WHERE s.status IN ('down', 'degraded')) AS since
+    FROM lab_health_check c LEFT JOIN lab_health_state s ON s.check_id = c.id
+    WHERE c.enabled AND lab_status_availability(c.kind, c.name)
+    GROUP BY c.entity
+  ), r AS (
+    SELECT x.child AS route, x.parent AS backend, lab_status_label(x.evidence->>'rule') AS label,
+           substring(x.evidence->>'rule' FROM 'Host\(`([a-z0-9.-]+\.(?:'
+             || (SELECT string_agg(lab_site_re(d), '|') FROM unnest(lab_site_list('site.domains')) d) || '))`\)') AS host
+    FROM lab_cmdb_relation x
+    WHERE x.kind = 'exposed_by' AND x.state = 'current' AND x.child LIKE 'group:route:' || lab_site_text('internal_traefik') || ':%'),
+  rs AS (   -- a switched-off route check leaves the page; no route check (Sablier) -> backend availability
+    SELECT r.label, r.host, r.route, r.backend,
+           CASE WHEN c.id IS NOT NULL THEN ARRAY[c.id] ELSE coalesce(a.checks, '{}') END AS checks,
+           CASE WHEN c.id IS NOT NULL THEN s.status
+                ELSE (ARRAY['unknown', 'up', 'degraded', 'down'])[a.rank + 1] END AS st,
+           CASE WHEN c.id IS NOT NULL THEN s.since ELSE a.since END AS st_since
+    FROM r
+    LEFT JOIN lab_health_check c ON c.entity = r.route AND c.name = 'route'
+    LEFT JOIN lab_health_state s ON s.check_id = c.id
+    LEFT JOIN availability a ON a.entity = r.backend
+    WHERE r.label IS NOT NULL AND coalesce(c.enabled, true)),
+  svc AS (
+    SELECT 'Services'::text AS grp, label AS ckey, initcap(replace(label, '-', ' ')) AS name, min(host) AS host,
+           (ARRAY['unknown', 'up', 'degraded', 'down'])[max(lab_status_rank(st)) + 1] AS status,
+           min(st_since) FILTER (WHERE st IN ('down', 'degraded')) AS since,
+           coalesce(array_agg(DISTINCT evidence.check_id) FILTER (WHERE evidence.check_id IS NOT NULL), '{}') AS checks,
+           array_agg(DISTINCT route) || array_agg(DISTINCT backend) AS entities, 100 AS sort
+    FROM rs LEFT JOIN LATERAL unnest(rs.checks) evidence(check_id) ON true GROUP BY label),
+  inf AS (
+    SELECT 'Infrastructure'::text, lower(regexp_replace(i.name, '[^A-Za-z0-9]+', '-', 'g')), i.name, NULL::text,
+           (ARRAY['unknown', 'up', 'degraded', 'down'])[coalesce(a.rank, 0) + 1],
+           a.since, coalesce(a.checks, '{}'),
+           ARRAY[i.entity], i.sort
+    FROM lab_status_infra i LEFT JOIN availability a ON a.entity = i.entity)
+  SELECT * FROM svc WHERE status <> 'unknown'
+  UNION ALL SELECT * FROM inf
+$$;
+
+-- daily availability (%) of a component's checks, last 30 days (asleep counts as available)
+CREATE OR REPLACE FUNCTION lab_status_uptime(ids text[]) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(jsonb_build_object('d', d, 'pct', pct) ORDER BY d), '[]') FROM (
+    SELECT (date_trunc('day', hour AT TIME ZONE 'UTC'))::date AS d,
+           round(100.0 * sum(up + degraded + asleep) / nullif(sum(n - error), 0), 2) AS pct
+    FROM lab_health_hourly WHERE check_id = ANY(ids) AND hour > now() - interval '30 days' GROUP BY 1) x
+$$;
+
+-- components an INC-H takes down: its CI and what it carries, plus what runs on them (node -> guest -> service) when
+-- that is itself down right now (one failing check on a host must not paint every service on it red)
+CREATE OR REPLACE FUNCTION lab_status_affected(iid bigint) RETURNS text[] LANGUAGE sql STABLE AS $$
+  WITH e1 AS (
+    SELECT entity FROM lab_health_incident
+    WHERE (id = iid OR (suppressed_by = iid AND resolved_at IS NULL))
+      AND lab_status_availability(kind, check_name)
+  ),
+  e2 AS (SELECT entity FROM e1 UNION SELECT r.child FROM lab_cmdb_relation r JOIN e1 ON r.parent = e1.entity
+          WHERE r.state = 'current' AND r.kind IN ('runs_on', 'hosted_on')),
+  e3 AS (SELECT entity FROM e2 UNION SELECT r.child FROM lab_cmdb_relation r JOIN e2 ON r.parent = e2.entity
+          WHERE r.state = 'current' AND r.kind IN ('runs_on', 'hosted_on'))
+  SELECT coalesce(array_agg(DISTINCT c.name ORDER BY c.name), '{}')
+  FROM lab_status_components() c
+  WHERE c.entities && (SELECT array_agg(entity) FROM e1)
+     OR (c.status IN ('down', 'degraded') AND c.entities && (SELECT array_agg(entity) FROM e3))
+$$;
+
+-- The Status agent's clock (every 2 min): open / identify / resolve incidents, return what still needs wording.
+CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE i lab_health_incident; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('lab-status'));
+  FOR i IN SELECT * FROM lab_status_open_incidents ORDER BY id LOOP
+    comps := lab_status_affected(i.id);
+    CONTINUE WHEN cardinality(comps) = 0;
+    SELECT * INTO si FROM lab_status_incident WHERE i.id = ANY(health_incidents);
+    IF NOT FOUND THEN   -- an open status incident on the same services takes it in
+      SELECT * INTO si FROM lab_status_incident WHERE state <> 'resolved' AND components && comps ORDER BY id LIMIT 1;
+      IF FOUND THEN
+        UPDATE lab_status_incident SET health_incidents = health_incidents || i.id WHERE id = si.id;
+      END IF;
+    END IF;
+    IF NOT FOUND THEN
+      infra := EXISTS (SELECT 1 FROM lab_status_infra WHERE name = ANY(comps));
+      n := cardinality(comps);
+      INSERT INTO lab_status_incident (health_incident, health_incidents, title, impact, components, started_at, updates, pending)
+      VALUES (i.id, ARRAY[i.id],
+              array_to_string(comps[1:3], ', ') || CASE WHEN n > 3 THEN ' and ' || (n - 3) || ' more' ELSE '' END
+                || CASE WHEN n = 1 THEN ' is unavailable' ELSE ' are unavailable' END,
+              CASE WHEN infra OR n >= 3 THEN 'major' ELSE 'minor' END, comps, i.opened_at,
+              jsonb_build_array(jsonb_build_object('at', now(), 'state', 'investigating', 'by', 'status',
+                'text', 'We are aware of a problem and are looking into it.')), 'new');
+    ELSE
+      UPDATE lab_status_incident SET components = (SELECT array_agg(DISTINCT x ORDER BY x) FROM unnest(components || comps) x)
+      WHERE id = si.id;
+      IF si.state = 'investigating' THEN   -- its Dispatcher run finished: the cause is known
+        SELECT * INTO d FROM lab_dispatch WHERE source_slug = 'health' AND ref IN (SELECT x::text FROM unnest(si.health_incidents || i.id) x)
+          AND status = 'done' ORDER BY id DESC LIMIT 1;
+        IF FOUND THEN
+          UPDATE lab_status_incident SET state = 'identified', dispatch_id = d.id, pending = 'identified',
+            updates = updates || jsonb_build_array(jsonb_build_object('at', now(), 'state', 'identified', 'by', 'status',
+              'text', 'The cause has been identified and a fix is being worked on.'))
+          WHERE id = si.id;
+        END IF;
+      END IF;
+    END IF;
+  END LOOP;
+  UPDATE lab_status_incident s SET state = 'resolved', resolved_at = now(),
+    pending = CASE WHEN EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(s.health_incidents)
+      AND lab_status_availability(h.kind, h.check_name)) THEN 'resolved' END,
+    updates = updates || jsonb_build_array(jsonb_build_object('at', now(), 'state', 'resolved', 'by', 'status',
+      'text', 'This is working normally again.'))
+  WHERE s.state <> 'resolved'
+    AND NOT EXISTS (SELECT 1 FROM lab_status_open_incidents h WHERE h.id = ANY(s.health_incidents));
+  IF lab_maintenance_active() THEN
+    -- Keep the template updates and skip the model rewrite for them.
+    UPDATE lab_status_incident SET pending = NULL WHERE pending IS NOT NULL;
+    RETURN jsonb_build_object('pending', '[]'::jsonb);
+  END IF;
+  RETURN jsonb_build_object('pending', coalesce((
+    SELECT jsonb_agg(jsonb_build_object('id', s.id, 'phase', s.pending, 'components', s.components, 'title', s.title,
+      'impact', s.impact, 'started_at', s.started_at, 'resolved_at', s.resolved_at,
+      'check', h.check_name, 'check_result', lab_left(h.last_detail, 300),
+      'cause', (SELECT lab_left(coalesce(dd.report->>'root_cause', '') || ' ' || coalesce(dd.report->>'summary', ''), 1500)
+                FROM lab_dispatch dd WHERE dd.id = s.dispatch_id),
+      'previous_updates', (SELECT jsonb_agg(u->>'text') FROM jsonb_array_elements(s.updates) u)) ORDER BY s.id)
+    FROM lab_status_incident s LEFT JOIN lab_health_incident h ON h.id = s.health_incident
+    WHERE s.pending IS NOT NULL), '[]'));
+END $$;
+
+-- The agent's wording: [{id, title?, text}]. Every pending item it was given is cleared, worded or not (no retry loops).
+CREATE OR REPLACE FUNCTION lab_status_write(items jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE it jsonb; n int := 0;
+BEGIN
+  FOR it IN SELECT * FROM jsonb_array_elements(coalesce(items, '[]')) LOOP
+    UPDATE lab_status_incident SET
+      title = CASE WHEN pending = 'new' AND length(trim(coalesce(it->>'title', ''))) BETWEEN 4 AND 90 THEN trim(it->>'title') ELSE title END,
+      updates = CASE WHEN length(trim(coalesce(it->>'text', ''))) >= 8
+        THEN jsonb_set(updates, ARRAY[(jsonb_array_length(updates) - 1)::text],
+                       updates->(jsonb_array_length(updates) - 1) || jsonb_build_object('text', lab_left(trim(it->>'text'), 600), 'by', 'agent'))
+        ELSE updates END,
+      pending = NULL
+    WHERE id = (it->>'id')::bigint AND pending IS NOT NULL;
+    n := n + 1;
+  END LOOP;
+  RETURN jsonb_build_object('ok', true, 'written', n);
+END $$;
+
+-- What the page shows. Names only: no addresses, hosts or check details.
+CREATE OR REPLACE FUNCTION lab_status_view() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH c AS (SELECT * FROM lab_status_components()),
+  public_inc AS (
+    SELECT s.* FROM lab_status_incident s
+    WHERE EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(s.health_incidents)
+                  AND lab_status_availability(h.kind, h.check_name))
+  ),
+  inc AS (SELECT * FROM public_inc WHERE state <> 'resolved'
+           UNION ALL (SELECT * FROM public_inc WHERE state = 'resolved' ORDER BY resolved_at DESC LIMIT 8))
+  SELECT jsonb_build_object(
+    'generated', now(),
+    'overall', CASE WHEN EXISTS (SELECT 1 FROM c WHERE grp = 'Infrastructure' AND status = 'down')
+                      OR (SELECT count(*) FROM c WHERE status = 'down') >= 3 THEN 'major'
+                    WHEN EXISTS (SELECT 1 FROM c WHERE status IN ('down', 'degraded')) THEN 'partial' ELSE 'ok' END,
+    'counts', jsonb_build_object('components', (SELECT count(*) FROM c), 'down', (SELECT count(*) FROM c WHERE status = 'down'),
+                                 'degraded', (SELECT count(*) FROM c WHERE status = 'degraded')),
+    'components', coalesce((SELECT jsonb_agg(jsonb_build_object('group', grp, 'key', ckey, 'name', name, 'host', host,
+        'status', status, 'since', since, 'uptime', lab_status_uptime(checks))
+      ORDER BY grp = 'Infrastructure' DESC, lab_status_rank(status) DESC, sort, name) FROM c), '[]'),
+    'incidents', coalesce((SELECT jsonb_agg(jsonb_build_object('id', id, 'title', title, 'impact', impact, 'state', state,
+        'components', components, 'started_at', started_at, 'resolved_at', resolved_at,
+        'updates', (SELECT jsonb_agg(u - 'by' ORDER BY u->>'at' DESC) FROM jsonb_array_elements(updates) u))
+      ORDER BY state = 'resolved', started_at DESC) FROM inc), '[]'))
+$$;
+
+-- the Status agent on the Agents page (it replaced the Uptime Kuma troubleshooter, whose row was set enabled = false
+-- on 2026-11-28; its history stays on /kuma.html)
+INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
+  ('status', 'pending:status', 'Status agent', 'generic', 'Posts serious problems to status.example.net: opens an incident when a service or core system goes down, says what the cause was once it is known, and closes it when it works again', '--s2', 'pulse', true, 20)
+ON CONFLICT (slug) DO NOTHING;

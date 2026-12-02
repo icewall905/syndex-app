@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agents · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/overview.css">
+<link rel="stylesheet" href="/agents.css">
+<link rel="stylesheet" href="/syndicate.css">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&display=swap">
+</head>
+<body>
+<main class="overview agentsmap">
+  <header class="agents-top">
+    <h1>What they are doing</h1>
+    <div class="acts"><a class="btn" href="/">Back to the overview</a><button class="btn" id="refresh" type="button">Refresh</button></div>
+  </header>
+  <div id="err" class="card err" role="status" hidden></div>
+
+  <section aria-labelledby="nexth">
+    <div class="sect-title"><h2 id="nexth">Coming up</h2><span class="sub">running now, next scheduled run, and what each agent listens for</span></div>
+    <div class="now" id="now" style="margin-top:12px"></div>
+  </section>
+
+  <section aria-labelledby="listh">
+    <div class="sect-title"><h2 id="listh">The syndicate</h2><span class="sub" id="listsub"></span></div>
+    <div class="amap" id="amap"></div>
+  </section>
+
+  <section aria-labelledby="sharedh">
+    <div class="sect-title"><h2 id="sharedh">Shared workflows</h2><span class="sub">not agents themselves; the agents call them</span></div>
+    <div class="shared" id="shared"></div>
+  </section>
+
+  <section aria-labelledby="scout">
+    <div class="sect-title"><h2 id="scout">Scout log</h2><span class="sub">what the nightly sweep found and changed, newest first</span></div>
+    <p class="srun small" id="srun"></p>
+    <div class="kpis" id="skpis"></div>
+    <div class="sect-title" style="margin-top:16px"><h3>Device inventory</h3><span class="sub"><a href="/devices.html">all devices</a> · every MAC, address, name, OS and open port the Scout has seen</span></div>
+    <div class="kpis" id="sdev"></div>
+    <div class="card" style="margin-top:12px"><div class="toolbar"><div class="chips" id="schips"></div></div><div class="list" id="slist"></div></div>
+  </section>
+
+  <section aria-labelledby="overseer">
+    <div class="sect-title"><h2 id="overseer">Overseer log</h2><span class="sub">CMDB cases and Syndex errors, newest first</span></div>
+    <div class="kpis" id="okpis" style="margin-top:12px"></div>
+    <div class="card" style="margin-top:12px"><div class="toolbar"><div class="chips" id="ochips"></div></div><div class="list" id="olist"></div></div>
+  </section>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script src="/syndicate.js"></script>
+<script src="/agents.js"></script>
+</body>
+</html>

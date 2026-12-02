@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore one family guest from PBS to a scratch VMID, boot it without network, record the result
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=syndex-restore-test
+StateDirectoryMode=0700
+Environment=LC_ALL=C.UTF-8 LANG=C.UTF-8
+# Needs tools/siteconf.py and the site config next to the script (/usr/local/lib/syndex/siteconf.py + syndex.toml);
+# on the worker host /usr/local/lib/agents-cmdb/siteconf.py and /etc/agents-cmdb/syndex.toml (tools/deploy.sh worker) do.
+ExecStart=/usr/bin/python3 /usr/local/lib/syndex/restore_test.py
+TimeoutStartSec=4h
+Nice=10
+IOSchedulingClass=idle

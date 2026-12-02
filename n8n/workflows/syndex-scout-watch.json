@@ -1,0 +1,422 @@
+{
+  "name": "syndex-scout-watch",
+  "nodes": [
+    {
+      "id": "10fa4610-ecc3-550e-8fee-a2b0e89a552d",
+      "name": "Every 5 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "3790797c-a959-5504-b532-481befc63def",
+      "name": "Start",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_watch_start((SELECT value FROM lab_settings WHERE key = 'webhook_token')) AS s;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "d5500c6d-3d08-5759-b2f0-5815dbb679ba",
+      "name": "Go?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e50421f-65ac-5a7f-8192-4ee8e8dbdc0e",
+              "leftValue": "={{ Boolean($json.s && $json.s.go) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d873bac4-355a-5555-9619-3499f66e905d",
+      "name": "Router plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const s = $input.first().json.s;\n// read-only on the router through wazuh-ssh-guard: ARP + DHCP leases, WireGuard handshakes + allowed IPs\nreturn s.commands.map(c => ({ json: { host: s.host, command: c, parent_exec: String($execution.id) + ':watch' } }));"
+      }
+    },
+    {
+      "id": "26aba532-4cce-5165-acbe-cd7f5bc6ed1b",
+      "name": "Router (read-only)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.command }}",
+            "host": "={{ $json.host }}",
+            "parent_exec": "={{ $json.parent_exec }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "537a91a5-9906-5a2a-9f6a-df652e1f4c4e",
+      "name": "Parse router",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Watch parse: router ARP table, Kea leases and WireGuard handshakes -> hosts for lab_scout_watch\nfunction parseRouter(outs, nowSec) {\n  const hosts = [], errors = [], peers = {}, alive = {};\n  for (const out of outs) {\n    if (/^BLOCKED:|SSH tool error|\\[exit code \\d+/.test(out)) { errors.push(out.slice(0, 300)); continue; }\n    let sec = '';\n    for (const raw of out.split('\\n')) {\n      const line = raw.trim();\n      if (/^==(ARP|KEA|WG|AL)$/.test(line)) { sec = line.slice(2); continue; }\n      if (sec === 'ARP') {   // (198.51.100.200) c0:1c:6a:92:da:8d\n        const m = line.match(/^\\((\\d+\\.\\d+\\.\\d+\\.\\d+)\\)\\s+([0-9a-f]{1,2}(?::[0-9a-f]{1,2}){5})$/i);\n        if (m) hosts.push({ addr: m[1], mac: m[2].split(':').map(x => x.padStart(2, '0')).join(':').toLowerCase(), src: 'arp' });\n      } else if (sec === 'KEA') {   // address,hwaddr,expire,hostname\n        const f = line.split(',');\n        if (f.length >= 3 && /^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(f[0]) && Number(f[2]) > nowSec)\n          hosts.push({ addr: f[0], mac: f[1].toLowerCase(), hostname: (f[3] || '').trim() || undefined, src: 'dhcp' });\n      } else if (sec === 'WG') {    // key16 epoch  (only peers with a handshake)\n        const m = line.match(/^(\\S{8,})\\s+(\\d+)$/);\n        if (m && nowSec - Number(m[2]) < 900) alive[m[1]] = true;\n      } else if (sec === 'AL') {    // key16 192.0.2.21/32\n        const m = line.match(/^(\\S{8,})\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)\\/32$/);\n        if (m) peers[m[1]] = m[2];\n      }\n    }\n  }\n  for (const k of Object.keys(alive)) if (peers[k]) hosts.push({ addr: peers[k], wg: k, src: 'wg' });\n  return { hosts, errors };\n}\n\nconst r = parseRouter($input.all().map(i => String(i.json.result || '')), Date.now() / 1000);\nif (!r.hosts.length) throw new Error('Router watch got nothing: ' + (r.errors.join(' | ') || 'empty answer').slice(0, 400));\nreturn [{ json: { obs: r, count: r.hosts.length } }];"
+      }
+    },
+    {
+      "id": "d842a19a-6531-58ab-bccf-d37e93b99b93",
+      "name": "Watch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_watch((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::jsonb) AS w;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.obs) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "ef2e2a94-2371-5869-9d38-6433240f95a2",
+      "name": "Scan plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// one careful scan (1-2 nmap commands, single host, rate-capped) claimed by lab_scout_watch\nconst w = $input.first().json.w || {};\nconst out = [];\nfor (const s of (w.scans || []))\n  for (const c of s.cmds) out.push({ json: { host: '192.0.2.29', command: c.command, part: c.part, scan_id: s.id,\n    parent_exec: String($execution.id) + ':scan:' + s.id } });\nreturn out;"
+      }
+    },
+    {
+      "id": "1811ceac-8279-5fe6-9a41-f8f34756aa98",
+      "name": "Scan (read-only)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.command }}",
+            "host": "={{ $json.host }}",
+            "parent_exec": "={{ $json.parent_exec }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "aa3e039f-8515-5965-9041-dbfe8720b06d",
+      "name": "Parse scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Scan parse: grep'd nmap XML tags (one per line) from the tcp and udp parts -> obs for lab_scout_scan_done\nfunction parseScan(parts) {   // parts: [{part: 'tcp'|'udp', out: '...'}]\n  const ent = s => String(s || '').replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&amp;/g, '&');\n  const attrs = line => { const o = {}; line.replace(/(\\w+)=\"([^\"]*)\"/g, (_, k, v) => { o[k] = ent(v); }); return o; };\n  const obs = { ports: [], names: { mdns: [] }, parts: [], up: false };\n  const errors = [];\n  for (const { part, out } of parts) {\n    const text = String(out || '');\n    if (/^BLOCKED:|SSH tool error/.test(text) || /\\[exit code (?!1\\b)\\d+/.test(text)) { errors.push(part + ': ' + text.slice(0, 300)); continue; }\n    obs.parts.push(part);\n    let port = null;\n    for (const line of text.split('\\n')) {\n      const tag = (line.match(/^<(\\w+)/) || [])[1];\n      if (!tag) continue;\n      const a = attrs(line);\n      if (tag === 'address') { obs.up = true; if (a.addrtype === 'mac') { obs.mac = (a.addr || '').toLowerCase(); if (a.vendor) obs.vendor = a.vendor; } }\n      else if (tag === 'hostname' && a.name && !obs.hostname) obs.hostname = a.name;\n      else if (tag === 'port') { port = { proto: a.protocol || part, port: Number(a.portid) }; obs.ports.push(port); }\n      else if (tag === 'state' && port) port.state = a.state;\n      else if (tag === 'service' && port) { port.service = a.name; port.product = a.product; port.version = a.version;\n        port.extra = [a.extrainfo, a.devicetype, a.ostype].filter(Boolean).join('; ') || undefined;\n        if (a.ostype && !obs.ostype) obs.ostype = a.ostype; }\n      else if (tag === 'osmatch' && !obs.os) { obs.os = a.name; obs.os_accuracy = Number(a.accuracy) || 0; }\n      else if (tag === 'script') {\n        const o = a.output || '';\n        if (a.id === 'nbstat') { const m = o.match(/NetBIOS name:\\s*([^,\\s]+)/); if (m && m[1] !== '<unknown>') obs.names.netbios = m[1]; }\n        else if (a.id === 'upnp-info') { const m = o.match(/\\bName:\\s*([^\\n]+)/); if (m) obs.names.upnp = m[1].trim().slice(0, 120);\n          const mf = o.match(/Manufacturer:\\s*([^\\n]+)/), md = o.match(/Model (?:Descr|Name):\\s*([^\\n]+)/);\n          if (mf || md) obs.names.upnp_model = [mf && mf[1].trim(), md && md[1].trim()].filter(Boolean).join(' ').slice(0, 160); }\n        else if (a.id === 'dns-service-discovery') {\n          for (const m of o.matchAll(/^\\s*(\\d+\\/(?:tcp|udp))\\s+([\\w.-]+)/gm)) obs.names.mdns.push(m[1] + ' ' + m[2]);\n          obs.names.mdns = obs.names.mdns.slice(0, 20);\n        }\n      }\n    }\n  }\n  // only \"service ostype\" when nmap had no OS match good enough\n  if (!obs.os && obs.ostype) { obs.os = obs.ostype; obs.os_accuracy = 85; }\n  // names.mdns are services, not a name: keep them out of the name pick\n  obs.mdns_services = obs.names.mdns; obs.names.mdns = [];\n  if (!obs.parts.length) obs.error = errors.join(' | ') || 'no scan output';\n  else if (errors.length) obs.part_errors = errors;\n  return obs;\n}\n\nconst plan = $('Scan plan').all().map(i => i.json), by = {};\n$input.all().forEach((it, i) => { const p = plan[i]; (by[p.scan_id] = by[p.scan_id] || []).push({ part: p.part, out: String(it.json.result || '') }); });\nreturn Object.entries(by).map(([id, parts]) => ({ json: { id: Number(id), obs: parseScan(parts) } }));"
+      }
+    },
+    {
+      "id": "8dc745e8-1c4b-5279-afe7-e9434e9e5636",
+      "name": "Scan done",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2200,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_scan_done((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::int, $2::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.id), JSON.stringify($json.obs) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "4aaa3d07-1f69-5d22-9dfe-a250de69f8da",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -160
+      ],
+      "parameters": {
+        "width": 620,
+        "height": 300,
+        "content": "## syndex-scout-watch\nPassive device watch for the Syndex Scout (https://agents.example.net, sql/scout_inventory.sql). No LLM.\n\n- Every 5 min, when Settings > Scout > *Watch the router* is on: two read-only commands on OPNsense 198.51.100.1 through **wazuh-ssh-guard** (ARP table + Kea leases, WireGuard handshakes + allowed IPs).\n- `lab_scout_watch` updates the device inventory, opens *new* / *changed* Inbox cases and claims at most one careful scan.\n- Scan: single host from the jumphost, `--max-rate` from Settings, TCP+version+OS (+ UDP names for new/changed). Stale rescans only in the nightly window.\n- Successful executions are not saved (every 5 min). errorWorkflow = syndex-overseer."
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 min": {
+      "main": [
+        [
+          {
+            "node": "Start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Go?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Go?": {
+      "main": [
+        [
+          {
+            "node": "Router plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Router plan": {
+      "main": [
+        [
+          {
+            "node": "Router (read-only)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Router (read-only)": {
+      "main": [
+        [
+          {
+            "node": "Parse router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse router": {
+      "main": [
+        [
+          {
+            "node": "Watch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Watch": {
+      "main": [
+        [
+          {
+            "node": "Scan plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scan plan": {
+      "main": [
+        [
+          {
+            "node": "Scan (read-only)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scan (read-only)": {
+      "main": [
+        [
+          {
+            "node": "Parse scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse scan": {
+      "main": [
+        [
+          {
+            "node": "Scan done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "saveExecutionProgress": false,
+    "saveDataSuccessExecution": "none",
+    "errorWorkflow": "@@wf:syndex-overseer@@",
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "id": "@@wf:syndex-scout-watch@@"
+}

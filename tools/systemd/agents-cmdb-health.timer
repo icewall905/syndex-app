@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Agents native CMDB health checks every minute
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=1min
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

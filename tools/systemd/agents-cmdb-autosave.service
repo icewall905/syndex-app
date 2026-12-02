@@ -1,0 +1,16 @@
+[Unit]
+Description=Syndex: copy health check edits made in the app into the site repo, push, sync (tools/health_autosave.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root: reads the site deploy key (/etc/agents-cmdb/site_deploy_key, mode 600) and its own checkout
+User=root
+EnvironmentFile=/etc/agents-cmdb/worker.env
+UnsetEnvironment=WAZUH_AGENT_TOKEN DASHBOARD_USER DASHBOARD_PASSWORD
+Environment=GIT_AUTHOR_NAME=Syndex GIT_AUTHOR_EMAIL=syndex@localhost GIT_COMMITTER_NAME=Syndex GIT_COMMITTER_EMAIL=syndex@localhost
+ExecStart=/bin/bash /usr/local/lib/agents-cmdb/health_autosave.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=10min

@@ -1,0 +1,2607 @@
+#!/usr/bin/env python3
+"""Labagent hub: serves static/ and proxies the n8n webhooks of every homelab agent.
+Tokens stay server-side (.env); the browser only sees a session cookie or HTTP basic auth.
+Accounts: the owner (DASHBOARD_USER/PASSWORD in .env, always admin) plus accounts made on the Settings page,
+kept in data/users.json (scrypt hashes). Roles: admin (everything) or viewer (reads only; every POST but
+/api/error and their own password change is refused with 403)."""
+import base64, gzip, hashlib, hmac, html, http.client, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
+from datetime import datetime
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+
+LAB_TOKEN = os.environ["LAB_TOKEN"]
+WAZUH_TOKEN = os.environ["WAZUH_AGENT_TOKEN"]
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+AUTH = base64.b64encode(f"{os.environ['DASHBOARD_USER']}:{os.environ['DASHBOARD_PASSWORD']}".encode()).decode()
+CACHE_SECONDS = 5
+SESSION_DAYS = 30
+# signing key derived from the owner login + tokens: changing the owner password signs everyone out
+_KEY = hashlib.sha256(("agents-session|" + AUTH + "|" + LAB_TOKEN).encode()).digest()
+OWNER = os.environ["DASHBOARD_USER"]
+USERS_FILE = os.environ.get("USERS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "users.json"))
+
+
+def load_site():
+    """Site config (site.example/syndex.toml documents it): $SITE_CONFIG, else data/site.toml next to users.json
+    (tools/deploy.sh copies it there), else the repo's example (a checkout / tools/preview.py), else {}."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.environ.get("SITE_CONFIG"), os.path.join(os.path.dirname(USERS_FILE), "site.toml"),
+              os.path.join(here, "..", "site.example", "syndex.toml")):
+        if p and os.path.isfile(p):
+            try:
+                with open(p, "rb") as f:
+                    return tomllib.load(f)
+            except (OSError, tomllib.TOMLDecodeError) as e:
+                print(f"site config {p}: {e}", file=sys.stderr, flush=True)
+    return {}
+
+
+SITE = load_site()
+
+
+def site(key, default=None):
+    """site("ssh.root_hosts", {}) -> value from the site config, or default when unset or of the wrong type."""
+    cur = SITE
+    for part in key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur if default is None or isinstance(cur, type(default)) else default
+
+
+SITE_OWNER = site("site.owner", "") or OWNER
+HUB_URL = site("site.hub_url", "").rstrip("/")
+N8N = os.environ.get("N8N_BASE") or (site("n8n.url", "").rstrip("/") + "/webhook" if site("n8n.url", "") else "http://n8n:5678/webhook")
+N8N = N8N.rstrip("/")
+
+METRICS_RECEIVER = os.environ.get("SYNDEX_METRICS_RECEIVER", "").rstrip("/")
+METRICS_PROMETHEUS = os.environ.get("SYNDEX_METRICS_PROMETHEUS", "").rstrip("/")
+METRIC_AGENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+METRIC_CHARTS = {
+    "cpu": 'syndex_probe_cpu_used_percent{cpu="cpu",agent="%s"}',
+    "memory": '100 * (1 - syndex_probe_memory_available_bytes{agent="%s"} / syndex_probe_memory_total_bytes)',
+    "filesystem": 'syndex_probe_filesystem_used_percent{agent="%s"}',
+    "temperature": 'syndex_probe_sensor_celsius{agent="%s"}',
+    "gpu-utilization": 'syndex_probe_gpu_utilization_percent{agent="%s"}',
+    "gpu-vram": 'syndex_probe_gpu_memory_used_bytes{agent="%s"} / 1073741824',
+    "gpu-temperature": 'syndex_probe_gpu_temperature_c{agent="%s"}',
+    "gpu-power": 'syndex_probe_gpu_power_watts{agent="%s"}',
+    "pve-storage": 'syndex_probe_pve_storage_used_percent{agent="%s"}',
+    "pve-iowait": '100 * syndex_probe_pve_node_iowait{agent="%s"}',
+    "pve-guest-cpu": '100 * syndex_probe_pve_guest_cpu{agent="%s"}',
+    "pve-guest-memory": 'syndex_resource:GuestMemory{agent="%s"}',
+    "pve-guest-filesystems": 'syndex_probe_pve_guest_filesystem_used_percent{agent="%s"}',
+    "pve-guest-disk": '100 * syndex_probe_pve_guest_disk{agent="%s"} / syndex_probe_pve_guest_maxdisk',
+    "pve-online": 'syndex_probe_pve_cluster_online{agent="%s"}',
+    "pve-ha": 'syndex_probe_pve_ha_present{agent="%s"}',
+    "pve-replication": 'syndex_probe_pve_replication_failures{agent="%s"}',
+    "pve-backups": 'syndex_probe_pve_backup_storage_backups{agent="%s"}',
+    "pve-backup-result": 'syndex_probe_pve_backup_tasks_last_success{agent="%s"}',
+    "pve-snapshots": 'syndex_probe_pve_guest_snapshots_count{agent="%s"}',
+    "pve-zfs": 'syndex_probe_pve_zfs_capacity_percent{agent="%s"}',
+    "pve-ceph": 'syndex_probe_pve_ceph_healthy{agent="%s"}',
+    "pve-updates": 'syndex_probe_pve_updates_pending{agent="%s"}',
+    "disk-health": 'syndex_probe_smart_passed{agent="%s"}',
+    "network": 'rate(syndex_probe_network_rx_bytes_total{agent="%s"}[5m])',
+}
+METRIC_WINDOWS = {"1h": (3600, 60), "24h": (86400, 300), "7d": (604800, 1800)}
+
+
+def resource_agents():
+    return {key: agent for key, agent in site("metrics.agents", {}).items()
+            if isinstance(agent, str) and METRIC_AGENT.fullmatch(agent)} if METRICS_PROMETHEUS else {}
+
+
+def load_n8n_ids():
+    """workflow name -> n8n id (site/n8n/ids.json, copied to data/n8n_ids.json by tools/deploy.sh)."""
+    for p in (os.environ.get("N8N_IDS") or "", os.path.join(os.path.dirname(USERS_FILE), "n8n_ids.json"),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "site", "n8n", "ids.json")):
+        if p and os.path.isfile(p):
+            try:
+                return {k: v for k, v in json.load(open(p)).get("workflows", {}).items() if isinstance(v, str)}
+            except (OSError, ValueError):
+                pass
+    return {}
+
+
+def site_public():
+    """GET /api/site: what the static pages need from the site config (no secrets)."""
+    return {"owner": SITE_OWNER, "jumphost": site("jumphost.ssh", "").rsplit("@", 1)[-1],
+            "root_hosts": sorted(str(k) for k in site("ssh.root_hosts", {})),
+            "hookshot_webhook": site("matrix.hookshot_webhook", ""), "default_focus": site("selftest.node", ""),
+            "n8n_url": site("n8n.url", "").rstrip("/"), "workflows": load_n8n_ids(),
+            "metric_agents": resource_agents(),
+            "hub_internal": f"http://{site('hub.ssh', '').rsplit('@', 1)[-1]}:{site('hub.port', 9457)}" if site("hub.ssh", "") else ""}
+ROLES = ("admin", "viewer")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
+_users = {"mtime": None, "data": {}}
+_ulock = threading.Lock()
+_basic = {}   # sha256(Authorization + users file version) -> ((name, role), until)
+
+
+def users():
+    """{name: {role, salt, hash, ver, created_at, created_by, last_login}} from USERS_FILE (re-read when it changes)."""
+    try:
+        m = os.stat(USERS_FILE).st_mtime_ns
+    except OSError:
+        return {}
+    if m != _users["mtime"]:
+        try:
+            with open(USERS_FILE) as f:
+                _users["data"] = json.load(f)
+        except (OSError, ValueError):
+            return _users["data"]
+        _users["mtime"] = m
+    return _users["data"]
+
+
+def save_users(data):
+    os.makedirs(os.path.dirname(USERS_FILE), exist_ok=True)
+    tmp = USERS_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, USERS_FILE)
+    _users["mtime"], _users["data"] = None, data
+
+
+def pw_hash(pw, salt):
+    return hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1, dklen=32).hex()
+
+
+def check_login(user, pw):
+    """(name, role) when user/password are right, else None. Slow on purpose either way."""
+    if hmac.compare_digest(base64.b64encode(f"{user}:{pw}".encode()), AUTH.encode()):
+        return OWNER, "admin"
+    u = users().get(user)
+    if u and hmac.compare_digest(pw_hash(pw, u["salt"]), u["hash"]):
+        return user, u["role"]
+    pw_hash(pw, "00" * 16)   # same cost for unknown names
+    return None
+
+
+def _sig(name, exp, ver):
+    return hmac.new(_KEY, f"{name}|{exp}|{ver}".encode(), hashlib.sha256).hexdigest()
+
+
+def make_session(name):
+    exp = str(int(time.time()) + SESSION_DAYS * 86400)
+    ver = "0" if name == OWNER else str(users()[name]["ver"])
+    return ".".join([base64.urlsafe_b64encode(name.encode()).decode().rstrip("="), exp, ver, _sig(name, exp, ver)])
+
+
+def session_user(v):
+    """(name, role) of a valid session cookie. A password change, role change or removal ends the account's sessions."""
+    try:
+        parts = v.split(".")
+        if len(parts) == 2:   # cookie from before accounts: the owner's
+            exp, sig = parts
+            ok = hmac.compare_digest(sig, hmac.new(_KEY, exp.encode(), hashlib.sha256).hexdigest()) and int(exp) > time.time()
+            return (OWNER, "admin") if ok else None
+        b, exp, ver, sig = parts
+        name = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode()
+        if not hmac.compare_digest(sig, _sig(name, exp, ver)) or int(exp) <= time.time():
+            return None
+        if name == OWNER:
+            return (OWNER, "admin") if ver == "0" else None
+        u = users().get(name)
+        return (name, u["role"]) if u and str(u["ver"]) == ver else None
+    except Exception:
+        return None
+
+
+def user_list():
+    out = [{"name": OWNER, "role": "admin", "owner": True}]
+    for n, u in sorted(users().items()):
+        out.append({"name": n, "role": u["role"], "created_at": u.get("created_at"), "created_by": u.get("created_by"),
+                    "last_login": u.get("last_login")})
+    return out
+
+
+def user_op(me, role, j):
+    """POST /api/users. Admins: create, role, password (anyone but the owner), delete. Everyone: their own password."""
+    op, name = str(j.get("op") or ""), str(j.get("name") or "").strip().lower()
+    with _ulock:
+        data = json.loads(json.dumps(users()))
+        if op == "password" and name == me and me != OWNER:
+            u = data.get(me)
+            if not u or not hmac.compare_digest(pw_hash(str(j.get("current") or ""), u["salt"]), u["hash"]):
+                return 400, "Your current password is not right"
+        elif role != "admin":
+            return 403, "View-only account: ask an admin to do this"
+        if name == OWNER:
+            return 400, f"{OWNER} is the owner account; its password lives in the hub's .env"
+        if op == "create":
+            if not NAME_RE.fullmatch(name):
+                return 400, "Username: 2-32 lowercase letters, digits, dot, dash or underscore"
+            if name in data:
+                return 400, f"{name} already exists"
+        elif name not in data:
+            return 404, f"No account called {name}"
+        if op in ("create", "role") and j.get("role") not in ROLES:
+            return 400, "Role is admin or viewer"
+        if op in ("create", "password") and len(str(j.get("password") or "")) < 8:
+            return 400, "Password: at least 8 characters"
+        if op == "delete" and name == me:
+            return 400, "You cannot remove your own account"
+        if op == "create":
+            data[name] = {"role": j["role"], "ver": 1, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "created_by": me}
+        if op in ("create", "password"):
+            salt = secrets.token_hex(16)
+            data[name].update(salt=salt, hash=pw_hash(str(j["password"]), salt))
+        if op in ("password", "role"):
+            if op == "role":
+                data[name]["role"] = j["role"]
+            data[name]["ver"] = int(data[name].get("ver", 1)) + 1   # ends that account's sessions
+        if op == "delete":
+            del data[name]
+        if op not in ("create", "password", "role", "delete"):
+            return 400, "Unknown op"
+        save_users(data)
+    return 200, None
+
+
+def note_login(name):
+    if name == OWNER:
+        return
+    with _ulock:
+        data = json.loads(json.dumps(users()))
+        if name in data:
+            data[name]["last_login"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            save_users(data)
+
+
+def safe_next(n):
+    return n if n.startswith("/") and not n.startswith("//") and "\\" not in n else "/"
+
+
+LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Syndex</title><link rel="icon" href="/syndex.svg" type="image/svg+xml"><link rel="stylesheet" href="/common.css">
+<style>body{min-height:100vh;display:grid;place-items:center;margin:0;padding:16px;box-sizing:border-box}
+form{width:min(360px,100%);display:grid;gap:12px;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:24px;box-shadow:var(--shadow)}
+h1{margin:0;font-size:20px}p{margin:0;color:var(--muted);font-size:13px}label{display:grid;gap:4px;font-size:12px;color:var(--ink-2)}
+input{font:inherit;font-size:15px;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--page);color:var(--ink)}
+.err{color:var(--critical);font-size:13px}</style></head><body>
+<form method="post" action="/login"><img src="/syndex.svg" alt="" width="56" height="56"><h1>Syndex</h1><p>Homelab agents and configuration index.</p>%ERR%
+<input type="hidden" name="next" value="%NEXT%">
+<label>Username<input name="user" autocomplete="username" autofocus required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button class="btn primary big" type="submit">Sign in</button></form></body></html>"""
+_cache, _lock = {}, threading.Lock()
+
+
+def n8n(path, method="GET", body=None, headers=None, timeout=40):
+    req = urllib.request.Request(f"{N8N}/{path}", data=body, method=method,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def http_error(e):
+    """n8n error -> {ok:false, error:<its message>} so the page can show what went wrong"""
+    try:
+        j = json.loads(e.read() or b"{}")
+        msg = j.get("error") or j.get("message") or str(j)[:300]
+        if isinstance(msg, dict):
+            msg = msg.get("message") or str(msg)[:300]
+    except Exception:
+        msg = ""
+    return json.dumps({"ok": False, "error": f"n8n HTTP {e.code}" + (f": {msg}" if msg else "")}).encode()
+
+
+# ---- overseer: Syndex errors -> n8n syndex-overseer (dedupe + rate limit here, the real dedupe is in SQL)
+_seen, _sent = {}, []
+
+
+def report_error(source, title, detail=None):
+    if os.environ.get("OVERSEER_OFF"):   # tools/preview.py: local work is not a Syndex outage
+        return
+    title = str(title or "unknown error")[:300]
+    now = time.time()
+    with _lock:
+        if now - _seen.get(title, 0) < 600:
+            return
+        _sent[:] = [t for t in _sent if now - t < 3600]
+        if len(_sent) >= 30:
+            return
+        _seen[title] = now
+        _sent.append(now)
+    body = json.dumps({"source": source, "title": title, "detail": detail or {}}).encode()
+
+    def send():
+        try:
+            n8n("syndex-overseer", "POST", body, {"X-Lab-Token": LAB_TOKEN})
+        except Exception:
+            pass   # n8n down: nothing to tell it with
+    threading.Thread(target=send, daemon=True).start()
+
+
+def check_reply(path, body):
+    """an n8n reply with an error in it (e.g. {ok:false, error:'database: ...'}) is a Syndex error too"""
+    try:
+        j = json.loads(body)
+    except ValueError:
+        return report_error("server", f"{path}: reply is not JSON", {"path": path, "body": body[:500].decode("utf-8", "replace")})
+    if isinstance(j, dict) and j.get("error") and j.get("error") != "unauthorized":
+        report_error("server", f"{path}: {str(j['error'])[:240]}", {"path": path, "reply": str(j)[:1500]})
+
+
+def cached(key, fresh, fetch):
+    with _lock:
+        cache = _cache
+        hit = cache.get(key)
+        if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
+            return hit[1]
+    body = fetch()
+    with _lock:
+        # A completed action replaces the cache while older reads may still be in flight.
+        if cache is _cache:
+            cache[key] = (time.monotonic(), body)
+    return body
+
+
+def accepts_gzip(header):
+    qualities = {}
+    for entry in header.split(","):
+        coding, _, parameter = entry.strip().lower().partition(";")
+        if coding.strip() not in ("gzip", "*"):
+            continue
+        if not parameter:
+            qualities[coding.strip()] = 1
+            continue
+        match = re.fullmatch(r"\s*q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\s*", parameter)
+        qualities[coding.strip()] = float(match[1]) if match else 0
+    return qualities.get("gzip", qualities.get("*", 0)) > 0
+
+
+_readiness_lock = threading.Lock()
+_readiness = (float("-inf"), False)
+
+
+def syndex_ready():
+    """Check the live n8n/Postgres path and reject stale collector or health data."""
+    global _readiness
+    if time.monotonic() - _readiness[0] < 15:
+        return _readiness[1]
+    if not _readiness_lock.acquire(timeout=5):
+        return False
+    try:
+        if time.monotonic() - _readiness[0] >= 15:
+            try:
+                result = json.loads(n8n("labagent-view?view=watchdog", headers={"X-Lab-Token": LAB_TOKEN}, timeout=4))
+                ready = isinstance(result, dict) and result.get("ready") is True
+            except (OSError, ValueError, http.client.HTTPException):
+                ready = False
+            _readiness = (time.monotonic(), ready)
+        return _readiness[1]
+    finally:
+        _readiness_lock.release()
+
+
+# ---- ntfy notifications for new Inbox items
+NTFY_FILE = os.path.join(os.path.dirname(USERS_FILE), "ntfy.json")
+NTFY_DEFAULTS = {"server": "", "topic": "", "token": "", "enabled": False, "seen": None}
+_ntfy_lock = threading.Lock()
+
+INBOX_LINKS = {"/app/inbox": "/#inbox", "/app/inbox/approvals": "/#approvals"}
+
+
+def inbox_url(approvals=False):
+    path = "/app/inbox/approvals" if approvals else "/app/inbox"
+    return HUB_URL + path if HUB_URL else None
+
+
+def android_asset_links():
+    fingerprints = [value.upper() for value in site("android.app_link_fingerprints", [])
+                    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}", value)]
+    return [{
+        "relation": ["delegate_permission/common.handle_all_urls"],
+        "target": {"namespace": "android_app", "package_name": "dk.tdgs.agents",
+                   "sha256_cert_fingerprints": fingerprints},
+    }] if fingerprints else []
+
+
+def load_ntfy():
+    try:
+        with open(NTFY_FILE) as f:
+            return NTFY_DEFAULTS | json.load(f)
+    except FileNotFoundError:
+        return NTFY_DEFAULTS.copy()
+
+
+def save_ntfy(config):
+    # Called under _ntfy_lock by both the settings handler and the poller.
+    os.makedirs(os.path.dirname(NTFY_FILE), exist_ok=True)
+    tmp = NTFY_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(config, f)
+    os.replace(tmp, NTFY_FILE)
+
+
+def public_ntfy(config):
+    return {k: config[k] for k in ("server", "topic", "enabled")} | {"has_token": bool(config["token"])}
+
+
+def validate_ntfy(j):
+    server, topic, enabled = j.get("server"), j.get("topic"), j.get("enabled")
+    if not isinstance(server, str) or not isinstance(topic, str) or not isinstance(enabled, bool):
+        raise ValueError("Enter a server URL and topic.")
+    server, topic = server.strip().rstrip("/"), topic.strip()
+    try:
+        url = urllib.parse.urlsplit(server)
+        valid = (url.scheme in ("http", "https") and server == f"{url.scheme}://{url.netloc}"
+                 and re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", url.netloc)
+                 and url.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Use an http:// or https:// server URL, including the port if needed.")
+    if (topic or enabled) and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+        raise ValueError("Enter a topic of 1–64 letters, digits, underscores or hyphens.")
+    config = {"server": server, "topic": topic, "enabled": enabled}
+    if "token" in j:
+        token = j["token"]
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]{0,512}", token.strip()):
+            raise ValueError("Enter a valid ntfy access token.")
+        config["token"] = token.strip()
+    return config
+
+
+class NtfyNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def publish_ntfy(config, title, message, click=None):
+    body = {"topic": config["topic"], "title": title, "message": message}
+    if click:
+        body["click"] = click
+    headers = {"Content-Type": "application/json"}
+    if config["token"]:
+        headers["Authorization"] = "Bearer " + config["token"]
+    req = urllib.request.Request(config["server"] + "/", json.dumps(body).encode(), headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NtfyNoRedirect())
+    try:
+        with opener.open(req, timeout=8) as response:
+            reply = json.loads(response.read(16384))
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403):
+            raise ValueError("ntfy denied publishing. Check the topic permissions and access token.") from e
+        if 300 <= e.code < 400:
+            raise ValueError("ntfy redirected the request. Use the final server URL.") from e
+        raise ValueError(f"ntfy returned HTTP {e.code}.") from e
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError("Syndex could not reach the ntfy server.") from e
+    except ValueError as e:
+        raise ValueError("The server did not return an ntfy message.") from e
+    if not isinstance(reply, dict) or reply.get("event") != "message" or reply.get("topic") != config["topic"]:
+        raise ValueError("The server did not confirm the ntfy message.")
+
+
+def ntfy_op(j):
+    if not isinstance(j, dict):
+        return 400, {"error": "Invalid ntfy request."}
+    if j.get("op") == "save":
+        try:
+            changes = validate_ntfy(j)
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        with _ntfy_lock:
+            config = load_ntfy()
+            if changes["server"] != config["server"]:
+                # A stored credential belongs to the server it was configured for.
+                changes.setdefault("token", "")
+            if any(changes[k] != config[k] for k in ("server", "topic", "enabled")):
+                config["seen"] = None
+                config.pop("resource_recovery_cursor", None)
+            config.update(changes)
+            save_ntfy(config)
+        return 200, public_ntfy(config)
+    if j.get("op") == "test":
+        config = load_ntfy()
+        if not config["server"] or not config["topic"]:
+            return 400, {"error": "Save an ntfy server URL and topic before sending a test."}
+        try:
+            publish_ntfy(config, "Syndex test notification", "Syndex can publish to this ntfy topic.", inbox_url())
+        except ValueError as e:
+            return 502, {"error": str(e)}
+        return 200, {"ok": True, "server": config["server"], "topic": config["topic"]}
+    return 400, {"error": "Unknown ntfy operation."}
+
+
+def check_ntfy_inbox():
+    config = load_ntfy()
+    if not config["enabled"]:
+        return
+    qs = urllib.parse.urlencode({"view": "overview", "slug": ""})
+    overview = json.loads(cached("lab:" + qs, False, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN})))
+    if not isinstance(overview, dict) or not isinstance(overview.get("attention"), list):
+        raise ValueError("Syndex Inbox is unavailable.")
+    # A bundle is one notification item. An approval ID can overlap an agent's finding ID.
+    items = {
+        json.dumps([i["slug"], i["ref"], i["kind"] == "approval", i["kind"] == "wazuh_bundle"]
+                   + (["escalated"] if i.get("escalated_at") else [])): i
+        for i in overview["attention"] if not i.get("bundle")
+    }
+    seen = sorted(items)
+    with _ntfy_lock:
+        if config != load_ntfy() or seen == config["seen"]:
+            return
+        if config["seen"] is not None:
+            new = items.keys() - config["seen"]
+            if new:
+                approvals = sum(items[key]["kind"] == "approval" for key in new)
+                findings = len(new) - approvals
+                lines = []
+                if approvals:
+                    lines.append(f"{approvals} new approval{'s' if approvals != 1 else ''} waiting.")
+                if findings:
+                    lines.append(f"{findings} new Inbox item{'s' if findings != 1 else ''}.")
+                publish_ntfy(config, "Syndex needs attention", "\n".join(lines), inbox_url(approvals > 0))
+        config["seen"] = seen
+        save_ntfy(config)
+
+
+def check_ntfy_resource_recoveries():
+    config = load_ntfy()
+    if not config["enabled"]:
+        return
+    response = lab_view("health_incidents", "resource_recoveries")
+    # Older database schemas return the ordinary incident list.
+    if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+        return
+    checked_at = response["checked_at"]
+    cursor = config.get("resource_recovery_cursor")
+    with _ntfy_lock:
+        if config != load_ntfy():
+            return
+        if cursor is not None:
+            window_start = datetime.fromisoformat(cursor)
+            window_end = datetime.fromisoformat(checked_at)
+            recovered = [item for item in response["items"]
+                         if window_start < datetime.fromisoformat(item["resolved_at"]) <= window_end]
+            if recovered:
+                tickets = ", ".join(f'INC-H-{item["id"]}' for item in recovered[:10])
+                suffix = f" and {len(recovered) - 10} more" if len(recovered) > 10 else ""
+                publish_ntfy(config, "Syndex resource warning recovered", tickets + suffix, inbox_url())
+        config["resource_recovery_cursor"] = checked_at
+        save_ntfy(config)
+
+
+def ntfy_poll():
+    last_error = None
+    while True:
+        try:
+            check_ntfy_inbox()
+            check_ntfy_resource_recoveries()
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException) as e:
+            error = str(e)
+            if error != last_error:
+                print(f"ntfy Inbox check: {error}", file=sys.stderr, flush=True)
+            last_error = error
+        else:
+            last_error = None
+        time.sleep(60)
+
+
+# ---- LLM gateway: OpenAI-compatible /v1 for the agents. n8n asks for a role ("syndex-wazuh"), Settings > AI models maps
+# each role to a primary and a fallback model (base URL + key + model name). Keys stay in data/llm.json (0600), never sent out.
+LLM_FILE = os.path.join(os.path.dirname(USERS_FILE), "llm.json")
+LLM_ROLES = [   # (slug, label, help) - the workflows request model "syndex-<slug>"; anything else (e.g. currentmodel) is "default"
+    ("default", "Default", "Anything that asks for a role not listed here, including plain currentmodel requests."),
+    ("wazuh", "Security triage", "Wazuh Analyst: the first look at every alert group."),
+    ("wazuh-investigator", "Security checks", "Wazuh Investigator: answers your follow-up questions and checks on a finding."),
+    ("dispatcher", "Dispatcher", "Investigates an Inbox item you send it to and writes the fix plan."),
+    ("overseer", "Overseer", "Hub errors and the CMDB patrol; writes change sets."),
+    ("scout", "Scout", "Names and describes new devices after the nightly sweep."),
+    ("status", "Status page", "Rewrites incident updates for the public status page."),
+    ("assistant", "Assistant", "The Assistant chat page (large context)."),
+    ("matrix", "Matrix chat", "The Matrix chat agent."),
+    ("wiki", "Wiki agent", "Checks wiki pages against the CMDB and live state and corrects them. Low priority by default: it waits while any other role has a call running, one call at a time."),
+    ("retry", "Second try (hard tasks)", "Wazuh, Dispatcher and Overseer start a second analyst when the first answer was unusable (gave up, broken JSON, out of steps). Point this at a big model so the cases the regular model cannot handle get it."),
+]
+LLM_ROLE_SLUGS = [r[0] for r in LLM_ROLES]
+# defaults from the site config [llm] until changed on the Settings page (data/llm.json wins)
+LLM_DEFAULTS = {
+    "models": [{"api_key": "", "timeout": 600, "big": False, **m} for m in site("llm.models", []) if isinstance(m, dict) and m.get("id")],
+    "roles": {slug: {"primary": site("llm.primary", "") or None, "fallback": site("llm.fallback", "") or None} for slug in LLM_ROLE_SLUGS},
+}
+# per-role limits (Settings > AI models): max_concurrent (0 = no limit), low_priority (wait while any normal-priority role has a
+# call in flight), queue_seconds (how long a call may wait before 503). The wiki role starts low priority, one at a time.
+LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue_seconds": 600}}
+_llm_flight = {}                  # role -> calls in flight (since the hub started)
+_llm_cv = threading.Condition()
+_llm_lock = threading.Lock()
+_llm_stats = {}   # "role:<slug>" / "model:<id>" -> {calls, errors, last_ms, last_at, last_error, fallbacks}; kept in LLM_STATS_FILE
+LLM_STATS_FILE = os.path.join(os.path.dirname(USERS_FILE), "llm_stats.json")
+_llm_stats_saved = 0.0
+try:
+    with open(LLM_STATS_FILE) as _f:
+        _llm_stats.update(json.load(_f))
+except (OSError, ValueError):
+    pass
+# per-endpoint cap (Settings > AI models > a model's "At once"): every model on the same scheme://host:port shares one
+# endpoint; its cap is the smallest non-zero max_concurrent among them (0 = no limit). Keeps e.g. a local llama.cpp at
+# one connection whatever role or model entry asks.
+_llm_ep_flight = {}   # endpoint -> calls in flight
+
+
+def llm_endpoint(m):
+    x = urllib.parse.urlsplit(m.get("base_url") or "")
+    return f"{x.scheme}://{x.netloc}".lower()
+
+
+def llm_endpoint_cap(cfg, ep):
+    caps = [int(x.get("max_concurrent") or 0) for x in cfg["models"] if llm_endpoint(x) == ep]
+    caps = [c for c in caps if c > 0]
+    return min(caps) if caps else 0
+
+
+def llm_ep_acquire(cfg, m, wait):
+    """Wait up to `wait` seconds for a free connection on this model's endpoint; False if none came free."""
+    ep, cap = llm_endpoint(m), llm_endpoint_cap(cfg, llm_endpoint(m))
+    deadline = time.time() + wait
+    with _llm_cv:
+        while cap and _llm_ep_flight.get(ep, 0) >= cap:
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            _llm_cv.wait(min(left, 5))
+            with _llm_lock:
+                cap = llm_endpoint_cap(load_llm(), ep)
+        _llm_ep_flight[ep] = _llm_ep_flight.get(ep, 0) + 1
+        return True
+
+
+def llm_ep_release(m):
+    with _llm_cv:
+        ep = llm_endpoint(m)
+        _llm_ep_flight[ep] = max(0, _llm_ep_flight.get(ep, 0) - 1)
+        _llm_cv.notify_all()
+
+
+def load_llm():
+    try:
+        with open(LLM_FILE) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = json.loads(json.dumps(LLM_DEFAULTS))
+    cfg.setdefault("models", [])
+    roles = cfg.setdefault("roles", {})
+    for slug in LLM_ROLE_SLUGS:
+        roles.setdefault(slug, {k: v for k, v in (roles.get("default") or {"primary": None, "fallback": None}).items() if k in ("primary", "fallback")})
+        for k, v in LLM_LIMIT_DEFAULTS.get(slug, {}).items():
+            roles[slug].setdefault(k, v)
+    return cfg
+
+
+def llm_limits(cfg, slug):
+    r = cfg["roles"].get(slug) or {}
+    return (max(0, int(r.get("max_concurrent") or 0)), bool(r.get("low_priority")),
+            min(3600, max(5, int(r.get("queue_seconds") or 600))))
+
+
+def llm_acquire(cfg, slug):
+    """Wait for a slot for this role; False after queue_seconds. Low-priority roles also wait while any normal-priority
+    role has a call in flight, so a background agent never takes the endpoint from the ones that matter."""
+    maxc, low, wait = llm_limits(cfg, slug)
+    normal = {s for s in LLM_ROLE_SLUGS if not llm_limits(cfg, s)[1]}
+    deadline = time.time() + wait
+    with _llm_cv:
+        while True:
+            full = maxc and _llm_flight.get(slug, 0) >= maxc
+            yield_ = low and any(n for s, n in _llm_flight.items() if s in normal and s != slug)
+            if not full and not yield_:
+                _llm_flight[slug] = _llm_flight.get(slug, 0) + 1
+                return True
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            _llm_cv.wait(min(left, 5))
+
+
+def llm_release(slug):
+    with _llm_cv:
+        _llm_flight[slug] = max(0, _llm_flight.get(slug, 0) - 1)
+        _llm_cv.notify_all()
+
+
+def llm_elapsed_ms(start):
+    return round((time.monotonic() - start) * 1000)
+
+
+def log_llm_timing(timing, outcome, **fields):
+    # Keep provider diagnostics and prompts out of this correlation log.
+    print("llm_timing " + json.dumps(timing | fields | {"outcome": outcome}, separators=(",", ":")), flush=True)
+
+
+def save_llm(cfg):
+    os.makedirs(os.path.dirname(LLM_FILE), exist_ok=True)
+    tmp = LLM_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(cfg, f, indent=1)
+    os.replace(tmp, LLM_FILE)
+
+
+def llm_stat(key, ms, error=None, fallback=False):
+    with _llm_lock:
+        st = _llm_stats.setdefault(key, {"calls": 0, "errors": 0, "fallbacks": 0, "last_ms": None, "last_at": None, "last_error": None})
+        st["calls"] += 1
+        st["last_ms"], st["last_at"] = ms, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if error:
+            st["errors"] += 1
+            st["last_error"] = str(error)[:300]
+        if fallback:
+            st["fallbacks"] += 1
+        global _llm_stats_saved
+        if time.time() - _llm_stats_saved > 30:   # survive restarts; at most one write per 30 s
+            _llm_stats_saved = time.time()
+            try:
+                tmp = LLM_STATS_FILE + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(_llm_stats, f)
+                os.replace(tmp, LLM_STATS_FILE)
+            except OSError:
+                pass
+
+
+def public_llm(cfg):
+    with _llm_lock:
+        stats = json.loads(json.dumps(_llm_stats))
+    return {
+        "models": [{k: m.get(k) for k in ("id", "name", "base_url", "model", "timeout", "big")} | {"has_key": bool(m.get("api_key")),
+                    "max_concurrent": int(m.get("max_concurrent") or 0), "endpoint": llm_endpoint(m),
+                    "endpoint_cap": llm_endpoint_cap(cfg, llm_endpoint(m)), "endpoint_in_flight": _llm_ep_flight.get(llm_endpoint(m), 0),
+                    "stats": stats.get("model:" + m["id"])} for m in cfg["models"]],
+        "roles": [{"slug": s, "label": l, "help": h, "max_concurrent": 0, "low_priority": False, "queue_seconds": 600, **cfg["roles"].get(s, {}),
+                   "stats": stats.get("role:" + s), "in_flight": _llm_flight.get(s, 0)} for s, l, h in LLM_ROLES],
+        "endpoint": "/v1", "role_prefix": "syndex-",
+    }
+
+
+def llm_valid_url(u):
+    try:
+        x = urllib.parse.urlsplit(u)
+        return x.scheme in ("http", "https") and bool(re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", x.netloc)) and x.port != 0
+    except ValueError:
+        return False
+
+
+OPENCODE_GO = "https://opencode.ai/inference/go"
+OPENCODE_GO_BASES = {OPENCODE_GO, OPENCODE_GO + "/v1", OPENCODE_GO + "/openai/v1",
+                     "https://opencode.ai/zen/go", "https://opencode.ai/zen/go/v1"}
+
+
+def llm_request(m, path, body=None, timeout=None, session=None):
+    """Open base_url + path on a model's provider; raises urllib errors."""
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if m.get("api_key"):
+        h["Authorization"] = "Bearer " + m["api_key"]
+    base = m["base_url"].rstrip("/")
+    if base in OPENCODE_GO_BASES:
+        h["User-Agent"] = "Syndex/1.0"
+        base = OPENCODE_GO + ("/v1" if path == "/models" else "/openai/v1")
+        if path == "/chat/completions":
+            h["X-OpenCode-Session"] = session or "syndex-" + secrets.token_hex(16)
+    req = urllib.request.Request(base + path, body, h, method="POST" if body is not None else "GET")
+    return urllib.request.build_opener(NtfyNoRedirect).open(req, timeout=timeout or m.get("timeout") or 600)
+
+
+def llm_error_text(e):
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            detail = e.read(2000).decode("utf-8", "replace")
+            j = json.loads(detail)
+            detail = (j.get("error") or {}).get("message") if isinstance(j.get("error"), dict) else j.get("error") or j.get("detail") or detail
+        except (ValueError, OSError, AttributeError):
+            detail = ""
+        return f"HTTP {e.code}" + (f": {str(detail)[:200]}" if detail else "")
+    if isinstance(e, urllib.error.URLError):
+        return f"unreachable: {e.reason}"
+    return str(e) or e.__class__.__name__
+
+
+def llm_role_for(model_name):
+    n = str(model_name or "").strip().lower()
+    n = n[len("syndex-"):] if n.startswith("syndex-") else n
+    return n if n in LLM_ROLE_SLUGS else "default"
+
+
+def llm_chain(cfg, slug):
+    r = cfg["roles"].get(slug) or {}
+    by = {m["id"]: m for m in cfg["models"]}
+    out = [by[i] for i in (r.get("primary"), r.get("fallback")) if i and i in by]
+    if not out and slug != "default":
+        return llm_chain(cfg, "default")
+    return out
+
+
+def llm_test(m):
+    body = json.dumps({"model": m["model"], "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+                       "max_tokens": 400, "temperature": 0, "stream": False}).encode()
+    t0 = time.time()
+    with _llm_lock:
+        cfg = load_llm()
+    if not llm_ep_acquire(cfg, m, 60):
+        return {"ok": False, "ms": int((time.time() - t0) * 1000), "error": "endpoint busy: its At once limit is reached"}
+    try:
+        with llm_request(m, "/chat/completions", body, timeout=min(int(m.get("timeout") or 600), 120)) as r:
+            j = json.loads(r.read(2_000_000))
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        ms = int((time.time() - t0) * 1000)
+        error = llm_error_text(e)
+        llm_stat("model:" + m["id"], ms, error)
+        return {"ok": False, "ms": ms, "error": error}
+    finally:
+        llm_ep_release(m)
+    ms = int((time.time() - t0) * 1000)
+    llm_stat("model:" + m["id"], ms)
+    ch = (j.get("choices") or [{}])[0].get("message") or {}
+    reply = (ch.get("content") or ch.get("reasoning_content") or "").strip()
+    return {"ok": True, "ms": ms, "reply": reply[:300], "served_by": j.get("model"), "usage": j.get("usage")}
+
+
+def llm_op(j):
+    op = j.get("op") if isinstance(j, dict) else None
+    with _llm_lock:
+        cfg = load_llm()
+    if op == "save_model":
+        m = j.get("model") or {}
+        mid = str(m.get("id") or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", mid):
+            return 400, {"error": "Id: 1-32 lowercase letters, digits or dashes."}
+        name, base, model = str(m.get("name") or "").strip()[:80], str(m.get("base_url") or "").strip().rstrip("/"), str(m.get("model") or "").strip()[:200]
+        if not name or not model:
+            return 400, {"error": "Give the model a name and the provider's model name."}
+        if not llm_valid_url(base):
+            return 400, {"error": "Base URL: http(s)://host[:port]/path, e.g. https://api.openai.com/v1."}
+        if base in OPENCODE_GO_BASES:
+            model = model.removeprefix("opencode-go/")
+            if not model:
+                return 400, {"error": "Enter an OpenCode Go model ID."}
+        try:
+            timeout = int(m.get("timeout") or 600)
+        except (TypeError, ValueError):
+            return 400, {"error": "Timeout is a number of seconds."}
+        if not 10 <= timeout <= 3600:
+            return 400, {"error": "Timeout: 10-3600 seconds."}
+        try:
+            maxc = int(m.get("max_concurrent") or 0)
+        except (TypeError, ValueError):
+            return 400, {"error": "At once is a number."}
+        if not 0 <= maxc <= 32:
+            return 400, {"error": "At once: 0-32 (0 = no limit)."}
+        old = next((x for x in cfg["models"] if x["id"] == mid), None)
+        if old is None and j.get("new") is False:
+            return 404, {"error": f"No model called {mid}."}
+        if old is not None and j.get("new"):
+            return 400, {"error": f"{mid} already exists."}
+        key = old.get("api_key", "") if old else ""
+        if j.get("remove_key"):
+            key = ""
+        if isinstance(j.get("api_key"), str) and j["api_key"].strip():
+            if not re.fullmatch(r"[!-~]{1,1024}", j["api_key"].strip()):
+                return 400, {"error": "That API key has characters an HTTP header cannot carry."}
+            key = j["api_key"].strip()
+        if old and old["base_url"] != base and not (isinstance(j.get("api_key"), str) and j["api_key"].strip()):
+            key = ""   # never send a saved key to a different server
+        new = {"id": mid, "name": name, "base_url": base, "model": model, "api_key": key, "timeout": timeout, "big": bool(m.get("big")),
+               "max_concurrent": maxc}
+        with _llm_lock:
+            cfg = load_llm()
+            cfg["models"] = [new if x["id"] == mid else x for x in cfg["models"]] if old else cfg["models"] + [new]
+            save_llm(cfg)
+        with _llm_cv:
+            _llm_cv.notify_all()
+        return 200, public_llm(cfg)
+    if op == "delete_model":
+        mid = str(j.get("id") or "")
+        with _llm_lock:
+            cfg = load_llm()
+            if not any(x["id"] == mid for x in cfg["models"]):
+                return 404, {"error": f"No model called {mid}."}
+            used = [s for s, r in cfg["roles"].items() if r.get("primary") == mid]
+            if used:
+                return 400, {"error": "Pick another primary model for " + ", ".join(dict((a, b) for a, b, _ in LLM_ROLES).get(s, s) for s in used) + " first."}
+            cfg["models"] = [x for x in cfg["models"] if x["id"] != mid]
+            for r in cfg["roles"].values():
+                if r.get("fallback") == mid:
+                    r["fallback"] = None
+            save_llm(cfg)
+        return 200, public_llm(cfg)
+    if op == "set_role":
+        slug, primary, fallback = j.get("role"), j.get("primary"), j.get("fallback") or None
+        ids = {x["id"] for x in cfg["models"]}
+        if slug not in LLM_ROLE_SLUGS:
+            return 400, {"error": "Unknown role."}
+        if primary not in ids or (fallback is not None and fallback not in ids):
+            return 400, {"error": "Pick models from the list."}
+        if fallback == primary:
+            fallback = None
+        with _llm_lock:
+            cfg = load_llm()
+            cfg["roles"][slug] = cfg["roles"].get(slug, {}) | {"primary": primary, "fallback": fallback}
+            save_llm(cfg)
+        return 200, public_llm(cfg)
+    if op == "set_limits":
+        slug = j.get("role")
+        if slug not in LLM_ROLE_SLUGS:
+            return 400, {"error": "Unknown role."}
+        try:
+            maxc, wait = int(j.get("max_concurrent") or 0), int(j.get("queue_seconds") or 600)
+        except (TypeError, ValueError):
+            return 400, {"error": "Numbers only."}
+        if not (0 <= maxc <= 32 and 5 <= wait <= 3600):
+            return 400, {"error": "At most 32 at once; wait 5-3600 seconds."}
+        with _llm_lock:
+            cfg = load_llm()
+            cfg["roles"][slug] = cfg["roles"].get(slug, {}) | {"max_concurrent": maxc, "low_priority": bool(j.get("low_priority")), "queue_seconds": wait}
+            save_llm(cfg)
+        with _llm_cv:
+            _llm_cv.notify_all()
+        return 200, public_llm(cfg)
+    if op == "test":
+        if j.get("role"):
+            chain = llm_chain(cfg, llm_role_for(j["role"]))
+            if not chain:
+                return 400, {"error": "This role has no model."}
+            res = llm_test(chain[0])
+            if not res["ok"] and len(chain) > 1:
+                res = {**llm_test(chain[1]), "fell_back": True, "primary_error": res["error"]}
+            return 200, res | {"model_id": (chain[1] if res.get("fell_back") else chain[0])["id"]}
+        m = next((x for x in cfg["models"] if x["id"] == j.get("id")), None)
+        if not m:
+            return 404, {"error": "No such model."}
+        return 200, llm_test(m) | {"model_id": m["id"]}
+    if op == "upstream_models":   # model names a provider offers, for the picker
+        m = next((x for x in cfg["models"] if x["id"] == j.get("id")), None)
+        base = str(j.get("base_url") or (m or {}).get("base_url") or "").strip().rstrip("/")
+        if not llm_valid_url(base):
+            return 400, {"error": "Enter the base URL first."}
+        key = j.get("api_key").strip() if isinstance(j.get("api_key"), str) and j["api_key"].strip() else (m or {}).get("api_key", "") if m and m["base_url"] == base else ""
+        try:
+            with llm_request({"base_url": base, "api_key": key}, "/models", timeout=15) as r:
+                d = json.loads(r.read(4_000_000))
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+            return 400, {"error": "Could not list models: " + llm_error_text(e)}
+        names = sorted({str(x["id"]) for x in (d.get("data") or d.get("models") or [])
+                        if isinstance(x, dict) and x.get("id")
+                        and (base not in OPENCODE_GO_BASES or x.get("type") in (None, "chat"))})
+        return 200, {"models": names[:500]}
+    return 400, {"error": "Unknown operation."}
+
+
+# ---- API tokens for shell agents (Authorization: Bearer sdx_...). Kept in data/api_tokens.json as sha256 hashes.
+# scope read = viewer (views + read-only actions), write = admin minus approving repair plans and account/settings changes.
+TOKENS_FILE = os.path.join(os.path.dirname(USERS_FILE), "api_tokens.json")
+_tokens = {"mtime": None, "data": {}}
+_used = {}   # name -> last time last_used was written
+
+
+def tokens():
+    try:
+        m = os.stat(TOKENS_FILE).st_mtime_ns
+    except OSError:
+        return {}
+    if m != _tokens["mtime"]:
+        try:
+            with open(TOKENS_FILE) as f:
+                _tokens["data"] = json.load(f)
+        except (OSError, ValueError):
+            return _tokens["data"]
+        _tokens["mtime"] = m
+    return _tokens["data"]
+
+
+def save_tokens(data):
+    os.makedirs(os.path.dirname(TOKENS_FILE), exist_ok=True)
+    tmp = TOKENS_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, TOKENS_FILE)
+    _tokens["mtime"], _tokens["data"] = None, data
+
+
+def token_user(raw):
+    """(token:<name>, role) for a valid bearer token."""
+    if not raw.startswith("sdx_"):
+        return None
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    for name, t in tokens().items():
+        if hmac.compare_digest(t["hash"], h):
+            if time.time() - _used.get(name, 0) > 600:   # last_used, at most every 10 min
+                _used[name] = time.time()
+                with _ulock:
+                    data = json.loads(json.dumps(tokens()))
+                    if name in data:
+                        data[name]["last_used"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        save_tokens(data)
+            return "token:" + name, "admin" if t["scope"] == "write" else "viewer"
+    return None
+
+
+def token_list():
+    return [{"name": n, "scope": t["scope"], "created_at": t.get("created_at"), "created_by": t.get("created_by"),
+             "last_used": t.get("last_used")} for n, t in sorted(tokens().items())]
+
+
+def token_op(me, j):
+    """create (returns the token once) | revoke"""
+    op, name = str(j.get("op") or ""), str(j.get("name") or "").strip().lower()
+    with _ulock:
+        data = json.loads(json.dumps(tokens()))
+        if op == "create":
+            if not NAME_RE.fullmatch(name):
+                return 400, {"error": "Token name: 2-32 lowercase letters, digits, dot, dash or underscore"}
+            if name in data:
+                return 400, {"error": f"{name} already exists"}
+            if j.get("scope") not in ("read", "write"):
+                return 400, {"error": "Scope is read or write"}
+            raw = "sdx_" + secrets.token_urlsafe(32)
+            data[name] = {"hash": hashlib.sha256(raw.encode()).hexdigest(), "scope": j["scope"], "created_by": me,
+                          "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            save_tokens(data)
+            return 200, {"ok": True, "name": name, "scope": j["scope"], "token": raw}
+        if op == "revoke":
+            if name not in data:
+                return 404, {"error": f"No token called {name}"}
+            del data[name]
+            save_tokens(data)
+            return 200, {"ok": True}
+    return 400, {"error": "Unknown op"}
+
+
+# actions a viewer / read token may POST (they change nothing)
+READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monitor", "kuma_stats"},
+                "/wazuh/api/action": {"detail", "events"}}
+# never for tokens, whatever the scope: a human approves repair plans and manages accounts/settings
+# only the health worker / tools/health.py sync / the patch agent (lab token straight to n8n) may write these; never through the hub
+WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
+WORKER_ONLY_PREFIX = ("patch_",)   # sql/patching.sql: collectors and tools/patch_agent.py
+TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
+
+
+# ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
+# plus lab_view('mcp_*') from sql/agent_api.sql (brief, items, health, changes).
+MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_MAX = 40000   # chars per tool result; bigger results are cut with a note
+AUDIT_FILE = os.path.join(os.path.dirname(USERS_FILE), "api_audit.jsonl")
+HOWTO_FILE = os.path.join(os.path.dirname(USERS_FILE), "howto.json")
+JUMPHOST = site("jumphost.ssh", "").rsplit("@", 1)[-1] or "the jumphost"
+# hosts where the built-in agents log in as root instead of agent (README "SSH account"; site config ssh.root_hosts)
+ROOT_HOSTS = {str(k): str(v) for k, v in site("ssh.root_hosts", {}).items()}
+# where code / config for a CI lives and how it is deployed; data/howto.json adds to and overrides this
+HUB_KEY = f"service:{site('hub.ssh', '').rsplit('@', 1)[-1]}:{site('hub.container', 'syndex-hub')}"
+HOWTO_SEED = {
+    HUB_KEY: {
+        "code": (f"{site('site.code_repo', '')}: " if site("site.code_repo", "") else "") + "hub/server.py, hub/static/, sql/, n8n/ builders",
+        "deploy": "tools/deploy.sh static | server | sql <file> (server restarts this container); workflows: tools/push_workflow.py",
+        "compose_dir": site("hub.compose_dir", ""), "notes": "Syndex itself. Only this container may be restarted freely."},
+} if site("hub.ssh", "") else {}
+MCP_INSTRUCTIONS = f"""Syndex: {SITE_OWNER}'s homelab agents hub{f" ({urllib.parse.urlsplit(HUB_URL).netloc})" if HUB_URL else ""}. Built-in n8n agents watch the lab: Wazuh alert agent
+(security findings, CVEs), Uptime Kuma troubleshooter (outages), Dispatcher (investigates an Inbox item on request),
+Syndex Overseer (hub errors, CMDB patrol), Syndex Scout (network inventory), Matrix chat agent.
+
+Workflow: lab_brief first. It sorts every open item into act_now / needs_robin / agent_problems / likely_resolved /
+in_progress / patchable / waiting_on_vendor / scheduled, already checked against live state (Kuma monitor state now,
+the Wazuh group's last alert, snooze / patch / plan state). brief_section pages one section in full. incident_get
+gives the full record and the agent's analysis; agent_run shows a run's tool calls. howto(ci or host) says how to
+reach, restart and fix something and where its code lives. changes(hours) explains "what happened" (reboots, outages,
+repair plans, CMDB health flips). agent_health shows where the built-in agents keep failing. CMDB: cmdb_search ->
+cmdb_ci -> cmdb_depends / topology(focus) for blast radius. Infrastructure: infra_health (feed summary, failed units,
+guests, datastores, health checks), containers (unhealthy/restarting across hosts), routes (Traefik -> backend -> health). Tickets: INC-W-<n> = Wazuh group n, INC-K-<n> = Kuma run n,
+INC-H-<n> = native health check incident n (health_checks; dispatch with slug=health, ref=<n>).
+
+Write tools (write tokens only, every call audited under the token's name): incident_note, incident_resolve (only for
+items in likely_resolved, with evidence), reanalyze, ack_run, dispatch, wazuh_close, howto_note, wiki_save, cmdb_note, cmdb_relate.
+
+KEEP SYNDEX CURRENT: Syndex is the source of truth for this lab (the old homelab docs moved into its wiki). Before working on a
+host or service read howto(target) and its wiki page (wiki_search -> wiki_get). After you change something on it (moved,
+reconfigured, new port/route/path/dependency, new service), in the same task: update the wiki page with wiki_save
+(base_rev from wiki_get, smallest edit, link CIs as [[ci:<key>]]; create a page for a new service), fix CMDB notes with
+cmdb_note and relationships with cmdb_relate, and add deploy notes with howto_note. Repair plans are
+approved only by {SITE_OWNER} in the app; no tool can approve them. Verify on the host before resolving anything."""
+
+
+def _o(**props):
+    return {"type": "object", "properties": props}
+
+
+S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
+PERIOD = {"type": "string", "enum": ["24h", "7d", "30d", "all"]}
+SECTIONS = ["act_now", "needs_robin", "agent_problem", "likely_resolved", "in_progress", "patchable", "waiting_on_vendor", "scheduled"]
+MCP_TOOLS = [
+    # name, description, input schema, write?
+    ("lab_brief", "Start here. Short priority brief (< 8k chars): every open item sorted into act_now, needs_robin, agent_problems, "
+     "likely_resolved, in_progress, patchable, waiting_on_vendor, scheduled - each with the live evidence in `why` - plus agent "
+     "activity. Sections show the first few items; brief_section lists one in full.", _o(), False),
+    ("brief_section", "All items of one lab_brief section (agent_problem = the agent_problems section).",
+     _o(section={"type": "string", "enum": SECTIONS}) | {"required": ["section"]}, False),
+    ("inbox", f"The app's Inbox as {SITE_OWNER} sees it: attention items, pending approvals, fix queue, recent dispatches (long texts trimmed).", _o(), False),
+    ("incidents_search", "Search the incident register (50 per page, newest first, summaries trimmed unless full). Statuses: wazuh "
+     "needs_action, error, analyzing, remediating, resolved, false_positive, benign, suppressed; kuma agent_report, agent_error, "
+     "not_investigated, blip, reboot_*, external_outage. around=<ticket> finds incidents on the same host within 30 min.",
+     _o(q=S | {"description": "text or a ticket like INC-W-133"}, source={"type": "string", "enum": ["wazuh", "kuma", "health"]}, status=S,
+        severity=S, server=S, service=S, server_type=S, period=PERIOD, around=S, page=I, full=B), False),
+    ("incident_get", "One incident, whole story: its row, a timeline (opened, analysis, notes, dispatches, guarded commands, resolve), "
+     "linked incidents (parent/children, same check/monitor/bundle, status page, same host +-30 min) and the source record "
+     "(Wazuh group detail, Kuma run detail + the agent run's tool calls, or health check state/hourly).",
+     _o(ticket=S | {"description": "INC-W-<n>, INC-K-<n> or INC-H-<n>"}) | {"required": ["ticket"]}, False),
+    ("agents_status", "Every built-in agent: runs/errors last 24h/7d, last run, collector sync, headline.", _o(), False),
+    ("agent_health", "Where the built-in agents keep failing over the last `days` (default 7): run failures grouped by node+error, LLM "
+     "errors, tool errors, tool budgets used up, rate limits, PLAN_STALE reasons, repair plan and dispatch outcomes.", _o(days=I), False),
+    ("agent_history", "Agent run history. f: failed | open (failed, not acknowledged) | tools | ssh | fallback | llm.",
+     _o(slug=S | {"description": "wazuh, kuma, dispatcher, matrix, overseer, scout (empty = all)"}, period=PERIOD, f=S, q=S, limit=I), False),
+    ("agent_run", "One agent run: trigger, tool calls with input/output, final output, error. Tool outputs are trimmed to 1500 chars unless full.",
+     _o(slug=S, id=I | {"description": "n8n execution id"}, full=B) | {"required": ["slug", "id"]}, False),
+    ("changes", "What changed in the last `hours` (default 48), newest first: host reboots, outages, repair plans approved/expired, "
+     "Wazuh fixes and resolutions, dispatches, CMDB discoveries/gaps/health flips, Scout device changes. Bulk CMDB churn is counted only.",
+     _o(hours=I, kind=S | {"description": "only events whose kind starts with this, e.g. reboot, outage, cmdb_health, repair_plan"}), False),
+    ("howto", "How to work on a CI or host: SSH route (user, jumphost), what it runs on (host, Proxmox guest + node), compose project, "
+     "containers/units, restart and log commands, where its code and config live, "
+     f"notes left by {SITE_OWNER} or agents.",
+     _o(target=S | {"description": f"CMDB key (e.g. {HUB_KEY}), IP or name"}) | {"required": ["target"]}, False),
+    ("health_checks", "Syndex native health checks (typed checks from site/health/checks in the agents repo). No args: every check not up "
+     "(down, degraded, error = the check itself is broken, pending) plus counts. status=up|down|degraded|error|asleep|pending filters; "
+     "entity=<CMDB key> gives that CI's checks with latest result, 24h/7d uptime, hourly history and INC-H incidents; "
+     "incidents=true lists open INC-H-<n> incidents (all=true: last 30 days); coverage=true lists CIs still without a real check.",
+     _o(entity=S, status=S, incidents=B, all=B, coverage=B, limit=I), False),
+    ("cmdb_summary", "CMDB overview: CI counts, health, gaps, hotspots, recent changes, sources.", _o(), False),
+    ("cmdb_search", "Find CIs (servers, guests, services, compose projects, routes, devices) by name, IP, alias.", _o(q=S) | {"required": ["q"]}, False),
+    ("cmdb_ci", "One CI by key: attributes, observations, relations, incidents, history.", _o(key=S) | {"required": ["key"]}, False),
+    ("cmdb_depends", "What depends on a CI and what it depends on (blast radius).", _o(key=S) | {"required": ["key"]}, False),
+    ("topology", "Topology around a focus CI, or whole-lab counts. With full=true, page through the whole lab using next_offset.",
+     _o(focus=S, full=B, offset=I, limit=I), False),
+    ("cmdb_gaps", "CMDB gaps: CIs missing data, unverified relations.", _o(kind=S, limit=I), False),
+    ("devices", "Scout network inventory, compact (id, address, name, MAC vendor, CMDB link, flags). device_id for one device in full.",
+     _o(device_id=S, q=S, limit=I), False),
+    ("kuma_stats", "Uptime Kuma summary: KPIs, monitors down now, attention, mutes, pending approvals, monitor list (state, outages). "
+     "monitor/state filter the list; runs=N adds the latest N runs.", _o(monitor=S, state={"type": "string", "enum": ["up", "down"]}, runs=I), False),
+    ("kuma_monitor", "One Kuma monitor's history, notes and mapping.", _o(monitor=S) | {"required": ["monitor"]}, False),
+    ("wazuh_stats", "Wazuh summary: KPIs, status counts, settings, top rules/agents, groups (compact; filter by status/agent, limit).",
+     _o(status=S, agent=S, limit=I), False),
+    ("wazuh_events", "Raw Wazuh events.", _o(hours=I, agent=S, rule_id=S, disposition=S), False),
+    ("infra_health", "Infrastructure feeds from what the hub collects. kind=summary (default): every feed with its freshness and problem "
+     "counts (containers, systemd, Proxmox guests, datastores, Traefik routes, CMDB health checks, backups/capacity, pending "
+     "updates/reboots, TLS certificates, the last patch-agent run, topology refresh). kind=units: failed systemd units; "
+     "guests: Proxmox guests (state=running|stopped); storage: datastores and the guests on them; checks: CMDB health checks not up; "
+     "patches: hosts with pending security updates, reboot or kernel pending (host=ip: that host in full); certs: TLS expiry per hostname. "
+     "Docker/systemd/guest rows are snapshots - check observed_at and verify on the host.",
+     _o(kind={"type": "string", "enum": ["summary", "units", "guests", "storage", "checks", "patches", "certs"]}, host=S | {"description": "IP or name"},
+        state=S, limit=I), False),
+    ("containers", "Docker containers across hosts with derived health (restarting, unhealthy, exited_error, starting, healthy, running, "
+     "exited_ok, stopped, asleep = stopped by Sablier). Default state=problem (restarting/unhealthy/exited_error). Snapshot: see observed_at.",
+     _o(host=S | {"description": "IP or host name"}, state={"type": "string", "enum": ["problem", "unhealthy", "restarting", "exited", "running", "all"]},
+        q=S | {"description": "container, compose project or image"}, limit=I), False),
+    ("routes", "Traefik routes: router, backend URL, the CMDB CI it reaches and that CI's health check (up, down, asleep, unchecked, "
+     "unmapped = backend not in the CMDB). problem=true lists only unmapped / not-up backends. Refreshed every 6h.",
+     _o(q=S | {"description": "router, backend IP:port or target name"}, problem=B, limit=I), False),
+    ("overseer", "Syndex Overseer: hub error reports and CMDB patrol results (latest `limit`, default 10).", _o(limit=I), False),
+    ("audit_log", "Writes made through API tokens (who, what, result), newest first.", _o(limit=I, token=S), False),
+    # write scope
+    ("incident_note", "Add a note to an incident (Wazuh group, or the Kuma monitor of a Kuma run). Marked as from a coding agent; the built-in agents read it.",
+     _o(ticket=S, note=S) | {"required": ["ticket", "note"]}, True),
+    ("incident_resolve", "Close an incident you verified is fine. Only for items lab_brief lists under likely_resolved; evidence (what you "
+     "checked on the host and saw) is required and stored with it. Wazuh: resolve the group; Kuma: acknowledge the run.",
+     _o(ticket=S, evidence=S) | {"required": ["ticket", "evidence"]}, True),
+    ("reanalyze", "Ask the built-in agent to look again. Wazuh: re-analysis of the group; Kuma: send the Dispatcher to the run.",
+     _o(ticket=S, note=S) | {"required": ["ticket"]}, True),
+    ("ack_run", "Acknowledge a failed agent run (removes it from agent_problems).", _o(slug=S, id=I, note=S) | {"required": ["slug", "id"]}, True),
+    ("dispatch", "Send the Dispatcher agent to investigate an Inbox item (slug + ref from inbox).",
+     _o(slug=S, ref=S, instructions=S) | {"required": ["slug", "ref"]}, True),
+    ("wazuh_close", "Close out a Wazuh finding: resolve | mark_known | reopen, with a note.",
+     _o(ticket=S, op={"type": "string", "enum": ["resolve", "mark_known", "reopen"]}, note=S) | {"required": ["ticket", "op"]}, True),
+    ("howto_note", "Save what you learned about working on a CI (code location, deploy steps, gotchas) so the next agent gets it from howto.",
+     _o(target=S | {"description": "CMDB key"}, field={"type": "string", "enum": ["code", "deploy", "compose_dir", "notes"]}, text=S)
+     | {"required": ["target", "field", "text"]}, True),
+    ("cmdb_note", "Update a CI's CMDB notes after you changed or learned something: name, description (what it is, what it runs, "
+     "where its config lives) and troubleshooting. Fields you leave out keep their value. Keys: server:/service:/guest: from cmdb_search.",
+     _o(key=S, name=S, description=S | {"description": "max 1500 chars"}, troubleshooting=S | {"description": "max 1500 chars"})
+     | {"required": ["key"]}, True),
+    ("cmdb_relate", "Record or retire a CMDB relationship you changed or verified (child --kind--> parent), e.g. after moving a service "
+     "to another host (retire the old runs_on, add the new one) or adding a dependency. Added links are marked probable and "
+     "source coding-agent until a person or the Overseer confirms them.",
+     _o(op={"type": "string", "enum": ["add", "retire"]}, child=S, parent=S, kind={"type": "string", "enum": ["hosted_on", "runs_on", "member_of", "exposed_by", "depends_on", "uses_storage", "reachable_via", "resolves_to"]}, notes=S | {"description": "why / evidence"})
+     | {"required": ["op", "child", "parent", "kind"]}, True),
+    ("wiki_search", "Search the Syndex wiki (runbooks, notes, how-tos) by words in the title, tags or text. Returns titles, slugs and snippets.",
+     _o(q=S) | {"required": ["q"]}, False),
+    ("wiki_get", "Read one wiki page (markdown with [[Page]] and [[ci:<cmdb key>]] links) plus its backlinks and revision list; "
+     "rev reads an old revision. Without page: every page title.", _o(page=S | {"description": "slug or title"}, rev=I), False),
+    ("wiki_save", "Create or update a wiki page. Pass base_rev (from wiki_get) when editing so a newer human edit is never overwritten; "
+     "link pages with [[Title]] and CIs with [[ci:<key>]]. Every save is a revision the owner can revert.",
+     _o(page=S | {"description": "slug of the page to edit; omit to create"}, title=S, body=S, tags={"type": "array", "items": S},
+        base_rev=I, note=S | {"description": "what changed and why"},
+        parent=S | {"description": "slug of the parent page in the page tree; \"\" = top level; omit to keep"}) | {"required": ["title", "body"]}, True),
+]
+
+
+def lab_view(v, s=""):
+    return json.loads(n8n("labagent-view?" + urllib.parse.urlencode({"view": v, "slug": s}), headers={"X-Lab-Token": LAB_TOKEN}))
+
+
+def lab_act(body):
+    return json.loads(n8n("labagent-action", "POST", json.dumps(body).encode(), {"X-Lab-Token": LAB_TOKEN}))
+
+
+def wazuh_act(body):
+    return json.loads(n8n("wazuh-agent-action", "POST", json.dumps(body).encode(), {"X-Wazuh-Token": WAZUH_TOKEN}))
+
+
+def audit(who, what, args, result):
+    """one line per write made with an API token"""
+    try:
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "who": who, "what": what,
+                "args": _trim(args, 500),
+                "ok": not (isinstance(result, dict) and (result.get("ok") is False or result.get("error"))),
+                "result": _trim(json.dumps(result, default=str), 500)}
+        os.makedirs(os.path.dirname(AUDIT_FILE), exist_ok=True)
+        with _lock, open(os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _ticket(t, kinds="KW"):
+    m = re.fullmatch(rf"INC-([{kinds}])-(\d+)", str(t or "").strip().upper())
+    if not m:
+        raise ValueError("ticket must look like " + " or ".join(f"INC-{k}-123" for k in kinds))
+    return m.group(1), int(m.group(2))
+
+
+def _trim(x, n=600):
+    """shorten long strings anywhere in a JSON value"""
+    if isinstance(x, str):
+        return x if len(x) <= n else x[:n] + f"... [{len(x) - n} more chars]"
+    if isinstance(x, list):
+        return [_trim(v, n) for v in x]
+    if isinstance(x, dict):
+        return {k: _trim(v, n) for k, v in x.items()}
+    return x
+
+
+def _agent_row(a):
+    return {k: a.get(k) for k in ("slug", "name", "description", "headline", "runs_24h", "runs_7d", "errors_7d", "tools_7d",
+                                  "fallback_7d", "last_run", "last_sync", "workflow_id")}
+
+
+def _limit(a, default, top=500):
+    try:
+        return max(1, min(int(a.get("limit") or default), top))
+    except (TypeError, ValueError):
+        return default
+
+
+def howto_data():
+    try:
+        with open(HOWTO_FILE) as f:
+            extra = json.load(f)
+    except (OSError, ValueError):
+        extra = {}
+    return {k: {**HOWTO_SEED.get(k, {}), **extra.get(k, {})} for k in set(HOWTO_SEED) | set(extra)}
+
+
+def howto(target):
+    t = str(target or "").strip()
+    if not t:
+        raise ValueError("target required")
+    if ":" not in t or re.fullmatch(r"[\d.]+", t):   # IP or name: best CMDB match
+        hits = lab_view("cmdb_search", t).get("results") or []
+        if not hits:
+            return {"error": f"nothing in the CMDB matches {t}"}
+        name = lambda h: str(h.get("name", "")).lower() == t.lower()
+        exact = ([h for h in hits if h["key"] == "server:" + t]                                  # an IP
+                 or [h for h in hits if h.get("type") == "service" and name(h)]                 # a service by name
+                 or [h for h in hits if name(h) and (h.get("probe") or {}).get("reached") is not False]
+                 or [h for h in hits if name(h)])
+        t = (exact or hits)[0]["key"]
+        others = [h["key"] for h in hits[:8] if h["key"] != t]
+    else:
+        others = []
+    ci = lab_view("cmdb_ci", t)
+    if not ci.get("ok", True) or ci.get("error"):
+        return {"error": ci.get("error") or f"no CI {t}"}
+    node, det = ci.get("node") or {}, ci.get("details") or {}
+    up = [(u["kind"], u["other"]) for u in ci.get("upstream") or []]
+    server = next((o for k, o in up if k == "runs_on" and o.get("type") == "server"), node if node.get("type") == "server" else None)
+    compose = next((o for k, o in up if k == "member_of" and o.get("type") == "compose"), None)
+    host = (server or {}).get("address") or node.get("address")
+    guest = None
+    if server and server.get("key") != node.get("key"):
+        sci = lab_view("cmdb_ci", server["key"])
+        guest = next((u["other"] for u in sci.get("upstream") or [] if u["kind"] == "hosted_on" and u["other"].get("type") == "guest"), None)
+    elif node.get("type") == "server":
+        guest = next((o for k, o in up if k == "hosted_on" and o.get("type") == "guest"), None)
+    if node.get("type") == "guest":
+        guest = node
+    obs = ci.get("observations") or []
+    containers = sorted({o.get("service") for o in obs if o.get("kind") == "docker" and o.get("service")})
+    units = sorted({o.get("service") for o in obs if o.get("kind") == "systemd" and o.get("service")})
+    cmds = {}
+    if host:
+        cmds["ssh"] = f"ssh root@{host}  (built-in agents: {JUMPHOST} -> {'root' if host in ROOT_HOSTS else 'agent'}@{host}, commands via sudo -n)"
+    for c in containers[:3]:
+        cmds[f"logs {c}"] = f"docker logs --tail 100 {c}"
+        cmds[f"restart {c}"] = (f"cd \"$(docker inspect {c} --format '{{{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}}}')\" && docker compose restart "
+                                + str((next((o.get('metadata', {}).get('compose_service') for o in obs if o.get('service') == c), None) or c)))
+        cmds[f"compose dir of {c}"] = f"docker inspect {c} --format '{{{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}}}'"
+    for u in units[:3]:
+        cmds[f"status {u}"] = f"systemctl status {u} --no-pager; journalctl -u {u} -n 100 --no-pager"
+        cmds[f"restart {u}"] = f"systemctl restart {u}"
+    if guest:
+        vm, kind, pve = guest.get("vmid"), guest.get("guest_kind"), None
+        g2 = lab_view("cmdb_ci", guest["key"]) if guest.get("key") else {}
+        pve = next((u["other"].get("address") for u in g2.get("upstream") or [] if u["kind"] == "hosted_on"), None)
+        tool = "pct" if kind == "lxc" else "qm"
+        if vm and pve:
+            cmds["guest status (on Proxmox node)"] = f"ssh root@{pve} {tool} status {vm}"
+            cmds["guest reboot (on Proxmox node)"] = f"ssh root@{pve} {tool} reboot {vm}"
+            cmds["guest config"] = f"ssh root@{pve} {tool} config {vm}"
+    notes = howto_data()
+    keys = [k for k in (node.get("key"), compose and compose.get("key"), server and server.get("key")) if k]
+    return {
+        "ci": {k: node.get(k) for k in ("key", "name", "type", "address", "port", "subtitle", "health", "runtime_state", "freshness") if node.get(k) is not None},
+        "description": det.get("description"), "troubleshooting": det.get("troubleshooting"),
+        "runs_on": server and {k: server.get(k) for k in ("key", "name", "address", "aliases")},
+        "guest": guest and {k: guest.get(k) for k in ("key", "name", "vmid", "guest_kind", "node", "subtitle")},
+        "compose_project": compose and compose.get("name"),
+        "containers": containers, "systemd_units": units[:20],
+        "runs_here": [d["other"].get("name") for d in ci.get("downstream") or [] if d["kind"] in ("runs_on", "hosted_on")][:40] or None,
+        "ssh_note": ROOT_HOSTS.get(host or "", None),
+        "commands": cmds,
+        "repo_and_deploy": {k: notes[k] for k in keys if k in notes} or f"unknown - ask {SITE_OWNER}, then save it with howto_note",
+        "exposed_by": [d["other"]["key"] for d in ci.get("downstream") or [] if d["kind"] == "exposed_by"][:10],
+        "open_incidents": ci.get("incident_total"), "gaps": [g.get("reason") for g in ci.get("gaps") or []][:5],
+        "wiki": wiki_pages_for([t] + ([server["key"]] if server else []), node.get("name") or t),
+        "other_matches": others or None}
+
+
+def wiki_pages_for(keys, name):
+    """wiki pages that link these CIs, else a search hint (howto)"""
+    pages, seen = [], set()
+    for k in keys:
+        try:
+            for p in lab_view("wiki_ci", k):
+                if p["slug"] not in seen:
+                    seen.add(p["slug"]); pages.append({"page": p["slug"], "title": p["title"]})
+        except (ValueError, KeyError, TypeError, OSError):
+            pass
+    return {"pages": pages[:8], "read": "wiki_get(page)",
+            "keep_current": "after a change, update the page with wiki_save (base_rev from wiki_get) and link CIs as [[ci:<key>]]"} \
+        if pages else f"no wiki page links this CI: wiki_search('{name}'); write one with wiki_save when you learn how it works"
+
+
+def mcp_call(name, a, me):
+    a = a or {}
+    if name == "lab_brief":
+        return lab_view("mcp_brief")
+    if name == "brief_section":
+        if a.get("section") not in SECTIONS:
+            raise ValueError("section is one of " + ", ".join(SECTIONS))
+        return lab_view("mcp_items", a["section"])
+    if name == "inbox":
+        o = lab_view("overview")
+        return _trim({k: o.get(k) for k in ("attention", "pending", "fix_queue", "dispatches", "approval_timeout")}, 800)
+    if name == "incidents_search":
+        f = {k: a[k] for k in ("q", "source", "status", "severity", "server", "service", "server_type", "period", "around", "page") if a.get(k) not in (None, "")}
+        r = lab_view("incidents", json.dumps(f))
+        if not a.get("full"):
+            r["rows"] = [{k: v for k, v in x.items() if v not in (None, "")} for x in r.get("rows", [])]
+            r = _trim(r, 160)
+        return r
+    if name == "incident_get":
+        src, n = _ticket(a.get("ticket"), "KWH")
+        out = lab_view("incident", f"INC-{src}-{n}")   # lab_incident_detail: row, timeline, related, source detail
+        if src == "K" and out.get("ok"):
+            try:
+                out["agent_run"] = lab_act({"action": "run", "slug": "kuma", "id": n}).get("run")
+            except Exception:
+                pass
+        return _trim(out, 2000)
+    if name == "agents_status":
+        o, w = lab_view("overview"), lab_view("watchdog")
+        return {"agents": [_agent_row(x) for x in o.get("agents", [])], "collector": w.get("agents"), "run_status_30d": o.get("status")}
+    if name == "agent_health":
+        return lab_view("mcp_health", str(_limit(a | {"limit": a.get("days")}, 7, 90)))
+    if name == "agent_history":
+        return _trim(lab_act({"action": "history", "slug": a.get("slug", ""), "period": a.get("period", "7d"), "f": a.get("f", ""),
+                              "q": a.get("q", ""), "limit": _limit(a, 50, 200)}), 400)
+    if name == "agent_run":
+        r = lab_act({"action": "run", "slug": a["slug"], "id": int(a["id"])})
+        if not a.get("full") and isinstance(r.get("run"), dict):
+            r.pop("graph", None)
+            r["run"].pop("path", None)
+            r = _trim(r, 1500)
+        return r
+    if name == "changes":
+        hours = _limit(a | {"limit": a.get("hours")}, 48, 2160)
+        return lab_view("mcp_changes", json.dumps({"hours": hours, "kind": a.get("kind") or ""}))
+    if name == "howto":
+        return howto(a.get("target"))
+    if name == "health_checks":
+        if a.get("entity"):
+            return lab_view("health_ci", str(a["entity"]))
+        if a.get("incidents"):
+            return lab_view("health_incidents", "all" if a.get("all") else "open")
+        if a.get("coverage"):
+            return lab_view("health_coverage", str(_limit(a, 30, 200)))
+        out = lab_view("health", str(a.get("status") or ""))
+        if not a.get("status"):
+            out["checks"] = [c for c in out.get("checks", []) if c.get("status") != "up"]
+        return out
+    if name in ("cmdb_summary", "overseer"):
+        r = lab_view(name)
+        if name == "overseer":
+            lim = _limit(a, 10, 200)
+            r = {k: (v[:lim] if isinstance(v, list) else v) for k, v in r.items()}
+        return _trim(r, 400)
+    if name == "cmdb_gaps":
+        r = lab_view("gaps")
+        g = [x for x in r.get("gaps", []) if not a.get("kind") or x.get("kind") == a["kind"]]
+        return _trim({"total": len(g), "gaps": g[:_limit(a, 15)], "meta": r.get("meta")}, 400)
+    if name == "cmdb_search":
+        return lab_view("cmdb_search", a["q"])
+    if name in ("cmdb_ci", "cmdb_depends"):
+        return _trim(lab_view(name, a["key"]), 1500)
+    if name == "topology":
+        if a.get("focus"):
+            return lab_view("topology", json.dumps({"focus": a["focus"]}))
+        if not a.get("full"):
+            return lab_view("topology", json.dumps({"list": "summary"}))
+        page = {"list": "graph", "offset": max(0, int(a.get("offset") or 0)), "limit": _limit(a, 25, 25)}
+        return _trim(lab_view("topology", json.dumps(page)), 350)
+    if name == "devices":
+        if a.get("device_id"):
+            return lab_view("scout_devices", a["device_id"])
+        r = lab_view("scout_devices", "")
+        q = str(a.get("q") or "").lower()
+        keep = ("id", "addr", "addrs", "name", "cmdb", "mac", "vendor", "os", "flags", "last_seen", "first_seen", "state")
+        devs = [{k: d.get(k) for k in keep if d.get(k) not in (None, [], {})} for d in r.get("devices", [])
+                if not q or q in json.dumps(d).lower()]
+        return {"total": len(devs), "devices": devs[:_limit(a, 60)], "queue": r.get("queue")}
+    if name == "kuma_stats":
+        r = lab_act({"action": "kuma_stats"})
+        mons = [m for m in r.get("monitors", []) if (not a.get("monitor") or a["monitor"].lower() in str(m.get("monitor", "")).lower())
+                and (not a.get("state") or m.get("state") == a["state"])]
+        out = {k: r.get(k) for k in ("kpi", "down_now", "attention", "muted", "pending", "outcomes", "agent_results", "approval_mode", "generated")}
+        out["monitors"] = mons
+        if a.get("runs"):
+            out["runs"] = [x for x in r.get("runs", []) if not a.get("monitor") or a["monitor"].lower() in str(x.get("monitor", "")).lower()][:_limit({"limit": a["runs"]}, 20, 200)]
+        return _trim(out, 400)
+    if name == "kuma_monitor":
+        return _trim(lab_act({"action": "kuma_monitor", "monitor": a["monitor"]}), 600)
+    if name == "wazuh_stats":
+        r = json.loads(n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN}))
+        keep = ("id", "agent", "status", "severity", "description", "count", "last_seen", "snoozed_until", "verdict")
+        g = [{k: x.get(k) for k in keep} for x in r.get("groups", [])
+             if (not a.get("status") or x.get("status") == a["status"]) and (not a.get("agent") or a["agent"] in str(x.get("agent")))]
+        out = {k: r.get(k) for k in ("kpi", "status", "settings", "top_rules", "top_agents", "generated_at")}
+        out.update(groups=g[:_limit(a, 30)], groups_total=len(g), fp_rules=len(r.get("fp_rules") or []))
+        return out
+    if name == "wazuh_events":
+        return _trim(wazuh_act({"action": "events", **{k: a[k] for k in ("hours", "agent", "rule_id", "disposition") if a.get(k) not in (None, "")}}), 1500)
+    if name in ("infra_health", "containers", "routes"):
+        keys = {"infra_health": ("kind", "host", "state"), "containers": ("host", "state", "q"), "routes": ("q", "problem")}[name]
+        f = {k: a[k] for k in keys if a.get(k) not in (None, "")}
+        if a.get("limit"):
+            f["limit"] = _limit(a, 60, 300)
+        view = {"infra_health": "mcp_infra", "containers": "mcp_containers", "routes": "mcp_routes"}[name]
+        return _trim(lab_view(view, json.dumps(f)), 300)
+    if name == "audit_log":
+        try:
+            with open(AUDIT_FILE) as f:
+                lines = [json.loads(x) for x in f.readlines()[-2000:] if x.strip()]
+        except OSError:
+            lines = []
+        lines = [x for x in reversed(lines) if not a.get("token") or x.get("who") == "token:" + a["token"]]
+        return {"entries": lines[:_limit(a, 50)]}
+    if name == "wiki_search":
+        return {"pages": lab_view("wiki_search", str(a["q"])[:200])}
+    if name == "wiki_get":
+        if not a.get("page"):
+            return {"pages": lab_view("wiki_titles")}
+        slug = wiki_slug(a["page"])
+        if a.get("rev"):
+            return lab_view("wiki_rev", f"{slug}@{int(a['rev'])}")
+        return lab_view("wiki_page", slug)
+    # ---- writes (audited by the caller)
+    tag = f"[coding agent {me}]"
+    if name == "incident_note":
+        src, n = _ticket(a["ticket"])
+        note = f"{tag} {a['note']}"
+        if src == "W":
+            return wazuh_act({"action": "add_note", "group_id": n, "note": note, "by": me})
+        mon = (lab_act({"action": "kuma_detail", "id": n}).get("run") or {}).get("monitor")
+        if not mon:
+            raise ValueError(f"no Kuma run {n}")
+        return lab_act({"action": "kuma_add_note", "monitor": mon, "id": n, "body": note, "by": me})
+    if name == "incident_resolve":
+        src, n = _ticket(a["ticket"])
+        ev = str(a.get("evidence") or "").strip()
+        if len(ev) < 20:
+            raise ValueError("evidence required: say what you checked on the host and what you saw")
+        likely = lab_view("mcp_items", "likely_resolved").get("items") or []
+        if not any(a["ticket"].strip().upper() in (i.get("tickets") or []) for i in likely):
+            return {"ok": False, "error": f"{a['ticket']} is not in likely_resolved. Add your evidence with incident_note and leave closing it to {SITE_OWNER}, or reanalyze it."}
+        note = f"{tag} resolved after verification: {ev}"
+        if src == "W":
+            return wazuh_act({"action": "resolve", "group_id": n, "note": note, "by": me})
+        return lab_act({"action": "kuma_ack", "id": n, "note": note[:1000], "by": me})
+    if name == "reanalyze":
+        src, n = _ticket(a["ticket"])
+        note = f"{tag} {a.get('note') or 'please look again'}"
+        if src == "W":
+            return wazuh_act({"action": "reanalyze", "group_id": n, "note": note, "by": me})
+        return lab_act({"action": "dispatch", "slug": "kuma", "ref": str(n), "instructions": note})
+    if name == "ack_run":
+        return lab_act({"action": "ack", "slug": a["slug"], "id": int(a["id"])})
+    if name == "dispatch":
+        return lab_act({"action": "dispatch", "slug": a["slug"], "ref": str(a["ref"]), "instructions": f"{tag} {a.get('instructions') or ''}".strip()})
+    if name == "wazuh_close":
+        src, n = _ticket(a["ticket"])
+        if src != "W":
+            raise ValueError("wazuh_close takes an INC-W ticket")
+        if a["op"] not in ("resolve", "mark_known", "reopen"):
+            raise ValueError("op is resolve, mark_known or reopen")
+        return wazuh_act({"action": a["op"], "group_id": n, "note": f"{tag} {a.get('note') or ''}".strip(), "by": me})
+    if name == "howto_note":
+        if a["field"] not in ("code", "deploy", "compose_dir", "notes"):
+            raise ValueError("field is code, deploy, compose_dir or notes")
+        with _ulock:
+            try:
+                with open(HOWTO_FILE) as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = {}
+            e = data.setdefault(str(a["target"]).strip(), {})
+            e[a["field"]] = str(a["text"])[:2000]
+            e["updated_by"], e["updated_at"] = me, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            tmp = HOWTO_FILE + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+            os.replace(tmp, HOWTO_FILE)
+        return {"ok": True, "target": a["target"], a["field"]: e[a["field"]]}
+    if name == "cmdb_note":
+        d = {k: str(a[k]) for k in ("name", "description", "troubleshooting") if a.get(k) is not None}
+        if not d:
+            raise ValueError("send name, description and/or troubleshooting")
+        return lab_act({"action": "cmdb_edit", "entity": a["key"], "details": d, "actor": f"mcp:{me}"})
+    if name == "cmdb_relate":
+        note = f"{tag} {a.get('notes') or ''}".strip()
+        if a["op"] == "add":
+            return lab_act({"action": "cmdb_rel_add", "child": a["child"], "parent": a["parent"], "kind": a["kind"], "confidence": "probable",
+                            "source": "coding-agent", "notes": note, "evidence": {"by": me}, "actor": f"mcp:{me}"})
+        if a["op"] == "retire":
+            return lab_act({"action": "cmdb_rel_retire", "child": a["child"], "parent": a["parent"], "kind": a["kind"], "notes": note, "actor": f"mcp:{me}"})
+        raise ValueError("op is add or retire")
+    if name == "wiki_save":
+        return lab_act({"action": "wiki_save", "slug": wiki_slug(a["page"]) if a.get("page") else "", "title": a["title"], "body": a["body"],
+                        "tags": a.get("tags"), "base_rev": a.get("base_rev"), "note": f"{tag} {a.get('note') or ''}".strip(), "by": me}
+                       | ({"parent": wiki_slug(a["parent"]) if a["parent"] else ""} if "parent" in a else {}))
+    raise KeyError(name)
+
+
+def wiki_slug(t):
+    """same as lab_wiki_slug (sql/wiki.sql) and wikiSlug (common.js)"""
+    return re.sub(r"[^a-z0-9]+", "-", str(t or "").lower()).strip("-")[:80]
+
+
+def mcp_handle(msg, me, role, client=""):
+    """one JSON-RPC message -> reply dict, or None for a notification"""
+    mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if mid is None:
+        return None
+    ok = lambda r: {"jsonrpc": "2.0", "id": mid, "result": r}
+    if method == "initialize":
+        v = p.get("protocolVersion")
+        return ok({"protocolVersion": v if v in MCP_VERSIONS else MCP_VERSIONS[0], "capabilities": {"tools": {}},
+                   "serverInfo": {"name": "syndex", "title": "Syndex homelab agents hub", "version": "2.0"}, "instructions": MCP_INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    tools = [t for t in MCP_TOOLS if role == "admin" or not t[3]]
+    if method == "tools/list":
+        return ok({"tools": [{"name": n, "description": d, "inputSchema": s, "annotations": {"readOnlyHint": not w}} for n, d, s, w in tools]})
+    if method == "tools/call":
+        name = p.get("name")
+        if name not in {t[0] for t in tools}:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool {name}" + (" (needs a write token)" if name in {t[0] for t in MCP_TOOLS} else "")}}
+        write = next(t[3] for t in tools if t[0] == name)
+        res = None
+        try:
+            res = mcp_call(name, p.get("arguments"), me)
+            out, err = json.dumps(res, ensure_ascii=False, default=str), isinstance(res, dict) and res.get("ok") is False
+            if len(out) > MCP_MAX:
+                out = out[:MCP_MAX] + f"\n... [cut: {len(out) - MCP_MAX} more chars - narrow the query (filters, limit, focus)]"
+        except urllib.error.HTTPError as e:
+            out, err = json.loads(http_error(e))["error"], True
+        except (KeyError, ValueError, TypeError) as e:
+            out, err = f"bad arguments: {e}", True
+        except (urllib.error.URLError, OSError) as e:
+            out, err = f"n8n unreachable: {e}", True
+        if write:
+            audit(me + (f" ({client})" if client else ""), "mcp:" + name, p.get("arguments"), res if res is not None else {"ok": False, "error": out})
+        return ok({"content": [{"type": "text", "text": out}], "isError": bool(err)})
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# ---- Assistant (/assistant.html). The hub snapshots the lab into ~64k tokens of text; n8n syndex-assistant runs the agent
+# (llama.cpp currentmodel; Syndex MCP + gateway docs + ssh_check/ssh_change + Qdrant, like the Matrix agent). The snapshot
+# is fixed per chat and leads the system prompt, so llama.cpp keeps that prefix cached: only the first turn
+# ("Loading expert...") pays for reading it. Chats live in data/assistant/<id>.json; turns run as background jobs.
+ASSIST_DIR = os.path.join(os.path.dirname(USERS_FILE), "assistant")
+ASSIST_BUDGET = 225000      # chars of snapshot, ~62k tokens at ~3.6 chars/token
+ASSIST_TIMEOUT = 1200       # a turn may wait up to 15 min for an ssh_change approval on the phone
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")     # mcp-gateway, e.g. https://mcp.example.net/mcp/full (docs)
+GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").removeprefix("Bearer ").strip()
+ASSIST_WARMUP = (f"[Chat opened. Reply in 2-4 short lines: say you're ready, then what needs {SITE_OWNER}'s attention right now, "
+                 "with ticket IDs. Answer from the snapshot; no tool calls.]")
+_jobs, _alock = {}, threading.Lock()
+STATUS_PUBLIC = ("/status.html", "/status.css", "/status.js", "/api/status", "/syndex.svg")
+_CID = re.compile(r"^[a-z0-9]{12}$")
+_EMPTY = (None, "", [], {})
+
+
+def _one(v):
+    if isinstance(v, dict):
+        return "; ".join(f"{k}={_one(w)}" for k, w in v.items() if w not in _EMPTY)
+    if isinstance(v, list):
+        return "[" + ", ".join(_one(w) for w in v) + "]"
+    return str(v).replace("\n", " ")
+
+
+def _txt(x, ind=""):
+    """JSON -> compact indented text for the model: empties dropped, a list of objects is one line per object"""
+    if isinstance(x, dict):
+        out = []
+        for k, v in x.items():
+            if v in _EMPTY:
+                continue
+            flat = not isinstance(v, (dict, list)) or (isinstance(v, list) and all(not isinstance(w, (dict, list)) for w in v)) \
+                or (isinstance(v, dict) and all(not isinstance(w, (dict, list)) for w in v.values()) and len(_one(v)) < 200)
+            out.append(f"{ind}{k}: {_one(v) if not isinstance(v, list) else ', '.join(map(str, v))}" if flat else f"{ind}{k}:\n{_txt(v, ind + '  ')}")
+        return "\n".join(out)
+    if isinstance(x, list):
+        return "\n".join(f"{ind}- {_one(v)}" for v in x if v not in _EMPTY)
+    return f"{ind}{x}"
+
+
+def _cut(text, n, hint):
+    if len(text) <= n:
+        return text, False
+    keep = text[:max(0, n - 120)].rsplit("\n", 1)[0]
+    return keep + f"\n[... {len(text) - len(keep)} more chars not loaded - use {hint}]", True
+
+
+_NOISE = re.compile(r"^(console-getty|container-getty@.*|(serial-)?getty@.*|systemd-.*|dbus.*|cron|rsyslog|sshd?|networkd-dispatcher|"
+                    r"polkit|unattended-upgrades|postfix.*|user@\d+|ifup@.*|lvm2-.*|multipathd|snapd.*|udisks2|ModemManager|"
+                    r"accounts-daemon|atd|irqbalance|blk-availability|keyboard-setup|kmod.*|console-setup|e2scrub.*|apparmor|"
+                    r"setvtrgb|plymouth.*|qemu-guest-agent|chrony|ntp|rpcbind|nfs-.*|smartmontools|zfs-.*|ksmtuned|lxcfs)$")
+
+
+def cmdb_compact(items):
+    """every CI as one line per host: guests, compose projects, services(:port, !health), datastores, route count"""
+    by, servers, other, missing = {}, {}, [], []
+    for x in items:
+        t, a = x.get("type"), x.get("address") or "?"
+        hs = "" if x.get("health") in (None, "up") else f" !{x['health']}"
+        b = by.setdefault(a, {"guests": [], "compose": [], "services": [], "datastores": [], "routes": 0})
+        if t == "server":
+            servers[a] = x
+        elif t == "service":
+            if not hs and _NOISE.match(x.get("name", "")):
+                continue
+            b["services"].append(x["name"] + (f":{x['port']}" if x.get("port") else "") + hs)
+        elif t == "compose":
+            b["compose"].append(x["name"])
+        elif t == "guest":
+            b["guests"].append(" ".join(str(v) for v in (x.get("vmid"), x.get("name"), x.get("guest_kind"), x.get("runtime_state")) if v) + hs)
+        elif t == "datastore":
+            b["datastores"].append(x["name"] + hs)
+        elif t == "route":
+            b["routes"] += 1
+        else:
+            other.append(f"{t} {x.get('name')} ({x.get('key')}){hs}")
+
+    def ipkey(a):
+        try:
+            return tuple(int(p) for p in a.split("."))
+        except ValueError:
+            return (999,)
+    lines = []
+    for a in sorted(set(servers) | set(by), key=ipkey):
+        s, b = servers.get(a, {}), by.get(a, {})
+        if not any(b.values()) and s.get("freshness") == "missing":
+            missing.append(f"{a} {s.get('name', '?')}")
+            continue
+        h, fr = s.get("health"), s.get("freshness")
+        parts = [f"{a} {s.get('name', '?')}" + (f" !{h}" if h and h != "up" else "") + (f" ({fr})" if fr and fr != "fresh" else "")]
+        parts += [f"{k}: " + ", ".join(sorted(v) if k == "services" else v) for k, v in b.items() if k != "routes" and v]
+        if b.get("routes"):
+            parts.append(f"{b['routes']} traefik routes")
+        lines.append(" | ".join(parts))
+    if missing:
+        lines.append("Known names not seen by any collector (DNS/inventory only): " + ", ".join(missing))
+    return "\n".join(lines + other)
+
+
+def gateway_session():
+    """mcp-gateway (streamable HTTP, SSE replies) -> call(tool, args) returning the tool's text"""
+    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + GATEWAY_TOKEN}
+    sid = [None]
+
+    def rpc(body):
+        req = urllib.request.Request(GATEWAY_URL, json.dumps(body).encode(), {**h, **({"Mcp-Session-Id": sid[0]} if sid[0] else {})})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read().decode("utf-8", "replace")
+            sid[0] = r.headers.get("Mcp-Session-Id") or sid[0]
+        data = [ln[5:].strip() for ln in raw.splitlines() if ln.startswith("data:")]
+        raw = data[-1] if data else raw
+        return json.loads(raw) if raw.strip() else {}
+    rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "syndex-assistant", "version": "1"}}})
+    rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def call(tool, args):
+        r = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        if r.get("error"):
+            raise ValueError(r["error"].get("message"))
+        text = "".join(c.get("text", "") for c in (r.get("result") or {}).get("content", []))
+        try:   # fastmcp may wrap the text as {"result": "..."}
+            j = json.loads(text)
+            text = j.get("result", text) if isinstance(j, dict) and isinstance(j.get("result"), str) else text
+        except ValueError:
+            pass
+        return text
+    return call
+
+
+def _src_wiki():
+    pages = lab_view("wiki_list").get("pages") or []
+    return "\n".join(f"- {p['title']} ({p['slug']})" + (" #" + " #".join(p["tags"]) if p.get("tags") else "")
+                     + (f" [{p['review_status']}]" if p.get("review_status") in ("flagged",) else "") for p in pages)
+
+
+def _src_wiki_text():
+    pages = sorted(lab_view("wiki_list").get("pages") or [], key=lambda p: -((p.get("ci_links") or 0) * 3 + (p.get("links_in") or 0)))
+    out, size = [], 0
+    for p in pages[:60]:
+        try:
+            body = lab_view("wiki_page", p["slug"]).get("body") or ""
+        except (ValueError, OSError):
+            continue
+        out.append(f"### {p['title']} ({p['slug']})\n{body}")
+        size += len(out[-1])
+        if size > 90000:
+            break
+    return "\n\n".join(out)
+
+
+def _src_infra():
+    parts = [("Feeds", mcp_call("infra_health", {}, "assistant")), ("Problem containers", mcp_call("containers", {}, "assistant")),
+             ("Problem routes", mcp_call("routes", {}, "assistant"))]
+    return "\n".join(f"### {t}\n{_txt(v)}" for t, v in parts)
+
+
+def _src_changes():
+    r = mcp_call("changes", {"hours": 72}, "assistant")
+    r["events"] = [e for e in r.get("events", []) if e.get("kind") != "cmdb_health_check"]
+    return _txt(r)
+
+
+def _src_agents():
+    return "### Status\n" + _txt(mcp_call("agents_status", {}, "assistant")) + "\n### Failure patterns (7d)\n" + _txt(mcp_call("agent_health", {}, "assistant"))
+
+
+def _src_kuma():
+    r = mcp_call("kuma_stats", {}, "assistant")
+    keep = ("monitor", "type", "state", "host", "target", "url", "down", "agent", "last_down")
+    r["monitors"] = [{k: m.get(k) for k in keep if m.get(k) not in _EMPTY} for m in r.get("monitors", [])]
+    return _txt(r)
+
+
+# priority order; each gets min(cap, what is left of ASSIST_BUDGET)
+ASSIST_SOURCES = [
+    ("brief", "Priority brief: every open item", "lab_brief / brief_section / incident_get", lambda: _txt(mcp_call("lab_brief", {}, "assistant")), 12000),
+    ("infra", "Infrastructure: feeds, problem containers, problem routes", "infra_health / containers / routes", _src_infra, 16000),
+    ("health", "Health checks not up, open INC-H incidents", "health_checks", lambda: _txt(mcp_call("health_checks", {}, "assistant")), 9000),
+    ("cmdb", "CMDB inventory: one line per host (services :port, !health)", "cmdb_search / cmdb_ci / cmdb_depends / topology(focus)",
+     lambda: cmdb_compact(lab_view("cmdb_cis").get("items", [])), 40000),
+    ("wiki", "Wiki: every page (title, tags, CIs it links)", "wiki_search / wiki_get / wiki_save", _src_wiki, 24000),
+    ("changes", "What happened, last 72h (routine health ticks left out)", "changes(hours, kind)", _src_changes, 12000),
+    ("agents", "Built-in agents: status and where they fail", "agents_status / agent_health / agent_run", _src_agents, 9000),
+    ("kuma", "Uptime Kuma: KPIs, down/muted/pending, every monitor", "kuma_stats / kuma_monitor", _src_kuma, 12000),
+    ("wazuh", "Wazuh: KPIs, status, top rules/agents/groups", "wazuh_stats / wazuh_events", lambda: _txt(mcp_call("wazuh_stats", {}, "assistant")), 8000),
+    ("howto", "How-to notes: code location, deploy, gotchas per CI", "howto(target) / howto_note", lambda: _txt(howto_data()), 8000),
+    ("inbox", "Inbox: pending approvals, fix queue, dispatches", "inbox / dispatch", lambda: _txt(mcp_call("inbox", {}, "assistant")), 7000),
+    ("units", "Failed systemd units", "infra_health kind=units", lambda: _txt(mcp_call("infra_health", {"kind": "units"}, "assistant")), 8000),
+    ("storage", "Proxmox datastores and the guests on them", "infra_health kind=storage / kind=guests",
+     lambda: _txt(mcp_call("infra_health", {"kind": "storage"}, "assistant")), 8000),
+    ("cmdbsum", "CMDB summary: hotspots, gaps, recent history", "cmdb_summary / cmdb_gaps", lambda: _txt(mcp_call("cmdb_summary", {}, "assistant")), 7000),
+    ("traefik", "Traefik routes (router -> backend -> health)", "routes(q)", lambda: _txt(mcp_call("routes", {}, "assistant")), 26000),
+    ("wikitext", "Wiki pages most linked to the CMDB, full text (fills what is left of the budget)", "wiki_get(page)", _src_wiki_text, 80000),
+]
+
+
+def assistant_context(progress=lambda s: None):
+    """-> (snapshot text, meta). Sources load in parallel; a failed one is listed as not loaded."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    got, t0 = {}, time.time()
+    with ThreadPoolExecutor(8) as ex:
+        futs = {ex.submit(fn): key for key, _, _, fn, _ in ASSIST_SOURCES}
+        for f in as_completed(futs):
+            try:
+                got[futs[f]] = (f.result() or "").strip() or None
+            except Exception as e:
+                got[futs[f]] = e
+            n = sum(len(v) for v in got.values() if isinstance(v, str))
+            progress(f"Read {len(got)} of {len(ASSIST_SOURCES)} sources · ~{n // 3600}k tokens")
+    taken = time.strftime("%Y-%m-%d %H:%M %Z")
+    head = (f"# Syndex lab snapshot, taken {taken}\nLive state loaded when this chat opened. It ages: re-check with the named tool "
+            "before acting on anything, and say when an answer comes from the snapshot.\n")
+    left, parts, sources = ASSIST_BUDGET - len(head), [head], []
+    for key, title, hint, _, cap in ASSIST_SOURCES:
+        v = got.get(key)
+        if not isinstance(v, str):
+            sources.append({"key": key, "title": title, "status": "failed" if v else "empty", "note": str(v)[:200] if v else ""})
+            continue
+        block_head = f"\n## {title}\n(drill down: {hint})\n"
+        text, trimmed = _cut(v, max(0, min(cap, left - len(block_head))), hint)
+        if len(text) < 200 and trimmed:
+            sources.append({"key": key, "title": title, "status": "skipped", "note": "no budget left", "chars": len(v)})
+            continue
+        parts.append(block_head + text + "\n")
+        left -= len(parts[-1])
+        sources.append({"key": key, "title": title, "status": "trimmed" if trimmed else "ok", "chars": len(text), "full": len(v)})
+    failed = [s["title"] for s in sources if s["status"] in ("failed", "empty")]
+    if failed:
+        parts.append("\n## Not loaded\n" + "\n".join(f"- {t}" for t in failed) + "\n")
+    ctx = "".join(parts)
+    return ctx, {"chars": len(ctx), "tokens": len(ctx) * 10 // 36, "taken": taken, "sources": sources, "secs": round(time.time() - t0, 1)}
+
+
+def _now_iso():
+    import datetime
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def chat_load(cid):
+    if not _CID.match(str(cid or "")):
+        raise ValueError("bad chat id")
+    with open(os.path.join(ASSIST_DIR, cid + ".json")) as f:
+        return json.load(f)
+
+
+def chat_save(c):
+    os.makedirs(ASSIST_DIR, exist_ok=True)
+    p = os.path.join(ASSIST_DIR, c["id"] + ".json")
+    with _alock:
+        with open(os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(c, f, ensure_ascii=False)
+        os.replace(p + ".tmp", p)
+
+
+def chat_list(user):
+    out = []
+    try:
+        names = os.listdir(ASSIST_DIR)
+    except OSError:
+        return out
+    for n in names:
+        if n.endswith(".json"):
+            try:
+                c = chat_load(n[:-5])
+            except (OSError, ValueError):
+                continue
+            if c.get("user") == user:
+                out.append({"id": c["id"], "title": c.get("title"), "updated": c.get("updated"), "created": c.get("created"),
+                            "messages": sum(1 for m in c.get("messages", []) if m.get("role") == "user" and not m.get("hidden"))})
+    return sorted(out, key=lambda c: c.get("updated") or "", reverse=True)
+
+
+def chat_public(c):
+    """the chat for the page: no snapshot text; a job lost to a hub restart becomes an error"""
+    jid = c.get("job")
+    with _alock:
+        job = dict(_jobs[jid]) if jid in _jobs else None
+    if jid and not job:
+        c.pop("job", None)
+        c["messages"].append({"role": "error", "text": "This turn was interrupted (the hub restarted). Ask again.", "at": _now_iso()})
+        chat_save(c)
+    return {k: v for k, v in c.items() if k != "context"} | {"job": job}
+
+
+def assist_start_job(c, kind, text=None):
+    jid = secrets.token_hex(6)
+    job = {"id": jid, "chat": c["id"], "kind": kind, "status": "loading" if kind != "say" else "thinking", "stage": "", "started": time.time()}
+    with _alock:
+        for k in [k for k, j in _jobs.items() if j["status"] in ("done", "error") and time.time() - j["started"] > 3600]:
+            del _jobs[k]
+        _jobs[jid] = job
+    c["job"] = jid
+    chat_save(c)
+    threading.Thread(target=_assist_run, args=(job, c["id"], text), daemon=True).start()
+    return job
+
+
+def _assist_run(job, cid, text):
+    def set_(**kw):
+        with _alock:
+            job.update(kw)
+    try:
+        c = chat_load(cid)
+        greeting = job["kind"] != "say"
+        if greeting:
+            set_(stage="Reading the lab")
+            c["context"], c["meta"] = assistant_context(lambda s: set_(stage=s))
+            if job["kind"] == "refresh":
+                c["messages"].append({"role": "event", "text": f"Snapshot refreshed ({c['meta']['taken']})", "at": _now_iso()})
+            chat_save(c)
+            text = ASSIST_WARMUP
+            set_(status="warming", stage=f"Loading ~{c['meta']['tokens'] // 1000}k tokens into the model")
+        t0 = time.time()
+        body = {"chat_id": cid, "context": c["context"], "text": text, "user": c.get("user"),
+                "now": time.strftime("%A %Y-%m-%d %H:%M %Z")}
+        req = urllib.request.Request(f"{N8N}/syndex-assistant", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "X-Lab-Token": LAB_TOKEN})
+        with urllib.request.urlopen(req, timeout=ASSIST_TIMEOUT) as r:
+            out = json.loads(r.read() or b"{}")
+        out = (out[0] if out else {}) if isinstance(out, list) else out
+        reply = str(out.get("reply") or out.get("output") or "").strip()
+        if not reply:
+            raise ValueError(out.get("error") or "the agent returned no reply")
+        c = chat_load(cid)
+        c["messages"].append({"role": "assistant", "text": reply, "steps": out.get("steps") or [], "ms": int((time.time() - t0) * 1000),
+                              "at": _now_iso(), **({"greeting": True} if greeting else {})})
+        c.pop("job", None)
+        c["updated"] = _now_iso()
+        chat_save(c)
+        set_(status="done", stage="")
+    except Exception as e:
+        err = json.loads(http_error(e))["error"] if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"
+        report_error("server", f"assistant: {err[:200]}", {"chat": cid, "kind": job["kind"]})
+        try:
+            c = chat_load(cid)
+            c["messages"].append({"role": "error", "text": err, "at": _now_iso()})
+            c.pop("job", None)
+            chat_save(c)
+        except (OSError, ValueError):
+            pass
+        set_(status="error", error=err)
+
+
+def assist_op(me, j):
+    op = j.get("op")
+    if op == "start":
+        c = {"id": "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(12)), "user": me, "title": "New chat",
+             "created": _now_iso(), "updated": _now_iso(), "messages": [], "context": "", "meta": {}}
+        assist_start_job(c, "start")
+        return 200, chat_public(c)
+    c = chat_load(j.get("id"))
+    if c.get("user") != me:
+        return 404, {"error": "no such chat"}
+    if op == "delete":
+        os.remove(os.path.join(ASSIST_DIR, c["id"] + ".json"))
+        return 200, {"ok": True}
+    if op == "rename":
+        c["title"] = str(j.get("title") or "").strip()[:80] or c["title"]
+        chat_save(c)
+        return 200, chat_public(c)
+    if op in ("say", "refresh"):
+        if c.get("job") and chat_public(c)["job"]:
+            return 409, {"error": "The assistant is still working on the last message"}
+        if op == "say":
+            text = str(j.get("text") or "").strip()[:8000]
+            if not text:
+                return 400, {"error": "empty message"}
+            if not c.get("context"):
+                return 409, {"error": "The snapshot did not load: press Refresh"}
+            c["messages"].append({"role": "user", "text": text, "at": _now_iso()})
+            if c.get("title") == "New chat":
+                c["title"] = re.sub(r"\s+", " ", text)[:60]
+            c["updated"] = _now_iso()
+        assist_start_job(c, op, text if op == "say" else None)
+        return 200, chat_public(c)
+    return 400, {"error": "unknown op"}
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=STATIC, **kw)
+
+    def log_message(self, fmt, *args):
+        line = str(args[0]) if args else ""  # args[0] is an HTTPStatus on send_error()
+        if "/api/" in line and "view?" not in line:
+            super().log_message(fmt, *args)
+
+    def end_headers(self):
+        if self.path.endswith((".html", ".js", ".css", "/")):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def send_json(self, code, body, cookie=None, *, compress=False):
+        self.send_response(code)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        if compress and len(body) >= 1024:
+            self.send_header("Vary", "Accept-Encoding")
+            if accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                body = gzip.compress(body, compresslevel=1, mtime=0)
+                self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The downstream connection closed while sending the response.
+            pass
+
+    def cookie(self, name):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def login_page(self, nxt, err=""):
+        body = LOGIN_PAGE.replace("%NEXT%", html.escape(safe_next(nxt))).replace("%ERR%", f'<div class="err">{html.escape(err)}</div>' if err else "").encode()
+        self.send_response(401 if err else 200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_login(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        f = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace") if 0 < n <= 4096 else "")
+        user, pw, nxt = f.get("user", [""])[0], f.get("password", [""])[0], safe_next(f.get("next", ["/"])[0])
+        who = check_login(user.strip().lower() if user != OWNER else user, pw)
+        if not who:
+            time.sleep(1.5)   # slow down guessing
+            return self.login_page(nxt, "Wrong username or password.")
+        note_login(who[0])
+        self.send_response(303)
+        self.send_header("Set-Cookie", self.session_cookie(who[0]))
+        self.send_header("Location", nxt)
+        self.end_headers()
+
+    def session_cookie(self, name):
+        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") == "https" or self.headers.get("Host", "").startswith(("agents.", "syndex."))) else ""
+        return f"agents_session={make_session(name)}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax{secure}"
+
+    def authorized(self):
+        got = self.headers.get("Authorization", "")
+        self.who = None
+        if got.startswith("Bearer "):   # API token (shell agents, MCP)
+            self.who = token_user(got[7:].strip())
+        elif got.startswith("Basic "):   # the Android app signs every request this way; scrypt once, then cached 5 min
+            ck = hashlib.sha256((got + "|" + str(_users["mtime"])).encode()).hexdigest()
+            hit = _basic.get(ck)
+            if hit and hit[1] > time.time():
+                self.who = hit[0]
+            else:
+                try:
+                    u, _, p = base64.b64decode(got[6:].strip()).decode().partition(":")
+                    self.who = check_login(u if u == OWNER else u.lower(), p)
+                except (ValueError, UnicodeDecodeError):
+                    pass
+                if self.who:
+                    if len(_basic) > 200:
+                        _basic.clear()
+                    _basic[ck] = (self.who, time.time() + 300)
+        self.who = self.who or session_user(self.cookie("agents_session"))
+        if self.who:
+            return True
+        if self.command == "GET" and "/api/" not in self.path and not self.path.startswith("/v1/"):   # a page: show the sign-in form instead of the browser's box
+            self.send_response(302)
+            self.send_header("Location", "/login?" + urllib.parse.urlencode({"next": self.path}))
+            self.end_headers()
+            return False
+        body = b'{"error":"authentication required - sign in at /login, or send Authorization: Bearer <API token>"}'
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="syndex"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return False
+
+    def prometheus(self, route, args):
+        url = METRICS_PROMETHEUS + route + "?" + urllib.parse.urlencode(args)
+        with urllib.request.urlopen(url, timeout=7) as reply:
+            return reply.read(4 * 1024 * 1024 + 1)
+
+    def resource_metrics_health(self, path, *, alerts=False):
+        # Only the direct worker connection is trusted. Forwarded headers never grant access.
+        agent = path.rsplit("/", 1)[-1]
+        if (self.client_address[0] not in site("metrics.health_sources", [])
+                or (self.headers.get("Host") or "").lower().startswith("status.")
+                or agent not in resource_agents().values()):
+            return self.send_json(404, b'{"error":"not found"}')
+        selector = '{agent="' + agent + '"}'
+        query = ('(syndex_probe_up' + selector + ' == 1) and on(agent) '
+                 '(time() - syndex_probe_last_sample_timestamp_seconds' + selector + ' < 180) and on(agent) '
+                 '(syndex_probe_section_ok{agent="' + agent + '",section="host"} == 1)')
+        try:
+            result = json.loads(self.prometheus("/api/v1/query", {"query": query}))
+            if result["status"] == "success" and result["data"]["result"]:
+                if not alerts:
+                    return self.send_json(200, b'{"ok":true}')
+                alert_query = 'ALERTS{syndex_resource="true",alertstate="firing",agent="' + agent + '"}'
+                active = json.loads(self.prometheus("/api/v1/query", {"query": alert_query}))
+                if active["status"] != "success":
+                    raise ValueError("could not evaluate resource alerts")
+                labels = ("vmid", "mount", "storage", "label", "device")
+                rows = [row["metric"] for row in active["data"]["result"]]
+                name = lambda m: " ".join(filter(None, (m["alertname"], *(m.get(key) for key in labels))))
+                details = sorted({name(m) for m in rows})
+                # Current value of each firing alert, from the recorded syndex_resource:<alert> series
+                # (same labels as the alert). Informational only: the health check compares `alerts`.
+                readings = {}
+                try:
+                    rec = json.loads(self.prometheus("/api/v1/query", {
+                        "query": '{__name__=~"syndex_resource:.+",agent="' + agent + '"}'}))
+                    values = {(r["metric"]["__name__"].split(":", 1)[1],
+                               frozenset((k, v) for k, v in r["metric"].items() if k != "__name__")): r["value"][1]
+                              for r in rec["data"]["result"]}
+                    skip = {"__name__", "alertname", "alertstate", "syndex_resource"}
+                    for m in rows:
+                        v = values.get((m["alertname"], frozenset((k, x) for k, x in m.items() if k not in skip)))
+                        if v is not None:
+                            readings[name(m)] = round(float(v), 1)
+                except (OSError, ValueError, KeyError, TypeError):
+                    readings = {}
+                return self.send_json(200, json.dumps({"alerts": details, "readings": readings}).encode())
+        except (OSError, ValueError, KeyError, TypeError):
+            return self.send_json(503, b'{"ok":false,"error":"metrics history unavailable"}')
+        return self.send_json(503, b'{"ok":false,"error":"no recent usable resource sample"}')
+
+    def resource_alert_policy(self, agent):
+        if agent not in resource_agents().values():
+            return self.send_json(404, b'{"error":"Unknown resource probe."}')
+        try:
+            response = json.loads(self.prometheus("/api/v1/rules", {"type": "alert"}))
+            policy = []
+            for group in response["data"]["groups"]:
+                for rule in group["rules"]:
+                    annotation = rule.get("annotations", {}).get("syndex_policy")
+                    if not annotation or rule.get("labels", {}).get("syndex_resource") != "true":
+                        continue
+                    entries = json.loads(annotation)
+                    applicable = [entry for entry in entries if entry["match"].get("agent", agent) == agent]
+                    # A probe-wide override replaces the fallback for every series on that probe.
+                    if any(set(entry["match"]) == {"agent"} for entry in applicable):
+                        applicable = [entry for entry in applicable if entry["match"]]
+                    policy.append({"name": rule["name"], "duration": rule["duration"], "entries": applicable})
+            return self.send_json(200, json.dumps({"policy": policy}).encode())
+        except (OSError, ValueError, KeyError, TypeError):
+            return self.send_json(503, b'{"error":"Active resource alert policies are unavailable."}')
+
+    def resource_metrics(self, query):
+        if not METRICS_PROMETHEUS:
+            return self.send_json(503, b'{"error":"Resource metrics are not enabled."}')
+        metric = query.get("metric", ["agents"])[0]
+        if metric == "policy":
+            return self.resource_alert_policy(query.get("agent", [""])[0])
+        if metric == "agents":
+            route = "/api/v1/query"
+            args = {"query": "syndex_probe_up"}
+        else:
+            agent = query.get("agent", [""])[0]
+            window = query.get("window", ["1h"])[0]
+            if metric not in METRIC_CHARTS or window not in METRIC_WINDOWS or not METRIC_AGENT.fullmatch(agent):
+                return self.send_json(400, b'{"error":"Invalid metrics selection."}')
+            seconds, step = METRIC_WINDOWS[window]
+            end = int(time.time()) // step * step
+            route = "/api/v1/query_range"
+            args = {"query": METRIC_CHARTS[metric] % agent, "start": end - seconds, "end": end, "step": step}
+        try:
+            out = self.prometheus(route, args)
+            if len(out) > 4 * 1024 * 1024:
+                return self.send_json(502, b'{"error":"Metrics response exceeds the query limit."}')
+        except OSError:
+            return self.send_json(503, b'{"error":"Prometheus is unavailable."}')
+        return self.send_json(200, out)
+
+    def ingest_resource_metrics(self):
+        if not METRICS_RECEIVER or (self.headers.get("Host") or "").lower().startswith("status."):
+            return self.send_json(404, b'{"error":"not found"}')
+        agent = self.headers.get("X-Syndex-Agent", "")
+        credential = self.headers.get("Authorization", "")
+        if not METRIC_AGENT.fullmatch(agent) or not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", credential):
+            return self.send_json(401, b'{"error":"agent credential required"}')
+        if self.headers.get_content_type() != "application/json":
+            return self.send_json(415, b'{"error":"expected application/json"}')
+        try:
+            count = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            count = 0
+        if not 0 < count <= 512 * 1024:
+            return self.send_json(413, b'{"error":"invalid snapshot size"}')
+        self.connection.settimeout(8)
+        try:
+            raw = self.rfile.read(count)
+            if len(raw) != count:
+                return self.send_json(400, b'{"error":"incomplete snapshot"}')
+            req = urllib.request.Request(METRICS_RECEIVER + "/ingest", raw, {
+                "X-Syndex-Agent": agent, "Authorization": credential, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as reply:
+                return self.send_json(reply.status, reply.read(4096))
+        except urllib.error.HTTPError as error:
+            return self.send_json(error.code, error.read(4096))
+        except OSError:
+            return self.send_json(503, b'{"error":"metrics receiver unavailable"}')
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            return self.send_json(200, b'{"ok":true}')
+        if self.path == "/readyz" and not (self.headers.get("Host") or "").lower().startswith("status."):
+            if syndex_ready():
+                return self.send_json(200, b'{"ok":true}')
+            return self.send_json(503, b'{"ok":false}')
+        if self.path.startswith("/login"):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.login_page(q.get("next", ["/"])[0])
+        if self.path == "/logout":
+            self.send_response(303)
+            self.send_header("Set-Cookie", "agents_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+            self.send_header("Location", "/login")
+            self.end_headers()
+            return
+        if self.path in ("/common.css", "/syndex.svg"):   # the sign-in page needs them before login
+            return super().do_GET()
+        # public status page (sql/status.sql): names and states only, no sign-in. status.example.net serves nothing else.
+        spath = urllib.parse.urlsplit(self.path).path
+        if spath.startswith("/api/metrics/health/"):
+            return self.resource_metrics_health(spath)
+        if spath.startswith("/api/metrics/alerts/"):
+            return self.resource_metrics_health(spath, alerts=True)
+        if (self.headers.get("Host") or "").split(":")[0].lower().startswith("status.") or spath in STATUS_PUBLIC:
+            if spath == "/api/status":
+                try:
+                    out = cached("status", False, lambda: n8n("labagent-view?view=status", headers={"X-Lab-Token": LAB_TOKEN}))
+                except (urllib.error.URLError, OSError):
+                    return self.send_json(502, b'{"error":"status unavailable"}')
+                return self.send_json(200, out)
+            if spath in ("/", "/index.html"):
+                self.path = "/status.html"
+            elif spath not in STATUS_PUBLIC:
+                return self.send_json(404, b'{"error":"not found"}')
+            return super().do_GET()
+        if spath == "/.well-known/assetlinks.json":
+            return self.send_json(200, json.dumps(android_asset_links()).encode())
+        if not self.authorized():
+            return
+        if spath in INBOX_LINKS:
+            self.send_response(302)
+            self.send_header("Location", INBOX_LINKS[spath])
+            self.end_headers()
+            return
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        fresh = q.get("fresh") == ["1"]
+        me, role = getattr(self, "who", None) or (OWNER, "admin")   # preview runs without sign-in
+        if u.path == "/api/metrics":
+            return self.resource_metrics(q)
+        if u.path == "/api/site":   # the site values the pages need (common.js loads it once)
+            return self.send_json(200, json.dumps(site_public()).encode())
+        if u.path == "/api/me":
+            return self.send_json(200, json.dumps({"user": me, "role": role, "owner": me == OWNER}).encode())
+        if u.path == "/api/llm":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            with _llm_lock:
+                cfg = load_llm()
+            return self.send_json(200, json.dumps(public_llm(cfg)).encode())
+        if u.path == "/v1/models":   # the role names, so n8n's model picker lists them
+            if role != "admin":
+                return self.send_json(403, b'{"error":{"message":"needs a write API token"}}')
+            now = int(time.time())
+            return self.send_json(200, json.dumps({"object": "list", "data": [{"id": "syndex-" + r, "object": "model", "created": now, "owned_by": "syndex"} for r in LLM_ROLE_SLUGS]}).encode())
+        if u.path == "/api/ntfy":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            try:
+                out = public_ntfy(load_ntfy())
+            except (OSError, ValueError, TypeError):
+                return self.send_json(500, b'{"error":"Could not read ntfy settings."}')
+            return self.send_json(200, json.dumps(out).encode())
+        if u.path == "/api/tokens":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            return self.send_json(200, json.dumps({"tokens": token_list()}).encode())
+        if u.path == "/mcp":
+            return self.send_json(405, b'{"error":"POST JSON-RPC to /mcp"}')
+        if u.path == "/api/assistant":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"The assistant is for admin accounts"}')
+            try:
+                if q.get("job"):
+                    with _alock:
+                        job = _jobs.get(q["job"][0])
+                        out = dict(job) if job else {"status": "gone"}
+                elif q.get("id"):
+                    c = chat_load(q["id"][0])
+                    out = chat_public(c) if c.get("user") == me else {"error": "no such chat"}
+                else:
+                    out = {"chats": chat_list(me), "gateway": bool(GATEWAY_URL and GATEWAY_TOKEN)}
+            except (OSError, ValueError):
+                return self.send_json(404, b'{"error":"no such chat"}')
+            return self.send_json(200, json.dumps(out, ensure_ascii=False, default=str).encode())
+        if u.path == "/api/users":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"View-only account: ask an admin"}')
+            return self.send_json(200, json.dumps({"users": user_list()}).encode())
+        try:
+            if u.path == "/api/lab/view":
+                v, s = q.get("view", ["overview"])[0], q.get("slug", [""])[0]
+                qs = urllib.parse.urlencode({"view": v, "slug": s})
+                out = cached("lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
+                check_reply(f"/api/lab/view?view={v}", out)
+                return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory"))
+            if u.path == "/api/lab/live":
+                qs = urllib.parse.urlencode({"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]})
+                return self.send_json(200, n8n("labagent-live?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
+            if u.path == "/wazuh/api/stats":
+                return self.send_json(200, cached("wazuh", fresh, lambda: n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN})))
+        except urllib.error.HTTPError as e:
+            body = http_error(e)
+            report_error("server", f"{u.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
+            return self.send_json(e.code if e.code >= 400 else 502, body)
+        except (urllib.error.URLError, OSError) as e:
+            message = f"n8n webhook request failed: {e}"
+            report_error("server", f"{u.path}: {message}", {"path": self.path})
+            return self.send_json(502, json.dumps({"error": message}).encode())
+        if u.path in ("/wazuh", "/kuma"):
+            self.send_response(301); self.send_header("Location", u.path + ("/" if u.path == "/wazuh" else ".html")); self.end_headers(); return
+        return super().do_GET()
+
+    def do_mcp(self, raw, me, role):
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            return self.send_json(400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}')
+        batch = isinstance(msg, list)
+        ua = (self.headers.get("User-Agent") or "")[:60]
+        out = [r for r in (mcp_handle(m, me, role, ua) if isinstance(m, dict) else None for m in (msg if batch else [msg])) if r]
+        if not out:   # notifications only
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        return self.send_json(200, json.dumps(out if batch else out[0], ensure_ascii=False).encode())
+
+    def do_llm(self, role):
+        """OpenAI-compatible chat completions: pick the role's models, forward, stream the reply back as it arrives.
+        The fallback model is tried when the primary cannot be reached or answers with an error before sending anything."""
+        def fail(code, msg):
+            return self.send_json(code, json.dumps({"error": {"message": msg, "type": "syndex_gateway"}}).encode())
+        if role != "admin":
+            return fail(403, "The AI gateway needs a write API token.")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > 16 * 1024 * 1024:
+            return fail(400, "bad body")
+        try:
+            body = json.loads(self.rfile.read(n))
+            assert isinstance(body, dict)
+        except (ValueError, AssertionError):
+            return fail(400, "Send a JSON chat completion request.")
+        with _llm_lock:
+            cfg = load_llm()
+        slug = llm_role_for(body.get("model"))
+        chain = llm_chain(cfg, slug)
+        if not chain:
+            return fail(503, f"No model is set for role {slug} (Settings > AI models).")
+        queued_at = time.monotonic()
+        timing = {"request": secrets.token_hex(8), "role": slug}
+        trace = self.headers.get("X-Syndex-Trace", "")
+        if re.fullmatch(r"(?:dispatch|n8n):[0-9]{1,18}", trace):
+            timing["trace"] = trace
+        acquired = llm_acquire(cfg, slug)
+        timing["role_wait_ms"] = llm_elapsed_ms(queued_at)
+        if not acquired:
+            log_llm_timing(timing, "role_queue_timeout")
+            llm_stat("role:" + slug, 0, "queue full: waited for a free slot")
+            return fail(503, f"Role {slug} waited too long for a free slot (Settings > AI models: concurrency).")
+        try:
+            return self._llm_forward(body, slug, chain, fail, cfg, timing)
+        finally:
+            llm_release(slug)
+
+    def _llm_forward(self, body, slug, chain, fail, cfg, timing):
+        session = self.headers.get("X-OpenCode-Session") or ""
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session):
+            session = "syndex-" + secrets.token_hex(16)
+        errors = []
+        for i, m in enumerate(chain):
+            t0 = time.monotonic()
+            attempt = timing | {"model": m["id"], "attempt": i + 1}
+            if not llm_ep_acquire(cfg, m, llm_limits(cfg, slug)[2]):
+                wait_ms = llm_elapsed_ms(t0)
+                errors.append(f"{m['id']}: endpoint busy (At once limit) for {wait_ms // 1000} s")
+                llm_stat("model:" + m["id"], wait_ms, errors[-1])
+                log_llm_timing(attempt, "endpoint_queue_timeout", endpoint_wait_ms=wait_ms)
+                continue
+            attempt["endpoint_wait_ms"] = llm_elapsed_ms(t0)
+            upstream_at = time.monotonic()
+            try:
+                resp = llm_request(m, "/chat/completions", json.dumps(body | {"model": m["model"]}).encode(), session=session)
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                llm_ep_release(m)
+                ms = llm_elapsed_ms(t0)
+                errors.append(f"{m['id']}: {llm_error_text(e)}")
+                llm_stat("model:" + m["id"], ms, errors[-1])
+                log_llm_timing(attempt, "provider_error", upstream_ms=llm_elapsed_ms(upstream_at),
+                               status=getattr(e, "code", None))
+                continue
+            attempt["provider_headers_ms"] = llm_elapsed_ms(upstream_at)
+            outcome = "ok"
+            try:
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Syndex-Role", slug)
+                self.send_header("X-Syndex-Model", m["id"])
+                self.send_header("X-Syndex-Request-Id", timing["request"])
+                if resp.headers.get("Content-Length") and "chunked" not in (resp.headers.get("Transfer-Encoding") or ""):
+                    self.send_header("Content-Length", resp.headers["Content-Length"])
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    if "provider_first_byte_ms" not in attempt:
+                        attempt["provider_first_byte_ms"] = llm_elapsed_ms(upstream_at)
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                ms = llm_elapsed_ms(t0)
+                llm_stat("model:" + m["id"], ms)
+                llm_stat("role:" + slug, ms, fallback=i > 0)
+            except (BrokenPipeError, ConnectionResetError):
+                outcome = "client_disconnected"
+            except (OSError, http.client.HTTPException) as e:   # upstream died mid-reply: nothing to retry once bytes went out
+                outcome = "stream_error"
+                llm_stat("model:" + m["id"], llm_elapsed_ms(t0), llm_error_text(e))
+            finally:
+                resp.close()
+                llm_ep_release(m)
+                log_llm_timing(attempt, outcome, status=resp.status, upstream_ms=llm_elapsed_ms(upstream_at))
+                self.close_connection = True
+            return
+        llm_stat("role:" + slug, 0, "; ".join(errors))
+        report_error("server", f"AI gateway: every model for role {slug} failed", {"errors": "; ".join(errors)[:2000]})
+        return fail(502, "Every model for role " + slug + " failed: " + "; ".join(errors))
+
+    def do_POST(self):
+        global _cache
+        if self.path == "/login":
+            return self.do_login()
+        if self.path == "/api/metrics/ingest":
+            return self.ingest_resource_metrics()
+        if not self.authorized():
+            return
+        routes = {"/api/lab/action": ("labagent-action", {"X-Lab-Token": LAB_TOKEN}),
+                  "/wazuh/api/action": ("wazuh-agent-action", {"X-Wazuh-Token": WAZUH_TOKEN})}
+        if self.path == "/api/error":   # browser-side error (common.js) -> overseer
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                j = json.loads(self.rfile.read(n)) if 0 < n <= 16384 else {}
+                report_error("browser", str(j.get("title") or "")[:300], {k: str(v)[:3000] for k, v in (j.get("detail") or {}).items()} | {"user_agent": self.headers.get("User-Agent", "")[:200]})
+            except (ValueError, AttributeError):
+                pass
+            return self.send_json(202, b'{"ok":true}')
+        me, role = getattr(self, "who", None) or (OWNER, "admin")
+        if self.path == "/v1/chat/completions":
+            return self.do_llm(role)
+        if self.path not in routes and self.path not in ("/api/users", "/api/tokens", "/mcp", "/api/assistant", "/api/ntfy", "/api/llm"):
+            return self.send_json(404, b'{"error":"not found"}')
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > (65536 if self.path in ("/mcp", "/api/assistant") else 8192):
+            return self.send_json(400, b'{"error":"bad body"}')
+        raw = self.rfile.read(n)
+        if self.path == "/mcp":
+            return self.do_mcp(raw, me, role)
+        if self.path == "/api/llm":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            try:
+                code, out = llm_op(json.loads(raw))
+            except (ValueError, AttributeError, TypeError):
+                code, out = 400, {"error": "bad body"}
+            return self.send_json(code, json.dumps(out).encode())
+        if self.path == "/api/ntfy":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            if self.headers.get_content_type() != "application/json":
+                return self.send_json(415, b'{"error":"Send an application/json body."}')
+            try:
+                j = json.loads(raw)
+            except ValueError:
+                return self.send_json(400, b'{"error":"Invalid ntfy request."}')
+            try:
+                code, out = ntfy_op(j)
+            except (OSError, ValueError, TypeError):
+                return self.send_json(500, b'{"error":"Could not access ntfy settings."}')
+            return self.send_json(code, json.dumps(out).encode())
+        if self.path == "/api/assistant":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"ok":false,"error":"The assistant is for admin accounts"}')
+            try:
+                code, out = assist_op(me, json.loads(raw))
+            except (OSError, ValueError, AttributeError, TypeError) as e:
+                code, out = 400, {"error": f"bad request: {e}"}
+            return self.send_json(code, json.dumps(out, ensure_ascii=False, default=str).encode())
+        if self.path == "/api/tokens":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"ok":false,"error":"Admins only"}')
+            try:
+                code, out = token_op(me, json.loads(raw))
+            except (ValueError, AttributeError, TypeError):
+                code, out = 400, {"error": "bad body"}
+            return self.send_json(code, json.dumps(out).encode())
+        if self.path == "/api/users" and me.startswith("token:"):
+            return self.send_json(403, b'{"ok":false,"error":"API tokens cannot manage accounts"}')
+        if self.path == "/api/users":
+            try:
+                j = json.loads(raw)
+                code, err = user_op(me, role, j)
+            except (ValueError, AttributeError, TypeError):
+                code, err, j = 400, "bad body", {}
+            # your own password change ends your other sessions but keeps this one
+            renew = self.session_cookie(me) if code == 200 and j.get("op") == "password" and str(j.get("name", "")).lower() == me and self.cookie("agents_session") else None
+            return self.send_json(code, json.dumps({"ok": True, "users": user_list() if role == "admin" else []} if code == 200 else {"ok": False, "error": err}).encode(), renew)
+        try:
+            j = json.loads(raw)
+        except ValueError:
+            return self.send_json(400, b'{"ok":false,"error":"bad body"}')
+        a = j.get("action") if isinstance(j, dict) else None
+        if role != "admin" and a not in READ_ACTIONS.get(self.path, ()):
+            return self.send_json(403, b'{"ok":false,"error":"View-only account: ask an admin to do this"}')
+        if a in WORKER_ONLY:
+            return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
+        if isinstance(a, str) and a.startswith(WORKER_ONLY_PREFIX):
+            return self.send_json(403, b'{"ok":false,"error":"Only the CMDB worker writes patch records"}')
+        if me.startswith("token:") and a in TOKEN_DENY:
+            return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
+        try:
+            if isinstance(j, dict) and isinstance(j.get("by"), str):   # who did it: the signed-in account, not what the page says
+                j["by"] = me
+                raw = json.dumps(j).encode()
+            path, hdr = routes[self.path]
+            if self.path == "/api/lab/action" and isinstance(j, dict) and j.get("action") == "scout_run":
+                path, raw = "syndex-scout", b"{}"   # "Run now": the Scout's webhook starts a run (it refuses if one is going)
+            out = n8n(path, "POST", raw, hdr)
+        except urllib.error.HTTPError as e:
+            body = http_error(e)
+            report_error("server", f"{self.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
+            return self.send_json(e.code if e.code >= 400 else 502, body)
+        except (ValueError, urllib.error.URLError, OSError) as e:
+            report_error("server", f"{self.path}: {e}", {"path": self.path})
+            return self.send_json(502, json.dumps({"ok": False, "error": str(e)}).encode())
+        with _lock:
+            _cache = {}
+        if me.startswith("token:") and a not in READ_ACTIONS.get(self.path, ()):
+            try:
+                audit(me + " (" + (self.headers.get("User-Agent") or "")[:60] + ")", "rest:" + self.path, j, json.loads(out))
+            except ValueError:
+                audit(me, "rest:" + self.path, j, {"raw": out[:200].decode("utf-8", "replace")})
+        return self.send_json(200, out)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["token"]:   # docker exec syndex-hub python server.py token create|list|revoke ...
+        args = sys.argv[2:]
+        if args[:1] == ["list"]:
+            print(json.dumps(token_list(), indent=1))
+        elif args[:1] == ["create"] and len(args) == 3:
+            code, out = token_op("cli", {"op": "create", "name": args[1], "scope": args[2]})
+            print(out.get("token") or out["error"])
+        elif args[:1] == ["revoke"] and len(args) == 2:
+            print(token_op("cli", {"op": "revoke", "name": args[1]})[1])
+        else:
+            print("server.py token list | create <name> read|write | revoke <name>")
+        sys.exit(0)
+    httpd = ThreadingHTTPServer(("0.0.0.0", int(site("hub.port", 9457))), Handler)
+    threading.Thread(target=ntfy_poll, daemon=True, name="ntfy-inbox").start()
+    httpd.serve_forever()

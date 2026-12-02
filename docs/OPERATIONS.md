@@ -1,0 +1,780 @@
+# Syndex operations
+
+How Syndex works once it is installed, and how to run it. Installing from scratch is [SETUP.md](SETUP.md); the
+front page is the [README](../README.md).
+
+Hosts are named by role. Each role's address comes from your site config (`site/syndex.toml`, read by
+`tools/siteconf.py`); the key is given in backticks. Examples use the documentation addresses from
+`site.example/syndex.toml`.
+
+## Hosts
+
+| role | config keys | what runs there |
+|---|---|---|
+| the hub host | `hub.ssh`, `hub.compose_dir`, `hub.container`, `hub.port` | the hub's Compose project (`hub/docker-compose.yml`): `.env` (root-only) and `data/` hold its configuration and state |
+| the worker host | `worker.ssh`, `worker.name` | `agents-cmdb-*.timer`: health checks, discovery, sweep, patch agent; optionally the restore test |
+| the database host | `db.ssh`, `db.name` | PostgreSQL with the Syndex schema; tools run `psql` there as the `postgres` user |
+| the jumphost | `jumphost.ssh` | every agent SSH session (`agent@<host>`), the topology timer |
+| n8n | `n8n.url`, `n8n.internal_api` | all agents and the hub's webhooks |
+| Traefik (optional) | `traefik.api`, `traefik.instances` | routes the hub's hostnames; its routers get health checks |
+
+Only the hub's own container (`hub.container`) is restarted by tools. n8n, hookshot, Traefik and Postgres are yours
+to restart.
+
+## Site settings in the database
+
+SQL functions read a fixed set of syndex.toml keys from `lab_settings` rows `site.<key>` (JSON; helpers `lab_site()`,
+`lab_site_text()`, `lab_site_list()`, `lab_site_addr_ok()` in `sql/patching.sql`). `tools/deploy.sh settings` loads them
+(`tools/siteconf.py sql`, list `SQL_KEYS`); `deploy.sh sql` and `init` load them first. Run it after editing syndex.toml.
+- `site.networks`: every host-taking action and repair template must target an address inside them; Scout ranges too
+- `site.domains`, `status.apex_labels`: status page component names; `traefik.instances` role `internal`: its routes
+- `ssh.protected_hosts`: automatic repair (`kuma_auto_policy`) and the patch agent (`lab_patch_protected()`) skip them
+- `db.ssh` host + `db.name`: the overseer's CMDB change set; `network.router`: Scout watch; `network.router_aliases`,
+  `network.other_routers`: topology blast radius / router merge flag
+- `wazuh.manager`, `wazuh.oom_repair_hosts`, `wazuh.dashboard_url`: Wazuh labels, OOM repair, notification links
+- `site.hub_url`, `jumphost.ssh`, `worker.ssh`: links and host names in messages
+
+## Deploying and recovering the hub
+
+From a checkout, `tools/deploy.sh static` copies `hub/static/` and the site config to the hub host (no restart);
+`tools/deploy.sh server` copies `hub/server.py` and the site config and restarts the hub container. Both keep a dated
+backup of what they replace under `hub.compose_dir`. The site config lands in `data/site.toml`, `site/n8n/ids.json`
+in `data/n8n_ids.json`. `tools/deploy.sh init` prepares the hub host on a first install.
+
+On the hub host, `cd <hub.compose_dir> && docker compose ps` inspects the project and `docker compose up -d` starts
+it. Back up the root-only `.env` and the writable `data/` directory with the project (accounts, API tokens, LLM and
+ntfy settings, how-to notes and the API audit log live there).
+
+A reverse proxy routes your public hostnames for the hub (dashboard and status page) to
+`http://<hub host>:<hub.port>`; with Traefik, one dynamic file per hostname. After a deployment check `/healthz` at
+the backend, `/readyz` through the dashboard hostnames and `/api/status` through the status hostname.
+
+To recover the hub, restore the hub host (or just `hub.compose_dir`) from a backup that contains the Compose project,
+`.env` and `data/`. Confirm the host owns its address, start Compose and check the endpoints above.
+
+## CMDB worker
+
+The worker host runs health checks, discovery and the patch agent as systemd timers. Install or update it with:
+
+```bash
+tools/deploy.sh worker
+```
+
+It copies `cmdb_worker.py`, `health_engine.py`, `collect_inventory.py`, `topology_refresh.py`, `patch_agent.py`
+and `siteconf.py` to `/usr/local/lib/agents-cmdb/` (backing up the old ones), the site config to
+`/etc/agents-cmdb/syndex.toml` (mode 600), the `tools/systemd/agents-cmdb-*` units except the topology pair to
+`/etc/systemd/system/`, creates an empty `/etc/agents-cmdb/health.env` if there is none, and enables the timers:
+
+| timer | when | does |
+|---|---|---|
+| `agents-cmdb-health.timer` | every minute | `cmdb_worker.py health`: typed checks from `site/health/checks` + legacy TCP |
+| `agents-cmdb-discover.timer` | every 5 min | `cmdb_worker.py discover --drain 5`: works the discovery queue |
+| `agents-cmdb-sweep.timer` | daily 04:20 | `cmdb_worker.py discover --sweep`: containers, units, ports, then patches and certs |
+| `agents-cmdb-patch.timer` | Sundays 02:00 | `patch_agent.py --apply` (see [Patching](#patching)) |
+
+Before the first deploy, create on the worker host (`deploy.sh worker` refuses to run without the first one):
+
+- `/etc/agents-cmdb/worker.env` (root, mode 600), `KEY=value` lines:
+  - `LAB_TOKEN` (required): the hub's lab webhook token (`lab_settings.webhook_token`; `tools/deploy.sh init` prints it).
+  - `N8N_BASE` (optional): webhook base, default `n8n.url` + `/webhook`.
+  - `TRAEFIK_API` (optional): Traefik API, default `traefik.api`.
+- `/etc/agents-cmdb/ro_key` (+ `.pub`): the read-only probe key, e.g.
+  `ssh-keygen -t ed25519 -N '' -f /etc/agents-cmdb/ro_key`. `tools/ro_probe.sh --apply <hosts>` installs
+  `syndex-ro` and this key (forced command, only from the worker host) on each host; container and systemd checks
+  need it.
+- `/etc/agents-cmdb/health.env` (optional, mode 600): secrets for `${NAME}` header placeholders in health checks.
+
+The health service runs as a dynamic user and gets the key and `health.env` through `LoadCredential`; the others run
+as root. Logs: `journalctl -u agents-cmdb-health` on the worker host.
+
+### Recovery after a shared network outage
+
+Set `network.recovery_check` in the private site config to the ID of an enabled typed router or gateway probe.
+After settings are loaded, the worker probes that gateway on each scheduled pass. When it goes from down to up,
+the worker brings forward open network checks linked to the gateway or opened during the same failure window.
+It confirms passing checks in a second round after five seconds and verifies the gateway again before that round.
+Automatic investigations for those checks wait for up to two minutes. A confirmed recovery skips that queued work,
+and a failed recheck releases it for investigation. The normal Status tick publishes any resulting incident changes.
+
+For a workflow node with a known network dependency, `network.recovery_agent_checks` can map the workflow slug
+and exact node name to the typed check ID for that dependency. A fresh, confirmed recovery of that check can clear
+the node's connection error from active views. A later successful execution of the same node also clears it.
+History retains the failed execution.
+
+A passing HTTP GET or HEAD check also brings forward a down or degraded container check on the same service if its last result
+is at least a minute old. Container health is verified through the usual read-only probe.
+
+### Topology timer on the jumphost
+
+`agents-cmdb-topology.timer` (every 6 h at :20; edges go stale after 26 h) runs `topology_refresh.py --apply` on the
+jumphost, because it reads Proxmox nodes, the router and Traefik directly. Install or update it with
+`tools/deploy.sh topology` (scripts, `siteconf.py`, the site config as `/etc/agents-cmdb/syndex.toml`, the unit pair,
+`enable --now`). Once, by hand, on the jumphost as root:
+
+1. Write `/etc/agents-cmdb.env` (mode 600) with `LAB_TOKEN=...` only (`deploy.sh topology` refuses without it).
+2. Make sure `/root/.ssh/id_rsa` reaches the Proxmox nodes (`proxmox.nodes`), the router (`network.router`) and
+   Traefik directly, and `/root/.ssh/agent_key` reaches hosts as `agent`.
+
+The service keeps a NIC MAC cache in `/root/.cache/agents`. Route `Host(...)` rules appear in the CMDB once this
+version runs there.
+
+### Host resource probe
+
+The optional probe samples Linux hosts and Proxmox VE nodes. It needs Python 3.9+
+and systemd, with no Python packages to install. It reads CPU, load, memory, swap,
+filesystem capacity, network and block I/O counters, hardware temperatures and
+systemd service states. It also reads SMART when `smartctl` is installed, Docker
+statistics when a local Docker socket is available, and datastore and guest data
+when `pvesh` is installed. Local filesystem checks skip remote mounts. Proxmox
+storage reports include the stores Proxmox knows about, including offline entries.
+
+The probe reports GPU utilization, VRAM, temperature and power when
+available. NVIDIA data comes from `nvidia-smi`. AMD data comes from the
+`amdgpu` sysfs and hwmon files. Missing readings leave gaps in the graphs.
+Collect on the host that owns the GPU to avoid counting the same device
+again in containers that can see the host's sysfs.
+
+On Proxmox VE, the probe also reads node capacity and load, guest runtime
+and snapshot counts, quorum and HA state, replication, network interface
+state, backup jobs and results, backup counts and verification state by
+guest and datastore, disk wear, cached update counts, and ZFS and Ceph
+health where available. Backup catalogs refresh every ten minutes. Update
+counts refresh hourly. The metrics include the observation time for each
+group, so a failed collection can be distinguished from an empty group.
+Use a probe installed inside a QEMU guest for its mounted-filesystem metrics.
+
+For a wider rollout, start with hosts already listed in the CMDB and install
+in batches over the management LAN or WireGuard. Use one enrollment per
+host. Keep OPNsense and TrueNAS on their supported remote syslog path to
+Wazuh. Syslog delivers logs. Interface, storage and other appliance
+statistics require supported metrics exporters or polling protocols.
+
+```bash
+# Inspect a live sample without installing anything
+ssh root@192.0.2.7 python3 - < tools/resource_probe.py
+# Install from a checkout on the host
+sudo tools/install_resource_probe.sh
+# Or install from the workstation
+tools/install_resource_probe.sh --ssh root@192.0.2.7
+# Check the schedule and view the latest snapshot on the installed host
+systemctl status syndex-resource-probe.timer
+sudo /usr/local/sbin/syndex-resource-probe --read
+```
+
+The timer runs roughly once a minute and keeps the latest sample in a root-only
+file. The probe opens no listening socket. The optional `syndex-ro` protocol v4
+can read it using `resource-snapshot`. Install that SSH wrapper through
+`tools/ro_probe.sh` if you also need SSH reads.
+
+`sampled_at` is UTC and identifies the age of the entire sample. Every section
+reports `ok`, `unsupported` or `error` independently. CPU utilization is
+available from the second successful sample after boot. Use differences between
+successive counters to calculate I/O rates. Treat missing sections, older
+timestamps and counter resets as gaps. Running
+`sudo systemctl disable --now syndex-resource-probe.timer` stops scheduled
+sampling and leaves the last snapshot for inspection.
+
+#### Send resource metrics to Syndex
+
+`tools/deploy.sh metrics` adds a receiver and dedicated Prometheus instance to
+the split hub Compose project. The one-host Compose stack already includes both.
+Neither publishes a host port. Use the existing HTTPS hub URL for ingestion and
+the signed-in **Metrics** page for history. The TSDB uses a named volume with
+30-day retention and a 5 GB block limit. Allow additional disk space for the
+WAL and head data. Wazuh continues to handle logs.
+
+Enroll one stable ID per server. Keep each credential file private and transfer
+it only to its intended host.
+
+```bash
+umask 077
+tools/deploy.sh metrics-enroll pve-1 https://syndex.example.net > pve-1.metrics.json
+tools/install_resource_probe.sh --config pve-1.metrics.json --ssh root@192.0.2.7
+```
+
+For the one-host stack, replace the enrollment command with
+`deploy/up.sh exec -T metrics-receiver python /app/receiver.py enroll pve-1 https://syndex.example.net`.
+To install from a checkout on the destination instead, use
+`sudo tools/install_resource_probe.sh --config /path/to/agent.json`.
+The installer stores the credential as root-only
+`/etc/syndex-resource-probe/metrics.json`. Remove the workstation copy after
+successful installation. Use an HTTPS certificate trusted by the probe host and
+keep its clock synchronized. The receiver stores token hashes. Run
+`python /app/receiver.py revoke AGENT` inside the receiver container to revoke a
+credential before re-enrolling. Revoking stops new samples and preserves existing
+Prometheus history.
+
+Verify the timer on the host and use the Metrics page to check fresh points.
+Delivery failures appear in `journalctl -u syndex-resource-probe.service`.
+The next scheduled run retries with a fresh sample. Existing local snapshots
+remain available during a hub failure. Prometheus marks a probe stale after
+three minutes, and raw values stop appearing until delivery resumes.
+
+#### Show metrics on a CMDB asset
+
+Map the CMDB key to the enrolled probe ID under `[metrics.agents]` in the
+private site TOML and deploy the hub config. For example,
+`"server:192.0.2.7" = "pve-1"` shows resource graphs in the asset's **Overview** in the Index, including
+CPU, memory, disk usage, temperatures, and Proxmox storage where available.
+
+To flag interrupted delivery, add a typed HTTP check to that asset named
+`resource-metrics`. Target the hub's private HTTP address and
+`/api/metrics/health/pve-1`, with expected status `[200]` and a 120-second
+interval. Allow the worker's direct IP in `metrics.health_sources`. The hub
+accepts only configured worker peers and ignores forwarded IP headers.
+The check passes when Prometheus can query a usable host sample taken in
+the last three minutes. Test from the worker before a scoped sync.
+
+The `resource-thresholds` check reads firing Prometheus rules through
+the worker-only endpoint `/api/metrics/alerts/pve-1`. The native health check
+opens a private Inbox incident after the configured failure count and closes
+it after two passing observations. The configured ntfy topic receives resource
+recoveries. These warnings do not contribute to public availability.
+
+Metrics deployment builds sustained rules for host and guest CPU and memory,
+host filesystems, guest filesystems, Proxmox datastores, and hardware and drive
+temperatures. Rules use a five-minute trigger and a lower clear threshold.
+QEMU filesystem measurements come from guest agents on running VMs. Missing
+agent data leaves a gap in history. LXC filesystem capacity uses the Proxmox
+guest resource sample. QEMU memory warnings and the guest memory chart require
+a guest-aware Proxmox reading. A separately enrolled guest can report memory
+directly through its own probe. The `nct6799` AUXTIN5 reading remains in charts and is
+excluded from alerts. SMART failures and NVMe critical warnings fire after
+two minutes.
+
+Set overrides in the private `site/health/resource-policy.toml` file.
+Each `[[override]]` chooses an alert and matches its probe `agent` plus optional
+metric labels such as the guest `vmid`, drive `device`, or datastore `storage`.
+Set `trigger` and `clear` together, or use `mute = true`. More specific label
+matches take precedence. Deploy changes with `tools/deploy.sh metrics`.
+
+### Health check autosave
+
+Health checks edited in the app (CMDB > Health > Edit) are live at once but live only in the DB (`lab_health_edited`).
+`agents-cmdb-autosave.timer` (every 5 minutes, worker host) copies them into the private site repo:
+`tools/health_autosave.sh` runs `tools/health.py edits --write`, validates, commits ("health: app edits copied in"),
+pushes and syncs only the check IDs it wrote. With no app edits it does nothing (no git traffic). An edit that does not validate as a file stays in
+the app; a rejected push resets and retries next run. Pull the site repo before editing check files by hand.
+
+One-time setup on the worker host (`tools/deploy.sh worker` installs the script and timer; without this it only logs
+"autosave not set up"):
+
+```bash
+ssh-keygen -t ed25519 -N "" -f /etc/agents-cmdb/site_deploy_key      # add as a WRITE deploy key on the site repo
+ssh-keygen -t ed25519 -N "" -f /etc/agents-cmdb/syndex_deploy_key    # add as a read-only deploy key on this repo (if private)
+mkdir -p /var/lib/syndex-autosave && cd /var/lib/syndex-autosave
+S="ssh -i /etc/agents-cmdb/syndex_deploy_key -o IdentitiesOnly=yes -o BatchMode=yes"
+W="ssh -i /etc/agents-cmdb/site_deploy_key -o IdentitiesOnly=yes -o BatchMode=yes"
+GIT_SSH_COMMAND="$S" git clone -c core.sshCommand="$S" git@github.com:<owner>/syndex.git syndex
+GIT_SSH_COMMAND="$W" git clone -c core.sshCommand="$W" git@github.com:<owner>/<site repo>.git syndex/site
+```
+
+Logs: `journalctl -u agents-cmdb-autosave`.
+
+## SSH account
+
+Agents reach hosts as n8n → jumphost (`jumphost.ssh`) → `agent@<host>`, and the script runs under `sudo -n -H sh`
+(NOPASSWD sudo, so still root, HOME=/root, logged by sudo). The jumphost uses `~/.ssh/agent_key`.
+`tools/agent_account.sh --check|--apply [host ...]` checks or creates the account, key and sudoers drop-in on the
+hosts in `ssh.agent_hosts`.
+
+Hosts in `ssh.root_hosts` keep root logins (appliances whose users belong to their own middleware, SSH add-ons,
+routers, hosts with a read-only sudo allowlist for `agent`). The SSH tools' Safety Check (`ROOT_HOSTS`) carries its own
+copy of that list (n8n Code nodes cannot read the site config): keep it in step with `ssh.root_hosts`. To change the SSH tool, edit it in n8n, then `tools/pull.sh` and
+`tools/sanitize_workflow.py --live --inputs`, rebuild the guard with `lab_build.py` and push it.
+
+## Workflows
+
+Workflow ids are per installation and live in `site/n8n/ids.json`; the repo refers to workflows by name
+(`@@wf:name@@`). `tools/push_workflow.py --all` pushes them in this order, creating missing ones:
+
+| name | source |
+|---|---|
+| `ssh-jumphost-tool` | `n8n/workflows/` (no builder) |
+| `lab-ssh-guard` (SSH tool with approvals) | `lab_build.py` |
+| `wazuh-ssh-guard` (read-only guard behind every `ssh_check`) | `wazuh_build.py` |
+| `syndex-overseer` | `lab_build.py` |
+| `labagent-dispatcher` | `lab_build.py` |
+| `labagent-hub` (collector every 2 min + action/view webhooks) | `lab_build.py` |
+| `wazuh-alert-agent` | `n8n/workflows/` |
+| `kuma-troubleshooter` | `n8n/workflows/` (retired, keep inactive: the health checks replaced Uptime Kuma) |
+| `matrix-chat-agent` | `n8n/workflows/` |
+| `syndex-scout` | `lab_build.py` (the live copy may be newer; `--diff` first) |
+| `syndex-scout-watch` (passive 5-min watch) | `n8n/workflows/` |
+| `syndex-status` | `lab_build.py` |
+| `syndex-assistant` | `lab_build.py` |
+
+`tools/push_workflow.py --register` points the `lab_agent` rows at the pushed workflows. Adding an agent = add a
+`lab_agent` row; the collector picks up its runs, no workflow edit. For a workflow without a builder, edit the live
+copy in `site/n8n/live/`, push it, and publish it back with `tools/sanitize_workflow.py --live`.
+
+## Working
+
+```bash
+tools/preview.py            # http://127.0.0.1:9458, live data, no sign-in
+tools/preview.py --auth     # :9459, sign-in preview/preview
+tools/pull.sh               # refresh site/n8n/live/, report drift vs deployed files
+tools/deploy.sh static
+tools/deploy.sh sql sql/lab_agent.sql
+python3 n8n/lab_build.py && tools/push_workflow.py n8n/generated/labagent-hub.json
+```
+
+Previews hit the **live** webhooks: buttons do real things. `.secrets/` (gitignored) holds `lab_token` and
+`wazuh_token` for the preview. SQL is idempotent and live the moment it is applied.
+
+## Maintenance window
+
+An admin can enable the daily window in **Settings → Operations → Maintenance window**. It starts disabled with
+suggested hours of 23:00–05:00 local time. The window includes the start time and ends at the selected end time.
+
+Health checks and Wazuh event collection continue. Automatic health dispatches wait in the fix queue, which drops
+jobs for incidents that recover while waiting. Deferred Wazuh investigations resume within the existing analysis
+limits. Overseer and scheduled Scout runs pause, along with automatic Scout device scans. The public status page uses
+template updates during the window. Manual dispatches, manual investigations and runs already in progress continue.
+
+To roll this out to an existing deployment, load the settings and agent gates before publishing the Settings page:
+
+```sh
+tools/deploy.sh sql sql/scout.sql sql/wazuh_agent.sql sql/lab_agent.sql sql/overseer.sql sql/scout_inventory.sql sql/status.sql
+tools/deploy.sh static
+```
+
+## Patching
+
+Collectors (end of the daily sweep on the worker host, also `cmdb_worker.py patches [HOST..]` / `certs`) store per
+host the pending apt updates split into security (from a `-security` pocket) and other, `/var/run/reboot-required`,
+running vs newest installed kernel (not for containers) and the age of the package lists; and per Traefik hostname
+the certificate's expiry, issuer and whether it verifies. `infra_health` shows both (`kind=patches`, `kind=certs`).
+Health checks: `server:<ip>#patches` per apt host (degraded after 30 days of pending security updates or a pending
+reboot), a `certs` check on the Traefik service (degraded under 14 days, down under 3 or untrusted). The collector
+does not run `apt-get update`; hosts refresh their lists through `apt-daily`.
+
+`tools/patch_agent.py` (worker host, `agents-cmdb-patch.timer`, Sundays 02:00, inside the maintenance window) works
+per host, LXC guests first, then VMs:
+
+- protected hosts never change: `ssh.protected_hosts` (hypervisors, database, proxies, appliances, router, jumphost,
+  n8n, Wazuh ...) via `lab_patch_protected()`, extended with `lab_settings` `patch_protected` (comma separated).
+- security updates (not kernel) on a guest whose disks can be snapshotted (LVM-thin, ZFS, RBD, btrfs, qcow2):
+  `apt-get update`, simulate (removals or a broken dpkg → skip), run the host's health checks,
+  `pct|qm snapshot syndex_patch_<date>`, `apt-get install --only-upgrade <those packages>`, re-run the checks (up to
+  ~4 min). A check that was up and is now down → roll the snapshot back and start the guest. The newest snapshot is
+  kept until the next successful run. Two failures stop automatic changes for the rest of the run.
+- kernel security updates, a pending reboot, security updates where no snapshot is possible, and non-security updates
+  waiting over `patch_other_after_days` (30) become one repair-plan approval per host (`kuma_gate`, agent `patch`, at
+  most `patch_max_plans` per run, not repeated within 6 days): `apt-get dist-upgrade` and, if needed, a reboot one
+  minute after `PLAN_OK`. The agent waits 15 minutes for an answer; after that the plan is a late plan in the Inbox
+  for 24 h.
+- every host gets a `lab_patch_run` row (`lab_view('patch_runs')`, `patch_agent.py --report [RUN_ID]`). Applied
+  packages queue a re-check of the host's open Wazuh CVE findings for those packages, so the Wazuh agent closes the
+  ones now fixed.
+
+`lab_settings` `patch_mode`: `dry_run` (default: read-only, records what it would do), `apply`, `off`. The timer
+always passes `--apply`; it only applies with `patch_mode = 'apply'` and an open maintenance window.
+
+```bash
+python3 tools/patch_agent.py                      # dry run now (read-only), prints the report
+python3 tools/patch_agent.py --report             # latest recorded run
+python3 tools/patch_agent_selftest.py             # offline decision tests
+# on the database host, in the Syndex database (db.name):
+#   UPDATE lab_settings SET value = 'apply' WHERE key = 'patch_mode';
+```
+
+Patch-agent writes (`patch_*` actions) are refused through the hub; only the lab token on the worker host writes
+them.
+
+## Repair approvals
+
+The Wazuh agent investigates incoming alerts, and the Dispatcher investigates health check incidents (auto-dispatched)
+and any other Inbox item, before requesting an executable repair. Both can start a Docker container confirmed stopped
+after an out-of-memory kill; the Dispatcher also uses the standard templates below for an exited container or a
+failed systemd unit. The plan shows the target,
+evidence, exact command, precondition, verification and what happens if verification fails. A plan approval can be
+claimed once. The command checks the same container again before starting it.
+
+One ping per issue: when no fixed template matches, the agent writes its own plan (`proposed_fix`: host, one script
+that re-checks its preconditions → `PLAN_STALE`, makes the change, verifies → `PLAN_OK`). Investigation is read-only
+(`ssh_check` → `wazuh-ssh-guard`); the script runs only after the owner (`site.owner`) approves it in the
+shared queue. Repair plans (templates and agent-written) run as the `agent` login, not under `sudo sh`; each command
+that needs root uses `sudo -n` (root-login hosts without sudo get a pass-through shim). Disk-wiping scripts are
+dropped. If an approved plan ran and failed, the agent re-investigates once (`AI Retry` / `Wazuh Retry Analyst`, own
+read-only tool budget `<exec>:retry`) and may ask for one different plan. Once the owner has answered a plan, the
+outcome is shown in the app. A guarded repair plan stays available in the Inbox after the waiting
+workflow ends. On approval, the plan rechecks its preconditions before changing anything. If it
+stops because the situation changed, re-investigate to prepare a new plan for approval.
+One-off command approvals still use the configured timeout.
+
+No deadline for self-checking plans: the agent waits `approval_timeout_minutes` (Settings, "Live wait"), then stops
+waiting, but a non-Wazuh repair plan containing `PLAN_STALE` stays in Approvals (`kuma_pending_plans`, `saved: true`, no
+countdown) until it is answered, superseded by a newer plan for the same host+service, or its health incident is
+resolved or snoozed. The Dispatcher's report then says the plan waits in Approvals (`plan_saved`), which neither
+notifies nor triggers a re-investigation. Approve on a saved plan runs it as `run_late`; Deny dismisses it. After a late
+run (`kuma_late_result` → `kuma_late_followup`): `PLAN_OK` acknowledges the health incident; `PLAN_STALE` or a failed
+verification while the incident is still open queues the Dispatcher again on the same item ("Auto: late plan
+follow-up", the plan's output attached) to find out why and propose a corrected plan, or report `not_needed` (no
+notification); an incident that resolved meanwhile ends it silently. Wazuh plans keep their own path (Inbox
+"Approve and run", `approve_saved_plan`).
+A Wazuh finding still open after its plan was answered (`analysis.plan_decided`: repair failed or declined)
+stays in the Inbox with close-out buttons, since the agent will not ask again.
+
+The Dispatcher (Inbox → Dispatch agent) works the same way: read-only `ssh_check`, one `proposed_fix` → repair plan
+approval, one retry after a failed run. Its report carries `plan_decided`; the Android app skips the "dispatch
+finished" notification for it. Shared plan helpers: `n8n/agent_fix_plan.js` (inlined by `lab_build.py`; the Wazuh
+workflow carries an inline copy).
+
+### Dispatcher decision timing and fast-path trial
+
+The Dispatcher reads the latest typed check observation, related failures, verified placement, linked wiki revisions,
+and recent incident history at claim time. The dispatch row records `created_at`, `started_at` (queue reservation),
+`investigation_started_at`, `evidence_ready_at`, and `decision_at` (first Inbox report or prepared plan summary).
+Use `kuma_command.requested_at` and `decided_at` for the separate approval stage. The LLM gateway writes
+`llm_timing` records for role and endpoint wait, upstream headers and first byte, completion, and fallback attempts.
+Each gateway request has its own ID. Callers can supply `X-Syndex-Trace: n8n:<execution-id>` to attach an execution ID.
+
+The `lab_settings.dispatcher_health_fast_path` setting defaults to `off`. Set it to `shadow` to record a candidate in
+`lab_dispatch.fast_assessment` while the normal Dispatcher handles the incident. Candidates use only existing start
+templates for an exact, freshly observed failed systemd unit or an unexpectedly exited container. Conflicting,
+missing, stale, or recurring evidence goes through the normal investigation. Compare shadow candidates with the
+normal result before considering `on`. In `on` mode a matching candidate can publish an approval request using
+the template. The owner must approve it even if automatic repair is enabled. Set the value to `off` to disable it.
+
+The hub surfaces the requests and results. The Android app polls for notifications and opens the plan for review.
+The Wazuh, Dispatcher and shared approval workflows send no Gotify messages. Apply the SQL before activating
+new workflows, and update the Android app to get the plan review experience.
+
+### Automatic repair
+
+When an operator enables `auto_repair`, `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
+`sql/kuma_agent.sql` rebuilds the text and compares; the names date from the retired Kuma agent, the gate serves
+every agent):
+
+- `container_start:<name>` / `unit_start:<unit>.service` from `templatePlan` (`n8n/agent_fix_plan.js`): start one
+  exited container / failed unit, `PLAN_STALE` if the state changed, verify running/healthy. The Dispatcher picks
+  these when starting the target is the whole fix.
+- the Overseer's CMDB change set (`cmdbPlan`, database metadata, applied and verified in one transaction).
+
+Protected hosts and names never qualify (same list as `permittedRepairTarget`). One automatic attempt per
+host+script every 6 h, at most 6 per hour overall. Auto-approved rows carry `note = 'auto: <policy> ...'`. New
+installs seed `off`, and upgrades preserve the configured value. Set it to `on` or `off` with
+`UPDATE kuma_agent_settings SET value = 'off' WHERE key = 'auto_repair';` (substitute `on` to enable it). After changing a template or the
+policy, pipe `node n8n/agent_fix_plan_test.js` into `psql -X -q -f -` against the Syndex database on the database
+host; every row must say `pass = t`.
+
+## Wazuh vulnerability alerts without an LLM run
+
+`wazuh_ingest` calls `wazuh_vuln_shortcut` (`sql/wazuh_agent.sql`) before queueing a vulnerability-detector group
+(rules 23503-23507). It writes the verdict itself, with `analysis.policy` saying why:
+
+- `kernel_in_container`: linux-image/headers/modules CVE on a host whose running kernel (CMDB) is `-pve` →
+  false_positive.
+- `covered_by`: same package version on the same host already has an open needs_action finding whose CVE Wazuh rates
+  at least as severe → `known`, re-decided on every event (a new version goes to the analyst).
+- `same_cve_version`: same CVE + package version judged false_positive (LLM, confidence ≥ 0.8) on another host in 30
+  days → false_positive. Kernel packages only when this host runs that kernel ABI.
+
+Groups that still reach the analyst get `wazuh_cve_context`: earlier verdicts for the same CVE and the same package
+version, and the CVE research bundle cached per CVE for 7 days (`wazuh_cve_research`).
+
+## Inbox bundles
+
+Wazuh findings that share a CVE package (any host) or a non-CVE rule show as one bundle card
+(`kind='wazuh_bundle'` in `lab_attention()`, key `wazuh_bundle_key`) with bulk buttons (`wazuh_bulk`: watch / snooze
+/ reanalyze / known / fp, with undo). A CVE the analyst reports with `patch_available:false`, no plan and severity
+below high is put on the weekly patch check without an Inbox item (`analysis.awaiting_patch`). A failed analysis is
+retried once automatically after 30 min (`wazuh_retry_pending`); only a second failure reaches the Inbox. The Android
+app sends one summary notification when a poll finds more than two new items.
+
+High, critical and unclassified CVEs get an automatic CVE record and SearXNG search before triage. The analyst checks
+vendor workarounds and evaluates reversible containment against the affected host. An approval-ready mitigation
+records the source, host evidence, service impact, verification and rollback. Findings with incomplete research or
+only a manual option stay open. A verified mitigation triggers weekly patch checks until the fixed build is installed
+and the mitigation is removed.
+
+## ntfy notifications
+
+Open **Settings → Operations → ntfy notifications** as an admin. Enter your ntfy server's base URL and the topic you
+subscribe to in your ntfy client. Save the settings, then select **Send test notification**. For a protected topic,
+enter an ntfy access token with publish permission. The hub stores the token in its private data volume.
+
+Enable automatic notifications to receive a summary of new approvals and Inbox items with a link to the hub. The hub
+checks once a minute and uses the first successful check as its starting point. Test notifications work while
+automatic delivery is off.
+
+## API and MCP for shell agents
+
+Make a token on Settings → API tokens (admins), or on the hub host:
+`docker exec <hub.container> python server.py token create <name> read|write` (`list`, `revoke <name>`). Tokens live
+hashed in `data/api_tokens.json`; the value is shown once.
+
+- **read**: every view and read-only action (`history`, `run`, `kuma_detail`, `kuma_monitor`, `kuma_stats`, Wazuh
+  `detail`, `events`).
+- **write**: also dispatch, ack, notes, Wazuh close-outs. No token can approve/deny repair plans, change settings,
+  decide Scout findings or manage accounts/tokens (`TOKEN_DENY` in `hub/server.py`).
+
+MCP (streamable HTTP, JSON replies) at `/mcp`:
+
+```bash
+claude mcp add --transport http syndex https://agents.example.net/mcp --header "Authorization: Bearer sdx_..."
+```
+
+Read tools: `lab_brief` (start here: every open item sorted into act_now / needs_<owner> / agent_problems /
+likely_resolved / in_progress / patchable / waiting_on_vendor / scheduled, checked against live health check state, the Wazuh
+group's last alert and snooze/patch/plan state; under 8k chars), `brief_section`, `inbox`, `incidents_search`,
+`incident_get`, `agents_status`, `agent_health` (recurring failures, LLM/tool errors, budgets, rate limits),
+`agent_history`, `agent_run`, `changes` (reboots, outages, plans, CMDB health flips), `howto` (SSH route,
+guest/node, containers, restart/log commands, code location), `cmdb_summary`, `cmdb_search`, `cmdb_ci`,
+`cmdb_depends`, `topology`, `cmdb_gaps`, `devices`, `kuma_stats`, `kuma_monitor`, `wazuh_stats`, `wazuh_events`,
+`overseer`, `audit_log`, `infra_health` (feed summary with freshness; `kind=units|guests|storage|checks`),
+`containers` (derived health across hosts, default only restarting/unhealthy/exited with an error), `routes` (Traefik
+router → backend → CMDB CI → health check). Write tools: `incident_note` (tagged `[coding agent token:<name>]`),
+`incident_resolve` (only items in likely_resolved, evidence required), `reanalyze`, `ack_run`, `dispatch`,
+`wazuh_close`, `howto_note`. Brief, sections, health and changes are SQL (`sql/agent_api.sql`: `lab_mcp_items()`,
+`lab_mcp_brief()`, `lab_mcp_health()`, `lab_mcp_changes()`, `lab_mcp_infra()`, `lab_mcp_containers()`,
+`lab_mcp_routes()`, reached as `lab_view('mcp_*')`; `lab_view` itself lives there too).
+
+Infrastructure feeds and their sources (every reply carries `observed_at` / `refreshed_at`):
+
+| Feed | Source | Fresh |
+|---|---|---|
+| containers, running/failed systemd units (+ their TCP listen ports) | `lab_cmdb_observed_service` (`cmdb_worker.py discover --sweep`, `agents-cmdb-sweep.timer` on the worker host: every primary server answering SSH, vanished services dropped) | daily 04:20 |
+| Proxmox guests | `lab_cmdb_guest` (inventory import) | snapshot |
+| datastore placement, Traefik routes | `lab_cmdb_relation` (`tools/topology_refresh.py`, `agents-cmdb-topology.timer` on the jumphost) | 6 h |
+| CMDB health checks | `lab_cmdb_health` (`agents-cmdb-health.timer` on the worker host) | ~2 min |
+| selected backup and capacity checks | PBS snapshot freshness and verification, app database dumps, selected filesystem thresholds | per check |
+| pending updates (security vs other), reboot flag, running vs installed kernel | `lab_host_patch` (`cmdb_worker.py patches`, end of the sweep: `apt-get -s dist-upgrade`, read-only) | daily 04:20 |
+| TLS certificate expiry | `lab_tls_cert` (`cmdb_worker.py certs`, end of the sweep: every public hostname in the internal Traefik's Host rules, SNI probe at that Traefik) | daily 04:20 |
+
+`lab_brief` act_now also gets restarting/unhealthy containers (snapshot under 48 h old) and CMDB health checks that
+are down; agent_problems gets a stale (> 8 h) or failed topology refresh. Token writes (MCP and REST) are logged to
+`data/api_audit.jsonl`; `howto` code/deploy notes live in `data/howto.json` (seeded from `HOWTO_SEED`). Make one
+token per client so the audit log says who did what. Results over 40k chars are cut. REST works with the same header:
+`GET /api/lab/view?view=<overview|incidents|cmdb_*|topology|gaps|scout_devices|kuma|overseer|watchdog>&slug=<arg>`,
+`POST /api/lab/action`, `POST /wazuh/api/action`, `GET /wazuh/api/stats`.
+
+## Incident register
+
+Open `/incidents.html` for health check incidents (`INC-H-<n>`), Wazuh alert-group tickets (`INC-W-<group ID>`)
+and, from before Uptime Kuma was retired, Kuma outage tickets (`INC-K-<execution ID>`). Tickets link to the original
+record. The correlate view combines service, server, server type, severity, source, status, date range and text
+filters. Wazuh tickets represent groups, which may contain multiple alerts.
+
+The Inbox shows one card for a group of related health failures. Traefik routes
+with the same backend URL can share a card, and a matching service or host
+incident can carry both routes. Acknowledge the card to clear it from the
+Inbox. Individual check results and incident history remain in the register;
+if the parent recovers while routes still fail, the remaining routes regroup.
+
+Apply `sql/incidents.sql` after the three base schemas. The incident view reuses the authenticated `labagent-view`
+webhook, so there is no n8n workflow change to publish. Its source records remain authoritative for history and
+retention. `lab_incident_monitor` maps the old Kuma monitor names to services and addresses (history only).
+`lab_incident_host` maps hostnames and alternate addresses to a canonical server. Seed it in `site/sql/` and update
+it when targets move. For Wazuh alerts, service attribution comes from structured alert
+fields or a known service rule. Host-wide and package alerts may have no service.
+
+### Watchdog
+
+The hub exposes `/readyz` for uptime monitors. It returns 200 only when the n8n/Postgres view answers and the
+collector and native checks have reported recently. The container uses process liveness at `/healthz`.
+
+Monitor readiness every 60 seconds from outside the network Syndex watches. `tools/offsite_watchdog.py` with
+`tools/systemd/syndex-offsite-watchdog.*` does that on a host that runs its own Uptime Kuma: it sends through that
+Kuma's Pushover notification (`watchdog.kuma_db`, `watchdog.notification`), alerts after two failures and sends one
+recovery notification. It needs `siteconf.py` and the site config next to it (`/usr/local/lib/syndex/`). Use only one
+notification-producing watchdog if you move this check into Kuma later. The Android app has its own watchdog too.
+
+Run `python3 tools/check_agents.py` from a machine outside n8n with the repository's token files and a read-scoped
+n8n API key. It exits nonzero if the Wazuh schedule is stale, the collector has stopped syncing an enabled agent, or
+an Agents, Wazuh or Kuma endpoint fails. It uses the collector's stored sync times because successful collector
+executions are not retained in n8n. Call it from an independent scheduler or monitor, and keep its credentials in
+files readable only by the check's account.
+
+### Priority service recovery
+
+Health check specs can set `critical = true`. A priority outage that stays down for 45 minutes escalates once,
+including after acknowledgement. Any other outage escalates once after `health_escalate_hours` (`lab_settings`,
+default 6), so acknowledging an incident never silences it for good. The Dispatcher revisits a still-failing priority
+check once if the investigation failed, the plan expired, or the plan outcome disagrees with the probe. Recovery is
+recorded after the health check passes. The Overview shows priority incident recoveries and their elapsed time.
+
+`tools/jellyfin_recovery.py` (`tools/systemd/syndex-jellyfin-recovery.*`, optional) is an example of a narrow,
+fixed recovery outside the agents: on the Docker host it starts the `jellyfin` container only after a recent OOM kill,
+checks the pause window with a read-only Syndex credential (`LoadCredential=syndex-read`), allows one attempt per six
+hours and waits for the public health endpoint (`jellyfin_recovery.health_url`). Its journal records the attempt.
+Pause it with `systemctl disable --now syndex-jellyfin-recovery.timer`.
+
+## Backups and restore tests
+
+Syndex watches Proxmox Backup Server stores with `backup` health checks (allowlisted in `health.pbs_stores`): snapshot
+age and last verification per guest and store. VMIDs can repeat across nodes in one namespace, so set `guest_name`
+to match the backup note (`{{guestname}}`; a note that starts with the name counts). Checks marked `enabled = false`
+document copies no job makes yet. See [health/README.md](../health/README.md).
+
+- **Network-mount guard.** A snapshot backup of a container freezes it and `syncfs`es every mount, NFS included. An
+  NFS server that stops answering stalls that freeze forever, and vzdump has no per-guest timeout, so one dead NFS
+  share can hang a whole job and leave the remaining guests without a copy. `tools/vzdump_netmount_guard.sh`
+  (installed as `/usr/local/bin/vzdump-netmount-guard`, vzdump job option `script`) probes each NFS/CIFS mount in the
+  container at `backup-start` with a 15 s limit and fails only that guest when one does not answer, so the job moves
+  on.
+- **Restore test.** `syndex-restore-test.timer` (first Wednesday of the month, 10:00) on a Proxmox node that sees the
+  PBS storage (`restore_test.node`) runs `tools/restore_test.py`: restores the newest snapshot (store
+  `restore_test.store`) of the next guest in `restore_test.rotation` to VMID 9990 on `restore_test.target` (tag
+  `syndex-restore-test`), removes NICs, USB/PCI passthrough and raw `lxc.*` lines, boots it, waits for systemd
+  `running`/`degraded` (CT) or the guest agent (VM), then destroys it. Leave guests with PCI passthrough out of the
+  rotation. The result goes to `/var/lib/syndex-restore-test/result.json` (history in `history.jsonl`); an
+  `artifact` check with `dataset = "restore-test"` (allowlisted in `health.artifact_datasets`, read through
+  `syndex-ro`) is down when the last run failed or no run passed in 38 days. Run one now:
+  `systemctl start syndex-restore-test` or `python3 /usr/local/lib/syndex/restore_test.py --guest <name>`
+  (`--dry-run` plans only).
+
+Install on that node: copy `tools/vzdump_netmount_guard.sh` to `/usr/local/bin/vzdump-netmount-guard` and
+`tools/restore_test.py` to `/usr/local/lib/syndex/`, the two `tools/systemd/syndex-restore-test.*` units to
+`/etc/systemd/system/`, `systemctl enable --now syndex-restore-test.timer`, then `tools/ro_probe.sh --apply` on that
+node and the PBS hosts, `tools/deploy.sh worker` and `tools/deploy.sh health`.
+
+## Infrastructure inventory
+
+The Inventory view at `/inventory.html` lists servers, service instances and Proxmox guests. A service instance is a
+name on a specific server. Inventory rows link to correlated incidents, and the same host aliases are used by ticket
+search. Kuma mappings take precedence over conflicting names in the declared inventory.
+
+The inventory combines:
+
+- current Kuma service mappings and service names from retained Wazuh alerts
+- declared Ansible hosts and groups
+- Proxmox nodes and guests reported by the cluster API
+- Docker containers and running or failed systemd units reported by known SSH targets
+
+The page shows observed timestamps and unreachable probes. A failed service probe preserves the last successful
+observations. Guest-to-server identity stays separate where the guest's address has not been verified.
+
+Refresh with explicit, known discovery targets:
+
+```bash
+python3 tools/collect_inventory.py proxmox 192.0.2.7 192.0.2.10 > proxmox.json      # your Proxmox nodes
+python3 tools/collect_inventory.py services 192.0.2.23 > services.json              # hosts to refresh
+python3 tools/import_inventory.py --ansible path/to/inventory.yml --proxmox proxmox.json --services services.json \
+  | psql -X -v ON_ERROR_STOP=1 -f -                                                  # against the Syndex database
+```
+
+Include each host you want refreshed in the services command. The Ansible importer requires PyYAML and reads name,
+address and group membership. Each import is one transaction. Run it after applying `sql/incidents.sql`.
+
+### Failed units and errored containers
+
+The daily sweep (04:20, `agents-cmdb-sweep.timer` on the worker host) records every failed systemd unit and every
+restarting / unhealthy / exited-with-error container (`docker ps` status text, so an `Exited (0)` one-shot is not an
+error). One `kind = "inventory"` check, typically `server:<worker address>#failed-units`, turns all of them into
+**one** `INC-H` incident ("Failed units / containers: N failed"), evaluated hourly by the hub
+(`lab_inventory_eval` in `sql/health.sql`), not by the worker; the anchoring server's own health is unaffected. A new
+failure updates that incident's detail instead of opening another; it resolves after two clean evaluations. Hosts the
+latest sweep no longer reaches (rows 36 h older than it) are left out.
+
+Intended failures go in that check's `except = [{ host, name, reason }]` (`*` wildcard; unit names without
+`.service`), then `tools/deploy.sh health`. `infra_health kind=units` and the containers feed hide them too
+(`excepted` counts, container health `excepted`). Fix real ones on the host; for a unit an LXC cannot run (apparmor,
+zfs, kernel modules), `systemctl mask` it rather than listing it. To re-check now, run
+`systemctl start agents-cmdb-sweep.service` on the worker host; the next hourly evaluation picks it up.
+
+## Syndex Overseer
+
+Main job: CMDB steward. Every 2 h (`CMDB patrol`) `lab_overseer_cmdb_next` picks ONE configuration item with open
+gaps or unverified relations (heaviest first, each CI at most once a week, max 12 a day). The agent reads it with
+`cmdb_lookup` (Postgres tool → `lab_overseer_cmdb_lookup`), checks the hosts read-only (`ssh_check`: `qm/pct config`,
+MACs, ARP, ports) and answers with `cmdb_changes` (approve / reject / add / retire relations, resolve / dismiss /
+re-discover gaps). Build plan turns them into one repair plan on the database host that runs
+`lab_overseer_cmdb_apply`: pre-check (`PLAN_STALE`), apply via `lab_cmdb_operation` as actor `overseer`, re-read,
+`PLAN_OK`, all in one transaction. Host-side fixes (cloned guests sharing a MAC) come back as exact commands for the
+owner.
+
+Second job: errors in Syndex itself also go to `syndex-overseer`: page crashes and swallowed load errors
+(`common.js` `reportError`/`oops` → `POST /api/error`), failed or error-carrying API replies (`server.py`
+`report_error`), and failed `labagent-hub` / `labagent-dispatcher` runs (n8n Error Trigger). The server rate-limits
+(same message once per 10 min, 30/h); `lab_overseer_report` dedupes (same error once per 6 h, one run at a time, 12 a
+day). The agent investigates read-only and sends one plan through `lab-ssh-guard` (agent `overseer`), so it reaches
+the phone like every other plan. Code bugs come back as repo recommendations. `tools/preview.py` sets `OVERSEER_OFF`.
+Log: Agents page → Overseer log.
+
+## Syndex Scout
+
+Nightly grunt (`syndex-scout`, `sql/scout.sql`). A 15-minute schedule asks `lab_scout_start` whether it is time
+(Settings: `scout.enabled`, `scout.run_at`, default 01:00 local time, once per night, 3 h catch-up window). The local
+time zone is UTC. "Run now" (Settings page,
+Agents page → hub action `scout_run` → webhook) skips that check.
+
+1. Sweep: `nmap -sn -T4 <net> -oX - | grep -oE …` per network (`scout.networks`, set on the Settings page; the
+   seed in `sql/scout.sql` holds the example ranges) on the jumphost through **wazuh-ssh-guard** (read-only; nmap allowed only with
+   -sn/-sT/-F/-p/--top-ports/-Pn/-n/-T2-4/-oX -/-oG - on /24 or smaller).
+2. `lab_scout_ingest`: sightings (MAC, vendor, DNS). Health-check reaches count as seen. Unknown answering addresses
+   → `new` finding (auto-added as `server:<ip>` when `scout.auto_add`). A known device that the Scout once saw alive
+   and that stays silent → `missing` after `scout.missing_after` nights, `removal` after `scout.remove_after`
+   (`scout.removal`: ask / never / auto). Devices never seen alive (dark DHCP reservations etc.) are never flagged. A
+   sweep with < 5 answers skips all of this.
+3. AI polish (`scout.polish`): read-only tools (`cmdb_lookup`, `ssh_check`, knowledge). Returns JSON;
+   `lab_scout_apply` writes names/descriptions as actor `scout`, never over text a person wrote.
+4. Inbox: open `new`/`missing`/`removal` findings are attention items (slug `scout`) → phone notification. Buttons →
+   `scout_decide` (approve/dismiss). Removal is soft: `lab_cmdb_retired` hides the CI from `lab_cmdb_keys()` and
+   retires its relations; the CI inspector has Restore; an answering device is restored.
+
+## Wiki and the wiki agent
+
+`cmdb.html#/wiki` (top bar: Wiki) is laid out like a Confluence space: a page tree (parent pages; top-level pages sit in category
+folders from their tags: infra, network, storage, media, home, ai, ...), breadcrumbs, an "On this page" outline, child pages,
+related CMDB items with their health, history with compare/restore, and panels (`> [!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!DANGER]`).
+It holds markdown pages in Postgres (`sql/wiki.sql`: `lab_wiki_page`, every save a row in
+`lab_wiki_revision`). `[[Page]]` / `[[Page|label]]` link pages (missing ones show red and offer "Create"), `[[ci:<cmdb key>]]`
+links a CI; the CI inspector lists the pages that link it and Ctrl K searches the wiki too. Search is Postgres full text
+(`simple` config) plus a title/body substring match. Saves carry `base_rev`, so a stale editor gets a conflict instead of
+overwriting a newer edit; delete is soft (filter "Deleted", Revert restores). MCP: `wiki_search`, `wiki_get` (read),
+`wiki_save` (write token).
+
+The wiki agent (`syndex-wiki`, built by `n8n/lab_build.py`) ticks every 15 min. `lab_wiki_next()` runs it only when
+Settings > Wiki agent allows (on/off, hours, interval, pages per run, daily cap) and no other agent ran or dispatch was
+active in the last `wiki.idle_minutes`. It checks each page with read-only Syndex MCP tools and `lab_wiki_review()` stores
+`ok`, `updated` (a revision by `wiki-agent`, revertible) or `flagged` (note on the page). Pages marked "Lock from agent"
+are never edited, and a proposed body under a third of the old length is refused. Its model is the `wiki` role under
+Settings > AI models; the hub gateway (`llm_acquire` in server.py) runs that role one call at a time and, being low
+priority, makes it wait while any normal-priority role has a call in flight (`max_concurrent`, `low_priority`,
+`queue_seconds` per role, editable there for every role).
+
+CMDB changes feed the wiki (`lab_wiki_cmdb_changed`, a trigger on `lab_cmdb_history`): a relationship change, edit,
+retire/restore or alias on a CI queues every page that links it (`due_at`, checked first, at most once a day per page;
+daily discovery sweeps and health flips do not count), and a server or guest seen for the first time gets a page tagged
+`stub` that the agent fills from the CMDB (the tag goes once it does). Coding agents keep Syndex current through MCP:
+`wiki_save`, `cmdb_note` (name, description, troubleshooting) and `cmdb_relate` (add links as probable / source
+coding-agent, or retire them), as the MCP instructions tell them. `tools/wiki_ingest.py <docs dir>` is the one-time
+importer for a `<service>/notes/*.md` docs tree (one page per service, generated files skipped, matching CIs linked).
+
+## Accounts
+
+- Owner: `DASHBOARD_USER`/`DASHBOARD_PASSWORD` in the hub's `.env`. Always admin, and cannot be changed from the page.
+  Changing that password signs everyone out.
+- Other accounts are managed at Settings → Accounts. They are stored in `data/users.json` on the hub host
+  (`<hub.compose_dir>/data`, mounted at `/app/data`, mode 600, scrypt hashes).
+- Roles:
+  - `admin`: everything, including managing accounts.
+  - `viewer`: every page and view, but `/api/lab/action` and `/wazuh/api/action` return 403 "View-only account". A
+    viewer can still change their own password (Settings → My account).
+- Sessions: the cookie names the account. A password change, role change or removal ends that account's sessions,
+  except that your own password change keeps the session you made it from.
+- Basic auth works for every account; the Android app uses it, and the result is cached for 5 minutes.
+- Actions carry `by` = the signed-in account. The server overwrites whatever the page sends.
+- Endpoints: `GET /api/me`, `GET /api/users` (admin), `POST /api/users {op: create|role|password|delete, name, role,
+  password, current}`.
+
+
+## Read-only probe policy
+
+Container, unit and root filesystem checks work with the installed `syndex-ro` probe. To enable named mounts,
+backup stores or artifact datasets, put the policy on the host being probed. Create `/etc/syndex-ro.conf` owned by
+root with mode 0600. It is sourced by Bash as root.
+
+```bash
+DISK_MOUNTS[example-shared]=/srv/example-share
+DISK_TYPES[example-shared]=nfs,nfs4
+BACKUP_STORES[example-backups]=". example-cluster"
+ARTIFACT_PATHS[example-web-db]=/srv/example-backups
+ARTIFACT_PATTERNS[example-web-db]='web-*.sql.gz'
+```
+
+Use the same names in your private health check definitions. List the backup stores, namespaces and artifact
+datasets in `site/syndex.toml` as well. A probe without policy declines site-specific disk, backup and artifact
+requests. The built-in `restore-test` dataset uses the installed restore-test service.

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uptime Kuma · Syndex</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M3 12h4l3-8 4 16 3-8h4' fill='none' stroke='%23eb6834' stroke-width='2.5'/></svg>">
+<link rel="stylesheet" href="/common.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+<main>
+  <section class="agent" id="hero" style="cursor:default;--c:var(--s2)"></section>
+  <section id="apprsect"><div class="sect-title"><h2>Commands waiting for approval</h2><span class="sub" id="modeline"></span></div><div id="appr" style="margin-top:12px"></div></section>
+  <section class="kpis" id="kpis"></section>
+  <div class="grid21">
+    <div class="card"><h2 id="attention">Needs your attention</h2><p class="sub">Urgent results, failed runs, and alerts the agent could not investigate.</p>
+      <div id="bulk"></div><div class="inbox" id="att"></div></div>
+    <div style="display:grid;gap:20px;align-content:start;min-width:0">
+      <div class="card"><h2 id="down">Down right now</h2><p class="sub">Last Kuma alert per monitor was DOWN</p><div class="list" id="downl"></div></div>
+      <div class="card"><h2 id="muted">Muted monitors</h2><p class="sub">No attention items while muted; alerts are still logged and agents still run.</p><div class="list" id="mutedl"></div></div>
+    </div>
+  </div>
+  <div class="grid3">
+    <div class="card"><h2>Alerts per day and how they were handled</h2><p class="sub">Last 30 days</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
+    <div class="card"><h2>How alerts ended</h2><p class="sub">All time</p><div class="chart sm"><canvas id="cOut"></canvas></div><div class="legend" id="lOut"></div></div>
+    <div class="card"><h2>Agent investigations</h2><p class="sub">Checked by an independent probe after the agent finished</p><div class="chart sm"><canvas id="cRes"></canvas></div><div class="legend" id="lRes"></div></div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>Noisiest monitors</h2><p class="sub">DOWN alerts, all time</p><div class="chart"><canvas id="cMon"></canvas></div></div>
+    <div class="card"><h2>When things break</h2><p class="sub">DOWN alerts by hour of day (Copenhagen)</p><div class="chart"><canvas id="cHour"></canvas></div></div>
+  </div>
+  <div class="card"><h2>Monitors</h2><p class="sub">Click for history and notes</p>
+    <div class="tablewrap"><table><thead><tr><th>Monitor</th><th>State</th><th class="num">Down alerts</th><th class="num">Agent runs</th><th class="num">Open</th><th>Last alert</th></tr></thead><tbody id="mons"></tbody></table></div></div>
+  <div class="card"><h2 id="every">Every alert</h2><p class="sub">One row per Kuma notification. Investigations can be replayed command by command.</p>
+    <div class="toolbar"><div class="chips" id="chips"></div><input class="search" id="q" placeholder="Search monitor, title…"></div>
+    <div class="tablewrap"><table><thead><tr><th>When</th><th>Monitor</th><th>What happened</th><th class="num">Time</th><th></th></tr></thead><tbody id="runs"></tbody></table></div></div>
+  <div class="card"><h2>Gated commands</h2><p class="sub">Commands the safety filter flagged, and what you decided</p>
+    <div class="tablewrap"><table><thead><tr><th>When</th><th>Agent</th><th>Host</th><th>Command</th><th>Status</th></tr></thead><tbody id="cmds"></tbody></table></div></div>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script>
+shell('kuma');
+let data = null, filter = 'all';
+const GROUP_C = { 'Agent investigated': '--s2', 'Agent failed': '--critical', 'Not investigated': '--s4', 'Short blip': '--s1', 'Host reboot': '--s7', 'External outage': '--s5', 'Back up': '--good', 'In progress': '--s3', 'Other': '--neutral' };
+const RES_C = { 'Verified up': '--good', 'Claimed fixed': '--s3', 'Needs a human': '--s4', 'Still down': '--critical', 'Failed / no report': '--neutral' };
+const CMD_C = { pending: '--warning', approved: '--good', denied: '--critical', expired: '--neutral', blocked: '--critical', auto: '--s1' };
+let ov = null;
+async function refresh(fresh) {
+  try { [data, ov] = await Promise.all([view('kuma', null, fresh), view('overview', null, fresh)]); LAB.last = Date.now(); LAB.failed = false; render(); } catch (e) { LAB.failed = true; oops(e, 'Kuma page'); toast('Could not load: ' + e.message, { err: true }); }
+}
+function applyHash() {
+  const h = decodeURIComponent(location.hash);
+  const f = h.match(/^#f=(.+)/); if (f && data) { filter = f[1]; renderRuns(); $("#every").scrollIntoView({ behavior: 'smooth' }); }
+  const sec = h.match(/^#(attention|down|muted|every)$/); if (sec) setTimeout(() => document.getElementById(sec[1]).scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+}
+window.addEventListener('hashchange', applyHash);
+LAB.refresh = refresh; LAB.redraw = () => data && render();
+
+function render() {
+  const d = data, k = d.kpi, a = agentBy('kuma'), m = a.meta || {};
+  $('#hero').innerHTML = `<div class="head"><div class="ico">${ICONS.pulse}</div><div style="flex:1"><h3>${esc(a.name)}</h3><p class="desc">Kuma checks whether an outage is ongoing, investigates local evidence, and requests approval when a supported repair is available. A separate monitor probe checks recovery.</p></div></div>
+    <div class="meta"><span class="pill ${m.active ? 'on' : 'off'}">${m.active ? 'active' : 'inactive'}</span>${(m.running || []).length ? `<span class="pill run">${m.running.length} running now</span>` : ''}${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}<span class="pill">${m.node_count || '?'} nodes</span><span>tracking since ${clock(k.first)}</span></div>`;
+  $('#modeline').innerHTML = `Mode: <b>${d.approval_mode === 'ask' ? 'ask me' : 'block'}</b> · <a href="#" id="mode">${d.approval_mode === 'ask' ? 'switch to block (old behaviour)' : 'switch to ask me'}</a> · timeout ${d.approval_timeout} min`;
+  $('#mode').onclick = e => { e.preventDefault(); doAct({ action: 'kuma_set_mode', mode: d.approval_mode === 'ask' ? 'block' : 'ask' }, 'Mode changed'); };
+  if (!$('#appr').querySelector('.appr:focus-within')) { $('#appr').innerHTML = approvalsHTML(d.pending, d.approval_timeout); wireApprovals($('#appr'), () => refresh(true)); }
+
+  $('#kpis').innerHTML = [
+    ['Alerts handled', num(k.runs), num(k.runs_24h) + ' in the last 24 h'],
+    ['Agent investigations', num(k.agent_runs), 'median ' + dur(k.median_agent_secs)],
+    ['Verified fixed', num(k.agent_ok), 'probe confirms service up'],
+    ['Handled without the LLM', num(k.handled_without_agent), 'blips, reboots, external outages'],
+    ['Needs attention', num(k.attention), 'not acknowledged', k.attention > 0],
+    ['Down now', num(k.down_now), 'monitors', k.down_now > 0],
+  ].map(([l, v, n, al], i) => `<a class="kpi ${al ? 'alert' : ''}" href="${['#f=all', '#f=agent', '#f=verified', '#f=nollm', '#attention', '#down'][i]}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+
+  const items = ((ov || {}).attention || []).filter(x => x.slug === 'kuma' && x.kind !== 'approval');
+  if (!document.querySelector('#att .ibx:focus-within')) {
+    $('#bulk').innerHTML = bulkHTML(items); wireBulk($('#bulk'), items);
+    $('#att').innerHTML = inboxHTML(items); wireInbox($('#att'), items);
+  }
+  $('#mutedl').innerHTML = (d.muted || []).length ? d.muted.map(x => `<div class="item" style="cursor:default"><span class="st" style="--c:var(--neutral)">muted</span><div class="ttl">${esc(x.monitor)}</div><button class="btn" data-um="${esc(x.monitor)}">Unmute</button>
+    <div class="det">${x.until ? 'until ' + clock(x.until) : 'forever'}${x.reason ? ' · ' + esc(x.reason) : ''}</div></div>`).join('') : '<div class="empty">None. Use “Mute” on an alert to silence a noisy monitor.</div>';
+  $('#mutedl').querySelectorAll('[data-um]').forEach(b => b.onclick = () => doAct({ action: 'kuma_unmute', monitor: b.dataset.um }, r => `Unmuted ${b.dataset.um}${r.changed ? ' · ' + r.changed + ' item(s) reopened' : ''}`));
+  $('#downl').innerHTML = d.down_now.length ? d.down_now.map(x => `<div class="item" data-m="${esc(x.monitor)}"><span class="st" style="--c:var(--critical)">down</span><div class="ttl">${esc(x.monitor)}</div><div class="when">${ago(x.since)}</div><div class="det">${esc(x.outcome)}</div></div>`).join('') : '<div class="empty">All monitors up.</div>';
+  $('#downl').querySelectorAll('.item').forEach(el => el.onclick = () => openMonitor(el.dataset.m));
+
+  const groups = Object.keys(GROUP_C).filter(g => d.daily.some(x => x.groups[g]));
+  bars('cDaily', d.daily.map(x => dayLabel(x.day)), groups.map(g => ({ label: g, data: d.daily.map(x => x.groups[g] || 0), backgroundColor: css(GROUP_C[g]) })), { stacked: true });
+  legend('lDaily', groups.map(g => [g, GROUP_C[g]]));
+  const oc = Object.entries(d.outcomes).sort((x, y) => y[1] - x[1]);
+  donut('cOut', oc.map(x => x[0]), oc.map(x => x[1]), oc.map(x => css(GROUP_C[x[0]] || '--neutral'))); legend('lOut', oc.map(x => [x[0], GROUP_C[x[0]] || '--neutral', x[1]]));
+  const rs = Object.entries(d.agent_results).sort((x, y) => y[1] - x[1]);
+  donut('cRes', rs.map(x => x[0]), rs.map(x => x[1]), rs.map(x => css(RES_C[x[0]] || '--neutral'))); legend('lRes', rs.map(x => [x[0], RES_C[x[0]] || '--neutral', x[1]]));
+  const mons = d.monitors.filter(x => x.down > 0).slice(0, 12);
+  bars('cMon', mons.map(x => x.monitor), [{ label: 'DOWN alerts', data: mons.map(x => x.down), backgroundColor: css('--s2') }], { horizontal: true });
+  bars('cHour', d.hours.map((_, h) => String(h).padStart(2, '0')), [{ label: 'DOWN alerts', data: d.hours, backgroundColor: css('--s2') }]);
+
+  $('#mons').innerHTML = d.monitors.map(x => `<tr class="click" data-m="${esc(x.monitor)}"><td>${esc(x.monitor)} <span class="small">${esc(x.type || '')}</span></td>
+    <td><span class="st" style="--c:var(${x.state === 'down' ? '--critical' : '--good'})">${x.state || '?'}</span></td><td class="num">${x.down}</td><td class="num">${x.agent}</td><td class="num">${x.attention || ''}</td><td class="small mono">${ago(x.last_at)}</td></tr>`).join('');
+  $('#mons').querySelectorAll('tr').forEach(tr => tr.onclick = () => openMonitor(tr.dataset.m));
+  renderRuns();
+  $('#cmds').innerHTML = d.commands.length ? d.commands.map(c => `<tr><td class="small mono" style="white-space:nowrap">${clock(c.requested_at)}</td><td>${badge(c.agent || 'kuma')}</td><td class="mono small">${esc(c.host || '')}</td>
+    <td><code class="mono small">${esc(c.command.slice(0, 200))}</code><div class="small">${esc(c.reason || '')}${c.note ? ' · note: ' + esc(c.note) : ''}</div></td><td><span class="st" style="--c:var(${CMD_C[c.status] || '--neutral'})">${esc(c.status)}</span></td></tr>`).join('') : '<tr><td colspan="5" class="empty">No command has needed approval yet.</td></tr>';
+}
+function renderRuns() {
+  const q = $('#q').value.toLowerCase();
+  // the same tests kuma_stats uses for its KPIs, so each number opens exactly its list
+  const VF = { all: ['All', () => true], agent: ['Agent investigations', r => ['agent_report', 'agent_error', 'no_outcome'].includes(r.outcome)],
+    verified: ['Verified fixed', r => r.outcome === 'agent_report' && (r.verified === 'up' || ['fixed', 'recovered_on_its_own', 'mitigated'].includes(r.agent_status))],
+    nollm: ['Handled without the LLM', r => ['blip', 'reboot_window', 'reboot_all_clear', 'reboot_dup', 'external_outage', 'not_investigated'].includes(r.outcome)],
+    open: ['Needs attention', r => r.attention && !r.ack] };
+  const gs = ['Agent investigated', 'Agent failed', 'Not investigated', 'Short blip', 'Host reboot', 'External outage', 'Back up'];
+  const test = VF[filter] ? VF[filter][1] : r => r.group === filter;
+  $('#chips').innerHTML = Object.entries(VF).map(([k, v]) => `<button class="chip" data-k="${k}" aria-pressed="${filter === k}">${v[0]}<span class="n">${data.runs.filter(v[1]).length}</span></button>`).join('') +
+    gs.map(g => `<button class="chip" data-k="${g}" aria-pressed="${filter === g}" style="opacity:.85">${g}<span class="n">${data.runs.filter(r => r.group === g).length}</span></button>`).join('');
+  $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderRuns(); });
+  const rows = data.runs.filter(r => test(r) && (!q || JSON.stringify(r).toLowerCase().includes(q))).slice(0, 250);
+  $('#runs').innerHTML = rows.map(r => `<tr class="click" data-id="${r.id}"><td class="small mono" style="white-space:nowrap">${clock(r.at)}</td><td>${esc(r.monitor || '?')}</td>
+    <td><span class="st" style="--c:var(${GROUP_C[r.group] || '--neutral'})">${esc(r.group)}</span> ${r.attention && !r.ack ? '<span class="tag crit">needs you</span>' : ''}<div class="small">${esc(r.title || r.msg || '')}</div></td>
+    <td class="num mono">${r.secs != null ? dur(r.secs) : ''}</td><td>${r.replay && (r.group === 'Agent investigated' || r.group === 'Agent failed') ? '<span class="tag">▶ replay</span>' : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">Nothing matches.</td></tr>';
+  $('#runs').querySelectorAll('tr').forEach(tr => tr.onclick = () => openKuma(tr.dataset.id));
+}
+$('#q').oninput = () => data && renderRuns();
+
+async function openKuma(id) {
+  history.replaceState(null, '', '#run' + id);
+  openDrawer(`Uptime Kuma · alert #${esc(id)}`, '<div class="empty">Loading…</div>');
+  try {
+    const [det, lab] = await Promise.all([act({ action: 'kuma_detail', id }), act({ action: 'run', slug: 'kuma', id }).catch(() => null)]);
+    const r = det.run;
+    const top = `<div class="card" style="border-left:3px solid var(${GROUP_C[r.group] || '--neutral'})"><h2>${esc(r.title || r.monitor || '')}</h2>
+        <dl class="kv">${r.alert_status === 0 ? `<dt>Incident</dt><dd>${incLink('INC-K-' + r.exec_id)}</dd>` : ''}<dt>Monitor</dt><dd>${esc(r.monitor || '?')} <span class="small">${esc(r.target || '')}</span></dd><dt>Kuma said</dt><dd>${esc(r.alert_msg || '')}</dd>
+        <dt>Outcome</dt><dd><span class="st" style="--c:var(${GROUP_C[r.group] || '--neutral'})">${esc(r.group)}</span>${r.agent_status ? ' · agent: ' + esc(r.agent_status) : ''}${r.verified ? ' · probe: <b>' + esc(r.verified) + '</b>' : ''}</dd>
+        ${r.ack_at ? `<dt>Acknowledged</dt><dd>${clock(r.ack_at)}${r.ack_note ? ' — ' + esc(r.ack_note) : ''}</dd>` : ''}</dl>
+        ${r.message ? `<div class="md" style="margin-top:10px">${md(r.message)}</div>` : ''}
+        <div class="actions" style="margin-top:12px">${r.attention && !r.ack_at ? '<button class="btn primary" id="kack">Acknowledge</button>' : r.ack_at ? '<button class="btn" id="kunack">Reopen</button>' : ''}<button class="btn" id="knote">Add note</button><button class="btn" id="kmon">Monitor history</button></div></div>
+      ${det.commands && det.commands.length ? `<div class="card"><h2>Gated commands in this run</h2>${det.commands.map(c => `<div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}\n<span class="dim">${esc(c.status)} · ${esc(c.reason || '')}${c.note ? ' · ' + esc(c.note) : ''}</span></div>`).join('')}</div>` : ''}
+      ${det.notes.length ? `<div class="card"><h2>Notes on ${esc(r.monitor)}</h2>${det.notes.map(n => `<p class="md">${md(n.body)} <span class="small">${clock(n.at)}</span></p>`).join('')}</div>` : ''}`;
+    if (lab && lab.run) { $('#dbody').innerHTML = runHTML(lab.run, top); wireReplay(lab.run); }
+    else if (r.attention && !r.ack_at) $('#dbody').insertAdjacentHTML('beforeend', '');
+    else $('#dbody').innerHTML = top + '<div class="small">No tool-call log for this run yet (the collector syncs every 2 min).</div>';
+    const b = (s, f) => { const el = $(s); if (el) el.onclick = f; };
+    b('#kack', async () => { if (await doAct({ action: 'kuma_ack', id }, 'Acknowledged', { action: 'kuma_unack', id })) closeDrawer(); });
+    b('#kunack', async () => { if (await doAct({ action: 'kuma_unack', id }, 'Reopened')) closeDrawer(); });
+    b('#knote', async () => { const t = await ask('Note on ' + r.monitor, 'Shown on every alert for this monitor, and given to the Dispatcher.', 'e.g. planned maintenance Fridays 02:00', 'Save', true); if (!t) return; if (await doAct({ action: 'kuma_add_note', monitor: r.monitor, id, body: t }, 'Saved')) openKuma(id); });
+    b('#kmon', () => openMonitor(r.monitor));
+  } catch (e) { $('#dbody').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+async function openMonitor(mon) {
+  openDrawer(esc(mon), '<div class="empty">Loading…</div>');
+  const d = await act({ action: 'kuma_monitor', monitor: mon });
+  $('#dbody').innerHTML = `<div class="actions"><button class="btn" id="mnote">Add note</button><button class="btn" id="mack">Acknowledge all open</button></div>
+    ${d.notes.length ? `<div class="card"><h2>Notes</h2>${d.notes.map(n => `<div class="item" style="cursor:default"><span></span><div class="md">${md(n.body)}</div><button class="iconbtn" data-del="${n.id}">✕</button><div class="det">${clock(n.at)}</div></div>`).join('')}</div>` : ''}
+    <div class="card"><h2>History</h2><div class="list">${d.runs.map(r => `<div class="item" data-id="${r.id}"><span class="st" style="--c:var(${GROUP_C[r.group] || '--neutral'})">${esc(r.group)}</span><div class="ttl">${esc(r.title || r.msg || '')}</div><div class="when">${ago(r.at)}</div></div>`).join('')}</div></div>`;
+  $('#dbody').querySelectorAll('[data-id]').forEach(el => el.onclick = () => openKuma(el.dataset.id));
+  $('#dbody').querySelectorAll('[data-del]').forEach(el => el.onclick = async e => { e.stopPropagation(); await act({ action: 'kuma_delete_note', note_id: el.dataset.del }); openMonitor(mon); });
+  $('#mnote').onclick = async () => { const t = await ask('Note on ' + mon, '', '', 'Save', true); if (!t) return; await act({ action: 'kuma_add_note', monitor: mon, body: t }); openMonitor(mon); };
+  $('#mack').onclick = () => doAct({ action: 'kuma_ack_monitor', monitor: mon }, r => `Acknowledged ${r.changed}`, r => ({ action: 'kuma_unack_ids', ids: r.ids }));
+}
+bootAgents().then(async () => { await refresh(); const m = location.hash.match(/^#run(\d+)/); if (m) openKuma(m[1]); else applyHash(); });
+setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#dlg').open && !$('#mdlg').open && !$('#theater')) refresh(); }, 15000);
+</script>
+</body>
+</html>

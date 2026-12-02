@@ -1,0 +1,823 @@
+/* Syndex hub - shared helpers: API, formatting, nav, approvals, run replay, drawer. */
+const LAB = { agents: [], charts: {}, last: 0 };
+
+const ICONS = {
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg>',
+  radar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 18.5 5.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>',
+  pulse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 10h8M8 13h5"/></svg>',
+  bot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg>',
+  hub: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><circle cx="4.5" cy="6" r="1.8"/><circle cx="19.5" cy="6" r="1.8"/><circle cx="12" cy="20.5" r="1.8"/><path d="M6 7l3.6 3M18 7l-3.6 3M12 15v3.7"/></svg>',
+};
+
+// Site values from the hub's site config (GET /api/site), loaded once; empty until siteReady resolves.
+const SITE = { owner: '', jumphost: '', root_hosts: [], hookshot_webhook: '', default_focus: '', n8n_url: '', hub_internal: '' };
+// SSH login shown in terminal prompts: agents log in as `agent` (commands run with sudo);
+// these hosts have no agent account and stay root (site config ssh.root_hosts, same list as lab-ssh-guard).
+const ROOT_HOSTS = SITE.root_hosts;
+const siteReady = fetch('/api/site').then(r => r.ok ? r.json() : {}).catch(() => ({})).then(d => {
+  const { root_hosts, ...rest } = d || {};
+  Object.assign(SITE, rest);
+  if (Array.isArray(root_hosts)) ROOT_HOSTS.push(...root_hosts);
+  return SITE;
+});
+const n8nHref = path => (SITE.n8n_url || '') + path;   // link into the n8n editor
+const sshPrompt = h => `${ROOT_HOSTS.includes(h) ? 'root' : 'agent'}@${esc(h || '?')}$`;
+
+/* Themes: a mode (light|dark, or follow the OS) and one palette per mode, all kept in localStorage.
+   Palettes live at the end of common.css; Settings > Appearance picks them, the ◐ button flips the mode. */
+const THEMES = {
+  dark: [
+    { id: 'syndex-night', name: 'Syndex Night', from: 'The house theme' },
+    { id: 'syndicate', name: 'Syndicate', from: 'Bullfrog’s Amiga classic, 1993' },
+    { id: 'dracula', name: 'Dracula', from: 'draculatheme.com' },
+    { id: 'nord', name: 'Nord', from: 'Arctic Ice Studio' },
+    { id: 'solarized-dark', name: 'Solarized Dark', from: 'Ethan Schoonover' },
+    { id: 'gruvbox-dark', name: 'Gruvbox Dark', from: 'morhetz/gruvbox' },
+    { id: 'tokyo-night', name: 'Tokyo Night', from: 'enkia/tokyo-night' },
+    { id: 'catppuccin-mocha', name: 'Catppuccin Mocha', from: 'catppuccin.com' },
+  ],
+  light: [
+    { id: 'syndex-day', name: 'Syndex Day', from: 'The house theme' },
+    { id: 'workbench', name: 'Workbench', from: 'AmigaOS 2.0 desktop' },
+    { id: 'solarized-light', name: 'Solarized Light', from: 'Ethan Schoonover' },
+    { id: 'github-light', name: 'GitHub Light', from: 'Primer' },
+    { id: 'gruvbox-light', name: 'Gruvbox Light', from: 'morhetz/gruvbox' },
+    { id: 'catppuccin-latte', name: 'Catppuccin Latte', from: 'catppuccin.com' },
+    { id: 'nord-light', name: 'Nord Snow Storm', from: 'Arctic Ice Studio' },
+    { id: 'rose-pine-dawn', name: 'Rosé Pine Dawn', from: 'rosepinetheme.com' },
+  ],
+};
+const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} };
+const osDark = matchMedia('(prefers-color-scheme: dark)');
+function themeNow() {
+  const pref = ['light', 'dark'].includes(lsGet('lab-theme')) ? lsGet('lab-theme') : null;
+  const mode = pref || (osDark.matches ? 'dark' : 'light');
+  const pick = m => { const v = lsGet('lab-palette-' + m); return THEMES[m].some(t => t.id === v) ? v : THEMES[m][0].id; };
+  return { pref, mode, palette: pick(mode), dark: pick('dark'), light: pick('light') };
+}
+function applyTheme() {
+  const t = themeNow(), r = document.documentElement, plain = t.palette === THEMES[t.mode][0].id;
+  if (t.pref || !plain) r.dataset.theme = t.mode; else delete r.dataset.theme;
+  if (plain) delete r.dataset.palette; else r.dataset.palette = t.palette;
+  return t;
+}
+/* setTheme(mode) with mode 'light' | 'dark' | null (follow the OS); setTheme(undefined, mode, id) picks a palette */
+function setTheme(mode, palMode, id) {
+  if (mode !== undefined) lsSet('lab-theme', mode);
+  if (palMode) lsSet('lab-palette-' + palMode, id === THEMES[palMode][0].id ? null : id);
+  applyTheme();
+  if (typeof LAB !== 'undefined' && LAB.redraw) LAB.redraw();
+  document.dispatchEvent(new Event('lab-theme'));
+}
+osDark.addEventListener('change', () => { if (!themeNow().pref) setTheme(); });
+applyTheme();
+
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const DISPLAY_LOCALE = 'da-DK';
+const num = (n, options) => (n ?? 0).toLocaleString(DISPLAY_LOCALE, options);
+const decimal = (n, digits) => num(n, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const TIME_24_HOUR_PATTERN = '([01][0-9]|2[0-3]):[0-5][0-9]';
+function ago(ts) {
+  if (!ts) return '–';
+  const s = Math.round((Date.now() - new Date(ts)) / 1000);
+  if (s < 0) return 'in ' + dur(-s);
+  if (s < 60) return s + 's ago'; if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago'; return Math.round(s / 86400) + 'd ago';
+}
+function dur(s) {
+  if (s == null || isNaN(s)) return '–'; s = Math.round(s);
+  if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+  return Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm';
+}
+// INC-K/W/H-<n> -> the incident page (cmdb.js CM.views.incident); anything else stays plain text
+const incLink = t => /^INC-[KWH]-\d+$/.test(String(t ?? '')) ? `<a class="inc-link" href="/cmdb.html#/incident?t=${esc(t)}" title="Open incident ${esc(t)}">${esc(t)}</a>` : esc(t);
+const clock = ts => ts ? new Date(ts).toLocaleString(DISPLAY_LOCALE, { timeZone: 'UTC', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '–';
+const clockTime = (ts, options) => ts ? new Date(ts).toLocaleTimeString(DISPLAY_LOCALE, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...options }) : '–';
+/* small markdown: ``` blocks, `code`, **bold**, [links](https://..), # headings, - / 1. lists, | tables |, paragraphs.
+   md(s, {wiki: true}) adds [[Page]] / [[Page|label]] / [[ci:<key>|label]] links, [x](#/.. or /path) links, *italic*,
+   ~~strike~~, > quotes, --- rules, - [ ] task lists and h2-h4 headings (wiki.js) */
+const wikiSlug = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+function md(s, opts = {}) {
+  const pre = [], W = !!opts.wiki;
+  const langs = [];
+  const t = String(s || '').replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (m, lang, c) => (pre.push(c.replace(/^\n+|\s+$/g, '')), langs.push(lang.trim()), `\n\n\u0000${pre.length - 1}\u0000\n\n`));
+  const codes = [];
+  const inl = x => {
+    let h = esc(x).replace(/`([^`\n]+)`/g, (m, c) => (codes.push(c), `\u0001${codes.length - 1}\u0001`));
+    if (W) h = h.replace(/\[\[([^\[\]\n|]{1,250})(?:\|([^\[\]\n]{1,200}))?\]\]/g, (m, target, label) => {
+      target = target.trim();
+      if (/^ci:/i.test(target)) { const k = target.slice(3); return `<a href="#" class="wk-ci" data-ci="${k}">${label || k}</a>`; }
+      const sl = wikiSlug(target.replace(/&[a-z#0-9]+;/g, ' '));
+      return `<a href="#/wiki?p=${sl}" class="wk-link" data-slug="${sl}">${label || target}</a>`;
+    });
+    h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    if (W) h = h.replace(/\[([^\]\n]+)\]\(((?:#\/|\/)[^\s)]*)\)/g, '<a href="$2">$1</a>')
+      .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<i>$2</i>').replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+    return h.replace(/\u0001(\d+)\u0001/g, (m, i) => `<code>${codes[+i]}</code>`);
+  };
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  const out = []; let para = [], list = null;
+  const flushP = () => { if (para.length) out.push(`<p>${para.map(inl).join('<br>')}</p>`); para = []; };
+  const item = i => { const c = W && i.match(/^\[([ xX])\]\s+(.*)/); return c ? `<li class="wk-task"><span class="wk-box" data-done="${c[1] !== ' '}">${c[1] !== ' ' ? '☑' : '☐'}</span> ${inl(c[2])}</li>` : `<li>${inl(i)}</li>`; };
+  const flushL = () => { if (list) out.push(`<${list.tag}>${list.items.map(item).join('')}</${list.tag}>`); list = null; };
+  const lines = t.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]; let m;
+    if ((m = l.trim().match(/^\u0000(\d+)\u0000$/))) {
+      flushP(); flushL();
+      out.push(W ? `<div class="wk-code"${langs[+m[1]] ? ` data-lang="${esc(langs[+m[1]])}"` : ''}><pre class="term">${esc(pre[+m[1]])}</pre></div>` : `<pre class="term">${esc(pre[+m[1]])}</pre>`);
+      continue;
+    }
+    if (!l.trim()) { flushP(); flushL(); continue; }
+    if ((m = l.match(/^(#{1,4})\s+(.*)/))) {
+      flushP(); flushL();
+      if (W) { const lv = Math.min(4, m[1].length + 1); out.push(`<h${lv} class="wk-h" id="h-${wikiSlug(m[2])}">${inl(m[2])}</h${lv}>`); }
+      else out.push(`<h4 class="mdh">${inl(m[2])}</h4>`);
+      continue;
+    }
+    if (W && /^\s*(-{3,}|\*{3,})\s*$/.test(l)) { flushP(); flushL(); out.push('<hr>'); continue; }
+    if (W && (m = l.match(/^\s*>\s?(.*)/))) {
+      flushP(); flushL(); const q = [m[1]];
+      for (; i + 1 < lines.length && /^\s*>/.test(lines[i + 1]); i++) q.push(lines[i + 1].replace(/^\s*>\s?/, ''));
+      // callouts: > [!NOTE] / [!TIP] / [!WARNING] / [!DANGER] / [!INFO], or a quote that starts with **Note:** / **Warning:** ...
+      const c = q[0].match(/^\[!(note|tip|info|warning|caution|danger|important)\]\s*(.*)$/i) || q[0].match(/^\*\*(note|tip|info|warning|caution|danger|important)\b[:.]?\*\*[:.]?\s*(.*)$/i);
+      if (c) {
+        const kind = { caution: 'warning', important: 'info' }[c[1].toLowerCase()] || c[1].toLowerCase();
+        const rest = [c[2], ...q.slice(1)].filter((x, i) => i || x);
+        out.push(`<div class="wk-callout ${kind}"><b class="wk-callout-t">${{ note: 'Note', tip: 'Tip', info: 'Info', warning: 'Warning', danger: 'Danger' }[kind]}</b><div>${md(rest.join('\n'), opts)}</div></div>`);
+      } else out.push(`<blockquote>${q.map(inl).join('<br>')}</blockquote>`);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(l)) {
+      flushP(); flushL(); const rows = [];
+      for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) if (!/^\s*\|[\s:|-]+\|\s*$/.test(lines[i])) rows.push(cells(lines[i]));
+      i--;
+      out.push(`<div class="tablewrap"><table>${rows.map((r, k) => `<tr>${r.map(c => k ? `<td>${inl(c)}</td>` : `<th>${inl(c)}</th>`).join('')}</tr>`).join('')}</table></div>`);
+      continue;
+    }
+    if ((m = l.match(/^\s*([-*•]|\d+[.)])\s+(.*)/))) {
+      flushP(); const tag = /\d/.test(m[1]) ? 'ol' : 'ul';
+      if (list && list.tag !== tag) flushL();
+      (list = list || { tag, items: [] }).items.push(m[2]); continue;
+    }
+    if (list && /^\s{2,}\S/.test(l)) { list.items[list.items.length - 1] += ' ' + l.trim(); continue; }
+    flushL(); para.push(l);
+  }
+  flushP(); flushL();
+  return out.join('');
+}
+function tryJSON(s) { if (typeof s !== 'string') return s; try { return JSON.parse(s); } catch (e) { return null; } }
+function agentOutput(o) {  // agents reply as {"reply": "..."} or {..verdict JSON..}; show the readable part
+  const j = tryJSON(String(o || '').trim().replace(/^```(json)?|```$/g, ''));
+  if (j && typeof j === 'object') return j.reply || j.summary || j.message || JSON.stringify(j, null, 2);
+  return o || '';
+}
+
+// ---------------------------------------------------------------- errors -> Syndex overseer (n8n syndex-overseer)
+// The server reports failed API calls itself; the page reports its own crashes (once per message per page load).
+const REPORTED = new Set();
+function reportError(title, detail = {}) {
+  title = String(title || '').slice(0, 300);
+  if (!title || REPORTED.has(title) || REPORTED.size >= 10) return;
+  REPORTED.add(title);
+  try { fetch('/api/error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+    body: JSON.stringify({ title, detail: { page: location.pathname + location.search + location.hash, ...detail } }) }).catch(() => {}); } catch (e) {}
+}
+function oops(e, where) {  // call from catch blocks that swallow an error into the UI
+  if (!e || e.serverReported || e.message === 'signed out') return;
+  reportError(`${where}: ${e.message || e}`, { stack: String(e.stack || '').slice(0, 2000) });
+}
+window.addEventListener('error', e => {
+  if (!e.filename || !e.filename.startsWith(location.origin)) return;  // extensions, CDN scripts
+  reportError(`${e.message} (${e.filename.split('/').pop()}:${e.lineno})`, { stack: String((e.error && e.error.stack) || '').slice(0, 2000), col: e.colno });
+});
+window.addEventListener('unhandledrejection', e => oops(e.reason, 'Unhandled promise rejection'));
+
+// ---------------------------------------------------------------- API
+async function api(path, body) {
+  await siteReady;   // pages render from api() data; SITE is filled by then
+  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  if (r.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash); throw new Error('signed out'); }
+  const j = await r.json().catch(() => ({ error: 'bad response' }));
+  if (!r.ok || j.error) { const err = new Error(j.error || ('HTTP ' + r.status)); err.serverReported = true; throw err; }
+  return j;
+}
+const view = (v, slug, fresh) => api(`/api/lab/view?view=${v}${slug ? '&slug=' + encodeURIComponent(slug) : ''}${fresh ? '&fresh=1' : ''}`);
+const act = body => api('/api/lab/action', body);
+
+// ---------------------------------------------------------------- shell
+function agentBy(slug) { return LAB.agents.find(a => a.slug === slug) || (slug === 'health' ? { slug, name: 'Health check', color: '--critical', icon: 'pulse' } : { slug, name: slug, color: '--neutral', icon: 'bot' }); }
+function badge(slug) { const a = agentBy(slug); return `<span class="ab" style="--c:var(${a.color})">${ICONS[a.icon] || ICONS.bot}${esc(a.name)}</span>`; }
+const PAGE_FOR = a => a.kind === 'wazuh' ? '/wazuh/' : a.kind === 'kuma' ? '/kuma.html' : `/agent.html?slug=${encodeURIComponent(a.slug)}`;
+
+function shell(current) {
+  const main = $('main');
+  main.id = 'main-content';
+  main.tabIndex = -1;
+  document.body.insertAdjacentHTML('afterbegin', `
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="top"><div class="topin">
+    <a class="brand" href="/" title="Syndex by TDGS Studios"><img class="logo" src="/syndex.svg" alt="" width="30" height="30"><span><b>Syndex</b></span></a>
+    <nav class="tabs" id="tabs" aria-label="Primary navigation"></nav>
+    <span class="spacer"></span>
+    <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden></div></div>
+    <span class="live" id="live"><i></i><span id="livetxt">LIVE</span></span>
+    <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" style="text-decoration:none;display:grid;place-items:center" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>    <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button><a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out" style="text-decoration:none;display:grid;place-items:center">⎋</a>
+  </div></header>
+  <div class="scrim" id="scrim"></div>
+  <aside class="drawer" id="drawer" aria-hidden="true"><div class="dh"><h2 id="dtitle"></h2><button class="iconbtn" id="dclose" aria-label="Close details">✕</button></div><div class="db" id="dbody"></div></aside>
+  <dialog id="dlg"><h3 id="dlgt"></h3><p class="small" id="dlgp"></p><textarea id="dlgi" rows="3"></textarea><div class="btnrow"><button class="btn" value="cancel" id="dlgc">Cancel</button><button class="btn" id="dlga" hidden></button><button class="btn primary" id="dlgo">OK</button></div></dialog>
+  <dialog id="mdlg"><h3 id="mdlgt">Mute</h3><p class="small">No attention items for this monitor until the mute ends. Alerts are still logged, and agents still run.</p>
+    <div class="chips" id="mdur"><button class="chip" data-d="1" aria-pressed="true">1 day</button><button class="chip" data-d="7" aria-pressed="false">7 days</button><button class="chip" data-d="0" aria-pressed="false">Forever</button></div>
+    <textarea id="mdlgi" rows="2" placeholder="Reason (e.g. test box, being rebuilt)"></textarea><div class="btnrow"><button class="btn" id="mdlgc">Cancel</button><button class="btn primary" id="mdlgo">Mute</button></div></dialog>
+  <div id="toast"></div>`);
+  if (!document.querySelector('link[rel=icon]')) document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/syndex.svg" type="image/svg+xml">');
+  LAB.current = current;
+  $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+  $('#theme').onclick = () => { setTheme(themeNow().mode === 'dark' ? 'light' : 'dark'); };
+  $('#nrbtn').onclick = e => { e.stopPropagation(); const p = $('#nrpop'), open = p.hidden; p.hidden = !open; $('#nrbtn').setAttribute('aria-expanded', String(open)); };
+  document.addEventListener('click', e => { if (!e.target.closest('#nowrun')) { $('#nrpop').hidden = true; $('#nrbtn').setAttribute('aria-expanded', 'false'); } });
+  // who is signed in: view-only accounts get a badge; the server refuses their changes anyway
+  LAB.meP = fetch('/api/me').then(r => r.ok ? r.json() : null).catch(() => null).then(m => {
+    LAB.me = m;
+    if (m) {
+      document.documentElement.dataset.role = m.role;
+      document.querySelector('a[href="/logout"]')?.setAttribute('title', `Sign out ${m.user}`);
+      if (m.role === 'viewer') $('#setlink').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
+    }
+    return m;
+  });
+  if (current !== 'overview') setInterval(pollNow, 15000);
+  setInterval(() => {
+    document.querySelectorAll('[data-run-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.runSince)) / 1000));
+    const s = (Date.now() - LAB.last) / 1000, el = $('#live');
+    el.className = 'live' + (LAB.failed ? ' down' : s > 60 ? ' stale' : '');
+    $('#livetxt').textContent = LAB.failed ? 'OFFLINE' : LAB.last ? `LIVE · ${Math.round(s)}s` : 'LIVE';
+    document.querySelectorAll('[data-count]').forEach(tick);
+  }, 1000);
+}
+/* two groups: Syndicate = the agents and what they do, Index = the CMDB, incidents and history. The group label is a link:
+   SYNDICATE opens the overview, INDEX the CMDB.
+   Agent pages (kuma, wazuh, agent.html?slug=) light "Agents"; they are reached from the Agents page and the overview cards. */
+function tabs(agents, attentionBySlug) {
+  LAB.agents = agents;
+  const cur = k => navCurrent() === k ? 'aria-current="page"' : '';
+  const n = Object.values(attentionBySlug || {}).reduce((s, x) => s + x, 0);
+  $('#tabs').innerHTML =
+    `<div class="navgrp syn" role="group" aria-label="Syndicate"><a href="/" class="navlbl" data-nav="overview" ${cur('overview')} title="Overview: approvals, Inbox and activity">Syndicate${n ? `<span class="cnt">${n}</span>` : ''}</a>`
+    + `<a href="/agents.html" data-nav="agents" ${cur('agents')} title="What every agent does and which workflows it triggers">Agents</a>`
+    + `<a href="/assistant.html" data-nav="assistant" ${cur('assistant')} title="Chat with an agent that has the whole lab loaded">Assistant</a></div>`
+    + `<div class="navgrp idx" role="group" aria-label="Index"><a href="/cmdb.html#/" class="navlbl" data-nav="cmdb" ${cur('cmdb')} title="CMDB: every host, service and how they connect">Index</a>`
+    + `<a href="/cmdb.html#/health" data-nav="health" id="nav-health" ${cur('health')} title="Every CI with a health check">Service health<span class="cnt" id="nav-health-n" hidden></span></a>`
+    + `<a href="/cmdb.html#/incidents" data-nav="incidents" ${cur('incidents')}>Incidents</a>`
+    + `<a href="/history.html" data-nav="history" ${cur('history')}>History</a>`
+    + `<a href="/cmdb.html#/wiki" data-nav="wiki" ${cur('wiki')} title="Notes and runbooks, linked to the CMDB">Wiki</a></div>`;
+  healthBadge();
+}
+/* top-bar Service health count: red = CIs down, amber = degraded (stale backups...) when none is down.
+   Same set and predicate as the Service health list it links to (lab_health_view 'health_badge'). */
+let healthBadgeAt = 0, healthBadgeLast = null;
+async function healthBadge(force) {
+  if (!document.getElementById('nav-health-n')) return;
+  if (healthBadgeLast) healthBadgeShow(healthBadgeLast);   // tabs() redraws the nav: put the last count back at once
+  if (!force && (document.hidden || Date.now() - healthBadgeAt < 55000)) return;
+  healthBadgeAt = Date.now();
+  try { healthBadgeShow(healthBadgeLast = await view('health_badge')); } catch (e) { /* keep the last value */ }
+}
+function healthBadgeShow(h) {
+  const el = document.getElementById('nav-health-n');
+  if (!el) return;
+  {
+    const s = h.down ? 'down' : h.degraded ? 'degraded' : '';
+    el.hidden = !s;
+    el.textContent = h.down || h.degraded || '';
+    el.classList.toggle('warn', !h.down && !!h.degraded);
+    el.title = s ? `${h.down ? h.down + ' down' : ''}${h.down && h.degraded ? ', ' : ''}${h.degraded ? h.degraded + ' degraded' : ''}` : '';
+    document.getElementById('nav-health').href = '/cmdb.html#/health' + (s ? '?s=' + s : '');
+  }
+}
+setInterval(() => healthBadge(), 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) healthBadge(); });
+/* the CMDB page hosts Incidents too: its hash decides which Index tab is lit */
+const NAV_KEYS = ['overview', 'agents', 'assistant', 'cmdb', 'health', 'incidents', 'history', 'wiki'];
+function navCurrent() {
+  const h = LAB.current === 'cmdb' && (location.hash.match(/^#\/?(incidents|health|wiki)\b/) || [])[1];
+  const c = h || LAB.current;
+  return NAV_KEYS.includes(c) ? c : c === 'metrics' ? 'cmdb' : c === 'settings' ? '' : 'agents';
+}
+function navMark() { const c = navCurrent(); document.querySelectorAll('#tabs a[data-nav]').forEach(a => a.dataset.nav === c ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')); }
+async function bootAgents() {  // for pages that do not load the overview
+  try {
+    const o = await view('header');
+    const att = o.attention_by_slug || {};
+    for (const x of o.attention || []) if (x.kind !== 'wazuh_bundle') att[x.slug] = (att[x.slug] || 0) + 1;
+    tabs(o.agents || [], att);
+    nowRunning(o);
+    return o;
+  }
+  catch (e) { return null; }
+}
+// ---------------------------------------------------------------- "now running" header chip (every page)
+async function pollNow() { if (document.hidden) return; try { nowRunning(await view('header')); } catch (e) {} }
+function nowRunning(o) {
+  if (!o || !$('#nrbtn')) return;
+  LAB.agents = o.agents || LAB.agents;
+  const rows = [];
+  const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
+  (o.agents || []).forEach(a => ((a.meta || {}).running || []).filter(r => !(a.slug === 'dispatcher' && finished.has(String(r.id)))).forEach(r => rows.push({ slug: a.slug, since: r.started, what: `execution #${r.id} · watch live`, href: `${location.pathname}${location.search}#live=${a.slug}:${r.id}`, kind: 'run' })));
+  (o.dispatches || []).filter(d => d.status === 'running').forEach(d => {
+    if (!rows.some(r => r.slug === 'dispatcher' && r.what.includes('#' + d.exec_id))) rows.push({ slug: 'dispatcher', since: d.at, what: 'working on: ' + (d.title || ''), href: d.exec_id ? `${location.pathname}${location.search}#live=dispatcher:${d.exec_id}` : '/#inbox', kind: 'run' });
+  });
+  (o.fix_queue || []).forEach(q => rows.push({ slug: q.slug, since: q.at, what: `queued #${q.position}: ${short(q.title, 70)}`, href: q.kind === 'wazuh' ? '/wazuh/#g' + q.ref : '/#inbox', kind: 'queue' }));
+  const pend = o.pending || [];
+  pend.forEach(c => rows.push({ slug: c.agent || 'kuma', since: c.requested_at, what: `paused - waiting for your approval: ${short(c.command, 60)}`, href: '/#approvals', kind: 'wait' }));
+  const working = new Set(rows.filter(r => r.kind === 'run').map(r => r.slug));
+  const btn = $('#nrbtn');
+  btn.className = 'nrbtn' + (pend.length ? ' wait' : working.size ? ' busy' : '');
+  btn.style.setProperty('--c', working.size === 1 ? `var(${agentBy([...working][0]).color})` : 'var(--s1)');
+  const nq = (o.fix_queue || []).length;
+  $('#nrtxt').textContent = (pend.length ? `${pend.length} waiting for you` : working.size ? `${working.size} agent${working.size > 1 ? 's' : ''} working` : 'all idle') + (nq ? ` · ${nq} queued` : '');
+  $('#nrpop').innerHTML = `<div class="nrh">Right now</div>` + (rows.length ? rows.map(r => `<a class="nrrow ${r.kind}" href="${r.href}">${badge(r.slug)}<span class="nrw">${esc(r.what)}</span>${r.since ? `<span class="mono small" data-run-since="${r.since}">${dur((Date.now() - new Date(r.since)) / 1000)}</span>` : ''}</a>`).join('')
+    : '<div class="empty" style="padding:6px 2px">No agent is running. Kuma and Wazuh wake on alerts, the chat agent on messages.</div>') +
+    `<div class="nrf small">Running executions sync every 2 min; dispatches and approvals are live.</div>`;
+}
+
+function toast(msg, opt = {}) {
+  const t = $('#toast'); if (!t) return;
+  t.innerHTML = `<span>${esc(msg)}</span>${opt.undo ? '<button class="undo">Undo</button>' : ''}`;
+  t.className = 'show' + (opt.err ? ' err' : '');
+  if (opt.undo) t.querySelector('.undo').onclick = async () => { t.classList.remove('show'); try { await opt.undo(); toast('Undone'); if (LAB.refresh) LAB.refresh(true); } catch (e) { toast('Undo failed: ' + e.message, { err: true }); } };
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), opt.undo || opt.err ? 7000 : 3200);
+}
+window.addEventListener('unhandledrejection', e => toast('Something failed: ' + ((e.reason && e.reason.message) || e.reason), { err: true }));
+window.addEventListener('error', e => { if (e.message) toast('Page error: ' + e.message, { err: true }); });
+// run an action, toast the outcome (with Undo when given), refresh; never fails silently
+async function doAct(body, okMsg, undoBody) {
+  try {
+    const r = await act(body);
+    toast(typeof okMsg === 'function' ? okMsg(r) : okMsg, undoBody ? { undo: () => act(typeof undoBody === 'function' ? undoBody(r) : undoBody) } : {});
+    if (LAB.refresh) LAB.refresh(true);
+    return r;
+  } catch (e) { toast('Failed: ' + e.message, { err: true }); return null; }
+}
+function ask(title, prompt, placeholder = '', okLabel = 'OK', needText = false, altLabel = '', noText = false) {
+  return new Promise(res => {
+    const d = $('#dlg'); $('#dlgt').textContent = title; $('#dlgp').textContent = prompt; $('#dlgp').style.whiteSpace = 'pre-line';
+    const i = $('#dlgi'); i.value = ''; i.placeholder = placeholder; i.hidden = noText; $('#dlgo').textContent = okLabel;
+    const al = $('#dlga'); al.hidden = !altLabel; al.textContent = altLabel;
+    al.onclick = () => { if (needText && !i.value.trim()) { i.focus(); return; } d.close(); res({ text: i.value.trim(), alt: true }); };
+    $('#dlgo').onclick = () => { if (needText && !noText && !i.value.trim()) { i.focus(); return; } d.close(); res(i.value.trim()); };
+    $('#dlgc').onclick = () => { d.close(); res(null); };
+    d.showModal(); setTimeout(() => i.focus(), 50);
+  });
+}
+function openDrawer(title, html) { $('#dtitle').innerHTML = title; $('#dbody').innerHTML = html; $('#drawer').classList.add('open'); $('#scrim').classList.add('open'); $('#drawer').setAttribute('aria-hidden', 'false'); $('#dbody').scrollTop = 0; }
+function closeDrawer() { $('#drawer').classList.remove('open'); $('#scrim').classList.remove('open'); $('#drawer').setAttribute('aria-hidden', 'true'); if (LAB.replayTimer) clearTimeout(LAB.replayTimer); if (location.hash.startsWith('#run')) history.replaceState(null, '', location.pathname + location.search); }
+
+// ---------------------------------------------------------------- countdown
+function tick(el) {
+  const until = new Date(el.dataset.count).getTime(), left = Math.round((until - Date.now()) / 1000);
+  el.textContent = left > 0 ? `expires in ${dur(left)}` : 'expiring…';
+  el.classList.toggle('late', left < 180);
+}
+
+// ---------------------------------------------------------------- approvals
+// Snooze 1 / 7 days: decline the plan and leave the health check or Kuma monitor it is for alone until then (kuma_snooze_target)
+function snoozeBtns(c) {
+  return c.snooze ? `<button class="btn big snz" data-a="snooze" data-days="1" title="Decline and leave the ${esc(c.snooze.label)} alone for 1 day">⏾ Snooze 1 day</button><button class="btn big snz" data-a="snooze" data-days="7" title="Decline and leave the ${esc(c.snooze.label)} alone for 7 days">⏾ Snooze 7 days</button>` : '';
+}
+// Saved repair plans recheck their preconditions before running.
+function latePlanHTML(c) {
+  const failed = c.late_status === 'failed', running = c.late_status === 'running';
+  return `<div class="appr late" data-id="${c.id}">
+      <div class="row1">${badge(c.agent || 'kuma')}<b>Saved plan for ${esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}<span class="count mono">${failed ? 'ran late · failed' : running ? 'running…' : 'waiting for approval'}</span></div>
+      <div class="why plan-summary">${esc(String(c.reason || '').replace(/^Repair plan\n/, ''))}</div>
+      <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div>
+      ${failed ? `<div class="term">${esc(c.late_output || '')}</div>` : ''}
+      <div class="why">${failed ? 'The late run did not pass its own verification.' : 'The plan checks its preconditions before making changes and stops if they changed.'} Requested ${ago(c.requested_at)}.</div>
+      <div class="btns">${failed || running ? '' : `<button class="btn big ok" data-a="run_late">✓ Approve &amp; run</button>`}<button class="btn big no" data-a="dismiss_late">✕ Dismiss</button>${snoozeBtns(c)}
+        ${c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : ''}</div>
+    </div>`;
+}
+function approvalsHTML(pending, timeoutMin, late = []) {
+  if (!pending.length && !late.length) return `<div class="noappr">Nothing waiting for approval.</div>`;
+  return `<div class="approvals">${late.map(latePlanHTML).join('')}${pending.map(c => {
+    const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
+    const plan = c.reason?.startsWith('Repair plan\n');
+    const saved = plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
+    const actionLabel = c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
+      ? 'Fix and snooze' : 'Approve & run';
+    const finding = c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null;
+    const context = finding
+      ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
+      : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
+    return `<div class="appr" data-id="${c.id}">
+      <div class="row1">${badge(c.agent || 'kuma')}<b>${plan ? 'Repair plan for' : 'Command for'} ${esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+      ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
+      <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div>
+      <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
+      <div class="btns"><button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button><button class="btn big no" data-a="deny">✕ Deny</button>${snoozeBtns(c)}
+        ${context}</div>
+    </div>`;
+  }).join('')}</div>`;
+}
+function wireApprovals(root, after) {
+  root.querySelectorAll('.appr').forEach(card => card.querySelectorAll('button').forEach(b => b.onclick = async () => {
+    const id = card.dataset.id, a = b.dataset.a;
+    if (a === 'ctx') return openContext(b.dataset.agent, b.dataset.exec);
+    let note = '';
+    if (a === 'deny') { note = await ask('Deny this request?', 'Optional: tell the agent why or what to do instead - it reads this.', 'e.g. restart only the app container, not the database', 'Deny'); if (note === null) return; }
+    if (a === 'snooze') {
+      card.querySelectorAll('button').forEach(x => x.disabled = true);
+      try {
+        const r = await act({ action: 'kuma_snooze', command_id: id, days: b.dataset.days });
+        if (r.ok === false) throw new Error(r.error || 'failed');
+        toast(`Snoozed ${r.label || 'it'} until ${clock(r.until)} - plan declined`); card.remove(); if (after) after();
+      } catch (e) { toast('Failed: ' + e.message, { err: true }); card.querySelectorAll('button').forEach(x => x.disabled = false); }
+      return;
+    }
+    card.querySelectorAll('button').forEach(x => x.disabled = true);
+    const msg = { approve: 'Approved - the agent runs it within 15 s', deny: 'Denied - the agent has been told',
+      run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed' }[a];
+    try { await act({ action: 'kuma_' + a, command_id: id, note }); toast(msg); card.remove(); if (after) after(); }
+    catch (e) { toast('Failed: ' + e.message); card.querySelectorAll('button').forEach(x => x.disabled = false); }
+  }));
+}
+function openContext(agent, exec) {
+  if (agent === 'kuma') location.href = `/kuma.html#run${exec}`;
+  else openRun(agent, exec);
+}
+
+// ---------------------------------------------------------------- run replay
+function toolLabel(t) {
+  let i = t.input || {};
+  const qj = typeof i.query === 'string' ? tryJSON(i.query) : null;  // langchain tools wrap their args as {query: "<json>"}
+  if (qj && typeof qj === 'object' && qj.command) i = qj;
+  if (i.command) return { kind: 'ssh', head: `ssh ${i.host || ''}`.trim(), cmd: i.command, host: i.host };
+  const q = i.query || i.input || i.Query || i.question;
+  if (q) return { kind: 'query', head: 'query', cmd: typeof q === 'string' ? (tryJSON(q)?.input || q) : JSON.stringify(q) };
+  return { kind: 'call', head: 'call', cmd: i ? JSON.stringify(i) : '' };
+}
+function stepHTML(t, i, t0, animate) {
+  const l = toolLabel(t);
+  const off = t.at && t0 ? '+' + dur((t.at - t0) / 1000) : '';
+  let out = String(t.output ?? '');
+  if (out.includes('"pageContent"')) {  // vector-store hits: show the documents, not the JSON envelope
+    const docs = [...out.matchAll(/"pageContent":"((?:[^"\\]|\\.)*)/g)].map(m => { try { return JSON.parse('"' + m[1] + '"'); } catch (e) { return m[1]; } });
+    if (docs.length) out = docs.map((d, k) => `[doc ${k + 1}] ${d.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
+  }
+  out = out.replace(/\u001b\[[0-9;]*m/g, '');
+  const prompt = l.kind === 'ssh' ? `<span class="p">${sshPrompt(l.host)}</span> ` : l.kind === 'query' ? '<span class="p">?</span> ' : '<span class="p">›</span> ';
+  return `<div class="step ${t.ok ? '' : 'bad'}" ${animate ? 'style="display:none"' : ''}>
+    <div class="n">${i + 1}</div>
+    <div><div class="h"><b>${esc(t.tool)}</b>${l.host ? `<span class="tag">${esc(l.host)}</span>` : ''}<span class="small mono">${off}</span><span class="small mono">${t.ms != null ? decimal(t.ms / 1000, 1) + ' s' : ''}</span>${t.ok ? '' : '<span class="tag crit">failed / blocked</span>'}</div>
+      <div class="term"><span class="cmdline">${prompt}<span class="cmd" data-full="${esc(l.cmd)}">${animate ? '' : esc(l.cmd)}</span></span><span class="outp" ${animate ? 'style="display:none"' : ''}>\n<span class="${t.ok ? 'dim' : 'err'}">${esc(out.length > 1400 ? out.slice(0, 1400) + '…' : out)}</span></span></div>
+    </div></div>`;
+}
+function runHTML(run, extraTop = '') {
+  const tools = run.tools || [];
+  const t0 = run.at ? new Date(run.at).getTime() : (tools[0] && tools[0].at);
+  const out = agentOutput(run.output);
+  return `${extraTop}
+    <div class="actions">${badge(run.slug)}<span class="st" style="--c:var(${run.status === 'success' ? '--good' : '--critical'})">${esc(run.status)}</span>
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} · ${run.tool_count} tool calls · ${run.llm_calls} model calls${run.fallback ? ' · fallback model used' : ''}</span></div>
+    ${run.trigger ? `<div class="card"><h2>Trigger</h2><div class="md">${md(run.trigger)}</div></div>` : ''}
+    <div class="theaterbtn"><button class="btn primary big" id="play">▶ Open Replay Theater</button><span class="small">Watch the run move through its workflow: every node, model call (with tokens) and command. Step through or play at 0.5–8×.</span></div>
+    ${tools.length ? `<div class="card"><h2>Tool calls</h2>
+      <p class="sub">Every tool call the agent made, in order, with what came back.</p>
+      <div class="replay" id="replay">${tools.map((t, i) => stepHTML(t, i, t0, false)).join('')}</div></div>` : ''}
+    ${out ? `<div class="card" id="answer"><h2>Agent's answer</h2><div class="md">${md(out)}</div></div>` : ''}
+    ${run.error ? `<div class="card"><h2 class="err">Failed in ${esc(run.error_node || '?')}</h2><div class="term err">${esc(run.error)}</div>
+      ${!run.ack ? `<div class="actions" style="margin-top:10px"><button class="btn" id="ackrun">Acknowledge</button></div>` : ''}</div>` : ''}
+    <div class="small">n8n execution <a href="${esc(n8nHref(`/workflow/${agentBy(run.slug).workflow_id || ''}/executions/${run.id}`))}" target="_blank" rel="noopener">#${run.id}</a></div>`;
+}
+function wireReplay(run) { const btn = $('#play'); if (btn) btn.onclick = () => openTheater(run.slug, run.id); }
+async function openRun(slug, id, extraTop) {
+  openDrawer(`${esc(agentBy(slug).name)} · run #${esc(id)}`, '<div class="empty">Loading…</div>');
+  try {
+    const { run } = await act({ action: 'run', slug, id });
+    $('#dbody').innerHTML = runHTML(run, extraTop || '');
+    wireReplay(run);
+    const ack = $('#ackrun'); if (ack) ack.onclick = async () => { if (await doAct({ action: 'ack', slug, id }, 'Acknowledged', { action: 'unack', slug, id })) ack.remove(); };
+  } catch (e) { $('#dbody').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+// ---------------------------------------------------------------- charts
+if (window.Chart) Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+if (window.Chart) Chart.defaults.font.size = 11;
+if (window.Chart) Chart.defaults.locale = DISPLAY_LOCALE;
+function chart(id, cfg) {
+  if (!window.Chart) return;
+  if (LAB.charts[id]) LAB.charts[id].destroy();
+  const el = document.getElementById(id); if (!el) return;
+  Chart.defaults.color = css('--muted');
+  LAB.charts[id] = new Chart(el, cfg);
+}
+function axes(stacked) {
+  return { x: { stacked, grid: { display: false }, border: { color: css('--axis') }, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10 } },
+           y: { stacked, beginAtZero: true, grid: { color: css('--grid') }, border: { display: false }, ticks: { precision: 0 } } };
+}
+const tip = { backgroundColor: css('--ink') || '#111', padding: 10, cornerRadius: 8, boxPadding: 4 };
+function bars(id, labels, sets, opt = {}) {
+  chart(id, { type: 'bar', data: { labels, datasets: sets.map(s => ({ borderRadius: 4, borderSkipped: 'start', maxBarThickness: 26, borderColor: css('--surface'), borderWidth: { top: 2 }, ...s })) },
+    options: { responsive: true, maintainAspectRatio: false, indexAxis: opt.horizontal ? 'y' : 'x', interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } }, scales: opt.horizontal ? { x: axes(false).y, y: { ...axes(false).x, ticks: { autoSkip: false } } } : axes(!!opt.stacked) } });
+}
+function donut(id, labels, data, colors) {
+  chart(id, { type: 'doughnut', data: { labels, datasets: [{ data, backgroundColor: colors, borderColor: css('--surface'), borderWidth: 2, hoverOffset: 6 }] },
+    options: { responsive: true, maintainAspectRatio: false, cutout: '64%', plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } } } });
+}
+const legend = (id, items) => { const el = document.getElementById(id); if (el) el.innerHTML = items.map(([l, c, n]) => `<span style="--c:var(${c})">${esc(l)}${n != null ? ` · ${num(n)}` : ''}</span>`).join(''); };
+const dayLabel = d => new Date(d + 'T12:00:00').toLocaleDateString(DISPLAY_LOCALE, { day: 'numeric', month: 'short' });
+
+// ---------------------------------------------------------------- schedules
+function nextRun(s) {
+  const now = new Date(); const n = new Date(now);
+  if (s.field === 'minutes') { const e = s.every || 1; n.setSeconds(0, 0); n.setMinutes(Math.floor(now.getMinutes() / e) * e + e); return n; }
+  if (s.field === 'hours') { n.setSeconds(0, 0); n.setMinutes(s.minute || 0); if (n <= now) n.setHours(n.getHours() + 1); return n; }
+  if (s.field === 'days') { n.setSeconds(0, 0); n.setHours(s.hour || 0, s.minute || 0); if (n <= now) n.setDate(n.getDate() + 1); return n; }
+  return null;
+}
+
+
+// ---------------------------------------------------------------- inbox: what is needed + what you can do
+function muteDialog(monitor) {
+  return new Promise(res => {
+    const d = $('#mdlg'); let days = 1;
+    $('#mdlgt').textContent = 'Mute ' + monitor; $('#mdlgi').value = '';
+    d.querySelectorAll('#mdur .chip').forEach(c => { c.setAttribute('aria-pressed', String(c.dataset.d === '1')); c.onclick = () => { days = +c.dataset.d; d.querySelectorAll('#mdur .chip').forEach(x => x.setAttribute('aria-pressed', String(x === c))); }; });
+    $('#mdlgo').onclick = () => { d.close(); res({ days, reason: $('#mdlgi').value.trim() }); };
+    $('#mdlgc').onclick = () => { d.close(); res(null); };
+    d.showModal();
+  });
+}
+const short = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+// An agent run's error (n8n / HTTP client text) in plain words; the raw error stays under Evidence.
+function runErrorText(e) {
+  const s = String(e || ''), plain = [
+    [/llm-server|chat\/completions|Max retries exceeded/i, 'it could not reach the LLM server'],
+    [/^Connection error\.?$/i, 'it lost the connection to the LLM server'],
+    [/^Request timed out\.?$/i, 'the LLM did not answer in time'],
+    [/out-of-memory|out of memory/i, 'n8n stopped it, probably out of memory'],
+    [/host is unreachable|server is offline/i, 'a server it needed was unreachable (offline?)'],
+    [/timed out|ETIMEDOUT/i, 'a connection it needed timed out'],
+    [/ECONNREFUSED|connection refused/i, 'a service it needed refused the connection'],
+    [/ENOTFOUND|getaddrinfo/i, 'a hostname it needed does not resolve'],
+    [/too many requests|rate limit|\b429\b/i, 'a service it used rate-limited it'],
+    [/No event data found in webhook/i, 'it was triggered without any event data'],
+    [/column reference .* is ambiguous|syntax error at or near|relation .* does not exist/i, 'a database query in the workflow is broken (' + short(s, 80) + ')'],
+  ].find(([re]) => re.test(s));
+  return plain ? plain[1] : s;
+}
+/* The newest repair/mitigation plan of a Wazuh finding (lab_attention last_plan): declined or failed, and the line that says why. */
+function planOutcome(x) {
+  const p = x.last_plan || {}, t = String(p.text || '').replace(/^(Second plan: )?Repair did not complete or could not be verified\.\s*/, '');
+  const lines = t.split('\n').map(l => l.trim()).filter(l => l && !/^\[(exit code \d+|stderr)\]$/.test(l));
+  const hit = lines.find(l => /^(REJECTED|DENIED)\b|^[A-Z][A-Z_]{3,}(FAILED|STALE|SMALL|MISSING|ERROR)\b/.test(l));
+  return { at: p.at, change: p.change, declined: /^REJECTED:|DENIED/m.test(t),
+    reason: hit ? hit.replace(/^(PLAN_STALE|[A-Z_]+):\s*/, (m, k) => k === 'PLAN_STALE' ? 'the host changed since the plan was written: ' : '') : lines[0] || '' };
+}
+function describeAttention(x) {
+  const B = (a, label, primary) => ({ a, label, primary });
+  if (x.kind === 'wazuh_bundle') {
+    const n = x.count, hosts = (x.hosts || []).join(', ');
+    const bits = [x.no_patch ? `${x.no_patch === n ? 'None' : x.no_patch + ' of ' + n} ha${x.no_patch === 1 ? 's' : 've'} a fixed package for ${x.host ? 'this host' : 'these hosts'} yet.` : '',
+      x.unreachable ? `${x.unreachable === n ? 'All' : x.unreachable + ' of ' + n} could not be checked: ${x.host || 'the host'} did not answer SSH. Fix access, then re-investigate.` : '',
+      x.errors ? `${x.errors} investigation${x.errors > 1 ? 's' : ''} failed twice.` : '',
+      x.plan_decided ? `${x.plan_decided === n ? 'All' : x.plan_decided + ' of ' + n} had a repair plan that ran (or was declined) without closing the finding; the agent will not ask again.` : ''].filter(Boolean).join(' ');
+    return { tone: /high|critical/.test(x.severity || '') ? 'crit' : 'warn',
+      need: `${n} findings for ${esc(x.package || 'the same rule')} on ${esc(hosts)}. ${esc(bits)}${x.detail ? `<div class="sugg"><b>Most common suggestion:</b> ${esc(short(x.detail, 220))}</div>` : ''}`,
+      raw: true, buttons: [B('b_watch', `Watch all ${n} for a patch`, true), B('b_reanalyze', 'Re-investigate all'), B('b_snooze', 'Snooze all 1 day'), B('b_known', 'Known issue (all)'), B('b_fp', 'Not an issue (all)')] };
+  }
+  if (x.slug === 'wazuh' && x.saved_plan) {
+    const p = x.saved_plan;
+    return { tone: 'crit', raw: true,
+      need: `A repair plan was ready ${esc(ago(p.at))} on ${esc(p.host || x.host || '?')}, and is waiting for your approval. <b>Approve and run</b> starts this exact script now; it re-checks its preconditions first and stops (PLAN_STALE) if anything changed.
+        <details><summary>Plan</summary><div class="evd"><div style="white-space:pre-wrap">${esc(p.plan || '')}</div><pre class="mono small" style="white-space:pre-wrap">${esc(p.command || '')}</pre></div></details>`,
+      buttons: [B('approve_saved', 'Approve and run', true), B('reanalyze', 'Re-investigate'), B('snooze_week', 'Snooze 1 week'), B('open', 'Open finding')] };
+  }
+  if (x.slug === 'wazuh' && x.plan_decided && x.kind !== 'error') {
+    const o = planOutcome(x), noun = o.change === 'mitigate' ? 'temporary mitigation' : o.change === 'patch' ? 'patch' : 'repair plan';
+    const what = o.declined ? `You declined the ${noun} ${o.at ? ago(o.at) : ''}.`
+      : `<b>The ${noun} you approved ran ${o.at ? ago(o.at) : ''} on ${esc(x.host || '?')} and did not work</b>${o.reason ? `: ${esc(short(o.reason, 200).replace(/\.$/, ''))}.` : '.'}`;
+    const open = x.patch_available === false ? ' The finding is still open, and there is no patched package for this host yet.' : ' The finding is still open.';
+    return { tone: /high|critical/.test(x.severity || '') ? 'crit' : 'warn', raw: true,
+      need: what + open + (x.analysis_summary ? `<div class="sugg"><b>What the agent found:</b> ${esc(short(x.analysis_summary, 260))}</div>` : ''),
+      hint: `<b>Try another fix:</b> the agent looks again, knowing why this attempt failed, and sends you a new plan to approve if it finds one. <b>Watch for a patch:</b> nothing is changed on the host; the finding stays open and is re-checked for a patched package every week.`,
+      buttons: [B('reanalyze', 'Try another fix', true), B('snooze_week', 'Watch for a patch'), B('w_known', 'Known issue'), B('w_fp', 'Not an issue'), B('open', 'Open finding')] };
+  }
+  if (x.slug === 'wazuh' && x.kind === 'error') return { tone: 'warn',
+    need: `The investigation failed twice (${short(x.detail, 160)}). Nothing was decided about this finding.`,
+    buttons: [B('reanalyze', 'Re-investigate', true), B('open', 'Open finding'), B('w_fp', 'Not an issue')] };
+  if (x.slug === 'wazuh') {
+    const rec = x.recommendation || {};
+    return { tone: /high|critical/.test(x.severity || '') ? 'crit' : 'warn',
+      need: `${x.fixing ? 'A fix agent is working on it now. ' : ''}${esc(short(x.detail, 260))}${rec.action ? `<div class="sugg"><b>Suggested:</b> ${esc(short(rec.action, 220))}${rec.command ? ` <code>${esc(short(rec.command, 120))}</code>` : ''}</div>` : ''}`,
+      raw: true, hint: x.patch_available === false && !x.can_prepare_repair ? `<b>Watch for a patch:</b> no fix is attempted; the finding stays open and is re-checked for a patched package every week. <b>Re-investigate:</b> the agent looks again and may propose a mitigation you can approve.` : '',
+      buttons: x.patch_available === false && !x.can_prepare_repair
+        ? [B('snooze_week', 'Watch for a patch', true), B('reanalyze', 'Re-investigate'), B('w_known', 'Known issue'), B('w_fp', 'Not an issue'), B('open', 'Open finding')]
+        : [B(x.can_prepare_repair ? 'prepare_repair' : 'reanalyze', 'Send agent', true), B('snooze_day', 'Snooze 1 day'), B('snooze_week', 'Snooze 1 week'), B('w_known', 'Known issue'), B('w_fp', 'Not an issue'), B('open', 'Open finding', true)] };
+  }
+  if (x.slug === 'kuma') {
+    const up = x.now_up, mon = x.monitor || x.host || 'the monitor', crashed = /agent_error|no_outcome/.test(x.kind || '') || (!x.kind && x.error);
+    const err = x.error ? ` (${short(x.error.replace(/^.*?: /, ''), 90)})` : '';
+    if (crashed && up) return { tone: 'ok', need: `The troubleshooter crashed before reporting${err}. ${mon} has recovered on its own, so nothing is left to do.`, buttons: [B('ack', 'Acknowledge', true), B('replay', 'Replay'), B('mute', 'Mute'), B('dispatch', 'Send agent')] };
+    if (crashed) return { tone: 'crit', need: `${mon} is still down and the troubleshooter crashed${err}, so nobody has looked at it.`, buttons: [B('dispatch', 'Send agent', true), B('mute', 'Mute'), B('ack', 'Acknowledge'), B('replay', 'Replay')] };
+    if (x.kind === 'agent_report') {
+      const what = /invalid report|parsing failed/i.test(x.report_title || x.title || '') ? `The agent ran, but its report came back in the wrong format, so its result is unknown${x.verified ? ` (the independent probe said ${x.verified})` : ''}.`
+        : `The agent finished with “${x.agent_status || 'unknown'}”${x.verified ? `, and the independent probe said ${x.verified}` : ''}.`;
+      if (up) return { tone: 'ok', need: `The ${mon} check is passing again. ${what}${x.next_steps ? ' Suggested next steps: ' + short(x.next_steps, 200) : ''}`, buttons: [B('ack', 'Acknowledge', true), B('dispatch', 'Send agent'), B('replay', 'Replay'), B('mute', 'Mute')] };
+      return { tone: 'crit', need: `${x.now_up === false ? 'The check is still failing.' : 'The current check state is unknown.'} ${what}${x.next_steps ? ' Suggested next steps: ' + short(x.next_steps, 220) : ''}`, buttons: [B('dispatch', 'Send agent', true), B('mute', 'Mute'), B('ack', 'Acknowledge'), B('replay', 'Replay')] };
+    }
+    if (x.kind === 'not_investigated') return up
+      ? { tone: 'ok', need: `${mon} went down again during the agent's cooldown, so no agent looked. It is up again now.`, buttons: [B('ack', 'Acknowledge', true), B('mute', 'Mute'), B('dispatch', 'Send agent')] }
+      : { tone: 'crit', need: `${mon} is down again, and no agent looked (cooldown, or all agents busy).`, buttons: [B('dispatch', 'Send agent', true), B('mute', 'Mute'), B('ack', 'Acknowledge')] };
+    return { tone: up ? 'ok' : 'warn', need: `${short(x.title, 160)}${up ? ` ${mon} is up again.` : ` ${mon} is still down.`}`, buttons: [up ? B('ack', 'Acknowledge', true) : B('dispatch', 'Send agent', true), up ? B('dispatch', 'Send agent') : B('ack', 'Acknowledge'), B('mute', 'Mute'), B('replay', 'Replay')] };
+  }
+  if (x.slug === 'health') {   // native health check incident INC-H-<n> (sql/health.sql); resolves itself after 2 good checks
+    const more = x.carried ? ` It also carries ${x.carried} check${x.carried > 1 ? 's' : ''} on things that run on it.` : '';
+    const escalation = x.escalated_at ? ' This priority check has been failing for at least 45 minutes.' : '';
+    const what = short(x.summary || x.detail, 240), cap = what.charAt(0).toUpperCase() + what.slice(1);
+    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(cap)}</b>. ${esc(`Failed ${x.fails} checks in a row (${x.check_kind} check “${x.check}”).${more}${escalation} Closes on its own once the check passes again.`)}`,
+      buttons: [B('dispatch', 'Send agent', true), B('ci', 'Open in CMDB'), B('ack', 'Acknowledge'),
+        B('h_snooze1', 'Snooze 1d'), B('h_snooze7', 'Snooze 7d'), B('h_ignore', 'Ignore')] };
+  }
+  if (x.slug === 'scout' && x.kind !== 'error') {   // a failed Scout run is a generic run failure, not a finding
+    const d = x.scout || {}, txt = d.text || x.detail || '';
+    if (x.kind === 'scout_new') {
+      if (d.known_alias) return { tone: 'ok', need: txt,
+        buttons: [B('scout_ok', 'Acknowledge', true), B('ci', 'Open in CMDB'), B('device', 'Open device')] };
+      return { tone: d.added ? 'ok' : 'warn', need: txt,
+        buttons: [B('scout_ok', d.added ? 'Keep in CMDB' : 'Add to CMDB', true), B('scout_no', 'Ignore device'),
+          B('device', 'Open device'), ...(d.added ? [B('ci', 'Open in CMDB')] : [])] };
+    }
+    if (x.kind === 'scout_changed') return { tone: 'warn', need: `${txt} Expected? If not, look at the device: who plugged in what, or send the Dispatcher.`,
+      buttons: [B('scout_ok', 'Expected', true), B('scout_no', 'Quiet 7 days'), B('device', 'Open device'), B('dispatch', 'Send agent')] };
+    if (x.kind === 'scout_removal') return { tone: 'crit', need: `${txt} Remove it from the CMDB? Removal is soft: Restore brings it back, and it returns on its own if it answers again.`,
+      buttons: [B('scout_ok', 'Remove', true), B('scout_no', 'Keep it'), B('ci', 'Open in CMDB')] };
+    return { tone: 'warn', need: `${txt} The Scout keeps watching; it proposes removal if the device stays quiet.`, buttons: [B('scout_no', 'Keep watching', true), B('scout_ok', 'Remove now'), B('ci', 'Open in CMDB')] };
+  }
+  // a crashed execution (n8n restart, out of memory) has no failing node and no error text
+  const err = x.error ? ': ' + short(runErrorText(x.error), 180) : '';
+  const how = x.error_node ? `failed in “${x.error_node}”${err}.`
+    : x.run_status === 'crashed' ? 'crashed: n8n stopped it without an error, which usually means n8n restarted or ran out of memory.'
+    : `stopped without an error${err}.`;
+  const what = x.working_on ? ` It was working on “${short(x.working_on, 120)}”.` : '';
+  if (x.later_ok) return { tone: 'ok', need: `The run ${how}${what} Later runs succeeded, so nothing is left to do.`, buttons: [B('ack', 'Acknowledge', true), B('replay', 'Replay')] };
+  return { tone: 'crit', need: `The run ${how}${what}`, buttons: [B('ack', 'Acknowledge', true), B('replay', 'Replay'), B('dispatch', 'Send agent')] };
+}
+function dispatchLine(x) {
+  const d = x.dispatch; if (!d) return '';
+  const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''} - starts when the running fix agent finishes`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span></div>`;
+}
+function inboxHTML(items) {
+  if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';
+  const card = (x, i) => {
+    const D = describeAttention(x), busy = x.dispatch && ['queued', 'running'].includes(x.dispatch.status);
+    const ev = [x.detail && !['wazuh', 'scout'].includes(x.slug) ? `<div><b>Alert:</b> ${esc(short(x.detail, 400))}</div>` : '', x.root_cause ? `<div><b>Root cause (agent):</b> ${esc(x.root_cause)}</div>` : '',
+      x.error ? `<div class="mono small">${esc(x.error)}</div>` : '', x.next_steps ? `<div><b>Agent's next steps:</b> ${esc(x.next_steps)}</div>` : ''].filter(Boolean).join('');
+    return `<div class="ibx t-${D.tone}" data-i="${i}">
+      <div class="r1">${badge(x.slug)}<b class="ttl">${esc(short(x.title, 120))}</b>${x.severity ? `<span class="tag ${/high|critical/.test(x.severity) ? 'crit' : ''}">${esc(x.severity)}</span>` : ''}${x.count > 1 && x.kind !== 'wazuh_bundle' ? `<span class="tag">${x.count} alerts</span>` : ''}${x.now_up === true ? '<span class="tag up">up again</span>' : x.now_up === false ? '<span class="tag crit">still down</span>' : ''}<span class="when">${ago(x.at)}</span></div>
+      <div class="need"><span class="lbl">What's needed</span><div>${D.raw ? D.need : esc(D.need)}</div></div>
+      ${dispatchLine(x)}
+      ${ev ? `<details><summary>Evidence</summary><div class="evd">${ev}</div></details>` : ''}
+      ${D.hint ? `<div class="hint">${D.hint}</div>` : ''}
+      <div class="btns">${D.buttons.filter(b => b.a !== 'replay' || x.replay).map(b => `<button class="btn ${b.primary ? 'primary' : ''}" data-a="${b.a}" ${(b.a === 'dispatch' && busy || x.fixing && ['prepare_repair', 'reanalyze'].includes(b.a)) ? 'disabled' : ''}>${esc(b.label)}</button>`).join('')}</div>
+      ${x.kind === 'wazuh_bundle' ? `<details class="bmem"><summary>Show the ${x.count} findings</summary><div class="inbox">${items.map((m, j) => m.slug === 'wazuh' && m.bundle === x.ref && m.kind !== 'wazuh_bundle' ? card(m, j) : '').join('')}</div></details>` : ''}</div>`;
+  };
+  return items.map((x, i) => x.bundle && x.kind !== 'wazuh_bundle' && items.some(b => b.kind === 'wazuh_bundle' && b.ref === x.bundle) ? '' : card(x, i)).join('');
+}
+async function dispatchOne(x, instr) {
+  return act({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: instr });
+}
+function wireInbox(root, items) {
+  root.querySelectorAll('[data-replay]').forEach(a => a.onclick = e => { e.preventDefault(); e.stopPropagation(); openTheater('dispatcher', a.dataset.replay, { live: !!a.dataset.live }); });
+  root.querySelectorAll('.ibx').forEach(card => card.querySelectorAll(':scope > .btns button').forEach(b => b.onclick = async () => {
+    const x = items[+card.dataset.i], a = b.dataset.a;
+    const open = () => x.slug === 'wazuh' ? location.href = '/wazuh/#g' + x.ref : x.slug === 'kuma' ? location.href = '/kuma.html#run' + x.ref : openRun(x.slug, x.ref);
+    if (a === 'open') return open();
+    if (a === 'ci') return location.href = '/cmdb.html#/cis?ci=' + encodeURIComponent(x.entity || (x.scout || {}).entity || 'server:' + x.host) + (x.slug === 'health' ? '&tab=health' : '');
+    if (a === 'device') return location.href = '/devices.html#' + ((x.scout || {}).device_id ? 'd=' + x.scout.device_id : 'q=' + encodeURIComponent(x.host || ''));
+    if (a === 'scout_ok' || a === 'scout_no') {
+      card.classList.add('gone');
+      const msg = { scout_new: ['Kept in the CMDB', 'Device ignored'], scout_removal: ['Removed from the CMDB', 'Kept'], scout_missing: ['Removed from the CMDB', 'Kept; not asked again for 30 days'], scout_changed: ['Marked as expected', 'Quiet for 7 days'] }[x.kind] || ['Done', 'Done'];
+      if (!await doAct({ action: 'scout_decide', id: x.ref, decision: a === 'scout_ok' ? 'approve' : 'dismiss' },
+        x.scout?.known_alias ? 'Acknowledged existing device' : msg[a === 'scout_ok' ? 0 : 1])) card.classList.remove('gone');
+      return;
+    }
+    if (a === 'replay') return openTheater(x.slug, x.ref);
+    if (a === 'ack') {
+      const body = x.slug === 'kuma' ? { action: 'kuma_ack', id: x.ref } : x.slug === 'health' ? { action: 'health_ack', id: x.ref } : { action: 'ack', slug: x.slug, id: x.ref };
+      const undo = x.slug === 'kuma' ? { action: 'kuma_unack', id: x.ref } : x.slug === 'health' ? null : { action: 'unack', slug: x.slug, id: x.ref };
+      card.classList.add('gone'); if (!await doAct(body, 'Acknowledged', undo)) card.classList.remove('gone'); return;
+    }
+    if (a === 'h_snooze1' || a === 'h_snooze7' || a === 'h_ignore') {   // health incident: hide from the Inbox (lab_health_action)
+      const days = a === 'h_snooze1' ? 1 : 7, ign = a === 'h_ignore';
+      card.classList.add('gone');
+      if (!await doAct(ign ? { action: 'health_ignore', id: x.ref } : { action: 'health_snooze', id: x.ref, days },
+        ign ? 'Ignored until it recovers' : `Snoozed for ${days} day${days > 1 ? 's' : ''}`,
+        { action: 'health_unsnooze', id: x.ref })) card.classList.remove('gone');
+      return;
+    }
+    if (a === 'mute') {
+      const m = await muteDialog(x.monitor || x.host); if (!m) return;
+      return doAct({ action: 'kuma_mute', monitor: x.monitor || x.host, days: m.days, reason: m.reason }, r => `Muted ${x.monitor || x.host} ${m.days ? 'for ' + m.days + ' day' + (m.days > 1 ? 's' : '') : 'forever'}${r.changed ? ' · ' + r.changed + ' item(s) cleared' : ''}`,
+        r => ({ action: 'kuma_unmute', monitor: x.monitor || x.host, ids: r.ids }));
+    }
+    if (a === 'dispatch') {
+      const t = await ask('Dispatch an agent', `The Dispatcher gets this item's full context (alert, previous agent's report, tool calls, notes) and works it over SSH: it diagnoses, fixes simple things, verifies and reports back in Agents. Dangerous commands still wait for your approval.`, 'Optional instructions, e.g. "check only, change nothing" or "restart the app container if it is unhealthy"', 'Dispatch');
+      if (t === null) return;
+      b.disabled = true;
+      return doAct({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: t }, r => r.run === 'queued'
+        ? `Queued as #${r.position || '?'} - another fix agent is working; this one starts when it finishes`
+        : 'Dispatcher sent - watch it here; it reports in a few minutes');
+    }
+    if (a === 'reanalyze') {
+      const note = await ask('Send an agent', 'The Wazuh agent will investigate again and request your approval if it can prepare a repair.', 'Optional context for the agent', 'Send agent');
+      if (note === null) return;
+      b.disabled = true;
+      if (!await wazuhAct({ action: 'reanalyze', group_id: +x.ref, note }, 'Investigation started')) b.disabled = false;
+      return;
+    }
+    if (a === 'prepare_repair') {
+      b.disabled = true;
+      if (!await prepareWazuhRepair(x.ref)) b.disabled = false;
+      return;
+    }
+    if (a === 'snooze_day' || a === 'snooze_week') {
+      b.disabled = true;
+      if (!await snoozeWazuh(x.ref, a)) b.disabled = false;
+      return;
+    }
+    if (a.startsWith('b_')) return bundleAct(x, a, b, card);
+    if (a === 'approve_saved') {
+      b.disabled = true; card.classList.add('gone');
+      if (!await wazuhAct({ action: 'approve_saved_plan', group_id: +x.ref }, 'Approved - the plan runs within a minute; the result lands on the finding')) { b.disabled = false; card.classList.remove('gone'); }
+      return;
+    }
+    if (a === 'w_known') { const n = await ask('Mark as a known issue?', 'It stays visible but stops asking for attention.', 'Optional note', 'Known issue'); if (n === null) return; return wazuhAct({ action: 'mark_known', group_id: +x.ref, note: n }, 'Marked as known issue'); }
+    if (a === 'w_fp') { const n = await ask('Not an issue?', 'Creates a rule on this host: matching alerts are no longer analysed.', 'Why is it harmless?', 'Not an issue', true); if (n === null) return; return wazuhAct({ action: 'mark_fp', group_id: +x.ref, scope: 'agent', reason: n }, 'Rule created'); }
+  }));
+}
+// one decision for every finding in a bundle (wazuh_bulk in sql/wazuh_agent.sql)
+async function bundleAct(x, a, b, card) {
+  const ids = x.ids || [], n = ids.length, op = { b_watch: 'watch', b_snooze: 'snooze', b_reanalyze: 'reanalyze', b_known: 'known', b_fp: 'fp' }[a];
+  const body = { action: 'bulk', op, group_ids: ids };
+  if (op === 'snooze') body.days = 1;
+  if (op === 'reanalyze') { const t = await ask(`Re-investigate ${n} findings?`, 'They are queued and analysed one at a time within the hourly budget. The verdicts land on each finding.', 'Optional context for the agent', 'Queue all'); if (t === null) return; body.note = t; }
+  if (op === 'known') { const t = await ask(`Mark ${n} findings as known issues?`, 'They stay visible but stop asking for attention.', 'Optional note', 'Known issue'); if (t === null) return; body.note = t; }
+  if (op === 'fp') { const t = await ask(`Not an issue: ${n} findings?`, 'Creates a rule on each host: matching alerts are no longer analysed.', 'Why is it harmless?', 'Not an issue', true); if (t === null) return; body.reason = t; }
+  const msg = { watch: r => `Watching ${r.changed} for a patch: checked weekly`, snooze: r => `Snoozed ${r.changed} for 1 day`, reanalyze: r => `Queued ${r.changed} (${r.queue_total} in the queue)`, known: r => `Marked ${r.changed} as known`, fp: r => `Rules created for ${r.changed}` }[op];
+  const undo = { watch: 'unsnooze', snooze: 'unsnooze', known: 'reopen' }[op];
+  b.disabled = true; card.classList.add('gone');
+  try {
+    const r = await api('/wazuh/api/action', body); if (r.ok === false) throw new Error(r.error || 'failed');
+    const text = msg(r) + (r.skipped ? ` · ${r.skipped} skipped (busy or already changed)` : '');
+    toast(text, undo && r.changed ? { undo: async () => { await api('/wazuh/api/action', { action: 'bulk', op: undo, group_ids: r.ids }); if (LAB.refresh) LAB.refresh(true); } } : {});
+    if (LAB.refresh) LAB.refresh(true);
+  } catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; card.classList.remove('gone'); }
+}
+function prepareWazuhRepair(id) {
+  return wazuhAct({ action: 'prepare_repair', group_id: id }, 'Checking the repair preconditions. If they pass, the plan will appear under Approvals.');
+}
+function snoozeWazuh(id, action) {
+  return wazuhAct({ action: 'snooze', group_id: id, days: action === 'snooze_day' ? 1 : 7 },
+    r => 'Recheck scheduled for ' + clock(r.snoozed_until));
+}
+async function wazuhAct(body, msg) {
+  try { const r = await api('/wazuh/api/action', body); if (r.ok === false) throw new Error(r.error || 'failed'); toast(typeof msg === 'function' ? msg(r) : msg); if (LAB.refresh) LAB.refresh(true); return r; }
+  catch (e) { toast('Failed: ' + e.message, { err: true }); return null; }
+}
+// bulk bar for Kuma items
+function bulkHTML(items) {
+  const up = items.filter(x => x.slug === 'kuma' && x.now_up === true).length;
+  const down = items.filter(x => x.slug === 'kuma' && x.now_up === false && !(x.dispatch && ['queued', 'running'].includes(x.dispatch.status)));
+  const mons = [...new Set(down.map(x => x.monitor))];
+  return (up || mons.length) ? `<div class="bulk">${up ? `<button class="btn" data-b="ackup">✓ Acknowledge all ${up} whose monitor is up again</button>` : ''}${mons.length ? `<button class="btn" data-b="dispall">🧭 Dispatch an agent for ${mons.length === 1 ? esc(mons[0]) : 'each of ' + mons.length + ' monitors'} still down</button>` : ''}</div>` : '';
+}
+function wireBulk(root, items) {
+  const b1 = root.querySelector('[data-b=ackup]');
+  if (b1) b1.onclick = async () => { b1.disabled = true; const r = await doAct({ action: 'kuma_ack_all_up' }, r => `Acknowledged ${r.changed} item${r.changed === 1 ? '' : 's'}`, r => ({ action: 'kuma_unack_ids', ids: r.ids })); if (!r) b1.disabled = false; };
+  const b2 = root.querySelector('[data-b=dispall]');
+  if (b2) b2.onclick = async () => {
+    const down = items.filter(x => x.slug === 'kuma' && x.now_up === false && !(x.dispatch && ['queued', 'running'].includes(x.dispatch.status)));
+    const latest = {}; down.forEach(x => { if (!latest[x.monitor] || x.at > latest[x.monitor].at) latest[x.monitor] = x; });
+    const t = await ask(`Dispatch ${Object.keys(latest).length} agent run(s)?`, `One Dispatcher run per monitor still down (${Object.keys(latest).join(', ')}). Fix agents run one at a time; the rest wait in the queue.`, 'Optional instructions for all of them', 'Dispatch');
+    if (t === null) return; b2.disabled = true; let n = 0;
+    let qd = 0;
+    for (const x of Object.values(latest)) { try { const r = await dispatchOne(x, t); n++; if (r.run === 'queued') qd++; } catch (e) { toast(`${x.monitor}: ${e.message}`, { err: true }); } }
+    toast(qd ? `Dispatched ${n}: they run one at a time (${qd} queued)` : `Dispatched ${n}`); if (LAB.refresh) LAB.refresh(true);
+  };
+}
+// counts link to the page that shows them
+function goHref(h) { if (h) location.href = h; }
+document.addEventListener('click', e => { const k = e.target.closest('[data-href]'); if (k && !e.target.closest('a,button')) goHref(k.dataset.href); });
+window.addEventListener('load', () => { if (typeof replayFromHash === 'function') replayFromHash(); });
+window.addEventListener('hashchange', () => { if (typeof replayFromHash === 'function' && /^#(replay|live)=/.test(location.hash)) { const p = $('#nrpop'); if (p) p.hidden = true; replayFromHash(); } });

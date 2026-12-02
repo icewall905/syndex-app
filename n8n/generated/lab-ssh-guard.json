@@ -1,0 +1,478 @@
+{
+  "name": "lab-ssh-guard",
+  "nodes": [
+    {
+      "id": "547f6033-7ea5-568c-962f-b6aeaa0a6384",
+      "name": "Start",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "command"
+            },
+            {
+              "name": "host"
+            },
+            {
+              "name": "agent"
+            },
+            {
+              "name": "parent_exec"
+            },
+            {
+              "name": "service"
+            },
+            {
+              "name": "force_approval"
+            },
+            {
+              "name": "manual_only"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "2b82bf08-c0fc-59a1-b264-cdda9cfe1e06",
+      "name": "Safety Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Change 'const' to 'let' so we can sanitize it\nlet command = $input.first().json.command || '';\nconst host = $input.first().json.host || '';\n\n// ═══════════════════════════════════════════════════════════════════════════\n// SANITIZATION: Fix \"invisible space\" issues\n// ═══════════════════════════════════════════════════════════════════════════\n// This removes any whitespace (spaces, tabs, non-breaking spaces) \n// that exists immediately after a pipe character.\n// \"ls | grep\" becomes \"ls |grep\" (which is valid bash and fixes the error)\n// Normalise exotic whitespace (NBSP, zero-width, etc.) to plain spaces.\ncommand = command.replace(/[\\u00a0\\u2000-\\u200b\\u202f\\u205f\\u3000\\ufeff]/g, ' ').trim();\n\n// ═══════════════════════════════════════════════════════════════════════════\n// SAFETY FILTER: Blocks catastrophic commands while allowing troubleshooting\n// ═══════════════════════════════════════════════════════════════════════════\n\n// Critical system paths that should NEVER be recursively deleted\nconst criticalPaths = [\n  '/', '/etc', '/var', '/usr', '/home', '/boot', '/bin', '/sbin', \n  '/lib', '/lib64', '/opt', '/root', '/srv', '/mnt', '/media',\n  '/proc', '/sys', '/dev', '/run'\n];\n\n// Paths where recursive delete IS acceptable (caches, temp, build artifacts)\nconst safePaths = [\n  '/tmp', '/var/tmp', '/var/cache', '~/.cache', \n  './node_modules', './vendor', './.cache', './build', './dist',\n  '/var/log/journal'  // journal vacuum is fine\n];\n\n// ───────────────────────────────────────────────────────────────────────────\n// Helper: Check if a path is or is under a critical directory\n// ───────────────────────────────────────────────────────────────────────────\nfunction isCriticalPath(targetPath) {\n  if (!targetPath) return false;\n  const normalized = targetPath.replace(/\\/+$/, ''); // strip trailing slashes\n  \n  // Exact match on critical paths\n  if (criticalPaths.includes(normalized)) return true;\n  \n  // Check if it's a direct child of root that's critical\n  // e.g., /etc/anything, /var/anything (but NOT /opt/myapp/cache)\n  for (const critical of criticalPaths) {\n    if (critical === '/') continue; // handled separately\n    // Block: rm -rf /etc, rm -rf /var, rm -rf /home\n    // But allow: rm -rf /opt/myapp (not in critical list as a whole)\n    if (normalized === critical || normalized.startsWith(critical + '/')) {\n      // Exception: allow if it's clearly a cache/temp subdirectory\n      // Also allow /var/lib/docker/overlay patterns\n      if (/\\/(cache|tmp|temp|logs?|build|\\.cache)(\\/|$)/i.test(normalized)) {\n        return false; // safe subdirectory\n      }\n      if (/\\/var\\/lib\\/(docker|containerd)\\/overlay/i.test(normalized)) {\n        return false; // docker cleanup is fine\n      }\n      return true; // it's critical\n    }\n  }\n  return false;\n}\n\n// ───────────────────────────────────────────────────────────────────────────\n// Helper: Extract target path from rm command\n// ───────────────────────────────────────────────────────────────────────────\nfunction extractRmTargets(cmd) {\n  // Match rm with -rf/-fr flags and capture what follows\n  const rmMatch = cmd.match(/rm\\s+(-[rRfF]+\\s+)+(.+)/i);\n  if (!rmMatch) return [];\n  \n  // Split remaining args, filter out flags\n  return rmMatch[2].split(/\\s+/)\n    .filter(arg => !arg.startsWith('-'))\n    .map(p => p.replace(/[\"']/g, '')); // strip quotes\n}\n\n// ═══════════════════════════════════════════════════════════════════════════\n// PATTERN CHECKS\n// ═══════════════════════════════════════════════════════════════════════════\n\nconst checks = [];\n\n// ─── RECURSIVE DELETE ANALYSIS ─────────────────────────────────────────────\nif (/rm\\s+.*-[rR]/.test(command) || /rm\\s+.*--recursive/.test(command)) {\n  const targets = extractRmTargets(command);\n  for (const target of targets) {\n    if (target === '/' || target === '/*') {\n      checks.push({ blocked: true, reason: 'Recursive delete on root filesystem' });\n    } else if (target === '*' || target === './*') {\n      // Wildcard in current dir - risky but not catastrophic\n      // Allow it but could flag as warning\n    } else if (isCriticalPath(target)) {\n      checks.push({ blocked: true, reason: `Recursive delete on critical path: ${target}` });\n    }\n  }\n  // Also catch --no-preserve-root\n  if (/--no-preserve-root/.test(command)) {\n    checks.push({ blocked: true, reason: 'Use of --no-preserve-root flag' });\n  }\n}\n\n// ─── DISK/DEVICE DESTRUCTION ───────────────────────────────────────────────\nconst diskPatterns = [\n  { pattern: /dd\\s+.*of=\\/dev\\/[a-z]/i, reason: 'dd write to block device' },\n  { pattern: /mkfs(\\.\\w+)?\\s+\\/dev\\//i, reason: 'Filesystem format on device' },\n  { pattern: />\\s*\\/dev\\/[sh]d[a-z]/i, reason: 'Redirect to block device' },\n  { pattern: /shred\\s+.*\\/dev\\//i, reason: 'Shred on device' },\n  { pattern: /wipefs\\s+/i, reason: 'Wipefs command' },\n  { pattern: /blkdiscard\\s+/i, reason: 'Block discard command' },\n  { pattern: /hdparm\\s+.*--security-erase/i, reason: 'Secure erase via hdparm' },\n];\n\nfor (const { pattern, reason } of diskPatterns) {\n  if (pattern.test(command)) {\n    checks.push({ blocked: true, reason });\n  }\n}\n\n// ─── FORK BOMB ─────────────────────────────────────────────────────────────\nif (/:\\(\\)\\s*\\{.*:\\|.*\\}/.test(command) || /\\.\\s*\\/dev\\/urandom/.test(command)) {\n  checks.push({ blocked: true, reason: 'Fork bomb or resource exhaustion pattern' });\n}\n\n// ─── DOCKER MASS DESTRUCTION ───────────────────────────────────────────────\nconst dockerPatterns = [\n  { pattern: /docker\\s+system\\s+prune\\s+(-a|--all)/i, reason: 'Docker system prune --all removes everything' },\n  { pattern: /docker\\s+volume\\s+prune/i, reason: 'Docker volume prune causes mass data loss' },\n  { pattern: /docker\\s+network\\s+prune/i, reason: 'Docker network prune can break connectivity' },\n  // Specific volume removal is OK, but removing all volumes via xargs or similar\n  { pattern: /docker\\s+volume\\s+rm\\s+\\$\\(docker\\s+volume\\s+ls/i, reason: 'Mass docker volume removal' },\n];\n\nfor (const { pattern, reason } of dockerPatterns) {\n  if (pattern.test(command)) {\n    checks.push({ blocked: true, reason });\n  }\n}\n\n// ─── DATABASE DESTRUCTION ──────────────────────────────────────────────────\nconst dbPatterns = [\n  { pattern: /DROP\\s+(DATABASE|SCHEMA)\\s+/i, reason: 'DROP DATABASE/SCHEMA' },\n  { pattern: /DROP\\s+ALL\\s+TABLES/i, reason: 'DROP ALL TABLES' },\n  // DELETE/TRUNCATE without WHERE on important-sounding tables\n  { pattern: /TRUNCATE\\s+(TABLE\\s+)?\\w*(user|account|data|backup|config)/i, reason: 'TRUNCATE on critical table' },\n  { pattern: /DELETE\\s+FROM\\s+\\w+\\s*;/i, reason: 'DELETE without WHERE clause' },\n];\n\nfor (const { pattern, reason } of dbPatterns) {\n  if (pattern.test(command)) {\n    checks.push({ blocked: true, reason });\n  }\n}\n\n// ─── NETWORK/FIREWALL DESTRUCTION ──────────────────────────────────────────\nconst networkPatterns = [\n  { pattern: /iptables\\s+(-F|--flush)(?!\\s+\\w)/i, reason: 'Firewall flush (could lock out)' },\n  { pattern: /ufw\\s+(disable|reset)/i, reason: 'UFW disable/reset' },\n  { pattern: /nft\\s+(flush|delete)\\s+ruleset/i, reason: 'nftables ruleset flush' },\n  { pattern: /ip\\s+(link|addr)\\s+(del|flush)/i, reason: 'Network interface deletion' },\n];\n\nfor (const { pattern, reason } of networkPatterns) {\n  if (pattern.test(command)) {\n    checks.push({ blocked: true, reason });\n  }\n}\n\n// ─── SYSTEMD SABOTAGE ──────────────────────────────────────────────────────\nconst systemdCritical = ['sshd', 'ssh', 'networking', 'network', 'systemd-resolved', 'dbus'];\nconst systemdPattern = new RegExp(\n  `systemctl\\\\s+(mask|disable)\\\\s+(${systemdCritical.join('|')})`, 'i'\n);\nif (systemdPattern.test(command)) {\n  checks.push({ blocked: true, reason: 'Mask/disable of critical system service' });\n}\n\n// ─── REMOTE CODE EXECUTION PIPES ───────────────────────────────────────────\nif (/(curl|wget).*\\|\\s*(sudo\\s+)?(ba)?sh/i.test(command)) {\n  checks.push({ blocked: true, reason: 'Piping remote content to shell' });\n}\n\n// ─── PERMISSION DISASTERS ──────────────────────────────────────────────────\nconst permPatterns = [\n  { pattern: /chmod\\s+(-R|--recursive)\\s+[0-7]{3,4}\\s+\\/(?!opt|srv|home\\/\\w)/i, \n    reason: 'Recursive chmod on system directory' },\n  { pattern: /chown\\s+(-R|--recursive)\\s+\\S+\\s+\\/(?!opt|srv|home\\/\\w)/i, \n    reason: 'Recursive chown on system directory' },\n];\n\nfor (const { pattern, reason } of permPatterns) {\n  if (pattern.test(command)) {\n    checks.push({ blocked: true, reason });\n  }\n}\n\n// ═══════════════════════════════════════════════════════════════════════════\n// VERDICT\n// ═══════════════════════════════════════════════════════════════════════════\n\n// Host must be a plain hostname/IP: it is interpolated into the ssh command line.\nconst hostOk = /^[A-Za-z0-9._:-]{1,253}$/.test(host);\nif (!hostOk) checks.push({ blocked: true, reason: `Invalid host \"${host}\" - pass a bare IP or hostname` });\nif (!command) checks.push({ blocked: true, reason: 'Empty command' });\n\nconst force = String($input.first().json.force_approval || '').trim();\nif (force) checks.push({ blocked: true, reason: force });\nconst blocked = checks.filter(c => c.blocked);\nconst isDangerous = blocked.length > 0;\n\n// Transport: base64 so quotes, $, backticks and pipes reach the remote host\n// untouched (they used to be expanded by the jumphost shell). The wrapper is\n// POSIX sh, works under bash/csh login shells (OPNsense), uses bash when\n// present, cuts stdin and caps runtime at 170 s so a `-f` never hangs the agent.\nconst b64 = s => Buffer.from(s, 'utf8').toString('base64');\nconst repairPlan = force.startsWith('Repair plan\\n');\nconst script = repairPlan\n  ? 'command -v sudo >/dev/null 2>&1 || sudo() { [ \"$1\" = -n ] && shift; \"$@\"; }\\n' + command\n  : command;\nconst wrapper = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH\ncd \"$HOME\" 2>/dev/null\nc=$(echo ${b64(script)} | base64 -d)\nif command -v bash >/dev/null 2>&1; then sh_=bash; else sh_=sh; fi\nif command -v timeout >/dev/null 2>&1; then exec timeout 170 $sh_ -c \"$c\" </dev/null; else exec $sh_ -c \"$c\" </dev/null; fi\n`;\n\n// Login account: `agent` (NOPASSWD sudo) everywhere; the script runs under `sudo -n -H sh`,\n// so commands still run as root with HOME=/root. ROOT_HOSTS have no usable agent account:\n// HA SSH add-on, router (csh, no sudo), TrueNAS (users belong to its middleware),\n// authentik (agent has a read-only sudo allowlist there).\nconst ROOT_HOSTS = ['192.0.2.52', '198.51.100.11', '198.51.100.1', '192.0.2.55', '192.0.2.108', '198.51.100.193'];\nconst asRoot = ROOT_HOSTS.includes(host);\n\nreturn [{\n  json: {\n    command: command,\n    host: host,\n    user: asRoot ? 'root' : 'agent',\n    shell: asRoot || repairPlan ? 'sh' : 'sudo -n -H sh',\n    wrapped: b64(wrapper),\n    dangerous: isDangerous,\n    invalid: !hostOk || !command,\n    reason: isDangerous ? blocked.map(b => b.reason).join('; ') : null\n  }\n}];"
+      }
+    },
+    {
+      "id": "acad2be0-dbfc-520e-af80-cf88772233a2",
+      "name": "Flagged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "13597a1e-219a-5677-b89d-702f2d61e25b",
+              "leftValue": "={{ String($json.dangerous) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e98508c7-1f21-54ee-84ef-9973b2418a21",
+      "name": "Execute a command",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        1980,
+        200
+      ],
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "=ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/agent_key -i ~/.ssh/id_rsa {{ $json.user }}@{{ $json.host }} 'echo {{ $json.wrapped }} | base64 -d | {{ $json.shell }}'"
+      },
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "@@cred:ssh-jumphost@@",
+          "name": "Jumphost SSH key"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "id": "32e95a08-1f89-5d9e-ab08-df7b9b019309",
+      "name": "Parse Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst code = item.code;\nconst stdout = String(item.stdout || '').trim();\nconst stderr = String(item.stderr || '').trim();\nconst LIMIT = 12000;\nconst clip = s => s.length <= LIMIT ? s\n  : s.slice(0, LIMIT * 0.3) + `\\n...[${s.length - LIMIT} chars cut - narrow the command: grep, tail, head]...\\n` + s.slice(-LIMIT * 0.7);\n\nif (item.error && code === undefined) {\n  return [{ json: { result: `SSH tool error: ${item.error.message || item.error}` } }];\n}\nlet result;\nif (!stdout && !stderr) {\n  result = code ? `Exit code ${code}, no output.` : 'Command ran successfully but produced no output.';\n} else {\n  result = stdout;\n  if (stderr) result += (stdout ? '\\n\\n[stderr]\\n' : '[stderr]\\n') + stderr;\n  if (code) result += `\\n\\n[exit code ${code}${code === 124 ? ' - TIMED OUT after 170 s' : code === 255 ? ' - ssh could not connect/authenticate' : ''}]`;\n}\nreturn [{ json: { result: clip(result) } }];"
+      }
+    },
+    {
+      "id": "3701d81f-66ef-507b-8833-8cee14fc2018",
+      "name": "Gate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        420
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kuma_gate($1::jsonb) AS g;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify({ exec: $('Start').first().json.parent_exec || '', agent: $('Start').first().json.agent || 'kuma', service: $('Start').first().json.service || '', host: $json.host, command: $json.command, manual_only: String($('Start').first().json.manual_only || '') === 'true', class: $json.invalid ? 'invalid' : String($('Start').first().json.force_approval || '').startsWith('Repair plan\\n') ? 'repair_plan' : 'dangerous', reason: $json.reason }) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "91b02657-03f8-51d1-8d80-9045985355a1",
+      "name": "Ask Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a6ef518d-67ed-53c4-b849-7dabb512db20",
+              "leftValue": "={{ $json.g.decision }}",
+              "rightValue": "wait",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f331050d-3d28-5355-b955-4f2e180c872e",
+      "name": "Wait",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        340
+      ],
+      "parameters": {
+        "amount": 15,
+        "unit": "seconds"
+      },
+      "webhookId": "8f83a76a-9b48-5869-b147-6c037de632b2"
+    },
+    {
+      "id": "a6a4e355-4b63-5e46-b51d-0149a1676647",
+      "name": "Poll",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        340
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kuma_poll($1::int) AS p;",
+        "options": {
+          "queryReplacement": "={{ [ $('Gate').first().json.g.id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "15434e3c-4d4a-5249-84a9-0cb62f6a763c",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        340
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8161cbea-fa3c-5e43-af65-1664c4fdc0e1",
+              "leftValue": "={{ $json.p.status }}",
+              "rightValue": "approved",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "174cc86d-790c-5cb1-a4b2-08ec5d84bad7",
+      "name": "Still Pending?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "99ca9b77-39dc-5e44-b420-7c59dd9c7636",
+              "leftValue": "={{ $json.p.status }}",
+              "rightValue": "pending",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fea20853-b54c-5698-a6a6-1c90f1e7f824",
+      "name": "Approved Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        300
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: $('Safety Check').first().json }];"
+      }
+    },
+    {
+      "id": "efcd8580-08a5-50f9-9f7d-b2d392edbf4f",
+      "name": "Rejected",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const sc = $('Safety Check').first().json;\nlet st = 'blocked', note = '';\ntry { const p = $('Poll').last().json.p || {}; st = p.status || st; note = p.note || ''; } catch (e) {}\nconst why = st === 'denied' ? `Robin DENIED it${note ? ': ' + note : ''}`\n  : st === 'expired' ? 'nobody approved it within the time limit'\n  : sc.invalid ? 'the call itself is invalid' : 'approvals are switched off (block mode)';\nreturn [{ json: { result: `REJECTED: \"${sc.command}\" was flagged by the safety filter (${sc.reason}) and ${why}. Do not retry variants of this command; report it as a manual step for Robin.` } }];"
+      }
+    },
+    {
+      "id": "1e2f181d-4950-51ed-b533-c19612b743a9",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "content": "## lab-ssh-guard\nShared SSH tool for homelab agents (Kuma troubleshooter, Wazuh guard).\n\n- Commands the original SSH_jumphost_tool safety filter passes run straight away - same behaviour as before.\n- Commands it flags wait for a human: row in `kuma_command` (syndex), approve/deny on https://agents.example.net. Polls every 15 s; expires after `approval_timeout_minutes`.\n- `kuma_agent_settings.approval_mode` = `ask` (default) or `block` (old behaviour: reject).\n- `force_approval` input: caller can demand approval for anything (Wazuh uses it for reboot/shutdown).",
+        "height": 300,
+        "width": 460
+      }
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Safety Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Check": {
+      "main": [
+        [
+          {
+            "node": "Flagged?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flagged?": {
+      "main": [
+        [
+          {
+            "node": "Gate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Execute a command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute a command": {
+      "main": [
+        [
+          {
+            "node": "Parse Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate": {
+      "main": [
+        [
+          {
+            "node": "Ask Human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Human?": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Poll",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Poll": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Approved Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Still Pending?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still Pending?": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved Payload": {
+      "main": [
+        [
+          {
+            "node": "Execute a command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}

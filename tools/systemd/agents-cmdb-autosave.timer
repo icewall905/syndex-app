@@ -1,0 +1,9 @@
+[Unit]
+Description=Every 5 minutes: copy health check edits made in the app into the site repo
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,133 @@
+# Syndex for Android
+
+Native Android client (Kotlin + Jetpack Compose, Material 3) for **Syndex**, by TDGS Studios. Syndex is a syndicate
+of AI agents (running on n8n) that keeps your infrastructure in order, plus an index (the CMDB) that gives you the
+complete overview; the hub serves both as a web dashboard and an API ([main README](../README.md)). This app talks
+to your own hub (e.g. https://agents.example.net; hub source `hub/server.py`), so you need a running hub first
+([docs/SETUP.md](../docs/SETUP.md)). The package id is `dk.tdgs.agents` (it updates the older Agents app in place).
+
+Two groups in the bottom bar, as on the web: **Syndicate** (Needs you · Agents · Assistant) and **Index**
+(CMDB · Service health · Incidents · History · Wiki). Each group has a tab row at the top. Service health and the Index
+button carry the web top bar's count (`health_badge`): red = CIs down, amber = only degraded (stale backups).
+
+| Tab / screen | What it does |
+|---|---|
+| **Needs you** | Command approvals (big Approve / Deny, deny note, live expiry countdown, link to the asking run) and the Inbox: what is needed per item, evidence, Dispatcher status, and the same buttons as the web page: Acknowledge (with Undo), Dispatch agent (with instructions), Mute (1 d / 7 d / forever, with Undo), Wazuh *Send fix agent* / *Known issue* / *Not an issue*, Scout findings (new device: *Keep it* / *Ignore device*; quiet device: *Remove* / *Keep it*, soft removal), bulk "acknowledge all up again". Dispatcher runs. |
+| **History** | Every recent run across agents, filter by agent or failed, full-text search. |
+| **Agents** | "Your syndicate": the live map (agents around the Syndex hub, lit while working, approvals badge) and a status sentence, as on the web. Hub KPIs and one card per agent (hex avatar, role, duty, headline numbers, 14-day sparkline, models, tools). Tap for the agent page: KPIs, 30-day runs chart, tools, hosts, every run. |
+| **Assistant** | Same chats as the web Assistant page (`/api/assistant`). A new chat shows *Loading expert...* while the hub loads ~64k tokens of lab state into the agent (n8n `syndex-assistant`), then you chat: answers in markdown, tool calls collapsible, host changes go to Needs you for approval. Chat picker, New chat, Refresh snapshot, Delete. |
+| **CMDB** | Native version of the web CMDB app (`hub/static/cmdb.html`). Overview KPIs (`cmdb_summary`), search, down checks, hotspots, workers, recent changes. **Configuration items** (`cmdb_cis`): type tabs, search, filters. **CI detail** (`cmdb_ci`): overview, relationships (approve / reject / retire), health check config, incidents, history with actor, discovery agent. **Blast radius** (`blast`): severity summary and grouped list with dependency path, optionally at incident time. **Data quality** (`cmdb_review`, `cmdb_jobs`): review links, gap actions, stale links, jobs, closed gaps. **Incidents**. Writes send `actor:"android"`. |
+| **Service health** | Every CI with a check (typed checks and legacy TCP ports, `lab_health_cis()` set), one card per host plus one **Backups** card per PBS (`group:backup:<pbs>:<guest>`), down / warning counts, filters incl. Degraded and Check broken. A CI's Health tab lists its typed checks (`health_ci`) with detail and 24 h / 7 d uptime, and as on the web: **Send agent** on a degraded/down item (`health_dispatch`), **Edit** a check field by field (types and help from the hub's `health-fields.json`; `health_edit`), **Revert to file** (`health_revert`), **Remove** a check for a service that no longer exists (`health_remove`), Ignore health. |
+| **Wiki** | Search (`wiki_search`), filters (flagged, deleted, tags), pages rendered with `[[Page]]` / `[[ci:<key>]]` links (red when missing), CMDB items / links / backlinks, history (open and revert a revision), wiki agent checks, lock from agent, delete. Editor with preview, formatting buttons, page and CMDB-item link pickers, tags and change note; a stale edit gets the hub's conflict message instead of overwriting. A CI's overview lists the pages that link it. |
+| **Settings** | Hub sections as on the web, including **Wiki agent** and **AI models** (primary / fallback per role, concurrency: at once, low priority, wait; Test; per-model **At once** = endpoint cap across every role and model on one host:port, running now; gateway usage per role and model). |
+| **Run** | Trigger, the agent's answer (markdown), each tool call as a terminal step with its output, error + Acknowledge, links to the web Replay Theater and the n8n execution. |
+
+## Notifications
+
+Approvals expire after 15 minutes, so the app has to be told quickly. Syndex uses no push service
+(no Firebase), so the phone asks the hub:
+
+- **Live watcher** (default on): a foreground service polls `/api/lab/view?view=overview` every
+  30 s – 5 min (default 1 min) and keeps a silent "Watching agents" notification. Allow it to
+  ignore battery optimisation (button in Settings) or Android may pause it.
+- **Fallback**: WorkManager every 15 minutes, which also restarts the watcher if it was killed.
+- While the app is open it refreshes every 10 s, like the web page.
+
+**Watchdog** (outside the lab): if the hub has not answered for 10 minutes, or it answers but no health check
+has run for 10 minutes (`health_last_check` in the overview), the phone posts one high-priority "Syndex has stopped
+watching the lab" notification and clears it when things recover. It works as an outside observer of Syndex itself.
+
+New events become notifications, each opening the item in the app:
+
+| Channel | When | Tap opens |
+|---|---|---|
+| Command approvals (high) | a command waits for approval; **Approve & run / Deny buttons** in the notification (device must be unlocked) | Needs you, scrolled to the approval |
+| Inbox items (high) | a new Inbox item | Needs you, scrolled to the item |
+| Dispatcher reports | a dispatched agent finished | that dispatcher run |
+| Failed runs | an agent run errored | that run |
+
+The first poll after sign-in only remembers what is already open (except approvals), so you are
+not flooded. Every channel can be tuned in Android's notification settings or switched off in the
+app's Settings.
+
+## Sign-in
+
+Same username and password as the web page (Settings → Hub URL / Username / Password). The app
+sends them as HTTP basic auth, which `hub/server.py` accepts next to its session cookie; the n8n
+tokens stay on the hub. Stored in the app's private storage (backups disabled).
+
+## Install with Obtainium (official builds)
+
+Every push to `main` that touches `android/` runs `.github/workflows/android.yml` and publishes a GitHub release
+`android-v1.0.<commit count>` with the signed `syndex-<version>.apk`. In Obtainium: `Add App` →
+`https://github.com/icewall905/syndex-app`. The same repo also releases the **tdgs Status** app (`status-android/`, tag
+`status-v…`, published as pre-releases), so set **Filter release titles by regular expression** to `^Syndex` on this
+entry and keep "Include prereleases" off.
+
+Builds use the release's configured hub URL, which you can change in Settings after installing.
+
+Syndex Inbox notifications sent through ntfy use HTTPS App Links. On a device with the matching
+signed app and verified domain, tapping a notification opens **Needs you**. Other clients can follow
+the same link to the web Inbox.
+
+## Build your own (fork + CI)
+
+1. Fork the repo on GitHub and enable Actions.
+2. Optional: set the repository **variable** `SYNDEX_DEFAULT_URL` (Settings → Secrets and variables → Actions →
+   Variables) to your hub's URL. It becomes the URL a fresh install starts with (`DEFAULT_URL` in
+   `app/build.gradle.kts`) and sets the notification App Links host. Without it the build uses
+   `https://agents.example.net`. To verify the domain, set `site.hub_url` to the same HTTPS origin and
+   put your release APK's SHA-256 certificate fingerprint in `android.app_link_fingerprints` in
+   the hub's site config. The hub serves it at `/.well-known/assetlinks.json`.
+3. Make a release keystore once and keep it safe (an APK signed with a different key will not install as an update):
+
+   ```bash
+   keytool -genkeypair -v -keystore syndex-release.jks -alias syndex -keyalg RSA -keysize 4096 -validity 10000
+   base64 -w0 syndex-release.jks > syndex-release.jks.b64
+   ```
+
+4. Add the repository **secrets** (the same four also sign the Status app):
+
+   | secret | value |
+   |---|---|
+   | `ANDROID_KEYSTORE_BASE64` | contents of `syndex-release.jks.b64` |
+   | `ANDROID_KEYSTORE_PASSWORD` | the keystore password |
+   | `ANDROID_KEY_ALIAS` | the key alias (`syndex` above) |
+   | `ANDROID_KEY_PASSWORD` | the key password |
+
+5. Push to `main` (or run the workflow by hand). Without the secrets CI still runs the unit tests and a debug build,
+   but publishes no release. Point Obtainium at your fork.
+
+An app signed with your key cannot update one signed with another: uninstall the other build first.
+
+## Build locally
+
+```bash
+cd android
+./gradlew :app:testDebugUnitTest assembleDebug   # debug installs as dk.tdgs.agents.debug, side by side
+SYNDEX_DEFAULT_URL=https://agents.example.net ./gradlew assembleRelease   # signed if keystore.properties exists
+```
+
+Debug builds allow plain HTTP. For `tools/preview.py` on your workstation, use the Android Emulator host
+alias and the port printed by the preview tool.
+
+Release signing uses `keystore.properties` (git-ignored) in `android/`: `storeFile`, `storePassword`, `keyAlias`,
+`keyPassword`. CI writes it from the secrets above.
+
+## Code map
+
+| path | what |
+|---|---|
+| `data/Api.kt` | hub client (`/api/lab/view`, `/api/lab/action`, `/wazuh/api/action`) |
+| `data/Models.kt` | lenient parsers for the hub's JSON |
+| `data/Cmdb.kt` | ports of `cmdb.js` vocabulary: CI types, relationship kinds, severities, health, history text |
+| `data/Text.kt` | ports of `common.js`: `describeAttention`, `toolLabel`, `agentOutput`, `ago`, `dur` |
+| `notify/Poller.kt` | `diff()`: what is new since the last poll; posts notifications |
+| `notify/AlertService.kt` | foreground watcher + 15-min WorkManager fallback |
+| `notify/Notifier.kt` | channels, notifications, deep-link extras |
+| `notify/Receivers.kt` | Approve/Deny from the notification, restart on boot/update |
+| `ui/` | Compose screens |
+
+When the hub's JSON or actions change (`sql/lab_agent.sql`, `common.js`), mirror it in
+`Models.kt` / `Text.kt` / `NeedsScreen.kt`; CMDB changes (`sql/cmdb_topology.sql`, `cmdb.js`) go in
+`Cmdb.kt` / `ui/CmdbScreens.kt`.

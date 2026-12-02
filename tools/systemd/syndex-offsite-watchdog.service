@@ -1,0 +1,17 @@
+[Unit]
+Description=Check Syndex readiness and alert from off-site
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Needs tools/siteconf.py and the site config next to the script (/usr/local/lib/syndex/siteconf.py + syndex.toml);
+# on the worker host /usr/local/lib/agents-cmdb/siteconf.py and /etc/agents-cmdb/syndex.toml (tools/deploy.sh worker) do.
+ExecStart=/usr/bin/python3 /usr/local/lib/syndex/offsite_watchdog.py --state /var/lib/syndex-offsite-watchdog/state.json
+StateDirectory=syndex-offsite-watchdog
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+TimeoutStartSec=30

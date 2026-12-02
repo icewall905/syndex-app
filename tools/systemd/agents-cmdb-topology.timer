@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Agents CMDB topology every six hours (edges go stale after 26 h)
+
+[Timer]
+OnCalendar=*-*-* 00/6:20:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

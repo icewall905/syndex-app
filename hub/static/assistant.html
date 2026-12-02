@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/assistant.css">
+</head>
+<body>
+<main class="as">
+  <aside class="as-rail" aria-label="Chats">
+    <button class="btn primary" id="newchat" type="button">+ New chat</button>
+    <select id="chatsel" aria-label="Open a chat"></select>
+    <nav class="as-list" id="chats"></nav>
+  </aside>
+  <section class="as-main card">
+    <header class="as-head">
+      <h1 id="title">Assistant</h1>
+      <div class="as-tools">
+        <span class="as-chip" id="chip" hidden tabindex="0"><i></i><span id="chiptxt"></span><div class="as-pop" id="srcpop"></div></span>
+        <button class="iconbtn" id="refresh" type="button" title="Take a fresh snapshot of the lab (the next answer is slower)" hidden>↻ Refresh</button>
+        <button class="iconbtn" id="rename" type="button" title="Rename chat" hidden>✎</button>
+        <button class="iconbtn" id="del" type="button" title="Delete chat" hidden>🗑</button>
+      </div>
+    </header>
+    <div id="err" class="card err" role="status" hidden></div>
+    <div class="as-log" id="log" aria-live="polite"></div>
+    <form class="as-input" id="form">
+      <textarea id="text" rows="2" placeholder="Ask about anything in the lab, or ask it to fix something…" aria-label="Message" disabled></textarea>
+      <button class="btn primary" id="send" type="submit" disabled>Send</button>
+    </form>
+    <p class="small as-foot">Has the whole lab loaded (CMDB, health, incidents, docs) plus live tools. Changes on hosts go to your phone for approval first.</p>
+  </section>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script src="/assistant.js"></script>
+</body>
+</html>

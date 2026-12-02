@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily CMDB discovery sweep: refresh containers, units and their ports on every reachable server
+
+[Timer]
+OnCalendar=*-*-* 04:20
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

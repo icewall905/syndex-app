@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wazuh · Syndex</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z' fill='%233b82f6'/></svg>">
+<link rel="stylesheet" href="/common.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 999px; padding: 4px 12px 4px 4px; font: 600 12px inherit; }
+.switch i { width: 30px; height: 18px; border-radius: 999px; background: var(--surface-3); position: relative; transition: background .2s; }
+.switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .2s; }
+.switch[aria-checked="true"] i { background: var(--good); } .switch[aria-checked="true"] i::after { transform: translateX(12px); }
+td.log { font: 11px/1.4 var(--mono); color: var(--ink-2); overflow-wrap: anywhere; max-width: 520px; }
+.wsec { display: grid; gap: 8px; } .wsec h3 { margin: 0; font-size: 13px; display: flex; gap: 8px; align-items: center; }
+.rec { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; background: var(--surface); }
+.tl { display: grid; gap: 8px; } .tli { border-left: 3px solid var(--c, var(--border)); padding: 6px 10px; background: var(--surface); border-radius: 0 8px 8px 0; font-size: 13px; }
+.tli .hd { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); align-items: center; } .tli .hd b { color: var(--ink); }
+.tli .body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#fpl { max-height: min(320px, 42vh); overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; }
+.dlink { color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+.dlink:hover { color: var(--s1); }
+@media (max-width: 640px) { #hero .head { flex-wrap: wrap; } #hero .switch { margin-left: 49px; } }
+</style>
+</head>
+<body>
+<main>
+  <section class="agent" id="hero" style="cursor:default"></section>
+  <section class="kpis" id="kpis"></section>
+  <div class="grid21">
+    <div class="card"><h2 id="attention">Needs your attention</h2><p class="sub">Issues the triage agent marked as needing action, with what it recommends.</p><div class="inbox" id="att"></div></div>
+    <div class="card"><h2 id="rules">Not-an-issue rules</h2><p class="sub">Matching alerts are recorded but never analysed or notified.</p><div class="list" id="fpl"></div></div>
+  </div>
+  <div class="grid3">
+    <div class="card"><h2>Alerts per day and how they were handled</h2><p class="sub">Last 14 days · click a bar for that day's alerts</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
+    <div class="card"><h2>Issues by status</h2><p class="sub">All alert groups</p><div class="chart sm"><canvas id="cStatus"></canvas></div><div class="legend" id="lStatus"></div></div>
+    <div class="card"><h2>Noisiest hosts</h2><p class="sub">Alerts, last 24 h · click for the list</p><div class="list" id="hostl"></div><h2 style="margin-top:12px">Noisiest rules</h2><div class="list" id="rulel"></div></div>
+  </div>
+  <div class="card"><h2 id="groups">Issues</h2><p class="sub">Alerts are grouped by host + rule + source into one issue, triaged once by the local model. Click one for the analysis, timeline and actions.</p>
+    <div class="toolbar"><div class="chips" id="chips"></div><input class="search" id="q" placeholder="Search host, rule, summary…"></div>
+    <div class="tablewrap"><table><thead><tr><th>Last seen</th><th>Host</th><th>Issue</th><th class="num">Alerts</th><th>Severity</th><th>Status</th><th></th></tr></thead><tbody id="grows"></tbody></table></div></div>
+  <div class="card"><h2 id="events">Alerts</h2><p class="sub" id="evsub">Raw Wazuh alerts (level ≥ 10) as they arrived, and what happened to each.</p>
+    <div class="toolbar"><div class="chips" id="evhours"></div><div class="chips" id="evdisp"></div><span id="evfilt"></span></div>
+    <div class="tablewrap"><table><thead><tr><th>When</th><th>Host</th><th>Rule</th><th class="num">Lvl</th><th>Handled</th><th>Log line</th></tr></thead><tbody id="evrows"></tbody></table></div></div>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script>
+shell('wazuh');
+const STATUS = { snoozed: ['Snoozed', '--s4'], recheck: ['Re-check queued', '--s1'], needs_action: ['Needs action', '--critical'], remediating: ['Fix running', '--s5'], queued: ['Fix queued', '--s4'], analyzing: ['Analysing', '--s1'], known: ['Known issue', '--s4'],
+  benign: ['Benign', '--good'], false_positive: ['Not an issue', '--s3'], resolved: ['Resolved', '--s7'], suppressed: ['Suppressed', '--neutral'], error: ['Error', '--serious'], new: ['New', '--neutral'] };
+const DISP = { analyzed: ['Analysed by agent', '--s1'], deduped: ['Added to known issue', '--s2'], false_positive: ['Filtered by rule', '--s3'], suppressed: ['Suppressed (budget)', '--s4'] };
+const SEV = { critical: '--critical', high: '--serious', medium: '--warning', low: '--s1', info: '--neutral' };
+const QUICK = ['Is this still happening right now?', 'Show me the relevant recent log lines.', 'Which process or container is responsible?', 'Is this a real security risk or expected behaviour?'];
+const EV = { hours: 24, agent: '', rule_id: '', disposition: '', group_id: '', day: '' };
+let data = null, ov = null, filter = 'all', openId = null, detail = null;
+const stBadge = s => { const [l, c] = STATUS[s] || [s, '--neutral']; return `<span class="st" style="--c:var(${c})">${esc(l)}</span>`; };
+const sevBadge = s => s ? `<span class="tag" style="color:var(${SEV[s] || '--neutral'})">${esc(s)}</span>` : '';
+// ok = payload's 'replay' flag (lab_replay_ok): only runs the hub stored can be replayed
+const replayLink = (ex, ok) => !ex ? '' : ok ? `<a class="small" href="#replay=wazuh:${esc(ex)}" title="Replay the agent run on the workflow graph">▶ replay</a>` : `<span class="small" title="n8n no longer keeps this execution">run #${esc(ex)} (no replay)</span>`;
+
+async function refresh(fresh) {
+  try {
+    const [s, o] = await Promise.all([api('/wazuh/api/stats' + (fresh ? '?fresh=1' : '')), view('overview', null, fresh)]);
+    data = s; ov = o; LAB.last = Date.now(); LAB.failed = false; nowRunning(o); render();
+    if (openId && !$('#dbody').querySelector('textarea:focus')) loadDetail(true);
+  } catch (e) { LAB.failed = true; oops(e, 'Wazuh page'); toast('Could not load: ' + e.message, { err: true }); }
+}
+LAB.refresh = refresh; LAB.redraw = () => data && render();
+
+function render() {
+  const d = data, k = d.kpi, a = agentBy('wazuh'), m = a.meta || {};
+  $('#hero').style.setProperty('--c', `var(${a.color || '--s1'})`);
+  $('#hero').innerHTML = `<div class="head"><div class="ico">${ICONS.shield}</div><div style="flex:1"><h3>${esc(a.name || 'Wazuh alert agent')}</h3><p class="desc">Wazuh groups related alerts, investigates the evidence, and requests approval when a supported repair is available.</p></div></div>
+    <div class="meta"><span class="pill ${m.active ? 'on' : 'off'}">${m.active ? 'active' : 'inactive'}</span>${(m.running || []).length ? `<span class="pill run">${m.running.length} running now</span>` : ''}${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}
+      <span class="pill">max ${esc(d.settings.max_analyses_per_hour)} analyses/h</span><span class="pill">notify ≥ ${esc(d.settings.notify_min_severity)}</span><a href="/history.html#agent=wazuh&period=all">all agent runs →</a></div>`;
+  const K = [
+    ['Alerts · 24 h', num(k.events_24h), num(k.events_total) + ' kept in total', false, 'ev:24:'],
+    ['Analysed by the model · 24 h', num(k.analyzed_24h), 'one triage per new issue', false, 'ev:24:analyzed'],
+    ['Filtered by rules · 24 h', num(k.fp_events_24h), `${num(k.fp_rules)} not-an-issue rules`, false, 'ev:24:false_positive'],
+    ['Needs action', num(k.needs_action), [k.remediating ? k.remediating + ' fix running' : 'open issues', k.recheck_queued ? k.recheck_queued + ' re-check queued' : ''].filter(Boolean).join(' · '), k.needs_action > 0, 'f:needs_action'],
+    ['Fixed · 7 d', num(k.fixes_7d), 'verified fixes', false, 'f:resolved'],
+    ['Issues', num(k.groups_total), `${num(k.false_positive_groups)} not an issue · ${num(k.known)} known`, false, 'f:all'],
+  ];
+  $('#kpis').innerHTML = K.map(([l, v, n, al, h]) => `<a class="kpi ${al ? 'alert' : ''}" href="#" data-go="${h}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+  $('#kpis').querySelectorAll('[data-go]').forEach(el => el.onclick = e => { e.preventDefault(); go(el.dataset.go); });
+
+  const items = ((ov || {}).attention || []).filter(x => x.slug === 'wazuh' && x.kind !== 'approval');
+  if (!$('#att').matches(':focus-within')) {
+    const errors = Number(d.status.error) || 0;
+    const errorNotice = errors ? `<div class="triage-notice"><strong>${num(errors)} triage ${errors === 1 ? 'error' : 'errors'}</strong><button class="btn" id="triage-errors" type="button">Review errors</button></div>` : '';
+    $('#att').innerHTML = errorNotice + (items.length ? inboxHTML(items) : errors ? '' : '<div class="empty">No issues are waiting for a response.</div>');
+    if (errors) $('#triage-errors').onclick = () => go('f:error');
+    if (items.length) wireInbox($('#att'), items);
+  }
+  $('#fpl').innerHTML = d.fp_rules.length ? d.fp_rules.map(r => `<div class="item" style="cursor:default"><span class="st" style="--c:var(${r.active ? '--s3' : '--neutral'})">${r.active ? 'active' : 'off'}</span>
+      <div class="ttl">Rule ${esc(r.rule_id)} · ${esc(r.agent || 'all hosts')}</div><button class="btn" data-unfp="${r.id}">Remove</button>
+      <div class="det">${esc(r.rule_description || '')} · <a class="dlink" data-ev="${esc(r.rule_id)}|${esc(r.agent || '')}">${num(r.hits)} alerts filtered</a> · last ${ago(r.last_hit)}${r.reason ? ' · “' + esc(r.reason) + '”' : ''}</div></div>`).join('') : '<div class="empty">No rules yet. “Not an issue” on an issue creates one.</div>';
+  $('#fpl').querySelectorAll('[data-unfp]').forEach(b => b.onclick = async () => { const ok = await ask('Remove this rule?', 'Matching alerts will be analysed by the agent again.', '', 'Remove', false, '', true); if (ok === null) return; wazuhAct({ action: 'unfp', fp_id: +b.dataset.unfp }, 'Rule removed'); });
+  $('#fpl').querySelectorAll('[data-ev]').forEach(el => el.onclick = () => { const [r, ag] = el.dataset.ev.split('|'); showEvents({ hours: 168, rule_id: r, agent: ag, disposition: 'false_positive' }); });
+
+  const ds = Object.keys(DISP).filter(x => d.daily.some(y => y[x]));
+  bars('cDaily', d.daily.map(x => dayLabel(x.day)), ds.map(x => ({ label: DISP[x][0], data: d.daily.map(y => y[x] || 0), backgroundColor: css(DISP[x][1]) })), { stacked: true });
+  legend('lDaily', ds.map(x => DISP[x]));
+  LAB.charts.cDaily.options.onClick = (e, els) => { if (els.length) { const day = d.daily[els[0].index].day; showEvents({ hours: 24 * 15, day }); } };
+  const st = Object.entries(d.status).sort((x, y) => y[1] - x[1]);
+  donut('cStatus', st.map(s => (STATUS[s[0]] || [s[0]])[0]), st.map(s => s[1]), st.map(s => css((STATUS[s[0]] || [0, '--neutral'])[1])));
+  legend('lStatus', st.map(s => [(STATUS[s[0]] || [s[0]])[0], (STATUS[s[0]] || [0, '--neutral'])[1], s[1]]));
+  LAB.charts.cStatus.options.onClick = (e, els) => { if (els.length) go('f:' + st[els[0].index][0]); };
+  $('#hostl').innerHTML = d.top_agents.map(x => `<div class="item" data-host="${esc(x.agent)}"><span></span><div class="ttl">${esc(x.agent)}</div><div class="when">${num(x.n)}</div></div>`).join('') || '<div class="empty">No alerts.</div>';
+  $('#hostl').querySelectorAll('[data-host]').forEach(el => el.onclick = () => showEvents({ hours: 24, agent: el.dataset.host }));
+  $('#rulel').innerHTML = d.top_rules.map(x => `<div class="item" data-rule="${esc(x.rule_id)}"><span class="tag">${esc(x.rule_id)}</span><div class="ttl" style="font-weight:500">${esc(short(x.description, 60))}</div><div class="when">${num(x.n)}</div></div>`).join('');
+  $('#rulel').querySelectorAll('[data-rule]').forEach(el => el.onclick = () => showEvents({ hours: 24, rule_id: el.dataset.rule }));
+  renderGroups();
+}
+
+const displayStatus = g => g.snoozed_until ? 'snoozed' : g.recheck_requested_at && ['needs_action', 'error'].includes(g.status) ? 'recheck' : g.status;
+
+function renderGroups() {
+  const q = $('#q').value.toLowerCase(), counts = {};
+  data.groups.forEach(g => { const status = displayStatus(g); counts[status] = (counts[status] || 0) + 1; });
+  const opts = [['all', 'All', data.groups.length], ...Object.keys(STATUS).filter(s => counts[s] || s === filter).map(s => [s, STATUS[s][0], counts[s] || 0])];
+  $('#chips').innerHTML = opts.map(([kk, l, n]) => `<button class="chip" data-k="${kk}" aria-pressed="${filter === kk}">${esc(l)}<span class="n">${n}</span></button>`).join('');
+  $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderGroups(); });
+  const rows = data.groups.filter(g => (filter === 'all' || displayStatus(g) === filter) && (!q || JSON.stringify(g).toLowerCase().includes(q)));
+  $('#grows').innerHTML = rows.map(g => `<tr class="click" data-id="${g.id}"><td class="small mono" style="white-space:nowrap">${ago(g.last_seen)}</td><td>${esc(g.agent)}${g.srcip ? `<div class="small">← ${esc(g.srcip)}</div>` : ''}</td>
+    <td><div style="font-weight:550">${esc(short(g.summary || g.display_description || g.description, 160))}</div><div class="small">rule ${esc(g.rule_id)} · level ${g.max_level} · ${esc(short(g.display_description || g.description, 80))}</div></td>
+    <td class="num"><a class="dlink" data-evg="${g.id}" title="Show these alerts">${num(g.count)}</a></td><td>${sevBadge(g.severity)}</td><td>${stBadge(displayStatus(g))}</td>
+    <td>${g.exec_id && g.replay ? `<button class="thmini" data-th="${esc(g.exec_id)}" title="Replay the triage run">▶</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7" class="empty">Nothing here${filter === 'needs_action' ? ' - all clear' : ''}.</td></tr>`;
+  $('#grows').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => {
+    const th = e.target.closest('[data-th]'), ev = e.target.closest('[data-evg]');
+    if (th) return openTheater('wazuh', th.dataset.th);
+    if (ev) return showEvents({ hours: 24 * 30, group_id: ev.dataset.evg });
+    openGroup(tr.dataset.id);
+  });
+}
+$('#q').oninput = () => data && renderGroups();
+
+// ---------------------------------------------------------------- alerts list
+async function showEvents(f, noScroll, noHash) {
+  Object.assign(EV, { hours: 24, agent: '', rule_id: '', disposition: '', group_id: '', day: '' }, f || {});
+  const p = new URLSearchParams(); Object.entries(EV).forEach(([k, v]) => v !== '' && !(k === 'hours' && v === 24) && p.set(k, v));
+  if (!noHash) history.replaceState(null, '', '#events' + (p.toString() ? '&' + p : ''));
+  $('#evhours').innerHTML = [[1, '1 h'], [24, '24 h'], [168, '7 days'], [720, '30 days']].map(([h, l]) => `<button class="chip" data-h="${h}" aria-pressed="${+EV.hours === h && !EV.day}">${l}</button>`).join('');
+  $('#evhours').querySelectorAll('.chip').forEach(c => c.onclick = () => showEvents({ ...EV, hours: +c.dataset.h, day: '' }, true));
+  $('#evdisp').innerHTML = [['', 'Any handling'], ...Object.entries(DISP).map(([k, v]) => [k, v[0]])].map(([k, l]) => `<button class="chip" data-d="${k}" aria-pressed="${EV.disposition === k}">${esc(l)}</button>`).join('');
+  $('#evdisp').querySelectorAll('.chip').forEach(c => c.onclick = () => showEvents({ ...EV, disposition: c.dataset.d }, true));
+  const tags = [EV.agent && ['agent', 'host ' + EV.agent], EV.rule_id && ['rule_id', 'rule ' + EV.rule_id], EV.group_id && ['group_id', 'issue #' + EV.group_id], EV.day && ['day', dayLabel(EV.day)]].filter(Boolean);
+  $('#evfilt').innerHTML = tags.map(([k, l]) => `<button class="chip" aria-pressed="true" data-x="${k}" title="Remove filter">${esc(l)} ✕</button>`).join('');
+  $('#evfilt').querySelectorAll('[data-x]').forEach(c => c.onclick = () => showEvents({ ...EV, [c.dataset.x]: '' }, true));
+  if (!noScroll) $('#events').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('#evrows').innerHTML = '<tr><td colspan="6" class="empty">Loading…</td></tr>';
+  try {
+    const r = await api('/wazuh/api/action', { action: 'events', hours: EV.hours, agent: EV.agent, rule_id: EV.rule_id, disposition: EV.disposition, group_id: EV.group_id ? +EV.group_id : null });
+    const evs = r.events.filter(e => !EV.day || new Date(e.at).toLocaleDateString('sv-SE', { timeZone: 'UTC' }) === EV.day);
+    $('#evsub').textContent = `${num(evs.length)} alert${evs.length === 1 ? '' : 's'}${evs.length >= 500 ? ' (newest 500)' : ''} · raw Wazuh alerts (level ≥ 10) and what happened to each. Click one to open its issue.`;
+    $('#evrows').innerHTML = evs.map(e => `<tr class="click" data-g="${e.group_id || ''}"><td class="small mono" style="white-space:nowrap">${clock(e.at)}</td><td>${esc(e.agent)}${e.srcip ? `<div class="small">← ${esc(e.srcip)}</div>` : ''}</td>
+      <td><span class="tag">${esc(e.rule_id)}</span> <span class="small">${esc(short(e.description, 70))}</span></td><td class="num">${e.level}</td>
+      <td><span class="st" style="--c:var(${(DISP[e.disposition] || [0, '--neutral'])[1]})">${esc((DISP[e.disposition] || [e.disposition || '–'])[0])}</span>${e.group_id ? `<div class="small">issue #${e.group_id} · ${esc((STATUS[e.group_status] || [e.group_status || ''])[0])}</div>` : ''}</td>
+      <td class="log">${esc(short(e.full_log || '', 260))}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">No alerts match.</td></tr>';
+    $('#evrows').querySelectorAll('tr[data-g]').forEach(tr => tr.onclick = () => tr.dataset.g && openGroup(tr.dataset.g));
+  } catch (e) { $('#evrows').innerHTML = `<tr><td colspan="6" class="empty">Could not load: ${esc(e.message)}</td></tr>`; }
+}
+
+// ---------------------------------------------------------------- issue drawer
+async function openGroup(id) {
+  openId = +id; detail = null; history.replaceState(null, '', '#g' + id);
+  openDrawer(`Wazuh · issue #${esc(id)}`, '<div class="empty">Loading…</div>');
+  await loadDetail();
+}
+async function loadDetail(quiet) {
+  if (!openId) return;
+  try {
+    const r = await api('/wazuh/api/action', { action: 'detail', group_id: openId });
+    if (r.ok === false) throw new Error(r.error);
+    const sig = JSON.stringify([r.group.status, r.timeline.length, (r.timeline || []).map(t => t.status)]);
+    if (quiet && detail && detail.sig === sig) return;
+    detail = r; detail.sig = sig; if ($('#drawer').classList.contains('open')) renderDetail();
+  } catch (e) { if (!quiet) $('#dbody').innerHTML = `<div class="empty">Could not load: ${esc(e.message)}</div>`; }
+}
+function renderDetail() {
+  const g = detail.group, closed = ['resolved', 'false_positive', 'benign'].includes(g.status), settled = !['analyzing', 'remediating', 'queued'].includes(g.status);
+  const running = (detail.timeline || []).some(t => t.kind === 'investigation' && t.status === 'running');
+  const B = (act, label, cls = '', title = '') => `<button class="btn ${cls}" data-a="${act}" title="${esc(title)}">${label}</button>`;
+  const recs = (g.recommendations || []).map(r => `<div class="rec"><div><b>${esc(r.action)}</b> <span class="small">${r.risk ? esc(r.risk) + ' risk' : ''}${r.host ? ' · ' + esc(r.host) : ''}</span></div>${r.command ? `<div class="term">${esc(r.command)}</div>` : ''}</div>`).join('');
+  const ev = (g.evidence || []);
+  $('#dtitle').innerHTML = `${stBadge(displayStatus(g))} ${sevBadge(g.severity)} <span style="margin-left:4px">${esc(short(g.display_description || g.summary || g.description, 140))}</span> ${incLink('INC-W-' + g.id)}`;
+  $('#dbody').innerHTML = `
+    <div class="card"><dl class="kv"><dt>Host</dt><dd><b>${esc(g.agent)}</b>${g.srcip ? ' ← ' + esc(g.srcip) : ''}</dd><dt>Rule</dt><dd>${esc(g.rule_id)} · level ${g.max_level} · ${esc(g.description)}</dd>
+      <dt>Alerts</dt><dd><a class="dlink" id="dev">${num(g.count)} alerts</a> · first ${clock(g.first_seen)} · last ${ago(g.last_seen)}</dd>${g.exec_id ? `<dt>Triage run</dt><dd>${replayLink(g.exec_id, g.replay)} · analysed ${ago(g.analyzed_at)}${g.confidence != null ? ` · ${Math.round(g.confidence * 100)}% confident` : ''}</dd>` : ''}</dl>
+      ${g.snoozed_until ? `<p class="small">${g.analysis?.awaiting_patch ? 'Watching for a patch (none for this host yet)' : 'Snoozed'} · recheck scheduled for ${clock(g.snoozed_until)}</p>` : ''}
+      <div class="actions" style="margin-top:12px">
+        ${['needs_action', 'error'].includes(g.status) ? B('snooze_day', 'Snooze 1 day') + B('snooze_week', 'Snooze 1 week') : ''}
+        ${g.can_prepare_repair ? B('prepare_repair', 'Send fix agent', 'primary', 'Check the target and prepare one repair approval') : settled ? B('reanalyze', 'Run a new investigation', '', 'Use when you have new evidence or context') : ''}
+        ${g.status !== 'known' && settled ? B('mark_known', 'Known issue', '', 'Keep tracking, stop notifying') : ''}
+        ${g.status !== 'false_positive' && settled ? B('mark_fp', 'Not an issue', '', 'Create a rule so these are never analysed again') : ''}
+        ${!closed && settled ? B('resolve', 'Resolved') : ''}
+        ${closed || g.status === 'known' ? B('reopen', 'Reopen') : ''}
+        ${g.status === 'queued' ? '<span class="small">Fix agent queued behind another fix - starts automatically.</span>' : ''}
+      </div></div>
+    ${g.root_cause ? `<div class="wsec"><h3>🧠 What the agent found</h3><div class="md">${md(g.root_cause)}</div>${ev.length ? `<details><summary class="small" style="cursor:pointer">Evidence - ${ev.length} commands it ran</summary><div class="term">${ev.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}</div>` : ''}
+    ${recs ? `<div class="wsec"><h3>Recommendations</h3>${recs}</div>` : ''}
+    ${detail.fp_rule ? `<div class="wsec"><h3>Not-an-issue rule</h3><div class="small">${esc(detail.fp_rule.reason || '')} · ${detail.fp_rule.agent ? 'on ' + esc(detail.fp_rule.agent) : 'all hosts'} · ${num(detail.fp_rule.hits)} alerts filtered <button class="btn" data-a="unfp" style="margin-left:6px">Remove rule</button></div></div>` : ''}
+    <div class="wsec"><h3>Ask the agent <span class="tag">read-only</span></h3>
+      <textarea id="askText" rows="2" placeholder="e.g. Is it still happening? Which process is it?"></textarea>
+      <div class="chips">${QUICK.map(q => `<button class="chip" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+      <div class="actions"><button class="btn primary" data-a="investigate" ${running ? 'disabled' : ''}>${running ? 'Checking…' : 'Run check'}</button><span class="small">Read-only commands on the host; the answer lands in the timeline in 1–5 min.</span></div></div>
+    <div class="wsec"><h3>Timeline</h3><div class="tl">${timeline(detail.timeline || [])}</div></div>
+    <div class="wsec"><h3>Context for the agent</h3><div class="small">Treated as facts by triage, checks and fixes. Host notes apply to every issue on ${esc(g.agent)}.</div>
+      <textarea id="hostCtx" rows="3" placeholder="e.g. GPU box; 60 GB RAM use is normal">${esc(detail.host_context || '')}</textarea>
+      <div class="actions"><button class="btn" data-a="save_host">Save host notes</button></div>
+      <textarea id="noteText" rows="2" placeholder="Note on this issue, e.g. nightly backup, ignore before 06:00"></textarea>
+      <div class="actions"><button class="btn" data-a="add_note">Add note</button></div></div>
+    <div class="wsec"><h3>Latest alerts <span class="tag">${(detail.events || []).length}</span></h3>
+      <div class="tablewrap"><table><tbody>${(detail.events || []).slice(0, 15).map(e => `<tr><td class="small mono" style="white-space:nowrap">${clock(e.received_at)}</td><td class="small">${esc((DISP[e.disposition] || [e.disposition || ''])[0])}</td><td class="log">${esc(short(e.full_log || e.location || '', 300))}</td></tr>`).join('')}</tbody></table></div></div>
+    <details><summary class="small" style="cursor:pointer">Raw latest alert (JSON)</summary><div class="term">${esc(JSON.stringify(detail.latest_alert, null, 2))}</div></details>`;
+  const body = $('#dbody');
+  body.querySelectorAll('[data-q]').forEach(c => c.onclick = () => { $('#askText').value = c.dataset.q; $('#askText').focus(); });
+  $('#dev').onclick = () => { closeDrawer(); showEvents({ hours: 24 * 30, group_id: g.id }); };
+  body.querySelectorAll('[data-a]').forEach(b => b.onclick = () => groupAct(b.dataset.a, g, b));
+}
+function planHtml(p) {
+  const steps = (p.steps || []).map((x, i) => `<div class="rec"><div><b>${i + 1}. ${esc(x.action || JSON.stringify(x))}</b> <span class="small">${x.risk ? esc(x.risk) + ' risk' : ''}${x.host ? ' · ' + esc(x.host) : ''}</span></div>${(x.commands || []).length ? `<div class="term">${x.commands.map(esc).join('\n')}</div>` : ''}</div>`).join('');
+  return `${p.summary ? `<div class="md">${esc(p.summary)}</div>` : ''}${steps}${p.verification ? `<div class="small">Verify: ${esc(p.verification)}</div>` : ''}${p.rollback ? `<div class="small">Rollback: ${esc(p.rollback)}</div>` : ''}${p.allows_power ? '<div class="small" style="color:var(--critical)">⚠ Includes a reboot/shutdown</div>' : ''}${(p.findings || []).length ? `<details><summary class="small" style="cursor:pointer">Findings - ${p.findings.length}</summary><div class="term">${p.findings.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}`;
+}
+function timeline(items) {
+  if (!items.length) return '<div class="small">Nothing yet.</div>';
+  const OUT = { fixed: 'Fixed', not_needed: 'Already OK', partially_fixed: 'Partly fixed', not_fixed: 'Not fixed', failed: 'Failed', done: 'done', running: 'running…', queued: 'queued' };
+  return items.map(t => {
+    const hd = (label, c, extra = '') => `<div class="tli" style="--c:var(${c})"><div class="hd"><b>${label}</b><span>${t.actor === 'human' ? 'you' : 'agent'}</span><span>${clock(t.ts)}</span>${extra}${t.exec_id && t.replay && !['note', 'status'].includes(t.kind) ? replayLink(t.exec_id, true) : ''}${t.kind === 'note' ? `<button class="btn" data-del="${t.id}" style="padding:2px 8px;margin-left:auto">Delete</button>` : ''}</div>`;
+    if (t.kind === 'note') return hd('📝 Note', '--neutral') + `<div class="body">${esc(t.text)}</div></div>`;
+    if (t.kind === 'investigation') return hd('🔎 Check', '--s1', t.status === 'running' ? '<span>running…</span>' : t.status === 'failed' ? '<span style="color:var(--critical)">failed</span>' : '') + `<div class="body"><i>${esc(t.text)}</i>${t.data && t.data.answer ? '\n\n' + esc(t.data.answer) : ''}</div></div>`;
+    if (t.kind === 'fix') {
+      const r = (t.data && t.data.result) || {};
+      return hd('🛠 Fix agent', '--s5', `<span>${esc(OUT[t.status] || t.status || '')}</span>`) + `${t.data && t.data.note ? `<div class="small">Your instructions: ${esc(t.data.note)}</div>` : ''}${t.text && t.status !== 'running' ? `<div class="body">${esc(t.text)}</div>` : ''}
+        ${(r.actions_taken || []).length ? `<div class="term" style="margin-top:6px">${r.actions_taken.map(x => esc((x.host ? x.host + ' $ ' : '$ ') + (x.command || JSON.stringify(x))) + (x.result ? '\n<span class="dim">→ ' + esc(x.result) + '</span>' : '')).join('\n')}</div>` : ''}
+        ${r.verification ? `<div class="small">Verified: ${esc(r.verification)}</div>` : ''}
+        ${t.data?.plan ? `<details><summary>Historical repair plan</summary>${planHtml(t.data.plan)}</details>` : ''}</div>`;
+    }
+    if (t.kind === 'snooze_recheck') return hd('Scheduled recheck', '--s1') + '</div>';
+    if (t.kind === 'analysis') { const d = t.data || {}; return hd('🧠 Analysis', '--s1', `<span>${esc((STATUS[d.verdict] || [d.verdict || ''])[0])}${d.severity ? ' · ' + esc(d.severity) : ''}</span>`) + `<div class="body">${esc(t.text || '')}</div></div>`; }
+    const to = (t.data && t.data.to) || '';
+    return hd('• ' + ({ resolved: 'Marked resolved', needs_action: 'Reopened', known: 'Marked known issue', false_positive: 'Marked not an issue' }[to] || (t.data?.snoozed_until ? 'Snoozed' : t.data?.repair_plan ? 'Repair plan outcome' : 'Status changed')), '--border') + (t.text ? `<div class="body">${esc(t.text)}</div>` : '') + '</div>';
+  }).join('');
+}
+async function groupAct(a, g, b) {
+  const id = g.id, after = r => { loadDetail(); return r; };
+  if (a === 'investigate') { const q = $('#askText').value.trim(); if (!q) { toast('Type a question or pick one'); return $('#askText').focus(); } b.disabled = true; return after(await wazuhAct({ action: 'investigate', group_id: id, note: q }, 'Check started - answer in 1–5 min')); }
+  if (a === 'add_note') { const t = $('#noteText').value.trim(); if (!t) return toast('Write a note first'); return after(await wazuhAct({ action: 'add_note', group_id: id, note: t }, 'Note added')); }
+  if (a === 'save_host') return after(await wazuhAct({ action: 'set_host_context', agent: g.agent, note: $('#hostCtx').value }, 'Host notes saved'));
+  if (a === 'unfp') { const ok = await ask('Remove this rule?', 'Matching alerts will be analysed again.', '', 'Remove', false, '', true); if (ok === null) return; return after(await wazuhAct({ action: 'unfp', fp_id: detail.fp_rule.id }, 'Rule removed')); }
+  if (a === 'reopen') return after(await wazuhAct({ action: 'reopen', group_id: id }, 'Reopened'));
+  if (a === 'prepare_repair') {
+    b.disabled = true;
+    return after(await prepareWazuhRepair(id));
+  }
+  if (a === 'snooze_day' || a === 'snooze_week') {
+    b.disabled = true;
+    return after(await snoozeWazuh(id, a));
+  }
+  if (a === 'reanalyze') { const n = await ask('Re-analyse this issue?', 'The agent will investigate with your notes and host context, then report its findings or request approval for a supported repair.', 'Optional: anything the analyst should know', 'Re-analyse'); if (n === null) return; return after(await wazuhAct({ action: 'reanalyze', group_id: id, note: n }, 'Re-analysis started')); }
+  if (a === 'mark_known') { const n = await ask('Mark as known issue?', 'It stays visible and keeps counting alerts, but is no longer notified or re-analysed. Reopen undoes it.', 'Why / what is the plan? (the agent sees this)', 'Mark known'); if (n === null) return; return after(await wazuhAct({ action: 'mark_known', group_id: id, note: n }, 'Marked as known issue')); }
+  if (a === 'mark_fp') {
+    const n = await ask('Not an issue?', `Creates a rule: future alerts for rule ${g.rule_id} are recorded but never analysed or notified.\nApply it to ${g.agent} only, or to every host?`, 'Why is this not an issue?', `Only ${g.agent}`, true, 'All hosts');
+    if (n === null) return; const all = typeof n === 'object';
+    return after(await wazuhAct({ action: 'mark_fp', group_id: id, scope: all ? 'any' : 'agent', reason: all ? n.text : n }, 'Rule created'));
+  }
+  if (a === 'resolve') { const n = await ask('Mark resolved?', '', 'Optional: what fixed it', 'Resolved'); if (n === null) return; return after(await wazuhAct({ action: 'resolve', group_id: id, note: n }, 'Resolved')); }
+}
+document.addEventListener('click', async e => {
+  const del = e.target.closest('#dbody [data-del]'); if (!del) return;
+  const ok = await ask('Delete this note?', '', '', 'Delete', false, '', true); if (ok === null) return;
+  await wazuhAct({ action: 'delete_note', group_id: openId, activity_id: +del.dataset.del }, 'Note deleted'); loadDetail();
+});
+const _close = closeDrawer;
+closeDrawer = function () { openId = null; _close(); if (location.hash.startsWith('#g')) history.replaceState(null, '', location.pathname); };
+$('#scrim').onclick = $('#dclose').onclick = closeDrawer;
+
+// ---------------------------------------------------------------- navigation
+function go(h) {
+  if (h.startsWith('ev:')) { const [, hrs, disp] = h.split(':'); return showEvents({ hours: +hrs, disposition: disp }); }
+  if (h.startsWith('f:')) { filter = h.slice(2); renderGroups(); $('#groups').scrollIntoView({ behavior: 'smooth', block: 'start' }); history.replaceState(null, '', '#f=' + filter); }
+}
+function applyHash() {
+  const h = decodeURIComponent(location.hash);
+  if (/^#(replay|live)=/.test(h)) return;
+  const g = h.match(/^#g(\d+)/); if (g) return openGroup(g[1]);
+  const f = h.match(/^#f=(\w+)/); if (f) return go('f:' + f[1]);
+  if (h.startsWith('#events')) { const p = new URLSearchParams(h.slice(8)); const o = {}; p.forEach((v, k) => o[k] = k === 'hours' ? +v : v); return showEvents(o); }
+  const s = h.match(/^#(groups|rules|attention)$/); if (s) document.getElementById(s[1]).scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+window.addEventListener('hashchange', applyHash);
+bootAgents().then(async () => { await refresh(); if (!location.hash.startsWith('#events')) showEvents({}, true, true); applyHash(); });
+setInterval(() => { if (!document.hidden && !$('#dlg').open && !$('#theater') && !document.querySelector('textarea:focus')) refresh(); }, 15000);
+</script>
+</body>
+</html>

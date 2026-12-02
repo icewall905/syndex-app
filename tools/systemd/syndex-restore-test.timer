@@ -1,0 +1,10 @@
+[Unit]
+Description=Monthly PBS restore test (first Wednesday, clear of the Tue/Fri backup jobs)
+
+[Timer]
+OnCalendar=Wed *-*-01..07 10:00
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

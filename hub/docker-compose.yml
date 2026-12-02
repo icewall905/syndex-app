@@ -1,0 +1,19 @@
+services:
+  syndex-hub:
+    image: python:3.12-alpine
+    container_name: syndex-hub
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python", "-u", "server.py"]
+    env_file: .env
+    volumes:
+      - ./server.py:/app/server.py:ro
+      - ./static:/app/static:ro
+      - ./data:/app/data   # users.json: accounts made on the Settings page
+    ports:   # container side = [hub].port of the site config (default 9457)
+      - "9457:9457"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9457/healthz"]
+      interval: 60s
+      timeout: 5s
+      retries: 3

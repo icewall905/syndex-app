@@ -1,0 +1,131 @@
+# Syndex site configuration.
+#
+# This is the example. Copy the whole site.example/ directory to site/ (a private repo of your own, never this
+# public one) and put your real values in site/syndex.toml. Every tool, the hub and the CMDB worker read it:
+#   local checkout   site/syndex.toml           (or $SYNDEX_CONFIG)
+#   CMDB worker      /etc/agents-cmdb/syndex.toml  (tools/deploy.sh worker copies it)
+#   hub container    data/site.toml              (tools/deploy.sh server|static copies it)
+# Without a site/ the tools fall back to this file, so a fresh checkout runs against example addresses.
+# The SQL functions read a fixed set of these keys from the database: `tools/deploy.sh settings` (also run by every
+# `deploy.sh sql` / `init`) loads them as lab_settings 'site.<key>' rows (tools/siteconf.py sql, SQL_KEYS).
+
+[site]
+owner = "Robin"                          # who approves repairs; used in agent prompts and the MCP instructions
+hub_url = "https://agents.example.net"   # the hub's public address (links in notifications, watchdogs)
+status_url = "https://status.example.net"
+networks = ["192.0.2.0/24", "198.51.100.0/24"]   # where health checks, discovery and topology may look
+domains = ["example.net", "example.edu"]          # names (and their subdomains) health checks may target
+code_repo = "github.com/icewall905/syndex-app"         # shown in the hub's how-to for itself
+
+[hub]
+ssh = "root@192.0.2.164"                 # host running the hub's Compose project
+compose_dir = "/opt/syndex"
+container = "syndex-hub"         # the only container tools restart
+port = 9457
+
+[metrics]
+# Direct IPs of health workers allowed to query per-probe freshness on the hub's private HTTP endpoint.
+health_sources = ["192.0.2.7"]
+
+[metrics.agents]
+# Existing CMDB asset keys mapped to stable resource probe enrollment IDs.
+"server:192.0.2.7" = "pve-1"
+
+[android]
+# Public SHA-256 certificate fingerprints for signed Syndex APKs (uppercase, colon-separated).
+app_link_fingerprints = []
+
+[db]
+ssh = "root@192.0.2.150"                 # Postgres host; tools run psql there as the postgres user
+name = "syndex"                         # database holding the Syndex schema
+
+[worker]
+ssh = "root@192.0.2.152"                 # CMDB / health worker host (agents-cmdb-*.timer)
+name = "worker-example"                            # its short name, as Proxmox and the docs call it
+
+[jumphost]
+ssh = "root@192.0.2.29"                  # every agent SSH goes through here as agent@<host>
+
+[n8n]
+url = "https://n8n.example.net"          # public REST + webhook base
+internal_api = "http://n8n:5678/api/v1"  # how workflows reach n8n's own API from inside n8n
+syndex_mcp_url = ""                     # optional n8n-to-hub URL, e.g. http://hub:9457/mcp for Compose
+gateway_mcp_url = ""                    # optional external MCP URL for the Assistant workflow
+
+[traefik]
+api = "http://192.0.2.60:8080"           # Traefik API of the proxy whose routers get health checks
+instances = [
+  { address = "192.0.2.60", role = "internal" },
+  { address = "192.0.2.28", role = "edge" },
+]
+
+[network]
+recovery_check = ""                      # optional typed router probe ID, e.g. server:198.51.100.1#gateway
+router = "198.51.100.1"                  # topology reads DHCP leases / ARP here (empty = skip)
+router_aliases = ["192.0.2.1"]           # other addresses of that router (topology blast radius starts from the router)
+other_routers = ["192.0.2.115"]          # other sites' routers; a CMDB merge of one with the router is flagged
+
+# Optional exact workflow node to typed dependency probe mappings.
+# [network.recovery_agent_checks.status]
+# Tick = "service:198.51.100.10:database#tcp"
+
+[proxmox]
+nodes = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.73", "192.0.2.152"]
+
+[restore_test]                           # tools/restore_test.py: weekly restore of one backup per run
+node = "backup-node-example"
+store = "example-backups"
+target = "example-test-storage"
+# [type, backup id, guest name]; guests with PCI passthrough cannot boot elsewhere, leave them out
+rotation = [["ct", 100, "example-web"], ["vm", 101, "example-db"]]
+
+[health]                                 # allowlists for the backup / artifact health check kinds
+pbs_stores = [["192.0.2.26", "pbs"], ["192.0.2.86", "storage"]]
+artifact_datasets = [["192.0.2.23", "example-web-db"], ["192.0.2.23", "example-media-db"], ["192.0.2.152", "restore-test"]]
+pbs_namespaces = ["example-cluster"]                 # PBS namespaces backup checks may name (besides the root ".")
+
+[ssh]
+# hosts where the agents log in as root instead of the agent account (address = why)
+root_hosts = { "192.0.2.52" = "Home Assistant SSH add-on", "198.51.100.11" = "Home Assistant SSH add-on", "198.51.100.1" = "router", "192.0.2.55" = "TrueNAS (users belong to its middleware)", "192.0.2.108" = "authentik (agent has a read-only sudo allowlist)", "198.51.100.193" = "authentik (agent has a read-only sudo allowlist)" }
+# hosts automatic repair templates never touch (hypervisors, jumphost, proxy, n8n, database, router ...)
+protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0.2.41", "192.0.2.55", "192.0.2.60", "192.0.2.81", "192.0.2.150", "198.51.100.1", "198.51.100.16"]
+# tools/agent_account.sh: hosts that get the agent login account
+agent_hosts = [
+  "192.0.2.6", "192.0.2.7", "192.0.2.9", "192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.16", "192.0.2.17",
+]
+
+[llm]
+# default backends for the hub's /v1 gateway until changed on the Settings page (data/llm.json wins)
+models = [
+  { id = "qwen", name = "Default model (AI gateway)", base_url = "https://ai.example.net/v1", model = "currentmodel", big = false },
+  { id = "direct-example", name = "Direct model server (192.0.2.9)", base_url = "http://192.0.2.9:8080/v1", model = "currentmodel", big = false },
+]
+primary = "qwen"
+fallback = "direct-example"
+
+[wazuh]                                  # read by the SQL functions (tools/deploy.sh settings loads them)
+manager = "192.0.2.41"                   # Wazuh manager address: firewall blocks of agent traffic to it (port 1514) get a clear label
+oom_repair_hosts = ["192.0.2.7"]         # agents (Proxmox nodes) whose container OOM kills may get a prepared memory repair
+dashboard_url = "https://secboard.example.net"   # links in Wazuh notifications (empty = none)
+
+[status]
+apex_labels = { "example.edu" = "examplehome" }  # status page component name for a bare site.domains name (no subdomain)
+
+[matrix]
+hookshot_webhook = ""                    # hookshot webhook id the chat agent answers through (shown on the Agents page)
+
+[watchdog]                               # tools/offsite_watchdog.py (runs outside the lab)
+kuma_db = "/var/lib/uptime-kuma/kuma.db"
+notification = "Example uptime notification"
+
+[jellyfin_recovery]                      # tools/jellyfin_recovery.py (optional)
+health_url = "https://jellyfin.example.net/health"
+
+[selftest]                               # tools/topology_selftest.py fixtures: entities that exist in your CMDB
+node = "server:192.0.2.7"
+other_node = "server:192.0.2.10"
+guest = "guest:192.0.2.7:100"
+guest_vmid = 100
+docker_host = "server:192.0.2.23"
+service = "service:192.0.2.23:example-web"
+other_service = "service:192.0.2.23:example-db"

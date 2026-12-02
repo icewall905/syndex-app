@@ -1,0 +1,54 @@
+# Example checks for one host (192.0.2.20, documentation range). Real checks live in the private site repo:
+# site/health/checks/<host-ip>.toml (README: Site data). Field reference: health/README.md.
+
+[[check]]
+entity = "service:192.0.2.20:wiki"
+name   = "web"
+kind   = "http"
+url    = "http://192.0.2.20:8080/"
+keyword = "Wiki"
+max_ms = 1500
+note   = "The wiki's front page answers, so the app and its database serve."
+
+[[check]]
+entity = "service:192.0.2.20:wiki"
+name   = "tls"
+kind   = "tls"
+host   = "wiki.example.net"
+interval = 3600
+note   = "The wiki.example.net certificate is trusted and not near expiry."
+
+[[check]]
+entity   = "service:192.0.2.20:wiki"
+name     = "container"
+kind     = "container"
+host     = "192.0.2.20"
+container = "wiki"
+interval = 240
+note     = "The wiki container is running on its host."
+
+[[check]]
+entity = "service:192.0.2.20:redis"
+name   = "port"
+kind   = "tcp"
+host   = "192.0.2.20"
+port   = 6379
+note   = "The redis cache accepts connections on its published port."
+
+[[check]]
+entity   = "server:192.0.2.20"
+name     = "unit"
+kind     = "systemd"
+host     = "192.0.2.20"
+unit     = "smbd.service"
+interval = 240
+note     = "Samba is active, so the host still serves its SMB shares."
+
+[[check]]
+entity   = "server:192.0.2.20"
+name     = "root-space"
+kind     = "disk"
+host     = "192.0.2.20"
+volume   = "root"
+interval = 1800
+note     = "Free space on the host's root volume."

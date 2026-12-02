@@ -1,0 +1,352 @@
+{
+  "name": "syndex-wiki",
+  "nodes": [
+    {
+      "id": "c9094564-5bd3-58ec-a013-ee13d1c3169d",
+      "name": "Every 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "224c99b0-4f33-5728-b063-6e307a88edfa",
+      "name": "Next",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_wiki_next($1) AS t;",
+        "options": {
+          "queryReplacement": "={{ [ String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "9657a690-49c4-5a43-b0a6-9e7f0b07248a",
+      "name": "Anything to check?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0241c81c-5bc6-59a6-ba5f-878cbdd845a3",
+              "leftValue": "={{ !!($json.t || {}).start }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0b306f41-bc55-546b-b005-e31bc5c9b4d0",
+      "name": "Split pages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const t = $('Next').first().json.t || {};\nconst rules = \"You keep the Syndex wiki of a homelab correct. You get ONE wiki page (markdown). Check its facts against the\\nlab with the read-only tools and answer with a verdict.\\n\\nWhat to check: host names and addresses, which guest/VM/container runs where, ports, URLs and Traefik routes, service and\\ncontainer names, file paths and compose directories (howto), health/backup state the page claims. Look things up with\\ncmdb_search -> cmdb_ci, howto, routes, containers, infra_health, health_checks; wiki_search / wiki_get for linked pages.\\nUse at most MAXSTEPS tool calls.\\n\\nRules:\\n- Only fix what the tools show is wrong or outdated. Never invent facts. If you cannot verify something, leave it.\\n- Keep the author's structure, wording, headings, opinions, personal notes, TODOs and links. Change the smallest span.\\n- Never delete a section or shorten the page. You may add a missing [[ci:<key>]] link next to a CI the page names, using\\n  the exact key from cmdb_search.\\n- No secrets, tokens or passwords in the page.\\n- \\\"Why now\\\" names a CMDB change (Scout, discovery, Overseer, an edit): check that change first and bring the page in line.\\n- A page tagged stub was created for a device the CMDB just found: fill its sections from cmdb_ci / howto / routes (what it\\n  is, address, what runs on it, how to reach it, what depends on it). Keep the headings; leave what you cannot verify empty.\\n- status \\\"ok\\\": everything you checked is right. \\\"updated\\\": you corrected facts; body is the WHOLE corrected page.\\n  \\\"flagged\\\": something is wrong or doubtful but you could not fix it safely; note says exactly what.\\n- note: one or two sentences: what you checked and what you changed or found (shown to the owner).\\n\\nAnswer with JSON only: {\\\"status\\\": \\\"ok|updated|flagged\\\", \\\"note\\\": \\\"...\\\", \\\"body\\\": \\\"<whole page, only when updated>\\\"}\".replace('MAXSTEPS', String(t.max_steps || 15));\nreturn (t.pages || []).map(p => ({ json: { slug: p.slug, rev: p.rev, system: rules,\n  user: 'Wiki page to check (slug ' + p.slug + ', revision ' + p.rev + ', last edited by ' + (p.updated_by || '?') + ' at ' + p.updated_at + ')\\n'\n    + 'Title: ' + p.title + '\\nTags: ' + (p.tags || []).join(', ') + '\\nLinks: ' + (p.links || []).join(', ')\n    + (p.due_reason ? '\\nWhy now: ' + p.due_reason : '') + '\\n\\n----- page -----\\n' + p.body } }));"
+      }
+    },
+    {
+      "id": "fecdfa74-a44d-5c4e-8719-d4149bf1393e",
+      "name": "Wiki agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": 40
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "186e6187-0ade-541e-a24f-d094fef99aca",
+      "name": "Parse verdicts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const pages = $('Split pages').all();\nreturn $input.all().map((it, i) => {\n  const pg = (pages[i] || pages[0]).json;\n  const raw = String(it.json.output || '').trim().replace(/^```(json)?|```$/g, '');\n  let j = {};\n  try { j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); } catch (e) {}\n  const status = ['ok', 'updated', 'flagged'].includes(j.status) ? j.status : 'flagged';\n  const note = String(j.note || (it.json.error ? 'Agent failed: ' + it.json.error : status === 'flagged' && !j.status ? 'Agent gave no readable verdict.' : '')).slice(0, 1000);\n  return { json: { slug: pg.slug, rev: pg.rev, status, note, body: status === 'updated' ? String(j.body || '') : '' } };\n});"
+      }
+    },
+    {
+      "id": "89ac3957-c83c-55e5-8702-5f81c34cc100",
+      "name": "Review",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_wiki_review($1, $2, $3, $4, $5::int, $6) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $json.slug, $json.status, $json.note, $json.body, String($json.rev), String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "f9f5df90-6528-5921-93c0-1cd8dc512f82",
+      "name": "syndex-wiki",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        880,
+        360
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-wiki",
+          "mode": "list",
+          "cachedResultName": "syndex-wiki"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 900000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "bbbb3a98-8c3d-586a-8eff-06cce026156b",
+      "name": "Syndex MCP (read)",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        1000,
+        360
+      ],
+      "parameters": {
+        "endpointUrl": "https://agents.example.net/mcp",
+        "serverTransport": "httpStreamable",
+        "authentication": "bearerAuth",
+        "include": "selected",
+        "includeTools": [
+          "cmdb_search",
+          "cmdb_ci",
+          "cmdb_depends",
+          "howto",
+          "routes",
+          "containers",
+          "infra_health",
+          "health_checks",
+          "wiki_search",
+          "wiki_get"
+        ],
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-syndex@@",
+          "name": "Syndex MCP"
+        }
+      }
+    },
+    {
+      "id": "4fd26a63-71ae-5a08-a123-3f941a0669d7",
+      "name": "Think",
+      "type": "@n8n/n8n-nodes-langchain.toolThink",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        360
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "e6cfed05-7440-58e4-8e9d-1683db5e5ab3",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -120
+      ],
+      "parameters": {
+        "content": "## syndex-wiki\nWiki agent (built by n8n/lab_build.py; data sql/wiki.sql; UI https://agents.example.net/cmdb.html#/wiki).\n\n- Every 15 min `lab_wiki_next()` gates the run: Settings > Wiki agent (on/off, hours, interval, pages per run, daily cap, wait for quiet) and marks the pages it hands out `checking`.\n- One agent call per page, read-only Syndex MCP tools. `lab_wiki_review()` stores ok / updated (revision by wiki-agent) / flagged; locked pages are only flagged.\n- Model `syndex-wiki` via the hub gateway only: low priority, one call at a time (Settings > AI models).",
+        "height": 280,
+        "width": 460
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 min": {
+      "main": [
+        [
+          {
+            "node": "Next",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next": {
+      "main": [
+        [
+          {
+            "node": "Anything to check?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to check?": {
+      "main": [
+        [
+          {
+            "node": "Split pages",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Split pages": {
+      "main": [
+        [
+          {
+            "node": "Wiki agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wiki agent": {
+      "main": [
+        [
+          {
+            "node": "Parse verdicts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse verdicts": {
+      "main": [
+        [
+          {
+            "node": "Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "syndex-wiki": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Wiki agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Syndex MCP (read)": {
+      "ai_tool": [
+        [
+          {
+            "node": "Wiki agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Think": {
+      "ai_tool": [
+        [
+          {
+            "node": "Wiki agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": true,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  },
+  "id": "@@wf:syndex-wiki@@"
+}

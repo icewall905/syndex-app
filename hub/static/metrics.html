@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Resource metrics · Syndex</title>
+  <link rel="stylesheet" href="/common.css">
+</head>
+<body>
+<main>
+  <h1>Resource metrics</h1>
+  <section class="card" aria-label="Resource history">
+    <form id="metric-form">
+      <label>Host <select id="metric-agent" required></select></label>
+      <label>Metric <select id="metric-name">
+        <option value="cpu">CPU usage (%)</option>
+        <option value="memory">Memory usage (%)</option>
+        <option value="filesystem">Filesystem usage (%)</option>
+        <option value="temperature">Temperature (°C)</option>
+        <option value="disk-health">SMART health (1 = passed)</option>
+        <option value="network">Network receive (bytes/s)</option>
+        <optgroup label="GPU">
+          <option value="gpu-utilization">GPU utilization (%)</option>
+          <option value="gpu-vram">GPU memory used (GiB)</option>
+          <option value="gpu-temperature">GPU temperature (°C)</option>
+          <option value="gpu-power">GPU power (W)</option>
+        </optgroup>
+        <optgroup label="Proxmox VE">
+          <option value="pve-storage">Datastore usage (%)</option>
+          <option value="pve-iowait">Node I/O wait (%)</option>
+          <option value="pve-guest-cpu">Guest CPU (%)</option>
+          <option value="pve-guest-memory">Guest memory (%)</option>
+          <option value="pve-guest-disk">Guest disk (%)</option>
+          <option value="pve-guest-filesystems">QEMU guest filesystems (%)</option>
+          <option value="pve-online">Cluster nodes online</option>
+          <option value="pve-ha">HA resource state</option>
+          <option value="pve-replication">Replication failures</option>
+          <option value="pve-backups">Backups per datastore</option>
+          <option value="pve-backup-result">Latest completed backup (1 = OK)</option>
+          <option value="pve-snapshots">Snapshots per guest</option>
+          <option value="pve-zfs">ZFS pool usage (%)</option>
+          <option value="pve-ceph">Ceph health (1 = OK)</option>
+          <option value="pve-updates">Pending package updates</option>
+        </optgroup>
+      </select></label>
+      <label>Range <select id="metric-window">
+        <option value="1h">Last hour</option>
+        <option value="24h">Last day</option>
+        <option value="7d">Last week</option>
+      </select></label>
+      <button type="submit">Refresh</button>
+    </form>
+    <p id="metric-status" role="status">Loading hosts…</p>
+    <div id="metric-plot" hidden>
+      <label>Series <select id="metric-series"></select></label>
+      <p class="sub" id="metric-latest"></p>
+      <canvas id="metric-canvas" height="240" style="width:100%;display:block" role="img"></canvas>
+    </div>
+  </section>
+</main>
+<script src="/common.js"></script>
+<script src="/resource-chart.js"></script>
+<script src="/metrics.js"></script>
+</body>
+</html>

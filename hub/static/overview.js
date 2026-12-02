@@ -1,0 +1,213 @@
+shell('overview');
+let data = null, feedFilter = 'all', seen = new Set(), showAll = false;
+const STATUS_C = { success: '--good', error: '--critical', crashed: '--critical', canceled: '--neutral', running: '--s1', waiting: '--s4' };
+
+let inFlight, refreshAgain = false, snapshot;
+const rendered = new Map();
+
+function changed(section, value) {
+  const key = JSON.stringify(value);
+  if (rendered.get(section) === key) return false;
+  rendered.set(section, key);
+  return true;
+}
+
+function refresh(fresh = false) {
+  if (inFlight) {
+    refreshAgain ||= fresh;
+    return inFlight;
+  }
+  inFlight = loadOverview(fresh);
+  return inFlight;
+}
+
+async function loadOverview(fresh) {
+  const error = $('#overview-error');
+  $('#refresh-overview').disabled = true;
+  try {
+    const next = await view('overview', null, fresh);
+    const { generated, ...state } = next;
+    const key = JSON.stringify([state, Math.floor(Date.now() / 60000)]);
+    if (!refreshAgain && (key !== snapshot || LAB.failed)) {
+      data = next;
+      render();
+      snapshot = key;
+    }
+    LAB.last = Date.now();
+    LAB.failed = false;
+    error.hidden = true;
+  } catch (e) {
+    LAB.failed = true;
+    oops(e, 'Overview');
+    error.textContent = (data ? 'Showing the last update. ' : '') + 'Refresh failed: ' + e.message;
+    error.hidden = false;
+  } finally {
+    inFlight = null;
+    $('#refresh-overview').disabled = false;
+    if (refreshAgain) {
+      refreshAgain = false;
+      refresh(true);
+    }
+  }
+}
+
+LAB.refresh = refresh;
+LAB.redraw = () => { if (data) render(); };
+$('#refresh-overview').onclick = () => refresh(true);
+$('.overview-queue').addEventListener('focusout', () => queueMicrotask(() => {
+  if (data) render();
+}));
+$('.overview-metrics').ontoggle = () => { if (data && $('.overview-metrics').open) renderMetrics(data); };
+
+function render() {
+  const d = data, att = {};
+  d.attention.filter(x => x.kind !== 'approval' && x.kind !== 'wazuh_bundle').forEach(x => att[x.slug] = (att[x.slug] || 0) + 1);
+  (d.pending || []).forEach(x => att[x.agent || 'kuma'] = (att[x.agent || 'kuma'] || 0) + 1);
+  if (changed("tabs", [d.agents.map(a => [a.slug, a.name, a.kind, a.color]), att])) tabs(d.agents, att);
+  nowRunning(d);
+
+  // hero: the syndicate map and what it is doing
+  const need = synNeeds(d);
+  if (changed('hero', [d.agents.map(a => [a.slug, a.name, a.color, a.icon, a.meta?.active, (a.meta?.running || []).map(r => r.id), need[a.slug]]), (d.pending || []).length, d.attention.length])) {
+    $('#synmap').innerHTML = synMap(d); $('#synsay').innerHTML = synSentence(d); $('#synchips').innerHTML = synChips(d);
+  }
+
+  // approvals: always first, big buttons for the phone
+  const pend = d.pending || [];
+  const late = d.late_plans || [];
+  $('#apprsub').textContent = [pend.length ? `${pend.length} request${pend.length > 1 ? 's' : ''} paused until you decide` : '',
+    late.length ? `${late.length} expired plan${late.length > 1 ? 's' : ''} you can still run` : ''].filter(Boolean).join(' · ');
+  // keep a card stable while it has focus, unless that card is no longer in the list (decided, cleared or expired)
+  const focused = $('#appr').querySelector('.appr:focus-within');
+  const stillListed = focused && [...pend, ...late].some(c => String(c.id) === focused.dataset.id);
+  if (!stillListed && changed('approvals', [pend, late, d.approval_timeout])) { $('#appr').innerHTML = approvalsHTML(pend, d.approval_timeout, late); wireApprovals($('#appr'), () => refresh(true)); }
+  document.title = (pend.length ? `(${pend.length}) ` : '') + 'Syndex';
+
+  // KPIs
+  const A = d.agents, sum = k => A.reduce((s, a) => s + Number(a[k] || 0), 0);
+  const tools30 = Object.values(d.tools_by_agent || {}).reduce((s, n) => s + Number(n), 0);
+  const ssh = (d.tools || []).filter(t => /ssh|command/i.test(t.tool)).reduce((s, t) => s + t.n, 0);
+  const ok = d.status.success || 0, all = Object.values(d.status).reduce((s, n) => s + n, 0);
+  const openAtt = d.attention.filter(x => x.kind !== 'approval' && x.kind !== 'wazuh_bundle').length;
+  const tk = d.tokens || {};
+  const metrics = [
+    ['Needs you', openAtt + pend.length, pend.length ? pend.length + ' approval(s) waiting' : 'open Inbox items', openAtt + pend.length > 0, pend.length ? '#approvals' : '#inbox'],
+    ['Agents online', A.filter(a => a.meta && a.meta.active).length + ' / ' + A.length, 'n8n workflows, active', false, '/agents.html'],
+    ['Agent runs · 24 h', num(sum('runs_24h')), num(sum('runs_7d')) + ' in 7 days', false, '/history.html#period=24h'],
+    ['Tool calls · 30 d', num(tools30), num(ssh) + ' were shell commands', false, '/history.html#period=30d&f=tools'],
+    ['Tokens on local GPU · 30 d', tk.in ? (tk.in + tk.out >= 1e6 ? decimal((tk.in + tk.out) / 1e6, 1) + 'M' : num(tk.in + tk.out)) : '–', tk.model_secs ? `${num(tk.calls)} model calls · ≈${Math.round(tk.out / tk.model_secs * 1) || '–'} tok/s written` : 'counting (backfill running)', false, '/history.html#period=30d&f=llm'],
+    ['Workflow success', all ? num(ok / all, { style: 'percent' }) : '–', num(all) + ' executions, 30 d', false, '/history.html#period=30d&f=failed'],
+    ['Fallback model used', num(sum('fallback_7d')), 'runs in 7 d (primary down)', false, '/history.html#f=fallback'],
+  ];
+  const metricCards = rows => rows.map(([l, v, n, alert, href]) => `<a class="kpi ${alert ? 'alert' : ''}" href="${href}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+
+  const [needs, online, runs, tools, tokens, success, fallback] = metrics;
+  const recovery = d.critical_recovery;
+  if (recovery) {
+    const median = recovery.median_minutes == null ? 'No recoveries yet' : `${num(recovery.median_minutes)} min median`;
+    metrics.push(['Priority checks down', num(recovery.open), 'Service health incidents', recovery.open > 0, '/service-health.html']);
+    metrics.push(['Recovered · 7 d', num(recovery.recovered), `${num(recovery.without_approval)} without Dispatcher approval · ${median}`, false, '/service-health.html']);
+  }
+  if (changed('key metrics', [needs, online, runs, success])) $('#kpis').innerHTML = metricCards([needs, online, runs, success]);
+  if (changed('extra metrics', [tools, tokens, fallback, recovery])) $('#more-kpis').innerHTML = metricCards([tools, tokens, fallback, ...metrics.slice(7)]);
+
+  // agent cards
+  const agentCardsChanged = changed('agents', A.map(a => [
+    a.slug, a.name, a.kind, a.color, a.icon, a.description, a.headline, a.last_run,
+    a.meta?.active, a.meta?.running?.length, a.meta?.models, a.meta?.tools?.length,
+  ]));
+  if (agentCardsChanged) {
+    $('#agents').innerHTML = A.map(a => {
+      const m = a.meta || {}, h = a.headline || {};
+      const hs = Object.entries(h).slice(0, 4).map(([k, v]) => `<div class="stat ${/action|down now|failed/i.test(k) && v > 0 ? 'alert' : ''}" data-href="${statHref(a, k)}" title="Show these"><b>${num(v)}</b><span>${esc(k)}</span></div>`).join('');
+      return `<a class="agent" href="${PAGE_FOR(a)}" style="--c:var(${a.color})">
+        <div class="head"><span class="hexav">${ICONS[a.icon] || ICONS.bot}</span><div style="flex:1;min-width:0"><h3>${esc(a.name)}</h3><p class="role">${esc(synRole(a))}</p></div></div>
+        <p class="desc">${esc(a.description || '')}</p>
+        <div class="stats">${hs}</div>
+        <div class="spark"><canvas id="sp-${a.slug}"></canvas></div>
+        <div class="meta"><span class="duty ${synDuty(a)[0]}">${synDuty(a)[1]}</span>
+          ${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}
+          <span class="pill">${(m.tools || []).length} tools</span><span>last run ${ago(a.last_run)}</span></div>
+      </a>`;
+    }).join('');
+    $('#agents').querySelectorAll('.stat[data-href]').forEach(el => el.onclick = e => { e.preventDefault(); e.stopPropagation(); location.href = el.dataset.href; });
+  }
+  const sparkChanged = changed('spark', [d.daily, document.documentElement.dataset.theme, document.documentElement.dataset.palette]);
+  if (agentCardsChanged || sparkChanged) {
+    A.forEach(a => {
+      const series = d.daily.slice(-14).map(x => (x.agents || {})[a.slug] || 0);
+      chart('sp-' + a.slug, { type: 'bar', data: { labels: d.daily.slice(-14).map(x => dayLabel(x.day)), datasets: [{ data: series, backgroundColor: css(a.color), borderRadius: 3, maxBarThickness: 12 }] },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink'), callbacks: { label: c => c.raw + ' runs' } } }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } } } });
+    });
+
+  }
+
+  // inbox
+  const items = d.attention.filter(x => x.kind !== 'approval');
+  if ((!document.activeElement.closest('#inboxsect') || document.activeElement.id === 'showall') && changed('inbox', [items, showAll])) {
+    const shown = showAll ? items : items.slice(0, 8);
+    $('#bulk').innerHTML = bulkHTML(items); wireBulk($('#bulk'), items);
+    $('#att').innerHTML = inboxHTML(shown); wireInbox($('#att'), shown);
+    $('#attmore').innerHTML = items.length > 8 ? `<button class="btn" id="showall" style="margin-top:10px">${showAll ? 'Show fewer' : `Show all ${items.length}`}</button>` : '';
+    if ($('#showall')) $('#showall').onclick = () => { showAll = !showAll; render(); $('#showall')?.focus(); };
+  }
+  $('#inboxsub').textContent = items.length ? `${items.length} open · what is needed and what you can do` : 'nothing open';
+  if ($('.overview-metrics').open) renderMetrics(d);
+  renderFeed();
+}
+
+function renderMetrics(d) {
+  if (!changed('metrics', [d.daily, d.tools, d.status, d.tools_by_agent, d.dispatches, document.documentElement.dataset.theme, document.documentElement.dataset.palette, d.agents.map(a => [a.slug, a.name, a.color])])) return;
+  const A = d.agents;
+  // dispatcher runs
+  const ds = d.dispatches || [];
+  $('#disps').innerHTML = ds.length ? ds.map(x => `<div class="item" data-ex="${x.replay ? x.exec_id : ''}" data-gone="${x.exec_id && !x.replay ? 1 : ''}">${badge(x.slug)}<div class="ttl">${esc(x.title || '')}</div><div class="when">${ago(x.at)}</div>
+    <div class="det"><span class="st" style="--c:var(${x.health_state === 'recovered' ? '--good' : x.status === 'done' ? (x.fix_status === 'fixed' ? '--good' : '--s1') : x.status === 'failed' ? '--critical' : '--s4'})">${esc(x.status)}${x.health_state && x.health_state !== 'open' ? ' · ' + esc(x.health_state) : x.fix_status ? ' · ' + esc(x.fix_status) : ''}</span> ${esc(short(x.summary || '', 200))}</div></div>`).join('')
+    : '<div class="empty">None yet. Use “Send agent” on an Inbox item.</div>';
+  $('#disps').querySelectorAll('.item').forEach(el => el.onclick = () => el.dataset.ex ? openTheater('dispatcher', el.dataset.ex) : toast(el.dataset.gone ? 'Replay no longer available' : 'Not started yet'));
+
+  // charts
+  bars('cDaily', d.daily.map(x => dayLabel(x.day)), A.map(a => ({ label: a.name, data: d.daily.map(x => (x.agents || {})[a.slug] || 0), backgroundColor: css(a.color) })), { stacked: true });
+  legend('lDaily', A.map(a => [a.name, a.color]));
+  const tl = (d.tools || []).slice(0, 10);
+  bars('cTools', tl.map(t => t.tool.length > 22 ? t.tool.slice(0, 21) + '…' : t.tool), [{ label: 'Calls', data: tl.map(t => t.n), backgroundColor: css('--s1') }], { horizontal: true });
+  const st = Object.entries(d.status).sort((a, b) => b[1] - a[1]);
+  donut('cStatus', st.map(s => s[0]), st.map(s => s[1]), st.map(s => css(STATUS_C[s[0]] || '--neutral')));
+  legend('lStatus', st.map(s => [s[0], STATUS_C[s[0]] || '--neutral', s[1]]));
+  const ta = A.map(a => [a, Number((d.tools_by_agent || {})[a.slug] || 0)]).filter(x => x[1] > 0);
+  donut('cToolsAgent', ta.map(x => x[0].name), ta.map(x => x[1]), ta.map(x => css(x[0].color)));
+  legend('lToolsAgent', ta.map(x => [x[0].name, x[0].color, x[1]]));
+
+}
+
+function statHref(a, k) {
+  const base = PAGE_FOR(a);
+  if (a.kind === 'kuma') return /down/i.test(k) ? '/kuma.html#down' : /verified/i.test(k) ? '/kuma.html#f=verified' : /agent/i.test(k) ? '/kuma.html#f=agent' : /attention|open/i.test(k) ? '/kuma.html#attention' : '/kuma.html#f=all';
+  if (a.kind === 'wazuh') return /alerts 24h/i.test(k) ? '/wazuh/#events' : /action|attention|open/i.test(k) ? '/wazuh/#f=needs_action' : /not an issue/i.test(k) ? '/wazuh/#f=false_positive' : /fix|resolved/i.test(k) ? '/wazuh/#f=resolved' : '/wazuh/#groups';
+  const h = `/history.html#agent=${encodeURIComponent(a.slug)}&period=all`;
+  return h + (/fail|error/i.test(k) ? '&f=failed' : /ssh/i.test(k) ? '&f=ssh' : /tool/i.test(k) ? '&f=tools' : '');
+}
+function renderFeed() {
+  const q = $('#feedq').value.trim().toLowerCase();
+  if (changed('feedchips', data.agents.map(a => [a.slug, a.name]))) {
+    $('#feedchips').innerHTML = [['all', 'All agents'], ...data.agents.map(a => [a.slug, a.name])].map(([k, l]) => `<button class="chip" data-k="${k}" aria-pressed="${feedFilter === k}">${esc(l)}</button>`).join('');
+    $('#feedchips').querySelectorAll('.chip').forEach(c => c.onclick = () => { feedFilter = c.dataset.k; $('#feedchips').querySelectorAll('.chip').forEach(chip => chip.setAttribute('aria-pressed', chip.dataset.k === feedFilter)); renderFeed(); });
+  }
+  const rows = data.recent.filter(r => (feedFilter === 'all' || r.slug === feedFilter) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
+  if (!changed('feed', [rows, q, feedFilter])) return;
+  const first = !seen.size;
+  $('#feed').innerHTML = rows.length ? rows.map(r => {
+    const fresh = !first && !seen.has(r.slug + r.id);
+    return `<div class="item ${fresh ? 'fresh' : ''}" data-slug="${r.slug}" data-id="${r.id}">${badge(r.slug)}
+      <div class="ttl">${esc((r.trigger || (r.error ? 'Run failed in ' + (r.error_node || '?') : 'run #' + r.id)).slice(0, 160))}</div>
+      <div class="when">${ago(r.at)}</div>
+      <div class="det"><span class="st" style="--c:var(${STATUS_C[r.status] || '--neutral'})">${esc(r.status)}</span> · ${dur(r.secs)} · ${r.tool_count} tool calls${r.tools_used && r.tools_used.length ? ' (' + r.tools_used.map(esc).join(', ') + ')' : ''}${r.fallback ? ' · <b>fallback model</b>' : ''}${r.output ? ' — ' + esc(agentOutput(r.output).slice(0, 150)) : ''}</div>
+      ${r.tool_count || r.has_path ? '<button class="thmini" data-th="1" title="Open Replay Theater">▶ replay</button>' : ''}</div>`;
+  }).join('') : '<div class="empty">No runs match.</div>';
+  seen = new Set(data.recent.map(r => r.slug + r.id));
+  $('#feed').querySelectorAll('.item').forEach(el => el.onclick = e => e.target.closest('[data-th]') ? openTheater(el.dataset.slug, el.dataset.id) : openRun(el.dataset.slug, el.dataset.id));
+}
+$('#feedq').oninput = () => data && renderFeed();
+setInterval(() => document.querySelectorAll('[data-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.since)) / 1000)), 1000);
+refresh();
+setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#dlg').open && !$('#mdlg').open && !$('#theater')) refresh(); }, 10000);

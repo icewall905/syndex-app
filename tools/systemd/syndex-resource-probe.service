@@ -1,0 +1,15 @@
+[Unit]
+Description=Sample Linux and Proxmox resource metrics
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/syndex-resource-probe --write /var/lib/syndex-resource-probe/snapshot.json
+StateDirectory=syndex-resource-probe
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=90
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+Nice=10

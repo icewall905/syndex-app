@@ -1,0 +1,83 @@
+/* Syndicate: the control-room hero, the live map, hex avatars and duty states (Overview + Agents). */
+
+/* ---------- hero panel: dark in both themes, like the room the agents work in */
+.synhero { position: relative; display: grid; grid-template-columns: minmax(250px, .78fr) minmax(0, 1.5fr); align-items: center; gap: 8px 28px;
+  background: var(--ops); color: var(--ops-ink); border-radius: 18px; padding: clamp(18px, 3vw, 34px); overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--syn) 22%, transparent); }
+/* faint hex lattice, the only texture on the page */
+.synhero::before { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .5;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='48' viewBox='0 0 42 48'%3E%3Cpath d='M21 1 40 12v24L21 47 2 36V12z' fill='none' stroke='%233ee0dc' stroke-opacity='.06'/%3E%3C/svg%3E");
+  mask-image: linear-gradient(90deg, transparent, #000 45%); }
+.synhero > * { position: relative; }
+.synhero h1 { margin: 0 0 14px; font: 600 clamp(30px, 4.6vw, 52px)/1 var(--display); letter-spacing: -.01em; color: #fff; }
+.synhero .say p { margin: 0; font-size: clamp(15px, 1.5vw, 18px); line-height: 1.5; color: var(--ops-dim); max-width: 34ch; }
+.synhero .say .s1 { color: var(--ops-ink); }
+.synhero .say a { color: var(--syn); text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--syn) 45%, transparent); }
+.synhero .say .s3.hot a { color: #ffd27a; border-color: #ffd27a80; }
+.synhero .acts { display: flex; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
+.synhero .btn { background: transparent; color: var(--ops-ink); border-color: #ffffff2a; }
+.synhero .btn:hover { background: #ffffff12; }
+.synhero .chips-syn { display: none; }
+:root:not([data-theme="dark"]) .synhero { --syn: #3ee0dc; }   /* the panel is dark: use the bright teal on it */
+
+/* ---------- the map */
+.synmap { display: block; width: 100%; height: auto; overflow: visible; font-family: var(--display); }
+.synmap .wire { fill: none; stroke: var(--wire); stroke-width: 1.4; }
+.synmap .wire.in { stroke-dasharray: 2 5; }
+.synmap .wire.live { stroke: var(--syn); stroke-width: 2.2; stroke-dasharray: 7 7; animation: synflow 1.1s linear infinite; }
+@keyframes synflow { to { stroke-dashoffset: -14; } }
+.synmap .src circle { fill: var(--wire); }
+.synmap .src text { fill: var(--ops-dim); font: 500 12px var(--display); }
+.synmap .src.live circle { fill: var(--syn); } .synmap .src.live text { fill: var(--ops-ink); }
+.synmap a { cursor: pointer; }
+.synmap a:focus-visible { outline: none; }
+.synmap a:focus-visible .body, .synmap a:focus-visible .hb, .synmap a:focus-visible rect { stroke: #fff; stroke-width: 2.5; }
+.synmap .sn .halo { fill: none; stroke: color-mix(in srgb, var(--c) 0%, transparent); stroke-width: 1.5; }
+.synmap .sn .body { fill: color-mix(in srgb, var(--c) 22%, var(--ops)); stroke: var(--c); stroke-width: 1.6; }
+.synmap .sn svg { color: var(--c); }
+.synmap .sn .nm { fill: #fff; font: 600 13.5px var(--display); }
+.synmap .sn .st { fill: var(--ops-dim); font: 500 11px var(--mono); }
+.synmap .sn.work .halo { stroke: var(--c); stroke-opacity: .55; }
+.synmap .sn.work .st { fill: var(--syn); }
+.synmap .sn.off .body { fill: var(--ops-2); stroke: var(--wire); } .synmap .sn.off svg { color: var(--ops-dim); }
+.synmap .sn:hover .body { fill: color-mix(in srgb, var(--c) 38%, var(--ops)); }
+.synmap .need circle { fill: var(--critical); } .synmap .need text { fill: #fff; font: 700 10.5px var(--mono); }
+.synmap .hub .hb { fill: var(--ops-2); stroke: var(--syn); stroke-width: 2.4; }
+.synmap .hub .hi { fill: none; stroke: color-mix(in srgb, var(--syn) 40%, transparent); stroke-width: 1; }
+.synmap .hub .hn { fill: #fff; font: 600 14px var(--display); letter-spacing: .02em; }
+.synmap .hub:hover .hb { fill: color-mix(in srgb, var(--syn) 18%, var(--ops)); }
+.synmap .pend rect { fill: #ffd27a; } .synmap .pend text { fill: #2b1d00; font: 700 11.5px var(--display); }
+
+/* ---------- phone: chips instead of the ring */
+.synchip { display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px 4px 5px; border-radius: 999px; text-decoration: none;
+  color: var(--ops-ink); background: #ffffff0d; border: 1px solid #ffffff18; font: 600 13px var(--display); }
+.synchip.work { border-color: var(--c); background: color-mix(in srgb, var(--c) 22%, transparent); }
+.synchip.off { opacity: .55; }
+@media (max-width: 760px) {
+  .synhero { grid-template-columns: minmax(0, 1fr); }
+  .synhero .mapwrap { display: none; }
+  .synhero .chips-syn { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 16px; }
+}
+
+/* ---------- hex avatar + duty, shared by the dossier cards */
+.hexav { flex: none; width: 42px; height: 46px; display: grid; place-items: center; color: var(--c);
+  background: color-mix(in srgb, var(--c) 18%, var(--surface)); clip-path: polygon(50% 0, 96% 25%, 96% 75%, 50% 100%, 4% 75%, 4% 25%); }
+.hexav svg { width: 21px; height: 21px; }
+.hexav.sm { width: 22px; height: 24px; background: color-mix(in srgb, var(--c) 30%, transparent); }
+.hexav.sm svg { width: 12px; height: 12px; }
+.synhero .hexav.sm { color: #fff; }
+.duty { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.duty::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
+.duty.work { color: var(--ink); } .duty.work::before { background: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 25%, transparent); }
+.duty.off::before { background: var(--critical); }
+.role { margin: 1px 0 0; font-size: 12.5px; color: var(--muted); }
+
+/* overview dossier cards */
+.agents .agent { border-left: 3px solid var(--c); border-radius: 6px 14px 14px 6px; }
+.agents .agent::before { display: none; }
+.agents .agent h3, .acard h3 { font: 600 17px/1.15 var(--display); letter-spacing: 0; }
+.agents .agent .head { align-items: flex-start; }
+.agents .agent > * { min-width: 0; }
+.agents .agent .meta .duty { margin-right: 4px; }
+
+@media (prefers-reduced-motion: reduce) { .synmap .wire.live { animation: none; stroke-dasharray: none; } }

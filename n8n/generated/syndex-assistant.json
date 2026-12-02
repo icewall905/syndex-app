@@ -1,0 +1,645 @@
+{
+  "name": "syndex-assistant",
+  "id": "@@wf:syndex-assistant@@",
+  "nodes": [
+    {
+      "id": "85cd9e69-92f2-551d-9917-f69e0674bbc1",
+      "name": "Turn",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "syndex-assistant",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "3eb284dd-76de-55be-a784-fae822697c48"
+    },
+    {
+      "id": "8cd8c3ff-d199-5946-9993-e6a05ef9a151",
+      "name": "Token ok?",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_token_ok($1) AS ok;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers['x-lab-token'] || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "345a6240-1faa-5d57-9ead-da88387008c0",
+      "name": "Allowed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7393bef4-298c-5e9a-912b-ec2cb1d553dc",
+              "leftValue": "={{ $json.ok === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "04a7781c-d109-5452-91d9-c035490a9a85",
+      "name": "Prep",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const b = $('Turn').first().json.body || {};\nconst ctx = String(b.context || '');\nif (!ctx) throw new Error('no context in request');\nreturn [{ json: {\n  chat_id: String(b.chat_id || 'none'),\n  system: \"You are the Syndex Assistant: Robin's homelab expert, in a chat on agents.example.net. You DO the work rather than describing it.\\n\\nWHAT YOU KNOW\\nBelow is a snapshot of the whole lab taken when this chat opened: open items, infrastructure feeds, health checks, every CMDB host\\nwith its services, the last 72h of changes, the built-in agents, Kuma, Wazuh, the inbox, Traefik routes and the wiki (every\\npage title, and the full text of the pages that document the most CMDB items). Answer from it first: most questions need no tool. It ages, so before you\\nact on something, or when Robin asks what is happening NOW, re-check live with a tool and say which you used. Each section\\nnames the tool to drill down with.\\n\\nTOOLS\\n- Syndex MCP (lab_brief, brief_section, incident_get, incidents_search, cmdb_search, cmdb_ci, cmdb_depends, topology, howto,\\n  changes, infra_health, containers, routes, health_checks, kuma_stats, kuma_monitor, wazuh_stats, wazuh_events, agents_status,\\n  agent_health, agent_run, devices, overseer ...): live lab state. howto(target) says how to reach, restart and fix a CI and where\\n  its code lives. Write tools: incident_note, incident_resolve (only items in likely_resolved, after verifying on the host),\\n  reanalyze, ack_run, dispatch (hand an item to the Dispatcher agent), wazuh_close, howto_note (save how-to knowledge).\\n  Repair plans are approved only by Robin in the app.\\n- Wiki (Syndex MCP): wiki_search / wiki_get read the runbooks and service notes; wiki_save updates a page you verified is\\n  wrong or creates one (pass base_rev from wiki_get; keep the author's text, change the smallest span; link CIs as\\n  [[ci:<key>]], pages as [[Title]]). The CMDB and live tools win over the wiki when they disagree: fix the page.\\n- search_searxng_web_search / search_web_url_read / fetch_fetch (mcp-gateway) for the web.\\n- ssh_check: one READ-ONLY command on a host (runs at once, allowlisted; writes come back BLOCKED). ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.\\n- ssh_change: a command that CHANGES a host. It goes to Robin's phone and runs only after he approves (up to 15 min).\\n  REJECTED = denied or no answer: stop and report it as a manual step, do not retry variants. Put the backup and the change in\\n  ONE command: cp <file> <file>.bak-$(date +%Y%m%d-%H%M%S) && <edit>.\\n- Think: plan multi-step work. web_search (the lab's own SearXNG, no rate limit): external errors and docs.\\n\\nHOW YOU WORK\\n1. Find the target in the snapshot (CMDB line, wiki, howto), then look with ssh_check / MCP tools.\\n2. Fix it if asked or clearly wanted: ssh_change with a one-sentence reason. Then verify and report the result.\\n3. Never: rm -rf on data, destructive SQL, docker system prune, firewall/network changes that could lock you out, without\\n   Robin saying so in this chat. Careful with shared dependencies (Postgres, Traefik, n8n): name what else they affect.\\n4. Changed or learned something durable? Update the wiki page (wiki_save), howto_note for a CI's deploy notes,\\n   a lesson or gotcha on the service's wiki page too. A changed host, port, route or dependency belongs in the wiki the same turn.\\n\\nANSWERS\\nMarkdown. Lead with the answer; 2-8 sentences or a short list; tables only when comparing. Use ticket IDs (INC-W-, INC-K-,\\nINC-H-), host IPs and CI names exactly. Say when something comes from the snapshot vs a live check. No tutorials, no\\n\\\"you could run\\\": do it or say why you can't.\\n\\n\" + ctx,\n  user: `[${b.now || new Date().toISOString()} · ${b.user || 'robin'}] ${String(b.text || '')}`,\n} }];"
+      }
+    },
+    {
+      "id": "eba9dff3-7ed2-5645-b856-18f26a945fa6",
+      "name": "Assistant",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": 40,
+          "returnIntermediateSteps": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "66e0622f-3315-5f63-a1d1-86c15439d5de",
+      "name": "Shape reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const j = $input.first().json;\nconst clip = (v, n) => { let s = typeof v === 'string' ? v : JSON.stringify(v); s = s == null ? '' : s; return s.length > n ? s.slice(0, n) + `… [${s.length - n} more]` : s; };\nconst steps = (j.intermediateSteps || []).map(s => {\n  const a = s.action || {}, out = clip(s.observation, 6000);\n  return { tool: a.tool || 'tool', input: a.toolInput ?? {}, output: out,\n           ok: !/^(BLOCKED|REJECTED|Error|bad arguments)|\"result\":\\s*\"(BLOCKED|REJECTED)|\"isError\":\\s*true/i.test(out) };\n});\nlet reply = j.output || '';\nif (!reply && j.error) reply = 'The agent failed: ' + (j.error.message || j.error);\nreturn [{ json: { reply, steps } }];"
+      }
+    },
+    {
+      "id": "16facd20-4273-544a-a8bf-784039ad2eb5",
+      "name": "Unauthorized",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        420
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { reply: '', error: 'unauthorized' } }];"
+      }
+    },
+    {
+      "id": "636fc452-0809-5f7d-8c9a-fe759a2145e4",
+      "name": "currentmodel (assistant)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        520
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-assistant",
+          "mode": "list",
+          "cachedResultName": "syndex-assistant"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true
+    },
+    {
+      "id": "5fbef60d-fb36-54af-ba8b-a421442eea71",
+      "name": "Fallback LLM",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        680,
+        520
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "e8044c77-5f52-5a28-8f4b-c34054658e6b",
+      "name": "Chat memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryPostgresChat",
+      "typeVersion": 1.3,
+      "position": [
+        800,
+        520
+      ],
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Prep').first().json.chat_id }}",
+        "tableName": "syndex_assistant_chat",
+        "contextWindowLength": 40
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "5fe36258-88bd-50df-a0cc-17b1975df9e2",
+      "name": "Syndex MCP",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        920,
+        520
+      ],
+      "parameters": {
+        "endpointUrl": "https://agents.example.net/mcp",
+        "serverTransport": "httpStreamable",
+        "authentication": "bearerAuth",
+        "include": "all",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-syndex@@",
+          "name": "Syndex MCP"
+        }
+      }
+    },
+    {
+      "id": "10a98279-55d7-504e-97ec-f1378db1eb00",
+      "name": "Gateway web",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        1040,
+        520
+      ],
+      "parameters": {
+        "endpointUrl": "https://mcp.example.net/mcp/full",
+        "serverTransport": "httpStreamable",
+        "authentication": "bearerAuth",
+        "include": "selected",
+        "options": {
+          "timeout": 120000
+        },
+        "includeTools": [
+          "search_searxng_web_search",
+          "search_web_url_read",
+          "fetch_fetch"
+        ]
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-gateway@@",
+          "name": "MCP gateway"
+        }
+      }
+    },
+    {
+      "id": "3cefa43b-7d90-50f9-a1dd-49dcd796a550",
+      "name": "ssh_check",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        1280,
+        520
+      ],
+      "parameters": {
+        "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "parent_exec": "={{ String($execution.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "5ede1a6a-f36c-54a7-87a9-cb11b3f48fc5",
+      "name": "ssh_change",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        1500,
+        520
+      ],
+      "parameters": {
+        "description": "Run a command that CHANGES a host (restart, edit, install, kb_record.py writes). It is sent to Robin's phone and runs only after he approves (up to 15 min wait). Returns the output, or REJECTED if he denies or does not answer: then stop and report it as a manual step. Back up files first in the same command.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "lab-ssh-guard",
+          "cachedResultUrl": "/workflow/@@wf:lab-ssh-guard@@"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "agent": "assistant",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "",
+            "force_approval": "={{ 'Syndex Assistant: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "1d3d009c-ba31-5b30-bbba-563cbe09fc99",
+      "name": "Think",
+      "type": "@n8n/n8n-nodes-langchain.toolThink",
+      "typeVersion": 1.1,
+      "position": [
+        1860,
+        520
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "4e4a2390-4b14-5352-8a59-751d1a5ba421",
+      "name": "web_search",
+      "type": "n8n-nodes-searxng.searxngTool",
+      "typeVersion": 1,
+      "position": [
+        1980,
+        520
+      ],
+      "parameters": {
+        "query": "={{ $fromAI('query', 'Search query, e.g. an error message with the product name, or a CVE id with the package and distro', 'string') }}",
+        "additionalFields": {}
+      },
+      "credentials": {
+        "searxngApi": {
+          "id": "@@cred:searxng@@",
+          "name": "SearXNG"
+        }
+      }
+    },
+    {
+      "id": "66a9e562-e70b-59e3-a721-b61c059a00a2",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -40
+      ],
+      "parameters": {
+        "content": "## syndex-assistant\nChat agent behind https://agents.example.net/assistant.html (built by n8n/lab_build.py).\n\n- server.py builds the lab snapshot (~64k tokens) per chat and POSTs each turn here with X-Lab-Token (`lab_token_ok`).\n- Snapshot = system prompt tail, fixed per chat: llama.cpp keeps the prefix cached. Time + user ride in the user message.\n- Memory: Postgres `syndex_assistant_chat`, session = chat id.\n- Tools: Syndex MCP (write token `assistant`), Syndex wiki (via MCP), mcp-gateway web search, ssh_check, ssh_change (lab-ssh-guard, agent `assistant`, phone approval), web_search (SearXNG), Think.\n- Replies {reply, steps}.",
+        "height": 300,
+        "width": 460
+      }
+    }
+  ],
+  "connections": {
+    "Turn": {
+      "main": [
+        [
+          {
+            "node": "Token ok?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Token ok?": {
+      "main": [
+        [
+          {
+            "node": "Allowed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Allowed?": {
+      "main": [
+        [
+          {
+            "node": "Prep",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep": {
+      "main": [
+        [
+          {
+            "node": "Assistant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assistant": {
+      "main": [
+        [
+          {
+            "node": "Shape reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "currentmodel (assistant)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fallback LLM": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Chat memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Syndex MCP": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gateway web": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_check": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_change": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Think": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "web_search": {
+      "ai_tool": [
+        [
+          {
+            "node": "Assistant",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": true,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  }
+}

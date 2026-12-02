@@ -1,0 +1,1216 @@
+{
+  "name": "labagent-hub",
+  "nodes": [
+    {
+      "id": "ceb90c2f-8e82-5e30-a0af-6f9058d4528c",
+      "name": "Every 2 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "623dce6b-3392-5775-81e5-1df6f849cab8",
+      "name": "Agents",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM lab_agents_due();",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "616b4dad-e53b-5d63-89cc-dac660738915",
+      "name": "Get Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        160
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/workflows/' + $json.workflow_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "0d4ff146-ba5c-5393-97ab-e74ba82fa472",
+      "name": "Get Running",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "workflowId",
+              "value": "={{ $('Agents').all()[$itemIndex].json.workflow_id }}"
+            },
+            {
+              "name": "status",
+              "value": "running"
+            },
+            {
+              "name": "limit",
+              "value": "20"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "f9d38041-237c-5324-b102-65c3d40ca669",
+      "name": "Meta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        160
+      ],
+      "parameters": {
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nreturn $input.all().map((it, i) => ({ json: { slug: agents[i].slug,\n  meta: wfs[i] && wfs[i].nodes ? workflowMeta(wfs[i], (it.json || {}).data || []) : { error: 'could not read workflow' } } }));"
+      }
+    },
+    {
+      "id": "dd9b2042-4f17-5668-9a8a-48e455b95447",
+      "name": "Store Meta",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        160
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE lab_agent SET meta = $2::jsonb, last_sync = now() WHERE slug = $1 RETURNING slug;",
+        "options": {
+          "queryReplacement": "={{ [ $json.slug, JSON.stringify($json.meta) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "87a329e5-5c5d-507c-a121-79bd0721f2bb",
+      "name": "List Executions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        440
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "workflowId",
+              "value": "={{ $json.workflow_id }}"
+            },
+            {
+              "name": "limit",
+              "value": "250"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "4172a045-913f-59e9-9b47-2c819495a653",
+      "name": "Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        440
+      ],
+      "parameters": {
+        "jsCode": "// One item per agent: which new executions to fetch, and how far the watermark may move.\n// n8n's execution list leaves out running executions, so a long run (a 13-min Wazuh triage) is invisible while\n// later, shorter runs finish. The watermark therefore trails by HOLD: it only passes runs that started that long ago\n// (and never a run 'Get Running' reports); newer finished runs are fetched once (skipped via a.have, stored above it).\nconst HOLD = 3600e3;\nconst agents = $('Agents').all().map(i => i.json);\nconst lists = $input.all();\nlet runningLists = []; try { runningLists = $('Get Running').all(); } catch (e) {}\nreturn agents.map((a, i) => {\n  const data = ((lists[i] || {}).json || {}).data || [];\n  const have = new Set((a.have || []).map(String));\n  const running = (((runningLists[i] || {}).json || {}).data || []).map(e => Number(e.id)).filter(n => n > Number(a.last_exec_id));\n  const minRunning = running.length ? Math.min(...running) : Infinity;\n  const fresh = data.filter(e => Number(e.id) > Number(a.last_exec_id)).sort((x, y) => Number(x.id) - Number(y.id));\n  let watermark = Number(a.last_exec_id), hold = false; const ids = [], stale = [];\n  for (const e of fresh) {\n    if (['running', 'waiting', 'new'].includes(e.status)) break;          // come back when it has finished\n    const dur = e.stoppedAt ? new Date(e.stoppedAt) - new Date(e.startedAt) : 0;\n    const want = !a.agent_only || dur > 5000 || e.status !== 'success';      // agent_only: skip quick API pings\n    if (want && !have.has(String(e.id))) { if (ids.length >= 25) break; ids.push(String(e.id)); if (Date.now() - new Date(e.stoppedAt || e.startedAt) > 3600e3) stale.push(String(e.id)); }\n    if (Date.now() - new Date(e.startedAt) < HOLD || Number(e.id) > minRunning) hold = true;\n    if (!hold) watermark = Number(e.id);\n  }\n  // with ids to fetch, Summarize -> Store Runs moves the watermark (held below any fetch that failed); Store Watermark only covers 'nothing to fetch'\n  return { json: { slug: a.slug, kind: a.kind, watermark, ids, stale, listed: data.length, list_error: !Array.isArray(((lists[i] || {}).json || {}).data) } };\n});"
+      }
+    },
+    {
+      "id": "d2469297-56af-5de3-a10f-7fb3d3548322",
+      "name": "Split IDs",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        880,
+        380
+      ],
+      "parameters": {
+        "fieldToSplitOut": "ids",
+        "include": "selectedOtherFields",
+        "fieldsToInclude": "slug, kind",
+        "options": {
+          "destinationFieldName": "id"
+        }
+      }
+    },
+    {
+      "id": "832af33e-4d4b-57cf-9b19-6b4daf35a50e",
+      "name": "Get Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        380
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions/' + $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "includeData",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ec209122-bb8d-50e3-b522-25ea703d2a45",
+      "name": "Summarize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        380
+      ],
+      "parameters": {
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nconst split = $('Split IDs').all().map(i => i.json);\nconst plan = {}; $('Plan').all().forEach(p => { plan[p.json.slug] = p.json; });\nconst bySlug = {}, failed = {};\nconst noNul = o => JSON.parse(JSON.stringify(o, (k, v) => typeof v === 'string' ? v.replace(/\\0/g, '') : v));   // jsonb rejects \\u0000 (binary tool output)\n$input.all().forEach((it, i) => {\n  const d = it.json; const s = split[i] || {};\n  if (!d || !d.id || !d.data) {                                // fetch failed (n8n busy): hold the watermark so the next run retries it\n    const p = plan[s.slug] || {};   // gone (404), or still failing an hour after it finished: give up on it\n    if (!/404|not found/i.test(JSON.stringify((d || {}).error || '')) && !(p.stale || []).includes(String(s.id))) (failed[s.slug] = failed[s.slug] || []).push(Number(s.id));\n    return;\n  }\n  const ai = agents.findIndex(a => a.slug === s.slug);\n  const res = summarizeExecution(d, wfs[ai] || {}, s.kind);\n  const b = bySlug[s.slug] || (bySlug[s.slug] = { slug: s.slug, runs: [], kuma: [] });\n  b.runs.push(noNul(res.row)); b.kuma.push(...noNul(res.kuma));\n});\nObject.values(plan).forEach(p => { if ((p.ids || []).length && !bySlug[p.slug]) bySlug[p.slug] = { slug: p.slug, runs: [], kuma: [] }; });\nObject.values(bySlug).forEach(b => {\n  const wm = Number((plan[b.slug] || {}).watermark) || 0, f = failed[b.slug] || [];\n  b.watermark = f.length ? Math.min(wm, Math.min(...f) - 1) : wm;\n});\nreturn Object.values(bySlug).map(json => ({ json }));"
+      }
+    },
+    {
+      "id": "c59035b6-afb6-55e6-a4da-0f0b038b99a6",
+      "name": "Store Runs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        380
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_ingest($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "e16eeceb-12e3-5731-99a1-e673f1f9d0ac",
+      "name": "Store Watermark",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        540
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE lab_agent SET last_exec_id = greatest(last_exec_id, $2::bigint) WHERE slug = $1 RETURNING slug, last_exec_id;",
+        "options": {
+          "queryReplacement": "={{ [ $json.slug, String($json.ids.length ? 0 : $json.watermark) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "26e60662-e4c8-5851-9ca5-e8fcd8f16d8a",
+      "name": "View API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        800
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "labagent-view",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "0d3f63bd-4ab2-5792-bea3-d4ca86d3ac09"
+    },
+    {
+      "id": "adef68ff-9986-550d-a9f3-96c6669311bd",
+      "name": "Get View",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        800
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_view($1, $2, $3) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers['x-lab-token'] || ''), String($json.query.view || 'overview'), String($json.query.slug || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "af4f3c4d-650c-5857-915a-091bfa87cc2b",
+      "name": "Respond View",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        440,
+        800
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.r || { ok: false, error: 'database: ' + String(($json.error && ($json.error.description || $json.error.message)) || $json.error || $json.message || 'query failed').slice(0, 400) }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "7ef850c4-8868-5ad6-8844-50b2cf577098",
+      "name": "Action API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        1000
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "labagent-action",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "9d0631cf-d4cc-5141-9bb5-1b34ecbb2b53"
+    },
+    {
+      "id": "b46226df-849e-5d40-993a-f87bddc42ceb",
+      "name": "Run Action",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        1000
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_action($1, $2::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers['x-lab-token'] || ''), JSON.stringify($json.body || {}) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "7e83627f-ab61-5878-b75f-f3ae4e709869",
+      "name": "Respond Action",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        440,
+        1000
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.r || { ok: false, error: 'database: ' + String(($json.error && ($json.error.description || $json.error.message)) || $json.error || $json.message || 'query failed').slice(0, 400) }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "27e0b565-1056-57ac-94c9-d0f24486b87c",
+      "name": "Live API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        1300
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "labagent-live",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "6a0c7df9-629c-5521-89e9-652bd411e0aa"
+    },
+    {
+      "id": "41bc92cf-da25-5b0b-8f62-f78d1aed7d84",
+      "name": "Live Agent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        1300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT slug, workflow_id, meta->'graph' AS graph, lab_token_ok($1) AS ok FROM lab_agent WHERE slug = $2;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers['x-lab-token'] || ''), String($json.query.slug || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "d44d7034-4f74-50bc-8c63-4ecdb16f2b63",
+      "name": "Get Live Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        1300
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions/' + String(Number($('Live API').first().json.query.id) || 0) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "includeData",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "a14671f1-1dcd-57aa-b9f2-d4aa96c8791d",
+      "name": "Summarize Live",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        1300
+      ],
+      "parameters": {
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\n// Live view of one execution (running or finished) for Replay Theater: same summary the collector stores, built on demand.\nconst ag = $('Live Agent').first().json, q = $('Live API').first().json.query || {};\nconst d = $input.first().json || {};\nif (!ag.ok) return [{ json: { ok: false, error: 'unauthorized' } }];\nif (!d.id) return [{ json: { ok: false, error: 'execution not found' } }];\nif (String(d.workflowId) !== String(ag.workflow_id)) return [{ json: { ok: false, error: 'execution belongs to another workflow' } }];\nconst g = ag.graph || { nodes: [], edges: [] };\nconst wf = { nodes: (g.nodes || []).map(n => ({ name: n.name, type: 'n8n.' + n.type })), connections: {} };\n(g.edges || []).forEach(([s, t, k], i) => { if (k === 'ai_languageModel') { const c = wf.connections[s] = wf.connections[s] || {}; (c[k] = c[k] || [[]])[0].push({ node: t, index: 0 }); } });\nconst safe = Object.assign({ data: { resultData: { runData: {} } } }, d);\nif (!safe.data || !safe.data.resultData) safe.data = { resultData: { runData: {} } };\nconst { row } = summarizeExecution(safe, wf, 'generic');\nconst secs = ((row.stopped ? new Date(row.stopped) : new Date()) - new Date(row.started)) / 1000;\nreturn [{ json: { ok: true, live: ['running', 'new', 'waiting'].includes(d.status), graph: g, workflow_id: ag.workflow_id,\n  run: { ...row, slug: ag.slug, at: row.started, secs, ack: false } } }];"
+      }
+    },
+    {
+      "id": "dd02ea97-488f-51c6-94e7-12c2c6568971",
+      "name": "Respond Live",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        880,
+        1300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "834808fa-c0a6-5e88-9c51-a0b07d403eb3",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -60
+      ],
+      "parameters": {
+        "content": "## labagent-hub\nCollector + API behind https://agents.example.net (192.0.2.164:9457, /opt/syndex).\n\n- Every 2 min: for each `lab_agent` row (syndex) read the workflow definition, running executions and new finished executions over the n8n REST API (credential `labagent n8n API`), summarize them into `lab_activity` (tools called, inputs/outputs, model fallback, errors). Kuma runs also feed `kuma_agent_run`.\n- Add an agent to the hub: INSERT INTO lab_agent (slug, workflow_id, name, ...). No change to the agent workflow needed.\n- GET /webhook/labagent-view?view=overview|agent|kuma&slug=, POST /webhook/labagent-action - header X-Lab-Token (lab_settings.webhook_token).",
+        "height": 320,
+        "width": 520
+      }
+    },
+    {
+      "id": "e8e37b52-50cc-50ac-be4e-85ed27a03298",
+      "name": "Dispatch?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        1000
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ca094f7b-aeed-5190-8107-ff1d8f4e8ffc",
+              "leftValue": "={{ String(($('Run Action').first().json.r || {}).run || '') }}",
+              "rightValue": "dispatch",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "532a9121-fc6d-540e-a20d-7ea55bc8a01e",
+      "name": "Start Dispatcher",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        980
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:labagent-dispatcher@@",
+          "mode": "list",
+          "cachedResultName": "labagent-dispatcher"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dispatch_id": "={{ String($('Run Action').first().json.r.dispatch_id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "dispatch_id",
+              "displayName": "dispatch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "8467b596-fa3c-5680-96cd-ca7468b2b0e8",
+      "name": "Next Fix Job",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        640
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_fix_next() AS n;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "095ef0ca-4d72-5b01-9e1a-243a9ece5266",
+      "name": "Dispatch Job?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        580
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c9482386-7f73-5a46-a232-5605463eb3b7",
+              "leftValue": "={{ $json.n.kind }}",
+              "rightValue": "dispatch",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3a310e07-e726-5fe8-acd2-4536288c8aa0",
+      "name": "Wazuh Job?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        740
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f6771ec3-cbaa-52d2-bce0-fb6e958929a8",
+              "leftValue": "={{ $json.n.kind }}",
+              "rightValue": "wazuh",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c27b2ff6-3d91-53b9-8b23-736dd95a83bb",
+      "name": "Start Queued Dispatch",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        560
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:labagent-dispatcher@@",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "dispatch_id": "={{ String($json.n.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "dispatch_id",
+              "displayName": "dispatch_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "3c0dfe72-2f0e-531a-b8a4-f3018326e787",
+      "name": "Start Queued Wazuh Fix",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        740
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://n8n:5678/webhook/wazuh-agent-action",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Wazuh-Token",
+              "value": "={{ $json.n.token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ action: 'start_queued', remediation_id: Number($json.n.id), group_id: Number($json.n.group_id) }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "c4733cd2-35d5-5bfb-a691-92b8dcd3dc2a",
+      "name": "Late Plan?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        1160
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "816d7951-05e6-58ce-bd47-13706727ac4d",
+              "leftValue": "={{ String(($('Run Action').first().json.r || {}).run || '') }}",
+              "rightValue": "late_plan",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ffc03e9b-ab0e-54d7-88ed-6b14a72e93e8",
+      "name": "Run Late Plan",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        1140
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:lab-ssh-guard@@",
+          "mode": "list"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $('Run Action').first().json.r.command }}",
+            "host": "={{ $('Run Action').first().json.r.host }}",
+            "agent": "={{ $('Run Action').first().json.r.agent }}",
+            "parent_exec": "={{ String($execution.id) }}",
+            "service": "={{ $('Run Action').first().json.r.service }}",
+            "force_approval": "={{ $('Run Action').first().json.r.force_approval }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "agent",
+              "id": "agent",
+              "displayName": "agent",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            },
+            {
+              "name": "service",
+              "id": "service",
+              "displayName": "service",
+              "type": "string"
+            },
+            {
+              "name": "force_approval",
+              "id": "force_approval",
+              "displayName": "force_approval",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ca8bcaba-5a23-5904-a69a-06caa3b1e873",
+      "name": "Store Late Result",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        1140
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kuma_late_result($1::int, $2) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $('Run Action').first().json.r.command_id, String($json.result || $json.error?.message || $json.error || 'no output from the SSH guard') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 2 min": {
+      "main": [
+        [
+          {
+            "node": "Agents",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Next Fix Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agents": {
+      "main": [
+        [
+          {
+            "node": "Get Workflow",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "List Executions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Workflow": {
+      "main": [
+        [
+          {
+            "node": "Get Running",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Running": {
+      "main": [
+        [
+          {
+            "node": "Meta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta": {
+      "main": [
+        [
+          {
+            "node": "Store Meta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Executions": {
+      "main": [
+        [
+          {
+            "node": "Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan": {
+      "main": [
+        [
+          {
+            "node": "Split IDs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Store Watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split IDs": {
+      "main": [
+        [
+          {
+            "node": "Get Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Execution": {
+      "main": [
+        [
+          {
+            "node": "Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize": {
+      "main": [
+        [
+          {
+            "node": "Store Runs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "View API": {
+      "main": [
+        [
+          {
+            "node": "Get View",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get View": {
+      "main": [
+        [
+          {
+            "node": "Respond View",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Action API": {
+      "main": [
+        [
+          {
+            "node": "Run Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Action": {
+      "main": [
+        [
+          {
+            "node": "Respond Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live API": {
+      "main": [
+        [
+          {
+            "node": "Live Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Live Agent": {
+      "main": [
+        [
+          {
+            "node": "Get Live Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Live Execution": {
+      "main": [
+        [
+          {
+            "node": "Summarize Live",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Live": {
+      "main": [
+        [
+          {
+            "node": "Respond Live",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Action": {
+      "main": [
+        [
+          {
+            "node": "Dispatch?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Next Fix Job": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Job?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Wazuh Job?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch Job?": {
+      "main": [
+        [
+          {
+            "node": "Start Queued Dispatch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Wazuh Job?": {
+      "main": [
+        [
+          {
+            "node": "Start Queued Wazuh Fix",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Dispatch?": {
+      "main": [
+        [
+          {
+            "node": "Start Dispatcher",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Late Plan?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Late Plan?": {
+      "main": [
+        [
+          {
+            "node": "Run Late Plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Run Late Plan": {
+      "main": [
+        [
+          {
+            "node": "Store Late Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  }
+}

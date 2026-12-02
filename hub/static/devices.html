@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Devices · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+</head>
+<body>
+<main>
+  <div class="card">
+    <h2>Devices</h2>
+    <p class="sub">Every device the Scout has seen on the home networks: from the router's ARP table, DHCP leases and WireGuard handshakes, the nightly LAN sweep and its careful single-host scans. Click a device for its addresses, open ports and history.</p>
+    <div id="err" class="card err" role="status" hidden></div>
+  </div>
+  <section class="kpis" id="kpis"></section>
+  <div class="card">
+    <div class="toolbar"><div class="chips" id="chips"></div><input class="search" id="q" placeholder="name, address, MAC, vendor, OS…" aria-label="Search devices"><span class="small" id="count"></span></div>
+    <div class="tablewrap"><table><thead><tr><th>Device</th><th>Address</th><th>MAC · vendor</th><th>OS</th><th class="num">Ports</th><th>First seen</th><th>Last seen</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <p class="small" id="more" hidden><button class="btn" id="morebtn" type="button">Show more</button></p>
+  </div>
+</main>
+<script src="/common.js"></script>
+<script src="/replay.js"></script>
+<script src="/devices.js"></script>
+</body>
+</html>

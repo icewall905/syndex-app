@@ -1,0 +1,9 @@
+# SearXNG for the agents: JSON output on (the n8n SearXNG node needs it), no rate limiter (only n8n calls it)
+use_default_settings: true
+server:
+  limiter: false
+  image_proxy: false
+search:
+  formats:
+    - html
+    - json

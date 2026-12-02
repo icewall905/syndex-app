@@ -1,0 +1,9 @@
+# Example: a DNS resolver check (documentation address).
+
+[[check]]
+entity = "service:192.0.2.53:resolver"
+name   = "dns"
+kind   = "dns"
+server = "192.0.2.53"
+query  = "example.net"
+note   = "The resolver answers A queries for the lab's own domain."

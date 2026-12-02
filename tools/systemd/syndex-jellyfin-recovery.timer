@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Jellyfin for an OOM stop every two minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/2:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

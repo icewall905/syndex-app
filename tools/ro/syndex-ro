@@ -1,0 +1,123 @@
+#!/bin/bash
+# Syndex read-only SSH probe. Installed as /usr/local/sbin/syndex-ro by tools/ro_probe.sh.
+# It is the forced command of the syndexro SSH key: whatever the client asks for arrives here as $1
+# (SSH_ORIGINAL_COMMAND) and only the verbs below run. No shell, no pipes, no other programs,
+# nothing that changes state, no container environment (docker inspect is limited to State fields).
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+read -r -a ARGS <<< "${1:-help}"
+VERB=${ARGS[0]:-help}
+NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+# Optional root-managed policy. Keep this file and its parent directory writable only by root.
+declare -A DISK_MOUNTS=() DISK_TYPES=() BACKUP_STORES=() ARTIFACT_PATHS=() ARTIFACT_PATTERNS=()
+if [ -f /etc/syndex-ro.conf ]; then
+  source /etc/syndex-ro.conf
+fi
+
+usage() {
+  cat <<'EOF'
+syndex-ro: read-only commands for the Syndex health worker
+  help                 this list
+  containers           every container: name, state, sablier.enable, sablier.group labels
+  state NAME [NAME..]  per container (max 40): name, status, exit code, finished at, OOM-killed, restarting, health
+  unit NAME [NAME..]   per systemd unit (max 40): name, ActiveState, SubState, Result
+  disk root|NAME       filesystem use in percent (named mount from /etc/syndex-ro.conf)
+  backup STORE NAMESPACE TYPE ID [GUEST]
+                       latest complete PBS snapshot and verification timestamps (. for root)
+  artifact DATASET     newest database dump for a configured family dataset;
+                       restore-test (host with syndex-restore-test.service): last passing monthly restore test, 0 if the last one failed
+  resource-snapshot    latest JSON sample from the optional resource probe service
+  version              protocol version (4)
+Anything else is refused (exit 64).
+EOF
+}
+
+case "$VERB" in
+  help)
+    usage ;;
+  containers)
+    [ ${#ARGS[@]} -eq 1 ] || { echo "containers takes no arguments" >&2; exit 64; }
+    exec timeout 10 docker ps -a --format '{{.Names}}	{{.State}}	{{.Label "sablier.enable"}}	{{.Label "sablier.group"}}' ;;
+  state)
+    NAMES=("${ARGS[@]:1}")
+    [ ${#NAMES[@]} -ge 1 ] && [ ${#NAMES[@]} -le 40 ] || { echo "state takes 1-40 container names" >&2; exit 64; }
+    for n in "${NAMES[@]}"; do [[ $n =~ $NAME_RE ]] || { echo "bad container name: $n" >&2; exit 64; }; done
+    exec timeout 10 docker inspect --type container \
+      --format '{{.Name}}	{{.State.Status}}	{{.State.ExitCode}}	{{.State.FinishedAt}}	{{.State.OOMKilled}}	{{.State.Restarting}}	{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${NAMES[@]}" ;;
+  unit)
+    NAMES=("${ARGS[@]:1}")
+    [ ${#NAMES[@]} -ge 1 ] && [ ${#NAMES[@]} -le 40 ] || { echo "unit takes 1-40 unit names" >&2; exit 64; }
+    for n in "${NAMES[@]}"; do [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$ ]] || { echo "bad unit name: $n" >&2; exit 64; }; done
+    for n in "${NAMES[@]}"; do
+      A=unknown S=unknown R=unknown
+      while IFS='=' read -r k v; do
+        case $k in ActiveState) A=$v;; SubState) S=$v;; Result) R=$v;; esac
+      done < <(timeout 10 systemctl show --no-pager -p ActiveState -p SubState -p Result -- "$n")
+      printf '%s\t%s\t%s\t%s\n' "$n" "$A" "$S" "$R"
+    done ;;
+  disk)
+    [ ${#ARGS[@]} -eq 2 ] || exit 64
+    mount=${ARGS[1]}
+    [[ $mount =~ $NAME_RE ]] || exit 64
+    if [ "$mount" = root ]; then
+      path=/
+    else
+      path=${DISK_MOUNTS[$mount]:-}
+      [ -n "$path" ] || exit 64
+      types=${DISK_TYPES[$mount]:-}
+      if [ -n "$types" ]; then
+        findmnt -rn --mountpoint "$path" -t "$types" >/dev/null
+      else
+        mountpoint -q -- "$path"
+      fi || { echo "Configured mount is unavailable" >&2; exit 65; }
+    fi
+    set -o pipefail
+    timeout 8 df -P -- "$path" | awk 'NR == 2 { sub(/%$/, "", $5); print $5 }' ;;
+  backup)
+    [ ${#ARGS[@]} -eq 5 ] || [ ${#ARGS[@]} -eq 6 ] || exit 64
+    guest=${ARGS[5]:-}
+    [[ -z $guest || $guest =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || exit 64
+    store=${ARGS[1]} namespace=${ARGS[2]} type=${ARGS[3]} id=${ARGS[4]}
+    [[ $store =~ $NAME_RE && $type =~ ^(vm|ct)$ && $id =~ ^[0-9]{2,9}$ ]] || exit 64
+    [[ $namespace == . || $namespace =~ $NAME_RE ]] || exit 64
+    [[ " ${BACKUP_STORES[$store]:-} " == *" $namespace "* ]] || exit 64
+    params=()
+    [ "$namespace" = . ] || params=(--ns "$namespace")
+    set -o pipefail
+    timeout 8 proxmox-backup-debug api get "/admin/datastore/$store/snapshots" \
+      "${params[@]}" --backup-type "$type" --backup-id "$id" --output-format json |
+      python3 -c 'import json, sys
+snapshots = [item for item in json.load(sys.stdin) if (item.get("size") or 0) > 0 and (not sys.argv[1] or ((item.get("comment") or "").strip() + " ").startswith(sys.argv[1] + " "))]
+latest = max(snapshots, key=lambda item: item["backup-time"], default={})
+verified = max((item["backup-time"] for item in snapshots
+                if (item.get("verification") or {}).get("state") == "ok"), default=0)
+print(latest.get("backup-time", 0), verified, (latest.get("verification") or {}).get("state", "pending"))' "$guest" ;;
+  artifact)
+    [ ${#ARGS[@]} -eq 2 ] || exit 64
+    if [ "${ARGS[1]}" = restore-test ]; then
+      # the host that runs tools/restore_test.py (its unit is installed): finish time of the last restore
+      # test if it passed, 0 if it failed or never ran
+      [ -f /etc/systemd/system/syndex-restore-test.service ] || exit 64
+      f=/var/lib/syndex-restore-test/result.json
+      [ -f "$f" ] || { echo 0; exit 0; }
+      timeout 8 python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))
+print(int(r.get("finished") or 0) if r.get("ok") is True else 0)' "$f"
+      exit
+    fi
+    dataset=${ARGS[1]}
+    [[ $dataset =~ $NAME_RE ]] || exit 64
+    path=${ARTIFACT_PATHS[$dataset]:-}
+    pattern=${ARTIFACT_PATTERNS[$dataset]:-}
+    [ -n "$path" ] && [ -n "$pattern" ] || exit 64
+    set -o pipefail
+    timeout 8 find "$path" -maxdepth 1 -type f -name "$pattern" -size +0c -printf '%T@\n' |
+      awk 'BEGIN { newest = 0 } $1 > newest { newest = $1 } END { printf "%.0f\n", newest }' ;;
+  resource-snapshot)
+    [ ${#ARGS[@]} -eq 1 ] || exit 64
+    exec /usr/local/sbin/syndex-resource-probe --read ;;
+  version)
+    echo 4 ;;
+  *)
+    echo "not allowed: $VERB" >&2; usage >&2; exit 64 ;;
+esac

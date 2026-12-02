@@ -1,0 +1,20 @@
+[Unit]
+Description=Syndex patch agent: security updates with snapshot + health check + rollback (tools/patch_agent.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# site config (tools/siteconf.py reads it from $CREDENTIALS_DIRECTORY; the unit cannot read /etc/agents-cmdb itself)
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+Type=oneshot
+# Runs as root: SSH through the jumphost (jumphost.ssh in the site config) with root's keys (patching, pct/qm snapshot) and the read-only health key.
+User=root
+EnvironmentFile=/etc/agents-cmdb/worker.env
+UnsetEnvironment=WAZUH_AGENT_TOKEN DASHBOARD_USER DASHBOARD_PASSWORD
+# --apply only takes effect when lab_settings patch_mode = 'apply' and the maintenance window is open; otherwise a dry run
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/patch_agent.py --apply
+StateDirectory=agents-cmdb
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+TimeoutStartSec=4h

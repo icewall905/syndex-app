@@ -1,0 +1,28 @@
+.secrets/
+hub/.env
+/hub/data/ntfy.json*
+__pycache__/
+*.pyc
+*.log
+
+# Old standalone Android checkout (now android/, history kept via git subtree) and local host-identity evidence
+/agents-android/
+/cmdb-ledger-*.json
+/.claude/
+/site/
+/.site-build/
+
+# Plans, handoffs and other working notes stay local: only the docs below belong at the root
+/*.md
+!/README.md
+!/CLAUDE.md
+!/AGENTS.md
+!/SECURITY.md
+!/CONTRIBUTING.md
+
+# Local agent deployment notes (real values; source site/DEPLOY.md)
+/CLAUDE.local.md
+/AGENTS.local.md
+
+# all-in-one stack secrets (deploy/up.sh)
+/deploy/.env

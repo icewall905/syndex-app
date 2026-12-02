@@ -1,0 +1,92 @@
+# Install Syndex on one Docker host
+
+Use this route for a fresh host with Docker and the Compose plugin. You also need Python 3.11+, Node.js, a
+SearXNG credential in n8n, and access to an OpenAI-compatible chat model and an SSH jumphost. For existing
+Postgres or n8n installations, see the [split installation guide](../docs/SETUP.md).
+
+## Start the stack
+
+From the repository root:
+
+```bash
+cp -r site.example site
+deploy/up.sh
+```
+
+`deploy/up.sh` generates `deploy/.env` with mode 600 and starts the stack. Keep the password it prints private.
+The hub and n8n bind to loopback by default. From the Docker host, use `http://localhost:9457` for the hub
+and `http://localhost:5678` for n8n. The two ports can be forwarded over SSH for remote setup. Use TLS and keep
+direct access to the ports restricted if serving other operators. Set `N8N_SECURE_COOKIE=true` behind TLS.
+
+Edit the copy of `site/syndex.toml` before connecting to real targets. Set `[site] owner`, `networks`, `domains`
+and `hub_url`, plus `[jumphost] ssh` and `[worker] ssh`. Set `[db] name` to match `SYNDEX_DB` in `deploy/.env`
+(default `syndex`). Set `[n8n] url` to the URL the workstation uses for the n8n API, and set `N8N_URL` in
+`deploy/.env` to the public or operator-facing n8n URL. Keep `[n8n] internal_api` at
+`http://n8n:5678/api/v1` and set `syndex_mcp_url = "http://hub:9457/mcp"`. Re-run `deploy/up.sh` to load the settings. Keep `site/` and `deploy/.env` on
+private infrastructure. Replace the sample checks in `site/health/checks/` before using health sync.
+
+`db-init` initializes the schema and loads site settings. The hub's `/healthz` endpoint should answer now.
+`/readyz` also requires the services configured below.
+
+## Configure n8n and import the core workflows
+
+1. Open n8n and create the owner account. Install `n8n-nodes-searxng` under **Settings → Community nodes**.
+   This walkthrough was checked with n8n 3.4.2 and SearXNG node 0.2.6. Create an API key in n8n and save it in `~/.n8n-api-key` with mode 600. You can point the importer at a
+   different file with `N8N_API_KEY_FILE`.
+2. Sign in to the hub using the credentials from `deploy/.env`. Create a read-only Syndex token under
+   **Settings → API tokens**. Configure your LLM backend in Settings if you use the hub's model gateway.
+3. Add the core credentials in n8n and put their IDs and names under `credentials` in `site/n8n/ids.json`.
+   [The split guide](../docs/SETUP.md#2-prepare-n8n-credentials) shows the JSON format.
+
+   | Credential | Type and settings inside the Docker network |
+   |---|---|
+   | `db` | Postgres at `postgres:5432`, database `SYNDEX_DB`, user and password from `deploy/.env` |
+   | `n8n-api` | Header Auth with `X-N8N-API-KEY` and your n8n API key |
+   | `llm`, `llm-direct` | OpenAI credentials for your chat endpoint. For `llm` you can use `http://hub:9457/v1` with a Syndex API token. |
+   | `searxng` | SearXNG at `http://searxng:8080` |
+   | `ssh-jumphost` | SSH Private Key for your jumphost |
+   | `mcp-syndex` | Bearer Auth with the read-only Syndex token. Workflows need a hub URL reachable from n8n. |
+
+4. From the source directory on the Docker host, dry-run the workflow import, then import:
+
+   ```bash
+   python3 tools/push_workflow.py --core --compose --dry
+   python3 tools/push_workflow.py --core --compose
+   ```
+
+   The second command writes the workflow IDs to `site/n8n/ids.json` and registers them with the Compose Postgres
+   service. [Publish the workflows in dependency order](../docs/SETUP.md#4-workflows). Review the
+   Scout settings before enabling its schedule. Restart the hub to reload IDs with `deploy/up.sh restart hub`.
+   [Optional workflow requirements](../docs/SETUP.md#4-workflows) apply here too. Use
+   `python3 tools/push_workflow.py --register --compose` after importing an optional workflow.
+
+## Add a check and verify readiness
+
+- The Overview lists the core agents. Allow a few minutes for collector history to appear. Check that the
+  `labagent-hub` schedule is active and the n8n credential can read executions.
+- Add a test endpoint through the CMDB and give it an HTTP health check. Choose an address reachable from the
+  worker and covered by your configured domains or networks. For file-managed checks, write a check in
+  `site/health/checks/` using the [health check guide](../health/README.md), then run
+  `python3 tools/health.py validate` and `python3 tools/health.py sync` with `LAB_TOKEN` from `deploy/.env`
+  available in the shell. Wait for the worker to report the result.
+- Check `/readyz`. Once the test check has passed, stop the test endpoint until the failure threshold is reached.
+  Confirm the health incident reaches the Inbox, restart the endpoint, and confirm the incident resolves.
+- For SSH checks, see [SSH setup](../docs/SETUP.md#7-ssh-access-for-the-agents). Place the worker's read-only key
+  in `WORKER_ETC` on the Docker host and allow the worker address on targets using
+  `tools/ro_probe.sh --apply <host> ...`. The worker mounts `WORKER_ETC` read-only. Put header secrets in
+  that directory's `health.env`, mode 600. Set the Docker worker's address as seen by the target when installing
+  the forced command.
+
+## Operating the stack
+
+Use `deploy/up.sh logs -f hub worker` to inspect logs and `deploy/up.sh restart hub worker` after updating
+their source files. `deploy/up.sh` reapplies the schema after a code update. Postgres, Qdrant and SearXNG stay
+on the Compose network. Optional Ollama runs with `deploy/up.sh --profile llm up -d`; pull a model before
+using `http://ollama:11434/v1`. Patching requires `WORKER_PATCH=1` and a separate policy change before it
+applies changes. Automatic repairs start disabled on a fresh install.
+
+For the private metrics receiver and Prometheus, see the [resource probe runbook](../docs/OPERATIONS.md#host-resource-probe).
+
+Back up `site/`, `deploy/.env`, and the `postgres`, `n8n`, and `hub-data` volumes. Include `qdrant` if you
+use the knowledge base and `metrics-inbox` and `metrics-tsdb` if you use resource metrics.
+`deploy/up.sh down -v` deletes the named volumes.

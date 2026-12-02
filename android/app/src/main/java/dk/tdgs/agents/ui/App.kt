@@ -1,0 +1,215 @@
+package dk.tdgs.agents.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
+import dk.tdgs.agents.R
+import dk.tdgs.agents.data.ciFallbackName
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
+    val version by vm.prefs.version.collectAsStateWithLifecycle()
+    androidx.compose.runtime.key(version) {}
+    if (!vm.prefs.configured) {
+        SettingsScreen(vm, firstRun = true, onSaved = { onConfigured(); vm.refresh(true) }, onBack = null)
+        return
+    }
+    val ov by vm.overview.collectAsStateWithLifecycle()
+    val loading by vm.loading.collectAsStateWithLifecycle()
+    val snack = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        vm.snacks.collect { s ->
+            scope.launch {
+                val r = snack.showSnackbar(s.text, actionLabel = if (s.undo != null) "Undo" else null,
+                    duration = if (s.undo != null || s.error) SnackbarDuration.Long else SnackbarDuration.Short)
+                if (r == SnackbarResult.ActionPerformed) try { s.undo?.invoke(); vm.snack("Undone") } catch (e: Exception) { vm.snack("Undo failed: ${e.message}", true) }
+            }
+        }
+    }
+    val screen = vm.stack.last()
+    var more by rememberSaveable { mutableStateOf(false) }
+    val screenState = rememberSaveableStateHolder()
+    BackHandler(enabled = vm.stack.size > 1) { vm.back() }
+
+    when (screen) {
+        is Screen.Settings -> { SettingsScreen(vm, firstRun = false, onSaved = { onConfigured(); vm.back(); vm.refresh(true) }, onBack = { vm.back() }); return }
+        is Screen.HubSettings -> { HubSettingsScreen(vm, screen.section, onBack = { vm.back() }); return }
+        is Screen.WikiEdit -> { WikiEditScreen(vm, screen, onBack = { vm.back() }); return }
+        else -> {}
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snack) },
+        topBar = {
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(when (screen) {
+                            is Screen.AgentS -> ov?.agent(screen.slug)?.name ?: screen.slug
+                            is Screen.RunS -> "Run #${screen.id}"
+                            is Screen.Cis -> if (screen.pickBlast) "Blast radius" else "Configuration items"
+                            is Screen.Ci -> screen.name.ifBlank { ciFallbackName(screen.key) }
+                            is Screen.Blast -> "Blast radius"
+                            is Screen.Quality -> "Data quality"
+                            is Screen.Incidents -> "Incidents"
+                            is Screen.Incident -> screen.ticket
+                            Screen.Health -> "Service health"
+                            is Screen.WikiPage -> screen.title.ifBlank { "Wiki" }
+                            else -> vm.tab.value.label
+                        }, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    },
+                    navigationIcon = {
+                        if (vm.stack.size > 1) IconButton(onClick = { vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                        else Image(painterResource(R.drawable.ic_brand), "Syndex", Modifier.padding(start = 16.dp, end = 4.dp).size(26.dp))
+                    },
+                    actions = {
+                        if (screen is Screen.Home) IconButton(onClick = { vm.go(Screen.Settings) }) { Icon(Icons.Outlined.Settings, "Settings") }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
+                )
+                if (loading && ov == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        },
+        bottomBar = {
+            // Four main screens one tap away; Agents, Assistant, History, Wiki and Settings sit in the More sheet (no sideways-scrolling tabs)
+            if (screen is Screen.Home) NavigationBar {
+                val n = ov?.needsYou ?: 0
+                val (down, warn) = vm.healthBadge.value
+                Tab.entries.filter { it.main }.forEach { t ->
+                    NavigationBarItem(vm.tab.value == t, {
+                        if (t == Tab.Health && (down > 0 || warn > 0) && vm.tab.value != t) vm.healthSeg.value = if (down > 0) "down" else "degraded"
+                        vm.selectTab(t)
+                    }, icon = {
+                        when {
+                            t == Tab.Needs && n > 0 -> BadgedBox(badge = { Badge { Text("$n") } }) { Icon(tabIcon(t), null) }
+                            t == Tab.Health && (down > 0 || warn > 0) -> BadgedBox(badge = { HealthBadge(down, warn) }) { Icon(tabIcon(t), null) }
+                            else -> Icon(tabIcon(t), null)
+                        }
+                    }, label = { Text(t.short, maxLines = 1) })
+                }
+                NavigationBarItem(!vm.tab.value.main || more, { more = true },
+                    icon = { Icon(Icons.Outlined.MoreHoriz, null) }, label = { Text(if (vm.tab.value.main) "More" else vm.tab.value.short, maxLines = 1) })
+            }
+        },
+    ) { pad ->
+        val m = Modifier.padding(pad)
+        screenState.SaveableStateProvider("${vm.stack.size}:$screen:${vm.tab.value}") {
+            when (screen) {
+                is Screen.AgentS -> AgentScreen(vm, screen.slug, m)
+                is Screen.RunS -> RunScreen(vm, screen.slug, screen.id, m)
+                is Screen.Cis -> CisScreen(vm, screen, m)
+                is Screen.Ci -> CiScreen(vm, screen, m)
+                is Screen.Blast -> BlastScreen(vm, screen, m)
+                is Screen.Quality -> QualityScreen(vm, screen, m)
+                is Screen.Incidents -> IncidentsScreen(vm, screen, m)
+                is Screen.Incident -> IncidentScreen(vm, screen, m)
+                Screen.Health -> HealthScreen(vm, m)
+                is Screen.WikiPage -> WikiPageScreen(vm, screen, m)
+                else -> when (vm.tab.value) {
+                    Tab.Needs -> NeedsScreen(vm, m)
+                    Tab.Activity -> ActivityScreen(vm, m)
+                    Tab.Agents -> AgentsScreen(vm, m)
+                    Tab.Assistant -> AssistantScreen(vm, m)
+                    Tab.Lab -> CmdbScreen(vm, m)
+                    Tab.Incidents -> IncidentsScreen(vm, Screen.Incidents(), m)
+                    Tab.Health -> HealthScreen(vm, m)
+                    Tab.Wiki -> WikiHomeScreen(vm, m)
+                }
+            }
+        }
+    }
+    if (more) MoreSheet(vm) { more = false }
+}
+
+
+/** The More sheet: every home screen not on the bottom bar, plus Settings. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MoreSheet(vm: AppVm, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.padding(bottom = 24.dp)) {
+            Tab.entries.filter { !it.main }.forEach { t ->
+                ListItem(headlineContent = { Text(t.label) }, leadingContent = { Icon(tabIcon(t), null) },
+                    trailingContent = { if (vm.tab.value == t) Icon(Icons.Outlined.Check, null) },
+                    modifier = Modifier.clickable { vm.selectTab(t); onDismiss() })
+            }
+            HorizontalDivider()
+            ListItem(headlineContent = { Text("Settings") }, leadingContent = { Icon(Icons.Outlined.Settings, null) },
+                modifier = Modifier.clickable { onDismiss(); vm.go(Screen.Settings) })
+        }
+    }
+}
+
+private fun tabIcon(t: Tab): ImageVector = when (t) {
+    Tab.Needs -> Icons.Outlined.Inbox
+    Tab.Health -> Icons.Outlined.MonitorHeart
+    Tab.Incidents -> Icons.Outlined.WarningAmber
+    Tab.Lab -> Icons.Outlined.Hub
+    Tab.Agents -> Icons.Outlined.Groups
+    Tab.Assistant -> Icons.Outlined.SmartToy
+    Tab.Activity -> Icons.Outlined.History
+    Tab.Wiki -> Icons.AutoMirrored.Outlined.MenuBook
+}
+
+/** Red count when CIs are down, amber when only degraded (stale backups...), like the web top bar. */
+@Composable
+fun HealthBadge(down: Int, warn: Int) {
+    val h = LocalHub.current
+    if (down > 0) Badge(containerColor = h.crit) { Text("$down") }
+    else Badge(containerColor = h.warn, contentColor = androidx.compose.ui.graphics.Color(0xFF1A1A1A)) { Text("$warn") }
+}

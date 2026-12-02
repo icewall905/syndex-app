@@ -1,0 +1,788 @@
+{
+  "name": "syndex-scout",
+  "nodes": [
+    {
+      "id": "8eff9a36-8a7e-5569-8f2b-05b944c8389d",
+      "name": "Every 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "caec7d67-3af2-5ef2-8ba9-62f7d5d589f8",
+      "name": "Due?",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_start((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1, false) AS s;",
+        "options": {
+          "queryReplacement": "={{ [ String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "e951790a-35ec-5f91-85b1-5a0f21c80bcd",
+      "name": "Run now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        420
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "syndex-scout",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "30b5c5ed-207e-50fc-af64-31a59f6af199"
+    },
+    {
+      "id": "04e1f06f-8e54-5024-b317-3caae9afce1e",
+      "name": "Start (manual)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        420
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_start($2, $1, true) AS s;",
+        "options": {
+          "queryReplacement": "={{ [ String($execution.id), String($json.headers['x-lab-token'] || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "38558e03-df05-58f0-be02-24cea25a7314",
+      "name": "Start",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "840d3b99-faa6-505b-ae40-a9d4842a08ce",
+              "leftValue": "={{ Boolean($json.s && $json.s.start) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8f0c2139-c37e-5535-9d63-f30d5bcc046a",
+      "name": "Sweep plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const s = $input.first().json.s;\n// one compact nmap host-discovery per network on the jumphost (read-only guard allows nmap -sn ... -oX -)\nconst nets = String(s.networks || '').split(/\\s+/).filter(Boolean);\nreturn nets.map(n => ({ json: { host: '192.0.2.29', parent_exec: String($execution.id) + ':sweep',\n  command: `nmap -sn -T4 ${n} -oX - | grep -oE '<address addr=\"[^\"]+\" addrtype=\"(ipv4|mac)\"( vendor=\"[^\"]*\")?|<hostname name=\"[^\"]+\"'` } }));"
+      }
+    },
+    {
+      "id": "e08c1c2a-52a2-5b90-9664-b90657294896",
+      "name": "Sweep (read-only)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ $json.command }}",
+            "host": "={{ $json.host }}",
+            "parent_exec": "={{ $json.parent_exec }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "name": "command",
+              "id": "command",
+              "displayName": "command",
+              "type": "string"
+            },
+            {
+              "name": "host",
+              "id": "host",
+              "displayName": "host",
+              "type": "string"
+            },
+            {
+              "name": "parent_exec",
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "type": "string"
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "e605263f-041f-5b5b-a4ee-65f9cb21e46e",
+      "name": "Parse sweep",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// <address addr=\"198.51.100.1\" addrtype=\"ipv4\" / <address addr=\"AA:..\" addrtype=\"mac\" vendor=\"Intel\" / <hostname name=\"x.lan\"\nconst hosts = [], errors = [];\nfor (const it of $input.all()) {\n  const out = String(it.json.result || '');\n  if (/^BLOCKED:|SSH tool error|\\[exit code (?!1\\b)\\d+/.test(out)) { errors.push(out.slice(0, 300)); continue; }\n  let cur = null;\n  for (const line of out.split('\\n')) {\n    const a = line.match(/addr=\"([^\"]+)\" addrtype=\"(ipv4|mac)\"(?: vendor=\"([^\"]*)\")?/);\n    const h = line.match(/<hostname name=\"([^\"]+)\"/);\n    if (a && a[2] === 'ipv4') { cur = { addr: a[1] }; hosts.push(cur); }\n    else if (a && cur) { cur.mac = a[1]; if (a[3]) cur.vendor = a[3]; }\n    else if (h && cur && !cur.hostname) cur.hostname = h[1];\n  }\n}\nreturn [{ json: { obs: { hosts }, errors, count: hosts.length } }];"
+      }
+    },
+    {
+      "id": "4039aaba-de8f-5879-acd5-4e92064659c2",
+      "name": "Ingest",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_ingest((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::int, $2::jsonb) AS w;",
+        "options": {
+          "queryReplacement": "={{ [ String($('Start').first().json.s.run_id), JSON.stringify($json.obs) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "a0cb82ac-613b-5d53-87d1-0f5f444b6807",
+      "name": "Polish?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f9315f6c-54da-5789-99ee-6fbad26be71d",
+              "leftValue": "={{ Boolean($json.w && $json.w.ok && $('Start').first().json.s.polish && (($json.w.new || []).length + ($json.w.unpolished || []).length) > 0) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b3075189-2069-592a-829f-0759cab9a24b",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const w = $('Ingest').first().json.w, s = $('Start').first().json.s;\nconst system = `You are the Syndex Scout: the night-shift grunt that keeps Robin's homelab CMDB tidy. You are READ-ONLY on every host.\nTools:\n- cmdb_lookup: read a CMDB item by key (server:198.51.100.55) or search by name/IP. Shows services, guests, connections and history.\n- ssh_check: run ONE read-only command. On the jumphost 192.0.2.29 you may run \"nmap -sT -F -Pn <ip>\" (open TCP ports of one device) or \"getent hosts <ip>\". Hosts that have the agent account also answer hostname, ip -br addr, docker ps, systemctl list-units --type=service --state=running. Most new devices (phones, IoT, appliances) have no SSH: use the jumphost. The guard enforces a command budget; spend it on new devices first. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.\n- Syndex wiki (read-only): howto <host>, wiki_search -> wiki_get: Robin's notes about the lab.\n\nYour job tonight:\n1. NEW devices: work out what each one is from its DNS name, MAC vendor and open ports. Give it a short name (lowercase hostname style if it has one, else what it is, e.g. \"hue-bridge\") and a 1-2 sentence description saying what it is and how you know.\n2. UNPOLISHED items: look each up with cmdb_lookup and write the missing name and/or description from the evidence (services, guests, connections, DNS). Skip an item when the evidence does not tell you what it is.\nNever invent facts. Never fix anything or suggest host changes: connections and gaps belong to the Overseer.\n\nYour FINAL answer must be ONLY a JSON object:\n{\"summary\": \"2-3 plain sentences on what you found and changed\",\n \"edits\": [{\"action\": \"cmdb_edit\", \"entity\": \"server:198.51.100.55\", \"details\": {\"name\": \"...\", \"description\": \"...\"}, \"why\": \"evidence, one sentence\"}],\n \"notes\": [{\"addr\": \"198.51.100.55\", \"note\": \"what the new device probably is, one sentence\"}],\n \"discover\": [{\"entity\": \"server:192.0.2.12\", \"why\": \"has the agent account; services unknown\"}]}\nAt most 20 edits. Leave a field out of details rather than guessing.`;\nconst user = [\n  `Sweep: ${w.swept} addresses answered on ${s.networks}.`,\n  w.new.length ? 'NEW devices (already added to the CMDB with a placeholder name when \"added\" is true):\\n' + JSON.stringify(w.new, null, 1) : 'No new devices tonight.',\n  w.unpolished.length ? 'UNPOLISHED items:\\n' + JSON.stringify(w.unpolished, null, 1) : 'No unpolished items.',\n  w.missing.length ? 'For context only (Robin decides these): devices that went quiet:\\n' + w.missing.map(m => '- ' + m.text).join('\\n') : '',\n].filter(Boolean).join('\\n\\n');\nreturn [{ json: { system, user, max_steps: Math.max(1, Number(s.max_steps) || 25) } }];"
+      }
+    },
+    {
+      "id": "754d9855-0da8-533f-a23b-ca748c1e43c9",
+      "name": "Scout",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        200
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "needsFallback": true,
+        "options": {
+          "systemMessage": "={{ $json.system }}",
+          "maxIterations": "={{ $json.max_steps }}"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "d5e47815-8382-55e5-9c39-857bb0b84ea9",
+      "name": "currentmodel (scout)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        1800,
+        440
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-scout",
+          "mode": "list",
+          "cachedResultName": "syndex-scout"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      },
+      "retryOnFail": true
+    },
+    {
+      "id": "7ccc89b6-d167-5f49-97aa-7a5cb897020d",
+      "name": "Fallback LLM",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        1940,
+        440
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "currentmodel",
+          "mode": "list",
+          "cachedResultName": "currentmodel"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm-direct@@",
+          "name": "LLM direct"
+        }
+      }
+    },
+    {
+      "id": "7e461782-175c-513a-82c3-fee81190e341",
+      "name": "Syndex wiki",
+      "type": "@n8n/n8n-nodes-langchain.mcpClientTool",
+      "typeVersion": 1.2,
+      "position": [
+        2080,
+        440
+      ],
+      "parameters": {
+        "endpointUrl": "https://agents.example.net/mcp",
+        "serverTransport": "httpStreamable",
+        "authentication": "bearerAuth",
+        "include": "selected",
+        "includeTools": [
+          "wiki_search",
+          "wiki_get",
+          "howto"
+        ],
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "@@cred:mcp-syndex@@",
+          "name": "Syndex MCP"
+        }
+      }
+    },
+    {
+      "id": "af82c462-cad3-5fe0-a598-3735e765f397",
+      "name": "ssh_check",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        2220,
+        440
+      ],
+      "parameters": {
+        "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "parent_exec": "={{ String($execution.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "59b1b1bb-1a12-5c51-92d9-249515f83c83",
+      "name": "cmdb_lookup",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.6,
+      "position": [
+        2360,
+        440
+      ],
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Read the CMDB (read-only). Pass a CI key like server:198.51.100.55 or guest:192.0.2.12:538 for its record (services, guests, connections, history). Pass any other text (name, IP, MAC) to search.",
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_cmdb_lookup($1) AS r;",
+        "options": {
+          "queryReplacement": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('query', `CI key or search text`, 'string') }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "07b34542-f779-5a95-8eee-2fa4d1c5ca1c",
+      "name": "Parse edits",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Shared by the Kuma, Wazuh and Dispatcher plan nodes (inlined; lab_build.py reads this file).\n// The model's own plan. Robin approves this exact script once before it runs.\nfunction agentFixPlan(fix, { service, issue, attempt }) {\n  if (!fix || typeof fix !== 'object') return null;\n  const host = String(fix.host || '').trim();\n  const command = String(fix.command || '').replace(/\\r/g, '').trim();\n  if (!/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  if (!command || command.length > 3500) return null;\n  if (/(?:^|[;&|(\\s])(?:\\S*\\/)?(?:mkfs(?:\\.\\w+)?|wipefs)(?![\\w-])|\\brm\\s+-[a-z]*r[a-z]*\\s+\\/(?:\\s|$)|\\bdd\\s[^\\n]*\\bof=\\/dev\\//i.test(command)) return null;\n  const one = v => String(v || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  const risk = ['low', 'medium', 'high'].includes(String(fix.risk).toLowerCase()) ? String(fix.risk).toLowerCase() : 'unrated';\n  return {\n    host, service, command, agentWritten: true,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (one(fix.summary) || one(issue) || 'see the command'),\n      'Change: ' + (one(fix.change) || 'see the command'),\n      'Before changing anything: the script re-checks what the fix relies on and stops with PLAN_STALE if that changed.',\n      'Verification: ' + (one(fix.verification) || 'the script prints PLAN_OK only when its own check passes'),\n      'Risk: ' + risk,\n      'If verification fails: ' + (attempt < 2\n        ? 'the agent reports the output and may ask once more with a different plan.'\n        : 'the agent reports it for review. No further attempts.'),\n      'Written by the agent' + (attempt > 1 ? ' (second attempt)' : '') + '. Review the exact command before approving.',\n    ].join('\\n'),\n  };\n}\n\n// Template plans state the finding generically; lead with the agent's explanation.\nfunction withIssue(plan, issue) {\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  if (!plan || plan.agentWritten || !text) return plan;\n  return { ...plan, force_approval: plan.force_approval.replace(/^Repair plan\\n/, 'Repair plan\\nIssue: ' + text + '\\n') };\n}\n\nfunction parseAgentJson(j) {\n  const text = String((j && (j.output || j.text)) || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  const tryParse = s => { try { return JSON.parse(s); } catch (e) { return null; } };\n  const block = text.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  let r = block ? tryParse(block[1]) : null;\n  if (!r) { const a = text.indexOf('{'), b = text.lastIndexOf('}'); if (a !== -1 && b > a) r = tryParse(text.slice(a, b + 1)); }\n  return r && typeof r === 'object' ? r : {};\n}\n\n// Deterministic repair templates. kuma_gate (sql/kuma_agent.sql) auto-approves these exact scripts when\n// kuma_agent_settings.auto_repair = 'on' (protected targets and rate limits are enforced there too).\n// Keep the text in step with kuma_auto_policy(); n8n/agent_fix_plan_test.js checks both.\nconst TEMPLATE_PROTECTED_HOSTS = ['192.0.2.7', '192.0.2.10', '192.0.2.12', '192.0.2.29', '192.0.2.41', '192.0.2.55', '192.0.2.60', '192.0.2.81', '192.0.2.150', '198.51.100.1', '198.51.100.16'];\nconst TEMPLATE_PROTECTED_NAME = /(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\\.service|containerd)/i;\nfunction templatePlan(t, { host, service, issue }) {\n  const m = /^(container_start|unit_start):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$/.exec(String(t || '').trim());\n  if (!m || !/^(?:192\\.0\\.2|198\\.51\\.100)\\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;\n  const [, kind, name] = m;\n  if (TEMPLATE_PROTECTED_HOSTS.includes(host) || TEMPLATE_PROTECTED_NAME.test(name)) return null;\n  let command, change, verification;\n  if (kind === 'container_start') {\n    if (name.includes('@')) return null;\n    command = [\n      \"s=$(sudo -n docker inspect --type container --format '{{.State.Status}}' \" + name + ') || { echo PLAN_STALE; exit 1; }',\n      '[ \"$s\" = exited ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n docker start ' + name + ' || exit 1',\n      'i=0; while [ $i -lt 30 ]; do s=$(sudo -n docker inspect --type container --format \\'{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}\\' ' + name + '); case \"$s\" in running/healthy|running/) echo PLAN_OK; exit 0;; esac; sleep 5; i=$((i+1)); done',\n      'echo \"$s\"; exit 1',\n    ].join('\\n');\n    change = 'start the existing stopped container ' + name + ' once (no recreate, no image pull, no config change)';\n    verification = 'the container is running (and healthy, if it has a healthcheck) within 150 s';\n  } else {\n    if (!/\\.service$/.test(name)) return null;\n    command = [\n      '[ \"$(systemctl show --property=ActiveState --value ' + name + ')\" = failed ] || { echo PLAN_STALE; exit 1; }',\n      'sudo -n systemctl start ' + name + ' || exit 1',\n      'sleep 5; systemctl is-active --quiet ' + name + ' && echo PLAN_OK || { systemctl status --no-pager -n 20 ' + name + '; exit 1; }',\n    ].join('\\n');\n    change = 'start the failed systemd unit ' + name + ' once (no config change)';\n    verification = 'systemd reports the unit active 5 s after the start';\n  }\n  const text = String(issue || '').replace(/\\s+/g, ' ').trim().slice(0, 700);\n  return {\n    host, service, command, template: kind + ':' + name,\n    force_approval: [\n      'Repair plan',\n      'Issue: ' + (text || 'see the command'),\n      'Change: ' + change + '.',\n      'Before changing anything: the script confirms the target is still ' + (kind === 'container_start' ? 'exited' : 'failed') + ', otherwise PLAN_STALE.',\n      'Verification: ' + verification + '.',\n      'Risk: low',\n      'Standard template: runs without waiting for approval when automatic repair is on (one attempt per target every 6 h).',\n    ].join('\\n'),\n  };\n}\n\nconst j = $('Scout').first().json;\nlet rep = null;\ntry { rep = parseAgentJson(j); } catch (e) {}\nif (!rep || typeof rep !== 'object') rep = { summary: 'The Scout AI stopped without a usable answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 500) };\nconst ops = [];\nfor (const e of (Array.isArray(rep.edits) ? rep.edits : []).slice(0, 20))\n  if (e && e.entity && e.details && typeof e.details === 'object') ops.push({ action: 'cmdb_edit', entity: String(e.entity), details: e.details, why: String(e.why || '').slice(0, 300) });\nfor (const n of (Array.isArray(rep.notes) ? rep.notes : []).slice(0, 25))\n  if (n && n.addr && n.note) ops.push({ action: 'note', addr: String(n.addr), note: String(n.note).slice(0, 400) });\nfor (const d of (Array.isArray(rep.discover) ? rep.discover : []).slice(0, 5))\n  if (d && d.entity) ops.push({ action: 'cmdb_discover', entity: String(d.entity), why: String(d.why || '').slice(0, 300) });\nreturn [{ json: { rep, ops } }];"
+      }
+    },
+    {
+      "id": "796bff07-dc71-5c34-9210-83454c5433d8",
+      "name": "Apply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2420,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_apply((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::int, $2::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($('Start').first().json.s.run_id), JSON.stringify($json.ops) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "e4bb4684-9c1c-5e4e-a39e-c98fd4b181de",
+      "name": "Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const w = $('Ingest').first().json.w || {};\nconst sw = $('Parse sweep').first().json;\nlet rep = {}, applied = null;\ntry { rep = $('Parse edits').first().json.rep || {}; } catch (e) {}\ntry { applied = $('Apply').first().json.r; } catch (e) {}\nconst failed = !w.ok;\nconst bits = [];\nif (failed) bits.push('Sweep failed: ' + (w.error || sw.errors.join('; ') || 'no answer').slice(0, 400));\nelse bits.push(`${w.swept} addresses answered; ${w.new.length} new, ${w.missing.length} quiet or up for removal${w.never_seen ? `, ${w.never_seen} known but never seen alive` : ''}.`);\nif (rep.summary) bits.push(rep.summary);\nif (applied) bits.push(`${applied.applied} CMDB change(s) applied${applied.rejected && applied.rejected.length ? `, ${applied.rejected.length} refused` : ''}.`);\nreturn [{ json: { run_id: $('Start').first().json.s.run_id, failed,\n  rep: { summary: bits.join(' '), ai: rep, applied, sweep_errors: sw.errors, swept: w.swept } } }];"
+      }
+    },
+    {
+      "id": "2781d181-50d8-51ee-b4fb-08733e416498",
+      "name": "Finish",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2860,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_scout_finish((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::int, $2::jsonb, $3::boolean) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.run_id), JSON.stringify($json.rep), String($json.failed) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "cdd7b3e2-e920-5148-90c3-646890807815",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -140
+      ],
+      "parameters": {
+        "content": "## syndex-scout\nNightly grunt for https://agents.example.net (sql/scout.sql). Settings page = lab_syndex_setting.\n\n- Every 15 min: `lab_scout_start` decides (enabled, `scout.run_at`, once per night). POST /webhook/syndex-scout (X-Lab-Token) = Run now.\n- Sweep: `nmap -sn` per network on the jumphost via **wazuh-ssh-guard** (read-only allowlist).\n- `lab_scout_ingest`: new devices (auto-added), missing (Inbox), removal proposals (Inbox → approve = soft retire), restores.\n- AI polish: read-only tools only (cmdb_lookup, ssh_check, Syndex wiki read). It returns JSON; `lab_scout_apply` validates and writes as actor `scout` (names/descriptions only, never over text a person wrote).\n- errorWorkflow = syndex-overseer.",
+        "height": 300,
+        "width": 460
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 min": {
+      "main": [
+        [
+          {
+            "node": "Due?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Due?": {
+      "main": [
+        [
+          {
+            "node": "Start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Start (manual)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start (manual)": {
+      "main": [
+        [
+          {
+            "node": "Start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Sweep plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Sweep plan": {
+      "main": [
+        [
+          {
+            "node": "Sweep (read-only)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sweep (read-only)": {
+      "main": [
+        [
+          {
+            "node": "Parse sweep",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse sweep": {
+      "main": [
+        [
+          {
+            "node": "Ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest": {
+      "main": [
+        [
+          {
+            "node": "Polish?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Polish?": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Scout",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scout": {
+      "main": [
+        [
+          {
+            "node": "Parse edits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse edits": {
+      "main": [
+        [
+          {
+            "node": "Apply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply": {
+      "main": [
+        [
+          {
+            "node": "Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report": {
+      "main": [
+        [
+          {
+            "node": "Finish",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "currentmodel (scout)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Scout",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fallback LLM": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Scout",
+            "type": "ai_languageModel",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Syndex wiki": {
+      "ai_tool": [
+        [
+          {
+            "node": "Scout",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ssh_check": {
+      "ai_tool": [
+        [
+          {
+            "node": "Scout",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "cmdb_lookup": {
+      "ai_tool": [
+        [
+          {
+            "node": "Scout",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": true,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  },
+  "id": "@@wf:syndex-scout@@"
+}

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Fresh-install test for sql/: apply every file to an EMPTY database the way `tools/deploy.sh init` does
+# (a tolerant first pass, then a strict second pass), then once more to prove the files are idempotent.
+#   PSQL="psql -h localhost -U postgres -d syndex_test" tools/sql_selftest.sh      (CI: .github/workflows/public-check.yml)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PSQL=${PSQL:-psql}
+FILES=$(sed -n 's/^SQL_FILES=(\(.*\))$/\1/p' tools/deploy.sh)
+for f in $FILES; do PGOPTIONS='-c check_function_bodies=off' $PSQL -q -v ON_ERROR_STOP=0 -f "$f" >/dev/null 2>&1 || true; done
+for pass in strict idempotent; do
+  for f in $FILES; do PGOPTIONS="-c client_min_messages=warning" $PSQL -q -v ON_ERROR_STOP=1 -f "$f" >/dev/null || { echo "sql_selftest: $f failed on the $pass pass" >&2; exit 1; }; done
+done
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/health_recovery_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/health_grouping_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatcher_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/status_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/readiness_selftest.sql
+echo "sql_selftest: $(echo $FILES | wc -w) files apply cleanly to an empty database"

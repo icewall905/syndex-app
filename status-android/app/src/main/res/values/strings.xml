@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">tdgs Status</string>
+    <string name="widget_desc">Live status of the example.net homelab</string>
+</resources>

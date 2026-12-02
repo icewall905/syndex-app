@@ -1,0 +1,15 @@
+# Example: a PBS backup check on the backup server (documentation address).
+
+[[check]]
+entity   = "server:192.0.2.86"
+name     = "vm-backup"
+kind     = "backup"
+host     = "192.0.2.86"
+store    = "storage"
+backup_type = "vm"
+backup_id = 101
+max_age_hours = 192
+max_unverified_hours = 384
+interval = 3600
+fails_to_alert = 1
+note     = "Weekly PBS backup of VM 101 exists and was verified recently."

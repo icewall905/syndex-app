@@ -1,0 +1,7 @@
+<resources>
+    <color name="bg">#F5F7FA</color>
+    <color name="ic_bg">#0E5A4A</color>
+    <color name="widget_bg">#FFFFFFFF</color>
+    <color name="widget_ink">#101C28</color>
+    <color name="widget_muted">#7A8B9C</color>
+</resources>

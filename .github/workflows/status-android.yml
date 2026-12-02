@@ -1,0 +1,70 @@
+name: Status app build & release
+
+on:
+  push:
+    branches: [main]
+    paths: ['status-android/**', '.github/workflows/status-android.yml']
+  pull_request:
+    paths: ['status-android/**', '.github/workflows/status-android.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: status-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: status-android
+    env:
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      STATUS_DEFAULT_URL: ${{ github.repository != 'icewall905/syndex-app' && vars.STATUS_DEFAULT_URL || 'https://status.example.net' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # versionCode = commit count
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Unit tests + debug build
+        run: ./gradlew --no-daemon :app:testDebugUnitTest assembleDebug
+
+      # Every push to main touching status-android/ publishes status-v1.0.<commit count> with tdgs-status-<version>.apk.
+      # Published as a PRE-release and never "latest", so the Syndex app's Obtainium entry (android-v* releases) ignores it;
+      # the Status app's Obtainium entry turns on "Include prereleases" and filters titles by ^tdgs Status.
+      - name: Publish signed release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/release.jks" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+          code="$(git rev-list --count HEAD)"
+          name="1.0.$code"
+          ./gradlew --no-daemon "-PappVersionCode=$code" "-PappVersionName=$name" assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/tdgs-status-$name.apk"
+          if gh release view "status-v$name" >/dev/null 2>&1; then
+            echo "release status-v$name already exists (re-run): skipping"
+          else
+            gh release create "status-v$name" "$RUNNER_TEMP/tdgs-status-$name.apk" \
+              --target "$GITHUB_SHA" --title "tdgs Status $name" --prerelease --latest=false \
+              --notes "Signed build of the Status app (status-android/) at $GITHUB_SHA (versionCode $code)."
+          fi
+          rm -f keystore.properties "$RUNNER_TEMP/release.jks"
