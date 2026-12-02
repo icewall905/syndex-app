@@ -237,10 +237,13 @@ function shell(current, pickCI) {
       Search <kbd aria-hidden="true">Ctrl K</kbd>
     </button>
     <nav class="tabs" id="tabs" aria-label="Primary navigation"></nav>
-    <span class="spacer"></span>
     <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden></div></div>
     <span class="live" id="live"><i></i><span id="livetxt">LIVE</span></span>
-    <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" style="text-decoration:none;display:grid;place-items:center" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>    <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button><a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out" style="text-decoration:none;display:grid;place-items:center">⎋</a>
+    <div class="top-actions">
+      <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>
+      <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button>
+      <a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out">⎋</a>
+    </div>
   </div></header>
   <div class="scrim" id="scrim"></div>
   <aside class="drawer" id="drawer" aria-hidden="true"><div class="dh"><h2 id="dtitle"></h2><button class="iconbtn" id="dclose" aria-label="Close details">✕</button></div><div class="db" id="dbody"></div></aside>
@@ -268,7 +271,7 @@ function shell(current, pickCI) {
     if (m) {
       document.documentElement.dataset.role = m.role;
       document.querySelector('a[href="/logout"]')?.setAttribute('title', `Sign out ${m.user}`);
-      if (m.role === 'viewer') $('#setlink').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
+      if (m.role === 'viewer') $('.top-actions').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
     }
     return m;
   });

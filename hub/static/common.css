@@ -39,7 +39,7 @@ button { font: inherit; }
 
 /* ---------- top bar */
 header.top { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
-.topin { max-width: 1400px; margin: 0 auto; padding: 10px 24px; display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.topin { max-width: 1520px; margin: 0 auto; padding: 10px 24px; display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); }
 .brand .logo { width: 30px; height: 30px; display: block; }
 .brand b { font-size: 16px; letter-spacing: -.01em; }
@@ -81,16 +81,17 @@ nav.tabs a .cnt { background: var(--critical); color: #fff; border-radius: 999px
 nav.tabs a .cnt[hidden] { display: none; }
 nav.tabs a .cnt.warn { background: var(--warning); color: #1a1a1a; }
 .spacer { flex: 1; }
-.topin > .spacer { flex: 0; }
 .live { display: inline-flex; align-items: center; gap: 7px; font: 600 11px/1 var(--mono); letter-spacing: .08em; color: var(--ink-2); }
 .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--good); box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 60%, transparent);  }
 .live.stale i { background: var(--warning); animation: none; }
 .live.down i { background: var(--critical); animation: none; }
 .iconbtn { border: 1px solid var(--border); background: var(--surface); color: var(--ink-2); border-radius: 8px; padding: 5px 9px; cursor: pointer; }
 .iconbtn:hover { background: var(--surface-2); }
-/* top bar icons are ghost buttons: no box until hovered */
-.topin > .iconbtn { border-color: transparent; background: transparent; border-radius: 10px; font-size: 15px; transition: background-color .15s, color .15s; }
-.topin > .iconbtn:hover { background: var(--surface-2); color: var(--ink); }
+/* Top bar icons stay together when the navigation moves to a second row. */
+.top-actions { display: flex; flex: none; align-items: center; margin-left: auto; }
+.top-actions > a { display: grid; place-items: center; text-decoration: none; }
+.top-actions > .iconbtn { border-color: transparent; background: transparent; border-radius: 10px; font-size: 15px; transition: background-color .15s, color .15s; }
+.top-actions > .iconbtn:hover { background: var(--surface-2); color: var(--ink); }
 
 main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
 main > *, .grid2 > *, .grid3 > *, .grid21 > * { min-width: 0; }
@@ -466,18 +467,18 @@ td .what { font-weight: 550; } td .out { color: var(--ink-2); font-size: 12px; }
 :target { scroll-margin-top: 130px; }
 .skip-link { position: fixed; z-index: 70; top: 8px; left: 8px; padding: 10px 14px; background: var(--surface); transform: translateY(-160%); }
 .skip-link:focus { transform: none; }
-.topin > .iconbtn { min-width: 36px; min-height: 36px; }
+.top-actions > .iconbtn { min-width: 36px; min-height: 36px; }
 .chip[aria-pressed="true"] .n { color: inherit; }
 input.search { min-width: min(100%, 200px); }
-@media (min-width: 1261px) {
-  .topin { column-gap: 12px; }
-  .brand { margin-right: 22px; }
-  nav.tabs { gap: 18px; }
-  .topin > .nowrun { margin-left: 18px; padding-left: 22px; border-left: 1px solid var(--border); }
-  .topin > .live { margin: 0 10px 0 6px; }
-  .topin > .iconbtn + .iconbtn { margin-left: -8px; }
+@media (min-width: 1451px) {
+  .topin { column-gap: 12px; flex-wrap: nowrap; }
+  .topin > :not(.tabs) { flex-shrink: 0; }
+  .topin > .nowrun { padding-left: 12px; border-left: 1px solid var(--border); }
+  nav.tabs { min-width: 0; overflow-x: auto; padding: 1px; scrollbar-width: thin; }
+  nav.tabs .navgrp { flex: none; }
+  nav.tabs a { padding-inline: 8px; white-space: nowrap; }
 }
-@media (max-width: 1260px) {
+@media (max-width: 1450px) {
   nav.tabs { order: 1; flex-basis: 100%; overflow-x: auto; padding: 4px; scrollbar-width: thin; }
   nav.tabs a, nav.tabs .navgrp { flex: none; white-space: nowrap; }
 }
@@ -498,7 +499,7 @@ input.search { min-width: min(100%, 200px); }
 }
 
 .triage-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; margin-top: 10px; border-left: 3px solid var(--serious); border-radius: 6px; background: var(--surface-2); }
-.topin > .iconbtn[aria-current="page"] { background: var(--surface-2); color: var(--ink); }
+.top-actions > .iconbtn[aria-current="page"] { background: var(--surface-2); color: var(--ink); }
 .viewonly { font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; color: var(--ink-2); border: 1px dashed var(--border); white-space: nowrap; }
 
 /* ---------- palettes (Settings > Appearance). common.js sets data-theme (light|dark) + data-palette; the default
