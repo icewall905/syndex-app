@@ -83,7 +83,7 @@ fun AgentBadge(slug: String, agents: List<Agent>) {
 fun Tag(text: String, color: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
     Text(
         text, color = color, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-        modifier = Modifier.border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+        modifier = Modifier.border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(Radius.xs)).padding(horizontal = 7.dp, vertical = 2.dp),
     )
 }
 
@@ -98,8 +98,8 @@ fun StatusDot(status: String) {
         else -> h.neutral
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(8.dp).background(c, RoundedCornerShape(50)))
-        Spacer(Modifier.width(5.dp))
+        HaloDot(c, 7.dp, live = status == "running")
+        Spacer(Modifier.width(4.dp))
         Text(status, style = MaterialTheme.typography.labelMedium, color = c)
     }
 }
@@ -108,8 +108,8 @@ fun StatusDot(status: String) {
 fun Terminal(text: AnnotatedString, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
     val h = LocalHub.current
     SelectionContainer {
-        Box(modifier.fillMaxWidth().background(h.term, RoundedCornerShape(10.dp)).horizontalScroll(rememberScrollState()).padding(10.dp)) {
-            Text(text, color = h.termInk, fontFamily = FontFamily.Monospace, fontSize = 12.5.sp, lineHeight = 17.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        Box(modifier.fillMaxWidth().background(h.term, RoundedCornerShape(Radius.s)).horizontalScroll(rememberScrollState()).padding(horizontal = Space.m, vertical = Space.gap)) {
+            Text(text, color = h.termInk, style = MonoStyle, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -121,21 +121,11 @@ fun prompt(host: String?, cmd: String): AnnotatedString = buildAnnotatedString {
 }
 
 @Composable
-fun SectionTitle(title: String, sub: String? = null, modifier: Modifier = Modifier) {
-    Column(modifier.padding(top = 18.dp, bottom = 8.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        if (!sub.isNullOrBlank()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
+fun SectionTitle(title: String, sub: String? = null, modifier: Modifier = Modifier) = SectionHeader(title, sub, modifier)
 
 @Composable
-fun Panel(modifier: Modifier = Modifier, accent: Color? = null, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    val colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    val border = androidx.compose.foundation.BorderStroke(1.dp, accent?.copy(alpha = 0.55f) ?: MaterialTheme.colorScheme.outlineVariant)
-    val m = modifier.fillMaxWidth()
-    if (onClick != null) Card(onClick = onClick, modifier = m, colors = colors, border = border, shape = RoundedCornerShape(14.dp)) { Column(Modifier.padding(14.dp)) { content() } }
-    else Card(modifier = m, colors = colors, border = border, shape = RoundedCornerShape(14.dp)) { Column(Modifier.padding(14.dp)) { content() } }
-}
+fun Panel(modifier: Modifier = Modifier, accent: Color? = null, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) =
+    SyndexCard(modifier, accent = accent, onClick = onClick, content = content)
 
 @Composable
 fun Kpi(label: String, value: String, note: String, alert: Boolean = false, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
@@ -149,8 +139,8 @@ fun Kpi(label: String, value: String, note: String, alert: Boolean = false, modi
 
 @Composable
 fun Empty(text: String) {
-    Text(text, Modifier.fillMaxWidth().padding(vertical = 20.dp), style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, Modifier.fillMaxWidth().padding(vertical = Space.xl), style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
 }
 
 @OptIn(ExperimentalLayoutApi::class)

@@ -17,6 +17,13 @@ import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Router
+import androidx.compose.material.icons.outlined.Insights
+import androidx.compose.material.icons.outlined.AccountTree
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
@@ -183,6 +190,11 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
                     Tab.Incidents -> IncidentsScreen(vm, Screen.Incidents(), m)
                     Tab.Health -> HealthScreen(vm, m)
                     Tab.Wiki -> WikiHomeScreen(vm, m)
+                    Tab.Security -> SecurityScreen(vm, m)
+                    Tab.Uptime -> UptimeScreen(vm, m)
+                    Tab.Devices -> DevicesScreen(vm, m)
+                    Tab.Metrics -> MetricsScreen(vm, m)
+                    Tab.Map -> MapScreen(vm, m)
                 }
             }
         }
@@ -191,20 +203,39 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
 }
 
 
-/** The More sheet: every home screen not on the bottom bar, plus Settings. */
+/** The More sheet: every home screen not on the bottom bar, as a grid of tiles, plus Settings. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MoreSheet(vm: AppVm, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.padding(bottom = 24.dp)) {
-            Tab.entries.filter { !it.main }.forEach { t ->
-                ListItem(headlineContent = { Text(t.label) }, leadingContent = { Icon(tabIcon(t), null) },
-                    trailingContent = { if (vm.tab.value == t) Icon(Icons.Outlined.Check, null) },
-                    modifier = Modifier.clickable { vm.selectTab(t); onDismiss() })
+        Column(Modifier.padding(start = Space.l, end = Space.l, bottom = Space.xl)) {
+            Text("Everything else", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = Space.xs, bottom = Space.m))
+            val items = Tab.entries.filter { !it.main }
+            items.chunked(3).forEach { row ->
+                androidx.compose.foundation.layout.Row(Modifier.fillMaxWidth().padding(bottom = Space.s),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(Space.s)) {
+                    row.forEach { t -> MoreTile(t.short, tabIcon(t), vm.tab.value == t, Modifier.weight(1f)) { vm.selectTab(t); onDismiss() } }
+                    repeat(3 - row.size) { androidx.compose.foundation.layout.Spacer(Modifier.weight(1f)) }
+                }
             }
-            HorizontalDivider()
+            HorizontalDivider(Modifier.padding(vertical = Space.s))
             ListItem(headlineContent = { Text("Settings") }, leadingContent = { Icon(Icons.Outlined.Settings, null) },
-                modifier = Modifier.clickable { onDismiss(); vm.go(Screen.Settings) })
+                colors = androidx.compose.material3.ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+                modifier = Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(Radius.s)).clickable { onDismiss(); vm.go(Screen.Settings) })
+        }
+    }
+}
+
+@Composable
+private fun MoreTile(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    androidx.compose.material3.Surface(onClick = onClick, modifier = modifier.height(88.dp), shape = androidx.compose.foundation.shape.RoundedCornerShape(Radius.card),
+        color = if (selected) cs.primaryContainer else cs.surfaceContainerHigh) {
+        Column(Modifier.fillMaxWidth().padding(Space.s), horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center) {
+            Icon(icon, null, tint = if (selected) cs.onPrimaryContainer else cs.primary)
+            androidx.compose.foundation.layout.Spacer(Modifier.height(Space.s))
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, color = if (selected) cs.onPrimaryContainer else cs.onSurface)
         }
     }
 }
@@ -218,12 +249,17 @@ private fun tabIcon(t: Tab): ImageVector = when (t) {
     Tab.Assistant -> Icons.Outlined.SmartToy
     Tab.Activity -> Icons.Outlined.History
     Tab.Wiki -> Icons.AutoMirrored.Outlined.MenuBook
+    Tab.Security -> Icons.Outlined.Shield
+    Tab.Uptime -> Icons.Outlined.Speed
+    Tab.Devices -> Icons.Outlined.Router
+    Tab.Metrics -> Icons.Outlined.Insights
+    Tab.Map -> Icons.Outlined.AccountTree
 }
 
 /** Red count when CIs are down, amber when only degraded (stale backups...), like the web top bar. */
 @Composable
 fun HealthBadge(down: Int, warn: Int) {
     val h = LocalHub.current
-    if (down > 0) Badge(containerColor = h.crit) { Text("$down") }
-    else Badge(containerColor = h.warn, contentColor = androidx.compose.ui.graphics.Color(0xFF1A1A1A)) { Text("$warn") }
+    if (down > 0) Badge(containerColor = h.crit, contentColor = onColor(h.crit)) { Text("$down") }
+    else Badge(containerColor = h.warn, contentColor = onColor(h.warn)) { Text("$warn") }
 }

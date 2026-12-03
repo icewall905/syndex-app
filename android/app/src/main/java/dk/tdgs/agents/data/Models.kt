@@ -50,6 +50,10 @@ data class Approval(
     val reason: String?, val requestedAt: Long?, val execId: String?, val target: String? = null,
     /** The agent stopped waiting but the plan stays approvable (hub kuma_pending_plans). */
     val saved: Boolean = false,
+    /** What a snooze would leave alone (hub kuma_snooze_target label); null = this plan cannot be snoozed. */
+    val snoozeLabel: String? = null,
+    /** Late run of a saved plan (hub late_plans): "running" | "failed" | null, and the failed run's output. */
+    val lateStatus: String? = null, val lateOutput: String? = null,
 ) {
     val planSummary get() = reason?.takeIf { it.startsWith("Repair plan\n") }?.removePrefix("Repair plan\n")
 
@@ -65,6 +69,7 @@ data class Approval(
         fun parse(o: JSONObject) = Approval(
             o.optString("id"), o.str("agent") ?: "kuma", o.str("host") ?: "?", o.str("service"), o.optString("command"),
             o.str("reason"), parseTime(o.str("requested_at")), o.str("exec_id"), o.str("target"), o.optBoolean("saved"),
+            o.optJSONObject("snooze")?.let { it.str("label") ?: "target" }, o.str("late_status"), o.str("late_output"),
         )
     }
 }
@@ -148,6 +153,8 @@ data class Overview(
     val toolsByAgent: Map<String, Long>, val approvalTimeout: Int, val daily: List<Pair<String, Map<String, Long>>>,
     /** Newest health check result (epoch ms); the watchdog alerts when it stops moving. */
     val healthLastCheck: Long? = null,
+    /** Saved plans that expired unapproved (hub late_plans): still runnable, running late, or failed late. */
+    val late: List<Approval> = emptyList(),
 ) {
     /** Inbox = attention minus approvals (those are listed from [pending]). Same predicate as the web page. */
     val inbox get() = attention.filter { it.kind != "approval" }
@@ -162,6 +169,7 @@ data class Overview(
             return Overview(
                 agents = o.optJSONArray("agents").objs().map(Agent::parse),
                 pending = o.optJSONArray("pending").objs().map(Approval::parse),
+                late = o.optJSONArray("late_plans").objs().map { Approval.parse(it).copy(saved = true) },
                 attention = o.optJSONArray("attention").objs().map(::Attention),
                 recent = o.optJSONArray("recent").objs().map(RecentRun::parse),
                 dispatches = o.optJSONArray("dispatches").objs().map(Dispatch::parse),

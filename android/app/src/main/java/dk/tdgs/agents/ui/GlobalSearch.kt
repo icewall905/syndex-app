@@ -10,6 +10,23 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.ManageSearch
+import androidx.compose.material.icons.outlined.SearchOff
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
+import dk.tdgs.agents.data.ciType
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,7 +60,8 @@ internal fun SearchAction(onClick: () -> Unit, enabled: Boolean = true) {
     IconButton(onClick = onClick, enabled = enabled) { Icon(Icons.Outlined.Search, contentDescription = "Search Syndex") }
 }
 
-private data class SearchHit(val title: String, val detail: String, val destination: Screen)
+/** [ciType] set = a configuration item (its type icon); otherwise [kind] picks the leading icon: incident, wiki, more. */
+private data class SearchHit(val title: String, val detail: String, val destination: Screen, val kind: String = "", val ciType: String? = null)
 private data class SearchGroup(val label: String, val hits: List<SearchHit> = emptyList(), val unavailable: Boolean = false)
 
 private suspend fun searchGroup(label: String, load: suspend () -> List<SearchHit>): SearchGroup =
@@ -63,7 +81,7 @@ private suspend fun AppVm.searchEverywhere(query: String): List<SearchGroup> = c
             api.lab("cmdb_search", query).optJSONArray("results").objs().take(6).map { ci ->
                 val key = ci.searchText("key")
                 val title = ci.searchText("name").ifBlank { key }
-                SearchHit(title, ci.searchText("subtitle").ifBlank { key }, Screen.Ci(key, title))
+                SearchHit(title, ci.searchText("subtitle").ifBlank { key }, Screen.Ci(key, title), "ci", ci.searchText("type").ifBlank { ciType(key) })
             }
         }
     }
@@ -74,9 +92,9 @@ private suspend fun AppVm.searchEverywhere(query: String): List<SearchGroup> = c
                 result.optJSONArray("rows").objs().take(5).forEach { incident ->
                     val ticket = incident.searchText("ticket")
                     val detail = listOf(ticket, incident.searchText("host")).filter(String::isNotBlank).joinToString(" · ")
-                    add(SearchHit(incident.searchText("title").ifBlank { ticket }, detail, Screen.Incident(ticket)))
+                    add(SearchHit(incident.searchText("title").ifBlank { ticket }, detail, Screen.Incident(ticket), "incident"))
                 }
-                if (result.optInt("total") > 5) add(SearchHit("See all matching incidents", "", Screen.Incidents(query = query)))
+                if (result.optInt("total") > 5) add(SearchHit("See all ${result.optInt("total")} matching incidents", "", Screen.Incidents(query = query), "more"))
             }
         }
     }
@@ -85,7 +103,7 @@ private suspend fun AppVm.searchEverywhere(query: String): List<SearchGroup> = c
             api.labList("wiki_search", query).objs().take(5).map { page ->
                 val title = page.searchText("title")
                 val detail = page.searchText("snippet").replace("<<", "").replace(">>", "")
-                SearchHit(title, detail, Screen.WikiPage(page.searchText("slug"), title))
+                SearchHit(title, detail, Screen.WikiPage(page.searchText("slug"), title), "wiki")
             }
         }
     }
@@ -116,31 +134,39 @@ internal fun GlobalSearchSheet(vm: AppVm, onDismiss: () -> Unit) {
                 label = { Text("Search Syndex") },
                 placeholder = { Text("Configuration items, incidents, and wiki") },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                trailingIcon = if (input.isNotEmpty()) { { IconButton(onClick = { input = "" }) { Icon(Icons.Outlined.Close, "Clear") } } } else null,
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).focusRequester(focus),
+                shape = RoundedCornerShape(Radius.sheet),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l).focusRequester(focus),
             )
             LaunchedEffect(Unit) { focus.requestFocus() }
 
             val results = groups
             LazyColumn(
                 Modifier.fillMaxWidth().heightIn(max = resultsHeight),
-                contentPadding = PaddingValues(vertical = 12.dp),
+                contentPadding = PaddingValues(top = Space.m, bottom = Space.xl),
             ) {
                 when {
-                    query.length < 2 -> item { SearchStatus("Enter at least two characters.") }
-                    results == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) }
+                    query.length < 2 -> item { EmptyState(Icons.Outlined.ManageSearch, "Search everything", "Configuration items, incidents and wiki pages. Type at least two characters.") }
+                    results == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = Space.l)) }
                     else -> {
                         if (results.any { it.unavailable }) item { SearchStatus("Some search results are unavailable.") }
-                        else if (results.all { it.hits.isEmpty() }) item { SearchStatus("No matching records.") }
+                        else if (results.all { it.hits.isEmpty() }) item { EmptyState(Icons.Outlined.SearchOff, "No matching records", "Try a name, an address or a ticket number.") }
                         for (group in results.filter { it.hits.isNotEmpty() }) {
-                            item {
-                                Text(group.label, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                                    style = MaterialTheme.typography.titleSmall)
+                            item(key = "g:" + group.label) {
+                                Overline("${group.label} · ${group.hits.count { it.kind != "more" }}",
+                                    modifier = Modifier.padding(start = Space.l, end = Space.l, top = Space.m, bottom = Space.xs))
                             }
                             items(group.hits) { hit ->
                                 ListItem(
-                                    headlineContent = { Text(hit.title) },
-                                    supportingContent = if (hit.detail.isBlank()) null else ({ Text(hit.detail, maxLines = 2) }),
+                                    headlineContent = { Text(hit.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        color = if (hit.kind == "more") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) },
+                                    supportingContent = if (hit.detail.isBlank()) null else ({
+                                        Text(hit.detail, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                    }),
+                                    leadingContent = { HitIcon(hit) },
+                                    trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                     modifier = Modifier.clickable { onDismiss(); vm.go(hit.destination) },
                                 )
                             }
@@ -153,7 +179,20 @@ internal fun GlobalSearchSheet(vm: AppVm, onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun HitIcon(hit: SearchHit) {
+    if (hit.ciType != null) { CiIcon(hit.ciType); return }
+    when (hit.kind) {
+        "incident" -> IconTile(Icons.Outlined.WarningAmber, LocalHub.current.warn)
+        "wiki" -> IconTile(Icons.Outlined.Description, LocalHub.current.series("--s6"))
+        else -> IconTile(Icons.Outlined.ManageSearch, MaterialTheme.colorScheme.primary)
+    }
+}
+
+@Composable
 private fun SearchStatus(message: String) {
-    Text(message, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(Modifier.padding(horizontal = Space.l, vertical = Space.s), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Outlined.CloudOff, null, Modifier.size(18.dp), tint = LocalHub.current.warn)
+        Spacer(Modifier.width(Space.s))
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }

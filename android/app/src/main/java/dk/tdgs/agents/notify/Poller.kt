@@ -80,6 +80,10 @@ object Poller {
         if (p.notifyDispatch) ev.dispatches.take(3).forEach { Notifier.dispatch(ctx, it) }
         if (p.notifyFailures) ev.failures.take(3).forEach { Notifier.failed(ctx, it, name(it.slug)) }
         p.seen = ev.seen
+        // home-screen widget: needs-you + health badge (same predicate as the Health tab)
+        val badge = try { Api(p).lab("health_badge") } catch (e: Exception) { null }
+        SyndexWidget.store(ctx, WidgetState(ov.needsYou, ov.pending.size, badge?.optInt("down") ?: 0, badge?.optInt("degraded") ?: 0,
+            ov.agents.count { it.running.isNotEmpty() }, System.currentTimeMillis()))
         ov
     }
 

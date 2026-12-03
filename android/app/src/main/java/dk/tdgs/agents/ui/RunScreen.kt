@@ -2,22 +2,41 @@ package dk.tdgs.agents.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Token
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -28,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -46,7 +66,7 @@ import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier) {
     val ov by vm.overview.collectAsStateWithLifecycle()
@@ -67,81 +87,112 @@ fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier) {
 
     val agents = ov?.agents ?: emptyList()
     val h = LocalHub.current
-    PullToRefreshBox(isRefreshing = loading && run != null, onRefresh = { tick++ }, modifier = modifier.fillMaxSize()) {
-        LazyColumn(contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            if (err != null) item { ErrorBanner(err!!, run != null) }
-            val d = run
-            if (d == null) { if (err == null) item { Empty("Loading…") }; return@LazyColumn }
-            val r = d.run
-            item {
+    val d = run
+    RefreshList(modifier, refreshing = loading, onRefresh = { tick++ }, empty = d == null && err == null,
+        error = err?.let { if (d != null) "Could not refresh - showing the last data. $it" else it }) {
+        if (d == null) return@RefreshList
+        val r = d.run
+        item(key = "head") {
+            SyndexCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    AgentBadge(slug, agents); Spacer(Modifier.width(8.dp)); StatusDot(if (running) "running" else r.status)
+                    AgentBadge(slug, agents); Spacer(Modifier.weight(1f)); StatusDot(if (running) "running" else r.status)
                 }
-                Text(
-                    (r.at?.let { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)) } ?: "") +
-                        " · ${dur(r.secs)} · ${r.toolCount} tool calls · ${d.llmCalls} model calls" +
-                        (if (d.tokensIn + d.tokensOut > 0) " · ${num(d.tokensIn)} in / ${num(d.tokensOut)} out tokens" else "") +
-                        (if (r.fallback) " · fallback model used" else ""),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp),
-                )
-            }
-            if (r.trigger != null) item { Panel { Text("Trigger", style = MaterialTheme.typography.labelLarge); Markdown(r.trigger, Modifier.padding(top = 6.dp)) } }
-            if (r.error != null) item {
-                Panel(accent = h.crit) {
-                    Text("Failed in ${r.errorNode ?: "?"}", color = h.crit, fontWeight = FontWeight.SemiBold)
-                    Terminal(buildAnnotatedString { withStyle(SpanStyle(color = h.crit)) { append(r.error) } }, Modifier.padding(top = 6.dp))
-                    if (!r.ack && !acked) FilledTonalButton(onClick = {
-                        acked = true
-                        vm.act({ "Acknowledged" }, undo = { arrayOf("action" to "unack", "slug" to slug, "id" to id) }, onFail = { acked = false },
-                            body = arrayOf("action" to "ack", "slug" to slug, "id" to id))
-                    }, modifier = Modifier.padding(top = 8.dp)) { Text("Acknowledge") }
+                r.at?.let {
+                    Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)),
+                        style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
+                }
+                FlowRow(Modifier.padding(top = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                    Fact(Icons.Outlined.Schedule, dur(r.secs))
+                    Fact(Icons.Outlined.Build, "${r.toolCount} tool calls")
+                    Fact(Icons.Outlined.SmartToy, "${d.llmCalls} model calls")
+                    if (d.tokensIn + d.tokensOut > 0) Fact(Icons.Outlined.Token, "${num(d.tokensIn)} in / ${num(d.tokensOut)} out")
+                    if (r.fallback) Fact(Icons.Outlined.Bolt, "fallback model", h.warn)
                 }
             }
-            val out = agentOutput(r.output)
-            if (out.isNotBlank()) item { Panel(accent = h.series(ov?.agent(slug)?.color ?: "--s1")) { Text("Agent's answer", style = MaterialTheme.typography.labelLarge); Markdown(out, Modifier.padding(top = 6.dp)) } }
-            if (d.tools.isNotEmpty()) {
-                item { SectionTitle("Tool calls", "Every tool call the agent made, in order, with what came back") }
-                val t0 = r.at ?: d.tools.firstOrNull()?.at
-                itemsIndexed(d.tools) { i, t -> Step(i, t, t0) }
-            }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                    OutlinedButton(onClick = {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${vm.prefs.baseUrl}/history.html#replay=${Uri.encode(slug)}:$id")))
-                    }) { Text("Replay Theater (web)") }
-                    val wf = ov?.agent(slug)?.workflowId
-                    if (!wf.isNullOrBlank()) OutlinedButton(onClick = {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://n8n.example.net/workflow/$wf/executions/$id")))
-                    }) { Text("n8n #$id") }
+        }
+        if (r.trigger != null) item(key = "trigger") { SyndexCard { Overline("Trigger"); Markdown(r.trigger, Modifier.padding(top = Space.s)) } }
+        if (r.error != null) item(key = "error") {
+            SyndexCard(accent = MaterialTheme.colorScheme.error) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.width(Space.m))
+                    Column(Modifier.weight(1f)) {
+                        Overline("Run failed", color = MaterialTheme.colorScheme.error)
+                        Text("in ${r.errorNode ?: "an unknown node"}", style = MaterialTheme.typography.titleSmall)
+                    }
                 }
+                Terminal(buildAnnotatedString { withStyle(SpanStyle(color = h.crit)) { append(r.error) } }, Modifier.padding(top = Space.m))
+                if (!r.ack && !acked) FilledTonalButton(onClick = {
+                    acked = true
+                    vm.act({ "Acknowledged" }, undo = { arrayOf("action" to "unack", "slug" to slug, "id" to id) }, onFail = { acked = false },
+                        body = arrayOf("action" to "ack", "slug" to slug, "id" to id))
+                }, modifier = Modifier.padding(top = Space.m)) { Text("Acknowledge") }
+            }
+        }
+        val out = agentOutput(r.output)
+        if (out.isNotBlank()) item(key = "answer") {
+            SyndexCard(accent = h.series(ov?.agent(slug)?.color ?: "--s1")) { Overline("Agent's answer"); Markdown(out, Modifier.padding(top = Space.s)) }
+        }
+        if (d.tools.isNotEmpty()) {
+            item(key = "tt") { SectionHeader("Tool calls", "Every tool call the agent made, in order, with what came back") }
+            val t0 = r.at ?: d.tools.firstOrNull()?.at
+            itemsIndexed(d.tools, key = { i, _ -> "step$i" }) { i, t -> Step(i, t, t0, last = i == d.tools.lastIndex) }
+        }
+        item(key = "links") {
+            OutlinedButton(onClick = {
+                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${vm.prefs.baseUrl}/history.html#replay=${Uri.encode(slug)}:$id")))
+            }, modifier = Modifier.padding(top = Space.s)) {
+                Icon(Icons.Outlined.OpenInBrowser, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Replay Theater (web)")
             }
         }
     }
 }
 
 @Composable
-private fun Step(i: Int, t: ToolCall, t0: Long?) {
+private fun Fact(icon: ImageVector, text: String, tint: androidx.compose.ui.graphics.Color? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(14.dp), tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(Space.xs))
+        Text(text, style = MaterialTheme.typography.labelMedium, color = tint ?: MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** One tool call on the timeline: numbered dot, connector line down to the next step, header and terminal block. */
+@Composable
+private fun Step(i: Int, t: ToolCall, t0: Long?, last: Boolean) {
     val h = LocalHub.current
     val l = toolLabel(t.input)
     var open by rememberSaveable("step$i") { mutableStateOf(i < 3 || !t.ok) }
-    Panel(accent = if (!t.ok) h.crit else null, onClick = { open = !open }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("${i + 1}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Text(t.tool, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (l.host != null) { Tag(l.host); Spacer(Modifier.width(6.dp)) }
-            if (!t.ok) { Tag("failed / blocked", h.crit); Spacer(Modifier.width(6.dp)) }
-            Text(listOfNotNull(if (t.at != null && t0 != null) "+" + dur((t.at - t0) / 1000) else null, t.ms?.let { "%.1f s".format(it / 1000.0) }).joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        val text = buildAnnotatedString {
-            withStyle(SpanStyle(color = h.series("--s3"))) { append(when (l.kind) { "ssh" -> "root@${l.host ?: "?"}$ "; "query" -> "? "; else -> "› " }) }
-            append(l.cmd)
-            if (open) {
-                append("\n")
-                withStyle(SpanStyle(color = if (t.ok) h.termDim else h.crit)) { append(toolOutput(t.output)) }
+    val dot = if (t.ok) MaterialTheme.colorScheme.primary else h.crit
+    val line = MaterialTheme.colorScheme.outlineVariant
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+        Column(Modifier.width(28.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(24.dp).background(dot.copy(alpha = 0.15f), CircleShape), contentAlignment = Alignment.Center) {
+                Text("${i + 1}", style = MaterialTheme.typography.labelSmall, color = dot, fontWeight = FontWeight.Bold)
             }
+            // connector down towards the next step
+            if (!last) Box(Modifier.width(2.dp).weight(1f).background(line, RoundedCornerShape(1.dp)))
         }
-        Terminal(text, Modifier.padding(top = 8.dp), maxLines = if (open) Int.MAX_VALUE else 3)
+        Spacer(Modifier.width(Space.m))
+        Column(Modifier.weight(1f).padding(bottom = if (last) 0.dp else Space.xs).animateContentSize()) {
+            Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(top = Space.xxs), verticalAlignment = Alignment.CenterVertically) {
+                Text(t.tool, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                if (l.host != null) { Tag(l.host); Spacer(Modifier.width(Space.s - Space.xxs)) }
+                if (!t.ok) { Tag("failed / blocked", h.crit); Spacer(Modifier.width(Space.s - Space.xxs)) }
+                Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, if (open) "Collapse" else "Expand",
+                    Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            val timing = listOfNotNull(if (t.at != null && t0 != null) "+" + dur((t.at - t0) / 1000) else null, t.ms?.let { "%.1f s".format(it / 1000.0) }).joinToString(" · ")
+            if (timing.isNotEmpty()) Text(timing, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val text = buildAnnotatedString {
+                withStyle(SpanStyle(color = h.series("--s3"))) { append(when (l.kind) { "ssh" -> "root@${l.host ?: "?"}$ "; "query" -> "? "; else -> "› " }) }
+                append(l.cmd)
+                if (open) {
+                    append("\n")
+                    withStyle(SpanStyle(color = if (t.ok) h.termDim else h.crit)) { append(toolOutput(t.output)) }
+                }
+            }
+            Terminal(text, Modifier.padding(top = Space.s), maxLines = if (open) Int.MAX_VALUE else 3)
+        }
     }
 }

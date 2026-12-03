@@ -11,6 +11,15 @@ import dk.tdgs.agents.data.dispatchLine
 import dk.tdgs.agents.data.dispatchHealthLine
 import dk.tdgs.agents.data.DispatchState
 import dk.tdgs.agents.data.toolLabel
+import dk.tdgs.agents.data.RecentRun
+import dk.tdgs.agents.ui.countdownFraction
+import dk.tdgs.agents.ui.dayLabel
+import dk.tdgs.agents.ui.groupByDay
+import dk.tdgs.agents.ui.healthSnoozeMsg
+import dk.tdgs.agents.ui.okOr
+import dk.tdgs.agents.ui.ringAngle
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import dk.tdgs.agents.notify.diff
 import dk.tdgs.agents.notify.watchdog
 import org.junit.Assert.assertNotNull
@@ -88,7 +97,7 @@ class LogicTest {
         assertTrue(d.need.startsWith("Connection refused."))
         assertTrue(d.need.contains("Check “api” (http) on node."))
         assertTrue(d.need.endsWith("INC-H-8."))
-        assertEquals(listOf(Btn.Ack, Btn.Dispatch, Btn.Cmdb), d.buttons)
+        assertEquals(listOf(Btn.Dispatch, Btn.Ack, Btn.Cmdb, Btn.HSnoozeDay, Btn.HSnoozeWeek, Btn.HIgnore), d.buttons)
     }
 
     @Test fun skippedDispatchDoesNotNotifyAndUnknownStatusHasFallbackText() {
@@ -185,5 +194,162 @@ class LogicTest {
     @Test fun overviewParsesHealthLastCheck() {
         val o = Overview.parse(JSONObject("""{"agents":[],"pending":[],"attention":[],"recent":[],"dispatches":[],"health_last_check":"2026-11-28T19:38:37.347016+01:00"}"""))
         assertNotNull(o.healthLastCheck)
+    }
+
+    @Test fun healthIncidentOffersSnoozeAndIgnore() {
+        val d = describe(Attention(JSONObject("""{"slug":"health","ref":"8","kind":"health_down","title":"t","check":"api"}""")))
+        assertEquals(Btn.Dispatch, d.buttons.first())
+        assertEquals(listOf(1, 7, 0), listOf(Btn.HSnoozeDay, Btn.HSnoozeWeek, Btn.HIgnore).map { it.healthDays })
+        assertNull(Btn.Ack.healthDays)
+        assertEquals("Snooze 7 days", Btn.HSnoozeWeek.label)
+        assertEquals("Ignored until it recovers", healthSnoozeMsg(0))
+        assertEquals("Snoozed for 1 day", healthSnoozeMsg(1))
+        assertEquals("Snoozed for 7 days", healthSnoozeMsg(7))
+    }
+
+    @Test fun kumaSavedPlanCanBeRunOrDismissed() {
+        val x = Attention(JSONObject("""{"slug":"kuma","ref":"5","kind":"agent_report","title":"t","saved_plan":{"command_id":"42","host":"h","command":"echo PLAN_STALE"}}"""))
+        assertEquals(listOf(Btn.ApproveSaved, Btn.DismissSaved, Btn.Open), describe(x).buttons)
+    }
+
+    @Test fun refusedActionsAreReportedNotCelebrated() {
+        assertEquals("Dismissed", okOr(JSONObject("""{"ok":true}"""), "Dismissed"))
+        assertEquals("Dismissed", okOr(JSONObject("{}"), "Dismissed"))
+        assertEquals("Not done: this saved plan is no longer actionable", okOr(JSONObject("""{"ok":false,"error":"this saved plan is no longer actionable"}"""), "Running"))
+    }
+
+    @Test fun countdownRingEmptiesTowardsTheDeadline() {
+        assertEquals(1f, countdownFraction(900, 15), 0.001f)
+        assertEquals(0.5f, countdownFraction(450, 15), 0.001f)
+        assertEquals(0f, countdownFraction(-5, 15), 0.001f)
+        assertEquals(0f, countdownFraction(100, 0), 0.001f)
+    }
+
+    @Test fun historyDayLabels() {
+        val z = ZoneOffset.UTC
+        val now = ZonedDateTime.of(2026, 12, 3, 9, 0, 0, 0, z).toInstant().toEpochMilli()
+        fun at(y: Int, m: Int, d: Int, h: Int = 12) = ZonedDateTime.of(y, m, d, h, 0, 0, 0, z).toInstant().toEpochMilli()
+        assertEquals("Today", dayLabel(at(2026, 12, 3, 0), now, z))
+        assertEquals("Yesterday", dayLabel(at(2026, 12, 2, 23), now, z))
+        assertEquals("Mon 30 Nov", dayLabel(at(2026, 11, 30), now, z))
+        assertEquals("Wed 31 Dec 2025", dayLabel(at(2025, 12, 31), now, z))
+        assertEquals("Earlier", dayLabel(null, now, z))
+    }
+
+    @Test fun historyGroupsConsecutiveRunsByDay() {
+        val z = ZoneOffset.UTC
+        val now = ZonedDateTime.of(2026, 12, 3, 9, 0, 0, 0, z).toInstant().toEpochMilli()
+        fun run(id: String, at: String) = RecentRun.parse(JSONObject("""{"slug":"kuma","id":"$id","status":"success","at":"$at"}"""))
+        val g = groupByDay(listOf(run("3", "2026-12-03T08:00:00Z"), run("2", "2026-12-03T01:00:00Z"), run("1", "2026-12-02T10:00:00Z")), now, z)
+        assertEquals(listOf("Today", "Yesterday"), g.map { it.first })
+        assertEquals(listOf("3", "2"), g[0].second.map { it.id })
+    }
+
+    @Test fun syndicateRingStartsAtTheTop() {
+        assertEquals(-Math.PI / 2, ringAngle(0, 6), 1e-9)
+        assertEquals(Math.PI / 2, ringAngle(3, 6), 1e-9)
+        assertEquals(-Math.PI / 2, ringAngle(0, 0), 1e-9)
+    }
+}
+
+/** Parsers for the Security, Uptime, Devices, Metrics and Map screens (shapes from the hub's web pages). */
+class FeatureParityParsersTest {
+    private fun j(s: String) = org.json.JSONObject(s)
+
+    @Test fun wazuhStatsParse() {
+        val s = dk.tdgs.agents.data.parseWazuhStats(j("""{"kpi":{"events_24h":12,"needs_action":2,"fp_rules":1},
+            "settings":{"max_analyses_per_hour":6,"notify_min_severity":"high"},"status":{"needs_action":2,"error":1},
+            "groups":[{"id":7,"agent":"web1","rule_id":"5710","max_level":10,"count":3,"status":"needs_action","severity":"high",
+              "description":"sshd: attempt","summary":"Brute force","last_seen":"2026-11-14T19:35:02+01:00"},
+             {"id":8,"agent":"db1","rule_id":"1","status":"error","recheck_requested_at":"2026-11-14T19:35:02+01:00"},
+             {"id":9,"agent":"db1","rule_id":"2","status":"needs_action","snoozed_until":"2026-11-15T19:35:02+01:00"}],
+            "fp_rules":[{"id":3,"active":true,"rule_id":"5710","agent":null,"hits":4}],
+            "daily":[{"day":"2026-11-14","analyzed":2,"false_positive":5}],"top_agents":[{"agent":"web1","n":9}],"top_rules":[{"rule_id":"5710","description":"x","n":9}]}"""))
+        assertEquals(12L, s.kpi.events24h)
+        assertEquals(1L, s.triageErrors)
+        assertEquals(listOf("needs_action", "recheck", "snoozed"), s.issues.map { it.display })
+        assertEquals("Brute force", s.issues[0].summary)
+        assertEquals(null, s.fpRules[0].agent)
+        assertEquals(5L, s.daily[0].second["false_positive"])
+        assertEquals("6", s.maxPerHour)
+    }
+
+    @Test fun wazuhEventsAndDetail() {
+        val ev = dk.tdgs.agents.data.parseWazuhEvents(j("""{"events":[{"at":"2026-11-14T19:35:02+01:00","agent":"web1","rule_id":"5710","level":10,
+            "disposition":"analyzed","group_id":7,"group_status":"known","full_log":"Failed password"},{"agent":"x","rule_id":"1","group_id":null}]}"""))
+        assertEquals(7L, ev[0].groupId); assertNull(ev[1].groupId); assertEquals("Failed password", ev[0].log)
+        val d = dk.tdgs.agents.data.parseWazuhDetail(j("""{"group":{"id":7,"agent":"web1","rule_id":"5710","status":"needs_action","description":"sshd",
+            "root_cause":"bots","evidence":["ss -tn",{"cmd":"x"}],"recommendations":[{"action":"block","risk":"low","command":"ufw deny"}],"confidence":0.8},
+            "timeline":[{"id":1,"kind":"note","actor":"human","text":"hi","ts":"2026-11-14T19:35:02+01:00"},
+              {"id":2,"kind":"investigation","status":"running","text":"still?","data":{"answer":"yes"}},
+              {"id":3,"kind":"status","data":{"to":"resolved"}}],
+            "host_context":"GPU box","fp_rule":null,"events":[{"received_at":"2026-11-14T19:35:02+01:00","full_log":"l"}]}"""))
+        assertEquals(2, d.evidence.size); assertEquals("ufw deny", d.recs[0].command)
+        assertTrue(d.checkRunning); assertEquals("Marked resolved", d.timeline[2].title); assertTrue(d.timeline[0].human)
+        assertEquals("still?\n\nyes", d.timeline[1].body)
+        assertEquals(listOf("snooze_day", "snooze_week", "reanalyze", "mark_known", "mark_fp", "resolve"), dk.tdgs.agents.data.wazuhActions(d))
+        assertEquals("GPU box", d.hostContext); assertNull(d.fpRule)
+    }
+
+    @Test fun kumaViewAndMonitor() {
+        val v = dk.tdgs.agents.data.parseKumaView(j("""{"kpi":{"runs":10,"down_now":1,"attention":2},"approval_mode":"block","approval_timeout":"20",
+            "pending":[{"id":5,"agent":"kuma","host":"h","command":"c"}],"muted":[{"monitor":"nas","until":null,"reason":"noisy"}],
+            "down_now":[{"monitor":"web","since":"2026-11-14T19:35:02+01:00","outcome":"Still down"}],
+            "monitors":[{"monitor":"web","state":"down","down":3,"agent":1}],"outcomes":{"Short blip":4,"Back up":9},
+            "runs":[{"id":11,"monitor":"web","group":"Agent investigated","attention":true,"ack":false,"msg":"down","secs":30}]}"""))
+        assertTrue(!v.asks); assertEquals(20, v.timeout); assertEquals("5", v.pending[0].id)
+        assertNull(v.muted[0].until); assertEquals("Back up", v.outcomes[0].first)
+        assertTrue(v.runs[0].needsYou); assertEquals("down", v.runs[0].title); assertEquals(30L, v.runs[0].secs)
+        val m = dk.tdgs.agents.data.parseKumaMonitor(j("""{"notes":[{"id":1,"body":"maint","at":"2026-11-14T19:35:02+01:00"}],"runs":[{"id":2,"group":"Short blip","title":"t"}]}"""))
+        assertEquals("1", m.notes[0].id); assertEquals("Short blip", m.runs[0].group)
+    }
+
+    @Test fun scoutDevices() {
+        val d = dk.tdgs.agents.data.parseScoutDevices(j("""{"queue":2,"devices":[
+            {"id":1,"ident":"aa:bb","mac":"aa:bb","vendor":"Acme","addr":"192.0.2.9","addrs":["192.0.2.9","192.0.2.10"],"flags":{"active":true,"new":true,"quiet":false},"scanned_at":"2026-11-14T19:35:02+01:00","open_ports":3},
+            {"id":2,"ident":"wg:abc","cmdb":"laptop","flags":{"unidentified":false,"quiet":true}}]}"""))
+        assertEquals("Acme", d.devices[0].label); assertEquals("laptop", d.devices[1].label)
+        assertEquals(setOf("active", "new"), d.devices[0].flags); assertTrue(d.devices[1].wireguard)
+        assertEquals(1, d.count("new")); assertEquals(2, d.count("all")); assertEquals(3L, d.devices[0].openPorts)
+        assertTrue(d.devices[0].matches("all", "192.0.2.10")); assertTrue(!d.devices[0].matches("quiet", ""))
+        val x = dk.tdgs.agents.data.parseDeviceDetail(j("""{"device":{"last_addr":"192.0.2.9","cmdb_name":"nas","entity":"server:192.0.2.9","os":"Linux","os_accuracy":95},
+            "services":[{"proto":"tcp","port":22,"service":"ssh","product":"OpenSSH"},{"proto":"tcp","port":80,"gone_at":"2026-11-14T19:35:02+01:00"}],
+            "addrs":[{"addr":"192.0.2.9","source":"arp"}],"findings":[],"history":[{"field":"last_addr","old":"a","new":"b","source":"dhcp"}],"scans":[{"state":"done","reason":"new","mode":"careful"}]}"""))
+        assertEquals("nas", x.title); assertEquals(1, x.open.size); assertEquals("ssh OpenSSH", x.open[0].what); assertEquals(1, x.gone.size)
+        assertEquals("last addr", x.history[0].field); assertEquals(95, x.osAccuracy)
+    }
+
+    @Test fun metricsParse() {
+        val a = dk.tdgs.agents.data.parseMetricAgents(j("""{"status":"success","data":{"resultType":"vector","result":[
+            {"metric":{"agent":"zeta"},"value":[1,"1"]},{"metric":{"agent":"alpha"},"value":[1,"0"]}]}}"""))
+        assertEquals(listOf("alpha", "zeta"), a.map { it.name }); assertTrue(!a[0].live && a[1].live)
+        val s = dk.tdgs.agents.data.parseMetricSeries(j("""{"status":"success","data":{"resultType":"matrix","result":[
+            {"metric":{"mount":"/","device":"sda1"},"values":[[100,"1.5"],[160,"NaN"],[220,"2"]]},{"metric":{},"values":[]}]}}"""), "CPU")
+        assertEquals("/ · sda1", s[0].name); assertEquals(listOf(100L to 1.5, 220L to 2.0), s[0].points); assertEquals("CPU", s[1].name)
+        assertEquals(listOf(0.0, 25.0, 50.0, 75.0, 100.0), dk.tdgs.agents.data.niceTicks(0.0, 100.0, 4))
+        assertEquals(listOf(0.0, 0.5, 1.0), dk.tdgs.agents.data.niceTicks(0.0, 1.0, 2))
+        assertEquals("12.3k", dk.tdgs.agents.data.fmtMetric(12_345.0)); assertEquals("42", dk.tdgs.agents.data.fmtMetric(42.0)); assertEquals("3.14", dk.tdgs.agents.data.fmtMetric(3.14159))
+    }
+
+    @Test fun topologyParseAndLayout() {
+        val now = dk.tdgs.agents.data.parseTime("2026-11-14T19:40:00+01:00")!!
+        val t = dk.tdgs.agents.data.parseTopology(j("""{"focus":"server:192.0.2.1","nodes":[
+            {"key":"server:192.0.2.1","type":"server","name":"pve","dist":0,"health":{"status":"up","checked_at":"2026-11-14T19:35:00+01:00"}},
+            {"key":"guest:192.0.2.1:101","type":"guest","name":"web","dist":1,"health":{"status":"up","checked_at":"2026-11-14T18:00:00+01:00"}},
+            {"key":"service:192.0.2.5:nginx","type":"service","name":"nginx","dist":2,"runtime_state":"exited"}],
+            "edges":[{"child":"guest:192.0.2.1:101","parent":"server:192.0.2.1","kind":"hosted_on","state":"current","confidence":"verified"},
+                     {"child":"service:192.0.2.5:nginx","parent":"guest:192.0.2.1:101","kind":"runs_on","state":"proposed"}],
+            "gaps":[{"subject":"service:192.0.2.5:nginx"}]}"""), now)
+        assertEquals(listOf("up", "stale", "unchecked"), t.nodes.map { it.health })
+        assertTrue(t.nodes[2].stopped); assertTrue(t.edges[0].verified); assertTrue(!t.edges[1].verified)
+        assertEquals(setOf("service:192.0.2.5:nginx"), t.gaps)
+        val p = dk.tdgs.agents.data.radialLayout(t)
+        assertEquals(0f to 0f, p["server:192.0.2.1"])
+        val r1 = p.getValue("guest:192.0.2.1:101").let { kotlin.math.hypot(it.first, it.second) }
+        val r2 = p.getValue("service:192.0.2.5:nginx").let { kotlin.math.hypot(it.first, it.second) }
+        assertTrue(r1 > 0f && r2 > r1)
+        assertEquals(p, dk.tdgs.agents.data.radialLayout(t)) // deterministic
+        val slug = j(dk.tdgs.agents.data.topologySlug("server:192.0.2.1", 9))
+        assertEquals(4, slug.getInt("depth")); assertTrue(slug.getBoolean("groups"))
     }
 }

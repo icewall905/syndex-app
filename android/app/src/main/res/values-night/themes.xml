@@ -1,0 +1,8 @@
+<resources>
+    <!-- Dark window behind Compose so a dark theme never flashes white on launch. -->
+    <style name="Theme.Syndex" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">@color/bg</item>
+    </style>
+</resources>

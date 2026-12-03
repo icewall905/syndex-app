@@ -1,3 +1,10 @@
 <resources>
     <color name="bg">#0C1722</color>
+    <color name="widget_bg">#142332</color>
+    <color name="widget_line">#294052</color>
+    <color name="widget_ink">#EDF5FA</color>
+    <color name="widget_muted">#A1B7C8</color>
+    <color name="widget_ok">#2FBF2F</color>
+    <color name="widget_warn">#FAB219</color>
+    <color name="widget_crit">#E66767</color>
 </resources>

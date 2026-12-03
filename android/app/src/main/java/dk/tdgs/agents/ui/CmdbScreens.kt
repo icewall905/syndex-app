@@ -1,6 +1,11 @@
 package dk.tdgs.agents.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,6 +37,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.SearchOff
+import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.RadioButtonChecked
+import androidx.compose.material.icons.outlined.SubdirectoryArrowRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Dns
@@ -62,7 +73,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
-import androidx.compose.material3.Surface
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,7 +101,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dk.tdgs.agents.data.FRESH_LABEL
 import dk.tdgs.agents.data.HEALTH_LABEL
 import dk.tdgs.agents.data.SEV_LABEL
@@ -163,20 +176,26 @@ private suspend fun AppVm.view(v: String, slug: String = "", fresh: Boolean = tr
     if (it.has("error") && !it.isNull("error")) throw IllegalStateException(it.optString("error"))
 }
 
+/**
+ * The CMDB screens' list: [RefreshList] padding and gaps with pull-to-refresh. The spinner only shows for a pull
+ * the user started (auto-refresh timers stay silent); first loads show a skeleton through [loadState].
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CmList(modifier: Modifier, content: LazyListScope.() -> Unit) =
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
-
-private fun LazyListScope.loadState(r: Load, retry: () -> Unit) {
-    if (r.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-    r.error?.let { e ->
-        item {
-            Panel(accent = MaterialTheme.colorScheme.error) {
-                Text(e, color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = retry) { Text("Retry") }
-            }
-        }
+private fun CmList(modifier: Modifier, loading: Boolean = false, onRefresh: (() -> Unit)? = null, content: LazyListScope.() -> Unit) {
+    var pulled by remember { mutableStateOf(false) }
+    LaunchedEffect(loading) { if (!loading) pulled = false }
+    val list: @Composable () -> Unit = {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = ScreenPad, verticalArrangement = Arrangement.spacedBy(Space.gap), content = content)
     }
+    if (onRefresh == null) Box(modifier.fillMaxSize()) { list() }
+    else PullToRefreshBox(isRefreshing = pulled && loading, onRefresh = { pulled = true; onRefresh() }, modifier = modifier.fillMaxSize()) { list() }
+}
+
+/** Skeleton on the first load, a quiet progress line on reloads, an [ErrorState] with retry on failure. */
+private fun LazyListScope.loadState(r: Load, skeleton: Int = 4, retry: () -> Unit) {
+    if (r.loading && r.data == null && r.error == null) item(key = "__skeleton") { SkeletonList(skeleton) }
+    r.error?.let { e -> item(key = "__error") { ErrorState(e, onRetry = retry) } }
 }
 
 // ---------------------------------------------------------------- building blocks
@@ -195,10 +214,7 @@ private fun typeIcon(t: String): ImageVector = when (t) {
 
 @Composable
 fun CiIcon(type: String, size: Dp = 36.dp) {
-    val c = LocalHub.current.series(ciTypeInfo(type).series)
-    Box(Modifier.size(size).background(c.copy(alpha = 0.15f), RoundedCornerShape(size / 3.6f)), contentAlignment = Alignment.Center) {
-        Icon(typeIcon(type), ciTypeInfo(type).label, tint = c, modifier = Modifier.size(size * 0.55f))
-    }
+    IconTile(typeIcon(type), LocalHub.current.series(ciTypeInfo(type).series), size, ciTypeInfo(type).label)
 }
 
 @Composable
@@ -214,9 +230,9 @@ private fun stateColor(s: String): Color {
 
 @Composable
 fun Pill(text: String, color: Color = MaterialTheme.colorScheme.onSurfaceVariant, dot: Boolean = false) {
-    Row(Modifier.background(color.copy(alpha = 0.13f), RoundedCornerShape(50)).padding(horizontal = 8.dp, vertical = 3.dp),
+    Row(Modifier.background(color.copy(alpha = 0.13f), RoundedCornerShape(50)).padding(horizontal = Space.s, vertical = Space.xxs),
         verticalAlignment = Alignment.CenterVertically) {
-        if (dot) { Box(Modifier.size(7.dp).background(color, RoundedCornerShape(50))); Spacer(Modifier.width(5.dp)) }
+        if (dot) { Box(Modifier.size(7.dp).background(color, RoundedCornerShape(50))); Spacer(Modifier.width(Space.xs)) }
         Text(text, color = color, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
@@ -239,40 +255,25 @@ private fun sevColor(s: String): Color {
     }
 }
 
+/** [SyndexCard] without inner padding: CMDB rows lay out their own (clickable lines run edge to edge). */
 @Composable
-private fun Card(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(16.dp)
-    val border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-    val color = MaterialTheme.colorScheme.surfaceContainerLow
-    if (onClick != null) Surface(onClick = onClick, modifier = modifier.fillMaxWidth(), shape = shape, color = color, border = border) { content() }
-    else Surface(modifier = modifier.fillMaxWidth(), shape = shape, color = color, border = border) { content() }
-}
+private fun Card(modifier: Modifier = Modifier, accent: Color? = null, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) =
+    SyndexCard(modifier, accent = accent, onClick = onClick, padding = 0.dp, content = content)
 
 @Composable
 private fun CiRow(key: String, name: String, sub: String = "", type: String = ciType(key), trailing: (@Composable RowScope.() -> Unit)? = null, onClick: (() -> Unit)?) {
     Card(onClick = onClick) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(horizontal = Space.m, vertical = Space.gap), verticalAlignment = Alignment.CenterVertically) {
             CiIcon(type)
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(Space.m))
             Column(Modifier.weight(1f)) {
                 Text(name.ifBlank { ciFallbackName(key) }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (sub.isNotBlank()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            if (trailing != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically, content = trailing)
+            if (trailing != null) Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically, content = trailing)
         }
-    }
-}
-
-@Composable
-private fun Header(title: String, sub: String? = null, action: (@Composable () -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (!sub.isNullOrBlank()) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        action?.invoke()
     }
 }
 
@@ -281,7 +282,7 @@ private fun Muted(text: String) = Text(text, style = MaterialTheme.typography.bo
 
 @Composable
 private fun KeyValue(k: String, v: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.Top) {
+    Row(Modifier.fillMaxWidth().padding(vertical = Space.xs), verticalAlignment = Alignment.Top) {
         Text(k, Modifier.width(118.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.weight(1f)) { v() }
     }
@@ -289,38 +290,37 @@ private fun KeyValue(k: String, v: @Composable () -> Unit) {
 
 @Composable
 private fun Tile(icon: ImageVector, label: String, value: String, note: String, modifier: Modifier, tone: Color? = null, meter: Float? = null, onClick: () -> Unit) {
-    Card(modifier.fillMaxHeight(), onClick = onClick) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, Modifier.size(16.dp), tint = tone ?: MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(6.dp))
-                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Text(value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold, color = tone ?: MaterialTheme.colorScheme.onSurface)
-            Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (meter != null) {
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(progress = { meter }, Modifier.fillMaxWidth().height(5.dp), color = tone ?: MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh, drawStopIndicator = {})
-            }
+    if (meter == null) { StatTile(label, value, modifier.fillMaxHeight(), note = note, icon = icon, tone = tone, onClick = onClick); return }
+    // StatTile plus a meter bar (data confidence)
+    SyndexCard(modifier.fillMaxHeight(), accent = tone?.takeIf { it == LocalHub.current.crit }, onClick = onClick, padding = 14.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, Modifier.size(16.dp), tint = tone ?: MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(Space.s))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        Spacer(Modifier.height(Space.xs))
+        Text(value, style = MaterialTheme.typography.headlineMedium, color = tone ?: MaterialTheme.colorScheme.onSurface, maxLines = 1)
+        Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(Space.s))
+        LinearProgressIndicator(progress = { meter }, Modifier.fillMaxWidth().height(Space.xs + 1.dp), color = tone ?: MaterialTheme.colorScheme.primary,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh, drawStopIndicator = {})
     }
 }
 
 @Composable
 private fun TileRow(content: @Composable RowScope.() -> Unit) =
-    Row(Modifier.fillMaxWidth().height(androidx.compose.foundation.layout.IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp), content = content)
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Space.gap), content = content)
 
 @Composable
 private fun SearchBox(value: String, change: (String) -> Unit, label: String) =
     OutlinedTextField(value, { change(it.take(160)) }, Modifier.fillMaxWidth(), placeholder = { Text(label) }, singleLine = true,
         leadingIcon = { Icon(Icons.Outlined.Search, null) },
-        trailingIcon = if (value.isNotEmpty()) { { TextButton(onClick = { change("") }) { Text("Clear") } } } else null,
-        shape = RoundedCornerShape(28.dp))
+        trailingIcon = if (value.isNotEmpty()) { { IconButton(onClick = { change("") }) { Icon(Icons.Outlined.Close, "Clear") } } } else null,
+        shape = RoundedCornerShape(Radius.sheet))
 
 @Composable
 private fun ChipRow(options: List<Pair<String, String>>, selected: String, select: (String) -> Unit) {
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
         for ((k, l) in options) FilterChip(selected == k, { select(k) }, label = { Text(l) })
     }
 }
@@ -334,14 +334,14 @@ private fun Tabs(tabs: List<Pair<String, String>>, selected: String, select: (St
 }
 
 @Composable
-private fun Mono(text: String) = Text(text, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+private fun Mono(text: String) = Text(text, style = MonoStyle)
 
 @Composable
 private fun Evidence(json: JSONObject?) {
     if (json == null || json.length() == 0) return
     SelectionContainer {
-        Text(json.toString(2), Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp))
-            .horizontalScroll(rememberScrollState()).padding(8.dp), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp)
+        Text(json.toString(2), Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(Radius.chip))
+            .horizontalScroll(rememberScrollState()).padding(Space.s), style = MonoStyle)
     }
 }
 
@@ -389,7 +389,7 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         hits = try { vm.view("cmdb_search", q, fresh = false).rows("results") } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
     }
     val s = r.data
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         item { SearchBox(query, { query = it }, "Search name, address, VM ID…") }
         if (query.trim().length >= 2) {
             if (hits.isEmpty()) item { Muted("No matches yet.") }
@@ -407,7 +407,7 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         val conf = confidencePct(e); val review = needsReview(s)
         item {
             val hub = LocalHub.current
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(Space.gap)) {
                 TileRow {
                     Tile(Icons.AutoMirrored.Outlined.List, "Configuration items", num(s.optLong("ci_total")),
                         "${num(cis.optLong("server"))} servers · ${num(cis.optLong("guest"))} guests · ${num(cis.optLong("service"))} services",
@@ -434,7 +434,7 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         }
         item {
             Card {
-                Column(Modifier.padding(vertical = 4.dp)) {
+                Column(Modifier.padding(vertical = Space.xs)) {
                     NavLine(Icons.AutoMirrored.Outlined.List, "Configuration items", "Servers, VMs, services, routes and more") { vm.go(Screen.Cis()) }
                     NavLine(Icons.Outlined.Radar, "Blast radius", "Pick an item and simulate its failure") { vm.go(Screen.Cis(pickBlast = true)) }
                     NavLine(Icons.Outlined.VerifiedUser, "Data quality", "Review links, close gaps, discovery jobs") { vm.go(Screen.Quality()) }
@@ -445,7 +445,7 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         }
         val downItems = h.rows("down_items")
         if (downItems.isNotEmpty()) {
-            item { Header("Down now", "${downItems.size} failing health checks") }
+            item { SectionHeader("Down now", "${downItems.size} failing health checks") }
             items(downItems, key = { "down:" + it.text("key") }) { x ->
                 CiRow(x.text("key"), x.text("name"), x.text("detail").ifBlank { since(x.text("checked_at")) }, trailing = { HealthPill("down") }) {
                     vm.go(Screen.Ci(x.text("key"), x.text("name"), "health"))
@@ -455,17 +455,17 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         val days = inc.rows("by_day")
         if (days.isNotEmpty()) item {
             Card {
-                Column(Modifier.padding(14.dp)) {
+                Column(Modifier.padding(Space.card)) {
                     Text("Incidents opened, 14 days", style = MaterialTheme.typography.labelLarge)
                     Text("${num(inc.optLong("d7"))} updated in 7 days", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(Space.gap))
                     Spark(days.map { it.optInt("n") })
                 }
             }
         }
         val hot = s.rows("hotspots")
         if (hot.isNotEmpty()) {
-            item { Header("Hosting hotspots", "Guests · services per Proxmox host") }
+            item { SectionHeader("Hosting hotspots", "Guests · services per Proxmox host") }
             items(hot, key = { "hot:" + it.text("key") }) { x ->
                 CiRow(x.text("key"), x.text("name"), "${x.optInt("guests")} guests · ${x.optInt("services")} services", trailing = {
                     TextButton(onClick = { vm.go(Screen.Blast(x.text("key"))) }) { Text("Blast") }
@@ -474,18 +474,18 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
         }
         val hotHosts = inc.rows("hot_hosts")
         if (hotHosts.isNotEmpty()) {
-            item { Header("Most incidents, 7 days") }
+            item { SectionHeader("Most incidents, 7 days") }
             items(hotHosts, key = { "inc:" + it.text("key") }) { x ->
                 CiRow(x.text("key"), x.text("name"), "${x.optInt("n")} incidents", trailing = { Pill("${x.optInt("n")}", LocalHub.current.warn) }) {
                     vm.go(Screen.Ci(x.text("key"), x.text("name"), "incidents"))
                 }
             }
         }
-        item { Header("Workers") }
+        item { SectionHeader("Workers") }
         item { Workers(s) }
         val changes = s.rows("changes")
         if (changes.isNotEmpty()) {
-            item { Header("Recent changes") }
+            item { SectionHeader("Recent changes") }
             items(changes.take(15)) { x ->
                 CiRow(x.text("entity"), x.text("name"), "${describeHistory(x)} · ${since(x.text("at"))}", type = x.text("type"),
                     trailing = { if (x.text("actor").isNotBlank()) Pill(x.text("actor")) }) { vm.go(Screen.Ci(x.text("entity"), x.text("name"), "history")) }
@@ -496,11 +496,9 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
 
 @Composable
 private fun NavLine(icon: ImageVector, title: String, sub: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(34.dp).background(MaterialTheme.colorScheme.tertiaryContainer, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
-        }
-        Spacer(Modifier.width(12.dp))
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = Space.card, vertical = Space.m), verticalAlignment = Alignment.CenterVertically) {
+        IconTile(icon, MaterialTheme.colorScheme.tertiary, size = 34.dp)
+        Spacer(Modifier.width(Space.m))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -519,7 +517,7 @@ private fun Workers(s: JSONObject) {
     val queued = by.optInt("queued"); val oldest = parseTime(jobs.text("oldest_queued"))?.let { now - it } ?: 0
     val hAge = parseTime(h.text("last_check"))?.let { now - it } ?: Long.MAX_VALUE
     Card {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             WorkerLine(ref.text("status") == "ok" && refAge < 26 * 3600_000L, "Topology refresh",
                 if (ref.text("refresh_id").isNotBlank()) "#${ref.text("refresh_id")} ${ref.text("status")} · ${since(ref.text("finished_at").ifBlank { ref.text("started_at") })}" else "never ran")
             WorkerLine(queued == 0 || oldest < 15 * 60_000L, "Discovery worker", "$queued queued · ${by.optInt("done")} done · ${by.optInt("failed")} failed")
@@ -532,8 +530,8 @@ private fun Workers(s: JSONObject) {
 @Composable
 private fun WorkerLine(ok: Boolean, title: String, line: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(9.dp).background(if (ok) LocalHub.current.good else LocalHub.current.warn, RoundedCornerShape(50)))
-        Spacer(Modifier.width(10.dp))
+        HaloDot(if (ok) LocalHub.current.good else LocalHub.current.warn, 8.dp, live = !ok)
+        Spacer(Modifier.width(Space.gap))
         Column {
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -569,7 +567,7 @@ fun CisScreen(vm: AppVm, route: Screen.Cis, modifier: Modifier) {
                 }
         }.sortedWith(compareBy({ if (ciHealth(it) == "down") 0 else 1 }, { it.text("name").lowercase() }))
     }
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         if (route.pickBlast) item {
             Panel(accent = MaterialTheme.colorScheme.tertiary) {
                 Text("Pick the item to take down", style = MaterialTheme.typography.titleSmall)
@@ -622,7 +620,7 @@ private fun RemovedItemsDialog(vm: AppVm, onDismiss: () -> Unit) {
         title = { Text("Removed items") },
         text = {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                loadState(result) { revision++ }
+                loadState(result, skeleton = 2) { revision++ }
                 if (result.data != null && keys.isEmpty()) item { Muted("No manually removed items.") }
                 items(keys, key = { it }) { key ->
                     CiRow(key, ciFallbackName(key), key) {
@@ -658,29 +656,29 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
     val suspendedHere = monitoring?.optBoolean("monitoring_suspended_here") == true
     val type = n.text("type").ifBlank { ciType(key) }
     val reload: () -> Unit = { revision++ }
-    CmList(modifier) {
+    CmList(modifier, r.loading, reload) {
         item {
             Card {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.gap)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CiIcon(type, 48.dp)
-                        Spacer(Modifier.width(14.dp))
+                        Spacer(Modifier.width(Space.m))
                         Column(Modifier.weight(1f)) {
                             Text(n.text("name").ifBlank { route.name.ifBlank { ciFallbackName(key) } }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                             Text(listOf(ciTypeInfo(type).label, n.text("subtitle")).filter(String::isNotBlank).joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    if (d != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (d != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                         if (suspended) HealthPill("suspended")
                         else if (det.has("port") || n.has("health")) HealthPill(ciHealth(n))
                         FreshPill(n.text("freshness"))
                         if (d.rows("gaps").isNotEmpty()) Pill("${d.rows("gaps").size} gaps", LocalHub.current.warn)
                         if (d.optInt("incident_total") > 0) Pill("${d.optInt("incident_total")} incidents")
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { vm.go(Screen.Blast(key)) }) { Icon(Icons.Outlined.Radar, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Blast radius") }
-                        if (ciEditable(key) && d != null && !retired) OutlinedButton(onClick = { dialog = "edit" }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Edit") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        FilledTonalButton(onClick = { vm.go(Screen.Blast(key)) }) { Icon(Icons.Outlined.Radar, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Blast radius") }
+                        if (ciEditable(key) && d != null && !retired) OutlinedButton(onClick = { dialog = "edit" }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Edit") }
                     }
                 }
             }
@@ -698,7 +696,7 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
             }
             Tabs(tabs, tab) { tab = it }
         }
-        loadState(r, reload)
+        loadState(r, retry = reload)
         if (d == null) return@CmList
         when (tab) {
             "relations" -> ciRelations(vm, d, reload)
@@ -726,7 +724,7 @@ private fun CiMonitoringActions(vm: AppVm, key: String, retired: Boolean, suspen
     }
 
     Card {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             if (retired) {
                 Text("Removed from the Index", style = MaterialTheme.typography.titleSmall)
                 if (vm.isAdmin) OutlinedButton(enabled = !busy, onClick = {
@@ -735,7 +733,7 @@ private fun CiMonitoringActions(vm: AppVm, key: String, retired: Boolean, suspen
             } else {
                 Text("Monitoring", style = MaterialTheme.typography.titleSmall)
                 if (suspended && !suspendedHere) Muted("Monitoring was suspended on a parent item.")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     if (suspendedHere) OutlinedButton(enabled = !busy, onClick = {
                         apply("health_resume", "Monitoring resumed")
                     }) { Text("Resume monitoring") }
@@ -772,7 +770,7 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
     val type = n.text("type").ifBlank { ciType(key) }
     item {
         Card {
-            Column(Modifier.padding(14.dp)) {
+            Column(Modifier.padding(Space.card)) {
                 if (n.text("address").isNotBlank()) KeyValue("Address") { Mono(n.text("address")) }
                 val aliases = n.strings("aliases")
                 if (aliases.isNotEmpty()) KeyValue("Aliases") { Text(aliases.joinToString(", "), style = MaterialTheme.typography.bodyMedium) }
@@ -785,7 +783,7 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
                     KeyValue("Runs on") { CiLink(vm, h.text("parent"), h.optJSONObject("other")?.text("name")) }
                 }
                 if (det.has("port")) KeyValue("Health check") {
-                    Row(verticalAlignment = Alignment.CenterVertically) { Mono("${det.text("target")}:${det.text("port")}"); Spacer(Modifier.width(8.dp)); HealthPill(ciHealth(n)) }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Mono("${det.text("target")}:${det.text("port")}"); Spacer(Modifier.width(Space.s)); HealthPill(ciHealth(n)) }
                 }
                 KeyValue("Evidence") { FreshPill(n.text("freshness")) }
                 KeyValue("Relationships") { Text("${d.rows("upstream").size} upstream · ${d.optInt("downstream_total")} downstream") }
@@ -793,10 +791,10 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
         }
     }
     item { WikiRefs(vm, key) }
-    item { Header("Notes") }
+    item { SectionHeader("Notes") }
     item {
         Card {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 val desc = det.text("description"); val ts = det.text("troubleshooting")
                 if (desc.isBlank() && ts.isBlank()) Muted(if (ciEditable(key)) "No description yet. Use Edit to add what it is, who owns it and how to troubleshoot it." else "Groups carry no notes; edit the member items instead.")
                 if (desc.isNotBlank()) SelectionContainer { Text(desc, style = MaterialTheme.typography.bodyMedium) }
@@ -809,12 +807,12 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
     }
     val gaps = d.rows("gaps")
     if (gaps.isNotEmpty()) {
-        item { Header("Discovery gaps", "Missing evidence; blast radius may be incomplete here") }
+        item { SectionHeader("Discovery gaps", "Missing evidence; blast radius may be incomplete here") }
         items(gaps, key = { "gap:" + it.text("gap_id") }) { g -> GapCard(vm, g, showSubject = false, after = reload) }
     }
     val obs = d.rows("observations")
     if (obs.isNotEmpty()) {
-        item { Header("Observed runtime") }
+        item { SectionHeader("Observed runtime") }
         items(obs) { o ->
             val meta = o.optJSONObject("metadata")
             val st = o.text("state")
@@ -825,17 +823,17 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
         }
     }
     d.optJSONObject("depends")?.let { dep ->
-        item { Header("Maintenance preview", "What taking this down touches directly") }
+        item { SectionHeader("Maintenance preview", "What taking this down touches directly") }
         item {
             Card {
-                Column(Modifier.padding(14.dp)) {
+                Column(Modifier.padding(Space.card)) {
                     val wl = dep.rows("workloads")
                     KeyValue("Workloads") { Text(if (wl.isEmpty()) "—" else "${wl.count { it.text("state") == "running" }} running of ${wl.size}") }
                     val eps = dep.rows("endpoints")
                     KeyValue("Checked endpoints") {
-                        if (eps.isEmpty()) Text("—") else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (eps.isEmpty()) Text("—") else Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                             eps.forEach { e -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                CiLink(vm, e.text("entity"), e.text("name")); Spacer(Modifier.width(6.dp))
+                                CiLink(vm, e.text("entity"), e.text("name")); Spacer(Modifier.width(Space.s))
                                 if (e.text("health").isNotBlank()) HealthPill(e.text("health"))
                             } }
                         }
@@ -847,8 +845,8 @@ private fun LazyListScope.ciOverview(vm: AppVm, d: JSONObject, key: String, relo
                         if (alt.isEmpty()) Text("No failover recorded") else Column {
                             alt.forEach { a -> Row(verticalAlignment = Alignment.CenterVertically) {
                                 CiLink(vm, a.text("provider"), a.optJSONObject("label")?.text("name"))
-                                if (a.optBoolean("shares_proxmox_host")) { Spacer(Modifier.width(6.dp)); Pill("same PVE host", LocalHub.current.warn) }
-                                if (a.optBoolean("shares_datastore")) { Spacer(Modifier.width(6.dp)); Pill("same datastore", LocalHub.current.warn) }
+                                if (a.optBoolean("shares_proxmox_host")) { Spacer(Modifier.width(Space.s)); Pill("same PVE host", LocalHub.current.warn) }
+                                if (a.optBoolean("shares_datastore")) { Spacer(Modifier.width(Space.s)); Pill("same datastore", LocalHub.current.warn) }
                             } }
                         }
                     }
@@ -865,16 +863,16 @@ private fun CiLink(vm: AppVm, key: String, name: String? = null) =
 
 private fun LazyListScope.ciRelations(vm: AppVm, d: JSONObject, reload: () -> Unit) {
     val up = d.rows("upstream"); val down = d.rows("downstream")
-    item { Header("Depends on (${up.size})") }
+    item { SectionHeader("Depends on (${up.size})") }
     if (up.isEmpty()) item { Muted("Nothing recorded upstream.") }
     relGroups(vm, up, upstream = true, reload)
-    item { Header("Depended on by (${d.optInt("downstream_total")})") }
+    item { SectionHeader("Depended on by (${d.optInt("downstream_total")})") }
     if (down.isEmpty()) item { Muted("Nothing depends on this.") }
     relGroups(vm, down, upstream = false, reload)
     if (d.optInt("downstream_total") > down.size) item { Muted("Showing ${down.size}. Use the web map for the rest.") }
     val past = d.rows("past")
     if (past.isNotEmpty()) {
-        item { Header("Past relationships (${past.size})") }
+        item { SectionHeader("Past relationships (${past.size})") }
         items(past) { e ->
             CiRow(e.text("parent"), "${ciFallbackName(e.text("child"))} → ${ciFallbackName(e.text("parent"))}",
                 "${relKind(e.text("kind")).label} · ${e.text("state")} ${since(e.text("retired_at").ifBlank { e.text("last_seen") })}", onClick = null)
@@ -886,9 +884,9 @@ private fun LazyListScope.relGroups(vm: AppVm, edges: List<JSONObject>, upstream
     for ((kind, list) in edges.groupBy { it.text("kind") }) {
         item(key = "relh:$upstream:$kind") {
             val k = relKind(kind)
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = Space.xs)) {
                 Box(Modifier.size(8.dp).background(LocalHub.current.series(k.series), RoundedCornerShape(50)))
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(Space.s))
                 Text("${if (upstream) k.label else k.down} · ${list.size}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -903,26 +901,26 @@ private fun RelCard(vm: AppVm, e: JSONObject, upstream: Boolean, reload: () -> U
     var busy by remember { mutableStateOf(false) }
     val other = if (upstream) e.text("parent") else e.text("child")
     val o = e.optJSONObject("other") ?: JSONObject()
-    Card(onClick = { open = !open }) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Card(Modifier.animateContentSize(), onClick = { open = !open }) {
+        Column(Modifier.padding(horizontal = Space.m, vertical = Space.gap), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CiIcon(o.text("type").ifBlank { ciType(other) }, 32.dp)
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(Space.gap))
                 Column(Modifier.weight(1f)) {
                     Text(o.text("name").ifBlank { ciFallbackName(other) }, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(o.text("subtitle"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
-                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) { ConfPill(e); FreshPill(e.text("freshness")) }
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.xs)) { ConfPill(e); FreshPill(e.text("freshness")) }
             }
             if (open) {
                 Text("${e.text("source")} · first seen ${clock(e.text("first_seen"))} · last seen ${since(e.text("last_seen"))}" +
                     if (e.text("requirement") == "optional") " · optional" else "", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Evidence(e.optJSONObject("evidence"))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     TextButton(onClick = { vm.go(Screen.Ci(other, o.text("name"))) }) { Text("Open item") }
                     if (relPending(e)) {
-                        Button(enabled = !busy, onClick = { busy = true; review(vm, e, true, { busy = false }, reload) }) { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)); Text(" Approve") }
-                        OutlinedButton(enabled = !busy, onClick = { busy = true; review(vm, e, false, { busy = false }, reload) }) { Icon(Icons.Outlined.Close, null, Modifier.size(18.dp)); Text(" Reject") }
+                        Button(enabled = !busy, onClick = { busy = true; review(vm, e, true, { busy = false }, reload) }) { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Approve") }
+                        OutlinedButton(enabled = !busy, onClick = { busy = true; review(vm, e, false, { busy = false }, reload) }) { Icon(Icons.Outlined.Close, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Reject") }
                     } else TextButton(onClick = { retire = true }) { Text("Retire") }
                 }
             }
@@ -956,12 +954,12 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
     var editing by remember(key) { mutableStateOf<JSONObject?>(null) }
     var removing by remember(key) { mutableStateOf<JSONObject?>(null) }
     var sending by remember(key) { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(Space.gap)) {
         // Send agent: a degraded/down item gets the Dispatcher (its open INC-H, or the item itself; 'health_dispatch')
         val disp = typed.data?.optJSONObject("dispatch")
         val busy = disp != null && disp.text("status") in setOf("queued", "running")
         if (!paused && (busy || s == "degraded" || s == "down")) Card {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 if (busy) {
                     Text("Dispatcher ${if (disp!!.text("status") == "queued") "queued" else "working on this"} since ${since(disp.text("at"))}",
                         style = MaterialTheme.typography.titleSmall)
@@ -986,12 +984,12 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
         }
         if (checks.isNotEmpty()) {   // typed checks from site/health/checks (worst one sets the CI's health)
             Card {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.gap)) {
                     Text("Health checks", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     checks.forEach { c ->
                         val st = if (paused) "suspended" else healthState(c.text("status"), c.text("checked_at"), staleMin = (c.optInt("interval", 120) * 3 + 120) / 60)
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                                 Text(c.text("name"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                 if (!c.optBoolean("enabled", true)) Pill("off")
                                 if (c.text("edited").isNotBlank()) Pill("edited")
@@ -1005,7 +1003,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
                                 (c.text("note").takeIf { it.isNotBlank() }?.let { "\n$it" } ?: "") +
                                 (c.text("edited").takeIf { it.isNotBlank() }?.let { "\nEdited in the app ${since(it)}; differs from ${c.text("file").ifBlank { "its file" }} until tools/health.py edits --write" } ?: ""),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                                 TextButton(onClick = { editing = c }) { Text("Edit") }
                                 if (c.text("edited").isNotBlank()) TextButton(onClick = {
                                     vm.cm({ again(); "Back to the file version" }, "action" to "health_revert", "id" to c.text("id"))
@@ -1036,7 +1034,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         ) }
         Card {
-            Column(Modifier.padding(14.dp)) {
+            Column(Modifier.padding(Space.card)) {
                 if (paused || det.has("port")) KeyValue("Status") { HealthPill(s) }
                 if (det.has("port")) {
                     KeyValue("Endpoint") { Mono("${det.text("target")}:${det.text("port")} (TCP)") }
@@ -1050,7 +1048,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
             val ign = d.optJSONObject("health_ignore")
             var ask by remember(key) { mutableStateOf(false) }
             Card {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     if (ign != null) {
                         Text("Ignored" + (ign.text("reason").takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""), style = MaterialTheme.typography.titleSmall)
                         Muted("Still checked, but never counted or listed as down.")
@@ -1067,13 +1065,13 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
             }
         }
         if (ciEditable(key)) Card {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Text("Check configuration", style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(target, { target = it.take(64) }, Modifier.weight(1.6f), label = { Text("Address") }, singleLine = true)
                     OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f), label = { Text("TCP port") }, singleLine = true)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     Button(enabled = port.toIntOrNull() in 1..65535 && target.isNotBlank(), onClick = {
                         vm.cm({ reload(); "Health check saved" }, "action" to "cmdb_edit", "entity" to key,
                             "details" to jsonOf("target" to target.trim(), "port" to port.trim()))
@@ -1087,9 +1085,9 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
         }
         val hist = d.rows("history").filter { it.text("kind") == "health" }
         if (hist.isNotEmpty()) {
-            Header("State changes")
-            Card { Column(Modifier.padding(14.dp)) { hist.forEach { x -> TimelineLine(x.optJSONObject("evidence")?.text("status").orEmpty(), clock(x.text("at")), null,
-                stateColor(x.optJSONObject("evidence")?.text("status").orEmpty())) } } }
+            SectionHeader("State changes")
+            Card { Column(Modifier.padding(Space.card)) { hist.forEachIndexed { i, x -> TimelineLine(x.optJSONObject("evidence")?.text("status").orEmpty(), clock(x.text("at")), null,
+                stateColor(x.optJSONObject("evidence")?.text("status").orEmpty()), first = i == 0, last = i == hist.lastIndex) } } }
         }
     }
 }
@@ -1107,7 +1105,7 @@ private fun HealthCheckEditDialog(vm: AppVm, c: JSONObject, onDone: (JSONObject?
         onDismissRequest = { onDone(null) },
         title = { Text("Edit ${c.text("name")} ($kind)") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Text("Live as soon as you save; the worker validates it before the next run. Copy it into " +
                     "${c.text("file").ifBlank { "its file" }} with tools/health.py edits --write, or the file keeps the old version.",
                     style = MaterialTheme.typography.bodySmall)
@@ -1127,13 +1125,13 @@ private fun HealthCheckEditDialog(vm: AppVm, c: JSONObject, onDone: (JSONObject?
                                 "bool" -> Chips(listOf("" to "default" + (help?.first?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""), "true" to "true", "false" to "false"), x.text) { v -> fields[i] = x.copy(text = v) }
                                 "table" -> {
                                     x.entries.forEachIndexed { j, (k, v) ->
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
                                             OutlinedTextField(k, { nk -> fields[i] = x.copy(entries = x.entries.toMutableList().also { it[j] = nk to v }) }, Modifier.weight(1f), singleLine = true, label = { Text("key") })
                                             OutlinedTextField(v, { nv -> fields[i] = x.copy(entries = x.entries.toMutableList().also { it[j] = k to nv }) }, Modifier.weight(1.3f), singleLine = true, label = { Text("value") })
-                                            TextButton(onClick = { fields[i] = x.copy(entries = x.entries.filterIndexed { n, _ -> n != j }) }) { Text("×") }
+                                            IconButton(onClick = { fields[i] = x.copy(entries = x.entries.filterIndexed { n, _ -> n != j }) }) { Icon(Icons.Outlined.Close, "Remove entry") }
                                         }
                                     }
-                                    TextButton(onClick = { fields[i] = x.copy(entries = x.entries + ("" to "")) }) { Text("+ entry") }
+                                    TextButton(onClick = { fields[i] = x.copy(entries = x.entries + ("" to "")) }) { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Entry") }
                                 }
                                 else -> OutlinedTextField(x.text, { v -> fields[i] = x.copy(text = v) }, Modifier.fillMaxWidth(),
                                     singleLine = x.name != "note", minLines = if (x.name == "note") 2 else 1,
@@ -1161,24 +1159,37 @@ private fun HealthCheckEditDialog(vm: AppVm, c: JSONObject, onDone: (JSONObject?
         dismissButton = { TextButton(onClick = { onDone(null) }) { Text("Cancel") } },
     )
 }
+/** One entry of a vertical timeline: a halo dot on a rail that connects to the entries above and below. */
 @Composable
-private fun TimelineLine(title: String, time: String, actor: String?, color: Color) {
-    Row(Modifier.padding(vertical = 6.dp)) {
-        Box(Modifier.padding(top = 5.dp).size(10.dp).background(color, RoundedCornerShape(50)))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(time, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (!actor.isNullOrBlank()) { Spacer(Modifier.width(6.dp)); Pill(actor, MaterialTheme.colorScheme.tertiary) }
-            }
-            Text(title, style = MaterialTheme.typography.bodyMedium)
+private fun TimelineEntry(color: Color, first: Boolean, last: Boolean, modifier: Modifier = Modifier, live: Boolean = false,
+                          content: @Composable ColumnScope.() -> Unit) {
+    val rail = MaterialTheme.colorScheme.outlineVariant
+    Row(modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+        Column(Modifier.width(Space.xl).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.width(2.dp).height(Space.xs).background(if (first) Color.Transparent else rail))
+            HaloDot(color, 6.dp, live = live)
+            Box(Modifier.width(2.dp).weight(1f).background(if (last) Color.Transparent else rail))
         }
+        Spacer(Modifier.width(Space.s))
+        Column(Modifier.weight(1f).padding(top = Space.xxs, bottom = if (last) Space.xxs else Space.l),
+            verticalArrangement = Arrangement.spacedBy(Space.xxs), content = content)
+    }
+}
+
+@Composable
+private fun TimelineLine(title: String, time: String, actor: String?, color: Color, first: Boolean, last: Boolean) {
+    TimelineEntry(color, first, last) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(time, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!actor.isNullOrBlank()) { Spacer(Modifier.width(Space.s)); Pill(actor, MaterialTheme.colorScheme.tertiary) }
+        }
+        Text(title, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
 private fun LazyListScope.ciIncidents(vm: AppVm, d: JSONObject, key: String) {
     val rows = d.rows("incidents")
-    if (rows.isEmpty()) item { Muted("No incidents recorded for this item.") }
+    if (rows.isEmpty()) item { EmptyState(Icons.Outlined.VerifiedUser, "No incidents", "Nothing has been recorded for this item.", tint = LocalHub.current.good) }
     items(rows, key = { "inc:" + it.text("ticket") }) { i -> IncidentCard(vm, i, key) }
     if (d.optInt("incident_total") > rows.size) item {
         TextButton(onClick = { vm.go(Screen.Incidents(server = d.optJSONObject("node")?.text("address")?.ifBlank { null } ?: ciAddr(key))) }) {
@@ -1190,9 +1201,9 @@ private fun LazyListScope.ciIncidents(vm: AppVm, d: JSONObject, key: String) {
 @Composable
 private fun IncidentCard(vm: AppVm, i: JSONObject, root: String?) {
     Card(onClick = { vm.go(Screen.Incident(i.text("ticket"))) }) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.padding(horizontal = Space.card, vertical = Space.gap), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(i.text("ticket"), fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(i.text("ticket"), style = MonoStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.weight(1f)); SevPill(i.text("severity"))
             }
             Text(i.text("title"), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1203,7 +1214,7 @@ private fun IncidentCard(vm: AppVm, i: JSONObject, root: String?) {
             val host = i.text("host")
             val r = root ?: if (host.isNotBlank()) "server:$host" else null
             if (r != null) TextButton(onClick = { vm.go(Screen.Blast(r, i.text("opened_at").ifBlank { i.text("updated_at") }.ifBlank { null }, i.text("ticket"))) },
-                contentPadding = PaddingValues(0.dp)) { Icon(Icons.Outlined.Radar, null, Modifier.size(16.dp)); Text(" Blast at that time") }
+                contentPadding = PaddingValues(0.dp)) { Icon(Icons.Outlined.Radar, null, Modifier.size(16.dp)); Spacer(Modifier.width(Space.s)); Text("Blast at that time") }
         }
     }
 }
@@ -1215,9 +1226,9 @@ private fun LazyListScope.ciHistory(d: JSONObject) {
     if (h.isEmpty()) { item { Muted("No changes recorded yet.") }; return }
     item {
         Card {
-            Column(Modifier.padding(14.dp)) {
-                h.forEach { x -> TimelineLine(describeHistory(x), "${clock(x.text("at"))} · ${x.text("kind")}", x.text("actor"),
-                    LocalHub.current.series(HIST_COLOR[x.text("kind")] ?: "--neutral")) }
+            Column(Modifier.padding(Space.card)) {
+                h.forEachIndexed { i, x -> TimelineLine(describeHistory(x), "${clock(x.text("at"))} · ${x.text("kind")}", x.text("actor"),
+                    LocalHub.current.series(HIST_COLOR[x.text("kind")] ?: "--neutral"), first = i == 0, last = i == h.lastIndex) }
             }
         }
     }
@@ -1228,7 +1239,7 @@ private fun LazyListScope.ciDiscovery(vm: AppVm, d: JSONObject, key: String, rel
     if (ciEditable(key)) item { DiscoveryForm(vm, key, n, reload) }
     else item { Muted("Discovery runs per server, service or guest. Open a member item to queue it.") }
     val jobs = d.rows("jobs")
-    item { Header("Recent jobs") }
+    item { SectionHeader("Recent jobs") }
     if (jobs.isEmpty()) item { Muted("No discovery jobs yet.") }
     items(jobs, key = { "job:" + it.text("job_id") }) { j -> JobCard(vm, j, showItem = false) }
 }
@@ -1241,7 +1252,7 @@ private fun DiscoveryForm(vm: AppVm, key: String, n: JSONObject, reload: () -> U
     val type = ciType(key)
     val pve = type == "guest" || n.strings("guests_hosted").isNotEmpty()
     Card {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Text("Ask the discovery agent", style = MaterialTheme.typography.titleSmall)
             Muted("The worker connects through the jumphost, lists containers and running or failed units${if (pve) " and Proxmox guests" else ""}, and records them here. Your message is context only, never shell input.")
             OutlinedTextField(target, { target = it.take(64) }, Modifier.fillMaxWidth(), label = { Text("Target address") }, singleLine = true,
@@ -1253,7 +1264,7 @@ private fun DiscoveryForm(vm: AppVm, key: String, n: JSONObject, reload: () -> U
                 vm.cm({ busy = false; message = ""; reload(); "Discovery #${it.text("job_id")} queued" },
                     "action" to "cmdb_discover", "entity" to key, "target" to target.trim(), "message" to message,
                     "subject" to if (type == "service") ciFallbackName(key) else n.text("name"), "inspect_proxmox" to pve, onFail = { busy = false })
-            }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(18.dp)); Text(" Queue discovery") }
+            }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Queue discovery") }
         }
     }
 }
@@ -1276,7 +1287,7 @@ private fun EditDialog(vm: AppVm, key: String, det: JSONObject, close: () -> Uni
     var busy by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text("Edit details") },
         text = {
-            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 OutlinedTextField(name, { name = it.take(120) }, label = { Text("Display name") }, singleLine = true)
                 OutlinedTextField(desc, { desc = it.take(1500) }, label = { Text("Description") }, placeholder = { Text("What this is, who uses it") }, minLines = 2, maxLines = 5)
                 OutlinedTextField(ts, { ts = it.take(1500) }, label = { Text("Troubleshooting") }, placeholder = { Text("Where logs live, restart steps, known issues") }, minLines = 2, maxLines = 6)
@@ -1300,19 +1311,19 @@ private fun GapCard(vm: AppVm, g: JSONObject, showSubject: Boolean, after: () ->
     var busy by remember { mutableStateOf(false) }
     val id = g.text("gap_id"); val subject = g.text("subject")
     Card(onClick = if (showSubject) ({ vm.go(Screen.Ci(subject)) }) else null) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(horizontal = Space.card, vertical = Space.gap), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             if (showSubject) Row(verticalAlignment = Alignment.CenterVertically) {
-                CiIcon(ciType(subject), 28.dp); Spacer(Modifier.width(8.dp))
+                CiIcon(ciType(subject), 28.dp); Spacer(Modifier.width(Space.s))
                 Text(ciFallbackName(subject), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Text(g.text("reason"), style = if (showSubject) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall)
             if (g.text("needed").isNotBlank()) Text(g.text("needed"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Pill(g.text("kind")); Pill("w${g.text("weight")}") }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) { Pill(g.text("kind")); Pill("w${g.text("weight")}") }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 FilledTonalButton(enabled = !busy, onClick = {
                     busy = true
                     vm.cm({ busy = false; after(); "Discovery #${it.text("job_id")} queued" }, "action" to "cmdb_discover_gap", "gap_id" to id, onFail = { busy = false })
-                }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(16.dp)); Text(" Discovery agent") }
+                }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(16.dp)); Spacer(Modifier.width(Space.s)); Text("Discovery agent") }
                 TextButton(onClick = { ask = "resolve" }) { Text("Mark fixed") }
                 TextButton(onClick = { ask = "dismiss" }) { Text("Dismiss") }
             }
@@ -1345,14 +1356,14 @@ fun BlastScreen(vm: AppVm, route: Screen.Blast, modifier: Modifier) {
     val sum = d?.optJSONObject("summary")
     val items = d?.rows("items").orEmpty()
     val counts = SEV_ORDER.associateWith { s -> items.count { it.text("severity") == s } }
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         item {
             Card {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.gap)) {
                     val root = sum?.optJSONObject("root")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CiIcon(root?.text("type")?.ifBlank { null } ?: ciType(route.root), 44.dp)
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(Space.m))
                         Column(Modifier.weight(1f)) {
                             Text(root?.text("name")?.ifBlank { null } ?: ciFallbackName(route.root), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                             Text(listOfNotNull(route.ticket, if (historical) "At ${clock(route.at.orEmpty())}" else "Current topology", "read-only failure preview").joinToString(" · "),
@@ -1362,13 +1373,13 @@ fun BlastScreen(vm: AppVm, route: Screen.Blast, modifier: Modifier) {
                     if (d != null) {
                         Text("${items.size} affected", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                         SeverityBar(counts)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                             for (s in SEV_ORDER) if ((counts[s] ?: 0) > 0) FilterChip(s !in hidden, { if (s in hidden) hidden.remove(s) else hidden.add(s) },
                                 label = { Text("${counts[s]} ${SEV_LABEL[s]?.lowercase()}") },
                                 leadingIcon = { Box(Modifier.size(9.dp).background(sevColor(s), RoundedCornerShape(50))) })
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         OutlinedButton(onClick = { vm.go(Screen.Ci(route.root)) }) { Text("Open item") }
                         if (route.at != null) TextButton(onClick = { historical = !historical }) { Text(if (historical) "Use current topology" else "Use incident time") }
                     }
@@ -1378,8 +1389,11 @@ fun BlastScreen(vm: AppVm, route: Screen.Blast, modifier: Modifier) {
         loadState(r) { revision++ }
         if (d == null) return@CmList
         if (items.isEmpty()) {
-            item { Muted("No impact could be traced. Check relationship coverage in Data quality.") }
-            item { TextButton(onClick = { vm.go(Screen.Quality("gaps")) }) { Text("Open discovery gaps") } }
+            item {
+                EmptyState(Icons.Outlined.Radar, "No impact could be traced", "Check relationship coverage in Data quality.") {
+                    FilledTonalButton(onClick = { vm.go(Screen.Quality("gaps")) }) { Text("Open discovery gaps") }
+                }
+            }
             return@CmList
         }
         if (items.size > 8) item { SearchBox(query, { query = it }, "Filter affected items") }
@@ -1389,9 +1403,9 @@ fun BlastScreen(vm: AppVm, route: Screen.Blast, modifier: Modifier) {
             val list = items.filter { it.text("severity") == s && (q.isEmpty() || it.optJSONObject("label")?.text("name").orEmpty().contains(q, true) || it.text("entity").contains(q, true)) }
             if (list.isEmpty()) continue
             item(key = "sev:$s") {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
-                    Box(Modifier.size(width = 4.dp, height = 18.dp).background(sevColor(s), RoundedCornerShape(2.dp)))
-                    Spacer(Modifier.width(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = Space.s)) {
+                    Box(Modifier.size(width = 4.dp, height = 18.dp).background(sevColor(s), RoundedCornerShape(Radius.xs)))
+                    Spacer(Modifier.width(Space.s))
                     Text("${SEV_LABEL[s]} · ${list.size}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -1405,13 +1419,13 @@ private fun ImpactRow(vm: AppVm, it: JSONObject, open: Boolean, toggle: () -> Un
     val entity = it.text("entity"); val label = it.optJSONObject("label")
     val path = it.rows("path"); val sev = it.text("severity")
     val dist = it.optInt("dist", path.size - 1)
-    Card(onClick = toggle) {
-        Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min)) {
+    Card(Modifier.animateContentSize(), onClick = toggle) {
+        Row(Modifier.height(IntrinsicSize.Min)) {
             Box(Modifier.width(4.dp).fillMaxHeight().background(sevColor(sev)))
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(horizontal = Space.m, vertical = Space.gap), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CiIcon(label?.text("type")?.ifBlank { null } ?: ciType(entity), 30.dp)
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(Space.gap))
                     Column(Modifier.weight(1f)) {
                         Text(label?.text("name")?.ifBlank { null } ?: ciFallbackName(entity), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("${SEV_LABEL[sev]} · $dist hop${if (dist == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1423,13 +1437,15 @@ private fun ImpactRow(vm: AppVm, it: JSONObject, open: Boolean, toggle: () -> Un
                 if (open) {
                     Text("Dependency path", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     path.forEachIndexed { i, p ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(p.text("key"), p.text("name"))) }.padding(vertical = 3.dp)) {
-                            Text(if (i == 0) "●" else "↳", Modifier.width(22.dp), color = MaterialTheme.colorScheme.primary)
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(p.text("key"), p.text("name"))) }.padding(vertical = Space.xxs)) {
+                            Icon(if (i == 0) Icons.Outlined.RadioButtonChecked else Icons.Outlined.SubdirectoryArrowRight, null,
+                                Modifier.padding(start = (i.coerceAtMost(4) * 6).dp).size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(Space.s))
                             Text(p.text("name").ifBlank { ciFallbackName(p.text("key")) }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
                             if (p.text("via").isNotBlank()) Text(relKind(p.text("via")).down.lowercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         TextButton(onClick = { vm.go(Screen.Ci(entity, label?.text("name").orEmpty())) }) { Text("Open item") }
                         TextButton(onClick = { vm.go(Screen.Blast(entity)) }) { Text("Its blast radius") }
                     }
@@ -1451,20 +1467,20 @@ fun QualityScreen(vm: AppVm, route: Screen.Quality, modifier: Modifier) {
     val jobs = remote("q_jobs:$tab", revision) { if (tab == "jobs") vm.view("cmdb_jobs") else JSONObject() }
     val after: () -> Unit = { revision++ }
     val s = sumR.data; val rv = rev.data
-    CmList(modifier) {
+    CmList(modifier, rev.loading || sumR.loading || jobs.loading, { revision++ }) {
         if (s != null) item {
             val e = s.optJSONObject("edges") ?: JSONObject(); val g = s.optJSONObject("gaps") ?: JSONObject()
             val conf = confidencePct(e); val hub = LocalHub.current
             val tone = if (conf >= 90) hub.good else if (conf >= 70) hub.warn else hub.crit
             Card {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.m)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(progress = { conf / 100f }, Modifier.size(72.dp), color = tone, strokeWidth = 7.dp,
                                 trackColor = MaterialTheme.colorScheme.surfaceContainerHigh)
                             Text("$conf%", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         }
-                        Spacer(Modifier.width(16.dp))
+                        Spacer(Modifier.width(Space.l))
                         Column(Modifier.weight(1f)) {
                             Text("${num(e.optLong("verified_fresh"))} of ${num(e.optLong("total"))} relationships are verified and seen in 26 h.",
                                 style = MaterialTheme.typography.titleSmall)
@@ -1500,7 +1516,7 @@ fun QualityScreen(vm: AppVm, route: Screen.Quality, modifier: Modifier) {
                         busy = true
                         withAddr.take(10).forEach { g -> vm.cm({ "Discovery #${it.text("job_id")} queued" }, "action" to "cmdb_discover_gap", "gap_id" to g.text("gap_id")) }
                         after()
-                    }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(18.dp)); Text(" Send top ${minOf(10, withAddr.size)} to discovery agent") }
+                    }) { Icon(Icons.Outlined.SmartToy, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Send top ${minOf(10, withAddr.size)} to discovery agent") }
                 }
                 items(list, key = { "g:" + it.text("gap_id") }) { g -> GapCard(vm, g, showSubject = true, after = after) }
             }
@@ -1516,7 +1532,7 @@ fun QualityScreen(vm: AppVm, route: Screen.Quality, modifier: Modifier) {
             }
             "jobs" -> jobs.data?.let { j ->
                 val c = j.optJSONObject("counts") ?: JSONObject()
-                item { Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { c.keys().asSequence().sorted().forEach { k -> Pill("${c.optInt(k)} $k", stateColor(k)) } } }
+                item { Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) { c.keys().asSequence().sorted().forEach { k -> Pill("${c.optInt(k)} $k", stateColor(k)) } } }
                 val list = j.rows("jobs")
                 if (list.isEmpty()) item { Muted("No discovery jobs yet.") }
                 items(list, key = { "j:" + it.text("job_id") }) { x -> JobCard(vm, x, showItem = true) }
@@ -1539,28 +1555,28 @@ fun QualityScreen(vm: AppVm, route: Screen.Quality, modifier: Modifier) {
 private fun ReviewCard(vm: AppVm, x: JSONObject, after: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var open by rememberSaveable { mutableStateOf(false) }
-    Card(onClick = { open = !open }) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Card(Modifier.animateContentSize(), onClick = { open = !open }) {
+        Column(Modifier.padding(horizontal = Space.card, vertical = Space.gap), verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                CiIcon(ciType(x.text("child")), 28.dp); Spacer(Modifier.width(8.dp))
+                CiIcon(ciType(x.text("child")), 28.dp); Spacer(Modifier.width(Space.s))
                 Text(x.text("child_name").ifBlank { ciFallbackName(x.text("child")) }, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 ConfPill(x)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(relKind(x.text("kind")).label.lowercase(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(110.dp))
-                CiIcon(ciType(x.text("parent")), 22.dp); Spacer(Modifier.width(6.dp))
+                CiIcon(ciType(x.text("parent")), 22.dp); Spacer(Modifier.width(Space.s))
                 Text(x.text("parent_name").ifBlank { ciFallbackName(x.text("parent")) }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Text("${x.text("source")} · seen ${since(x.text("last_seen"))}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (open) {
                 Evidence(x.optJSONObject("evidence"))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     TextButton(onClick = { vm.go(Screen.Ci(x.text("child"), x.text("child_name"), "relations")) }) { Text("Open child") }
                     TextButton(onClick = { vm.go(Screen.Ci(x.text("parent"), x.text("parent_name"), "relations")) }) { Text("Open parent") }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = !busy, onClick = { busy = true; review(vm, x, true, { busy = false }, after) }) { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)); Text(" Approve") }
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                Button(enabled = !busy, onClick = { busy = true; review(vm, x, true, { busy = false }, after) }) { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Approve") }
                 OutlinedButton(enabled = !busy, onClick = { busy = true; review(vm, x, false, { busy = false }, after) }) { Text("Reject") }
             }
         }
@@ -1593,21 +1609,26 @@ fun HealthScreen(vm: AppVm, modifier: Modifier) {
         else -> "server:" + x.text("address").ifBlank { x.text("target") } } }
     val rank = { l: List<JSONObject> -> l.count { ciHealth(it) == "down" } * 1000 + l.count { ciHealth(it) == "degraded" } }
     val byHost = shown.groupBy(cardOf).toList().sortedWith(compareBy({ -rank(it.second) }, { it.first }))
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         item { ChipRow(H_SEG.map { (k, l) -> k to "$l ${if (k.isEmpty()) checks.size else counts[k] ?: 0}" }, seg) { seg = it } }
         item { SearchBox(query, { query = it }, "Filter checks") }
         loadState(r) { revision++ }
-        if (r.data != null && shown.isEmpty()) item { Muted(if (checks.isEmpty()) "No health checks configured. Typed checks are deployed from site/health/checks; a TCP port on a CI's Health tab is the quick fallback." else "No checks match.") }
+        if (r.data != null && shown.isEmpty()) item {
+            if (checks.isEmpty()) EmptyState(Icons.Outlined.MonitorHeart, "No health checks configured",
+                "Typed checks are deployed from site/health/checks; a TCP port on a CI's Health tab is the quick fallback.")
+            else EmptyState(Icons.Outlined.SearchOff, "No checks match", "Clear the filter or pick another state.", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         items(byHost, key = { "h:" + it.first }) { (card, list) ->
             val backups = card.startsWith("group:backup:")
             val host = if (backups) "server:" + card.removePrefix("group:backup:") else card
             val down = list.count { ciHealth(it) == "down" }; val warn = list.count { ciHealth(it) == "degraded" }
             val hostName = names[host]?.ifBlank { null } ?: host.removePrefix("server:")
-            Card {
-                Column(Modifier.padding(vertical = 6.dp)) {
-                    Row(Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(host, names[host].orEmpty())) }.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        CiIcon(if (backups) "backup" else "server", 30.dp); Spacer(Modifier.width(4.dp))
+            val hub = LocalHub.current
+            Card(accent = if (down > 0) hub.crit else if (warn > 0) hub.warn else null) {
+                Column(Modifier.padding(vertical = Space.s)) {
+                    Row(Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(host, names[host].orEmpty())) }.padding(horizontal = Space.card, vertical = Space.s),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        CiIcon(if (backups) "backup" else "server", 32.dp); Spacer(Modifier.width(Space.xs))
                         Text(if (backups) "Backups · $hostName" else hostName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         if (down > 0) Pill("$down down", LocalHub.current.crit)
                         if (warn > 0) Pill("$warn warning", LocalHub.current.warn)
@@ -1616,17 +1637,18 @@ fun HealthScreen(vm: AppVm, modifier: Modifier) {
                     }
                     list.sortedBy { it.text("name").lowercase() }.forEach { x ->
                         val st = ciHealth(x)
-                        Row(Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(x.text("key"), x.text("name"), "health")) }.padding(horizontal = 14.dp, vertical = 7.dp),
+                        Row(Modifier.fillMaxWidth().clickable { vm.go(Screen.Ci(x.text("key"), x.text("name"), "health")) }.padding(horizontal = Space.card, vertical = Space.s),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(10.dp).background(stateColor(st), RoundedCornerShape(50)))
-                            Spacer(Modifier.width(12.dp))
+                            Box(Modifier.width(32.dp), contentAlignment = Alignment.Center) { HaloDot(stateColor(st), 6.dp, live = st == "down") }
+                            Spacer(Modifier.width(Space.m))
                             Column(Modifier.weight(1f)) {
                                 Text(x.text("name"), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val what = if (x.optInt("checks") > 0) "${x.optInt("checks")} check${if (x.optInt("checks") == 1) "" else "s"}" else "${x.text("target")}:${x.text("port")} TCP"
                                 Text("$what · ${if (x.text("checked_at").isNotBlank()) since(x.text("checked_at")) else "never"}",
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, fontFamily = FontFamily.Monospace)
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Text(HEALTH_LABEL[st] ?: st, style = MaterialTheme.typography.labelMedium, color = stateColor(st))
+                            Spacer(Modifier.width(Space.s))
+                            Pill(HEALTH_LABEL[st] ?: st, stateColor(st))
                         }
                     }
                 }
@@ -1661,19 +1683,19 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
     val rows = r.data?.rows("rows").orEmpty(); val total = r.data?.optInt("total") ?: 0
     var bulk by remember { mutableStateOf(false) }
     fun apply() { submitted = request(); page = 1; revision++ }
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         if (route.around != null) item { Muted("Incidents on the same server within 30 minutes of ${route.around}") }
         item { SearchBox(query, { query = it }, "Ticket, title, host or monitor") }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 Button(onClick = ::apply) { Text("Search") }
                 TextButton(onClick = { filters = !filters }) { Text(if (filters) "Hide filters" else "Filters") }
             }
         }
         if (filters) item {
             Card {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         OutlinedTextField(service, { service = it.take(120) }, Modifier.weight(1f), label = { Text("Service") }, singleLine = true)
                         OutlinedTextField(server, { server = it.take(120) }, Modifier.weight(1f), label = { Text("Server or IP") }, singleLine = true)
                     }
@@ -1685,7 +1707,7 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
                     ChipRow(listOf("" to "All", "health" to "Health", "kuma" to "Kuma", "wazuh" to "Wazuh", "overseer" to "Overseer", "dispatch" to "Dispatcher"), source) { source = it }
                     ChipRow(listOf("" to "All time", "24h" to "24 hours", "7d" to "7 days", "30d" to "30 days"), period) { period = it }
                     FilterChip(pve, { pve = !pve }, label = { Text("Proxmox VE hosts only") })
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         Button(onClick = ::apply) { Text("Apply") }
                         TextButton(onClick = { query = ""; service = ""; server = ""; severity = ""; source = ""; status = ""; period = ""; pve = false; apply() }) { Text("Clear") }
                     }
@@ -1739,20 +1761,21 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
     val row = r.data?.optJSONObject("incident")
     var wazuhId by rememberSaveable { mutableStateOf<String?>(null) }
     var again by remember { mutableStateOf(false) }
-    CmList(modifier) {
+    CmList(modifier, r.loading, { revision++ }) {
         loadState(r) { revision++ }
         if (row == null && r.data != null) item { Muted(if (r.data?.text("error") == "not found" || r.data?.text("error").isNullOrBlank()) "This ticket could not be found." else r.data!!.text("error")) }
         if (row == null) return@CmList
         item {
             Card {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(Space.card), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(route.ticket, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.weight(1f)); SevPill(row.text("severity"))
                     }
                     Text(row.text("title"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    Text(listOf(row.text("status").words(), "opened ${clock(row.text("opened_at"))}", "updated ${since(row.text("updated_at"))}")
+                    Text(listOf("opened ${clock(row.text("opened_at"))}", "updated ${since(row.text("updated_at"))}")
                         .joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    IncidentStepper(row.text("status"))
                     if (row.text("summary").isNotBlank()) SelectionContainer { Text(row.text("summary"), style = MaterialTheme.typography.bodyMedium) }
                     if (row.text("mitigation_applied_at").isNotBlank()) Text("Temporary mitigation since ${clock(row.text("mitigation_applied_at"))}; the agent checks for a patch every 7 days.",
                         style = MaterialTheme.typography.bodySmall, color = LocalHub.current.warn)
@@ -1766,13 +1789,13 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
         }
         val host = row.text("host"); val service = row.text("service")
         if (host.isNotBlank()) {
-            item { Header("Affected configuration items") }
+            item { SectionHeader("Affected configuration items") }
             if (service.isNotBlank()) item { CiRow("service:$host:$service", service, "Service on ${row.text("server").ifBlank { host }}") { vm.go(Screen.Ci("service:$host:$service", service)) } }
             item { CiRow("server:$host", row.text("server").ifBlank { host }, host) { vm.go(Screen.Ci("server:$host", row.text("server"))) } }
             item {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     FilledTonalButton(onClick = { vm.go(Screen.Blast("server:$host", row.text("opened_at").ifBlank { row.text("updated_at") }.ifBlank { null }, route.ticket)) }) {
-                        Icon(Icons.Outlined.Radar, null, Modifier.size(18.dp)); Text(" Blast at that time")
+                        Icon(Icons.Outlined.Radar, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Blast at that time")
                     }
                     OutlinedButton(onClick = { vm.go(Screen.Incidents(around = route.ticket)) }) { Text("Nearby ±30 min") }
                 }
@@ -1780,21 +1803,25 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
         }
         val d = r.data!!
         val timeline = d.rows("timeline")
-        item { Header("Timeline", "${timeline.size} events") }
-        if (timeline.isEmpty()) item { Muted("No events recorded.") }
-        items(timeline.size, key = { "ev:$it" }) { n -> IncidentEvent(vm, timeline[n]) }
+        item { SectionHeader("Timeline", "${timeline.size} event${if (timeline.size == 1) "" else "s"}") }
+        if (timeline.isEmpty()) item { EmptyState(Icons.Outlined.History, "No events recorded", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+        else item(key = "timeline") {
+            Card { Column(Modifier.padding(Space.card)) {
+                timeline.forEachIndexed { n, e -> IncidentEvent(vm, e, first = n == 0, last = n == timeline.lastIndex) }
+            } }
+        }
         val rel = d.optJSONObject("related") ?: JSONObject()
         listOf("parent" to "Parent incident", "children" to "Carried incidents", "same_check" to "Same check before",
             "same_monitor" to "Same monitor before", "same_bundle" to "Same kind of finding", "same_case" to "Same error before",
             "same_target" to "Same item, other incidents", "nearby" to "Same host, ±30 minutes").forEach { (k, label) ->
             val list = rel.rows(k)
             if (list.isNotEmpty()) {
-                item { Header(label, "${list.size}") }
+                item { SectionHeader(label, "${list.size}") }
                 items(list, key = { "$k:" + it.text("ticket") }) { i -> IncidentCard(vm, i, null) }
             }
         }
         rel.rows("status_page").forEach { s -> item(key = "sp:" + s.text("id")) {
-            Card { Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Card { Column(Modifier.padding(horizontal = Space.card, vertical = Space.gap)) {
                 Text("Status page: " + s.text("title"), style = MaterialTheme.typography.titleSmall)
                 Text(listOf(s.text("state"), s.text("impact"), clock(s.text("started_at"))).filter(String::isNotBlank).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1835,24 +1862,75 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
 
 /** One timeline entry of an incident (opened, analysis, note, dispatch, command, resolved...); a run opens its replay. */
 @Composable
-private fun IncidentEvent(vm: AppVm, e: JSONObject) {
+private fun IncidentEvent(vm: AppVm, e: JSONObject, first: Boolean, last: Boolean) {
     val hub = LocalHub.current
     val kind = e.text("kind")
     val dot = when (kind) { "opened", "escalated" -> hub.crit; "resolved" -> hub.good; "update", "command", "fix" -> hub.warn; else -> MaterialTheme.colorScheme.primary }
     val exec = e.text("exec_id"); val slug = e.text("slug").ifBlank { "dispatcher" }
     var open by rememberSaveable { mutableStateOf(false) }
     val txt = e.text("text"); val long = txt.length > 280 || kind == "command"
-    Row(Modifier.fillMaxWidth().clickable(enabled = long || exec.isNotBlank()) { if (long) open = !open else vm.go(Screen.RunS(slug, exec)) }
-        .padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.padding(top = 5.dp).size(10.dp).background(dot, androidx.compose.foundation.shape.CircleShape))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(listOf(clock(e.text("at")), kind.words(), e.text("actor"), e.text("status").words(), e.text("fix_status").words())
-                .filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (txt.isNotBlank()) SelectionContainer {
-                Text(if (long && !open) txt.lineSequence().first().take(200) + " …" else txt,
-                    style = MaterialTheme.typography.bodyMedium, fontFamily = if (kind == "command") FontFamily.Monospace else null)
+    TimelineEntry(dot, first, last, Modifier.clickable(enabled = long || exec.isNotBlank()) { if (long) open = !open else vm.go(Screen.RunS(slug, exec)) }
+        .animateContentSize(), live = e.text("status") == "running") {
+        Text(listOf(clock(e.text("at")), kind.words(), e.text("actor"), e.text("status").words(), e.text("fix_status").words())
+            .filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (txt.isNotBlank()) SelectionContainer {
+            Text(if (long && !open) txt.lineSequence().first().take(200) + " …" else txt,
+                style = if (kind == "command") MonoStyle else MaterialTheme.typography.bodyMedium)
+        }
+        if (exec.isNotBlank()) TextButton(onClick = { vm.go(Screen.RunS(slug, exec)) }, contentPadding = PaddingValues(0.dp)) {
+            Icon(Icons.Outlined.PlayCircle, null, Modifier.size(16.dp)); Spacer(Modifier.width(Space.s)); Text("Open run #$exec")
+        }
+    }
+}
+
+/** Where an incident stands: Opened -> Investigating -> Identified -> Resolved, mapped from its real status. */
+private data class IncStage(val step: Int, val label: String, val tone: String)
+
+private fun incStage(status: String): IncStage = when (status) {
+    "not_investigated", "" -> IncStage(0, "Not investigated", "warn")
+    "analyzing" -> IncStage(1, "Agent analysing", "live")
+    "agent_error" -> IncStage(1, "Agent failed", "crit")
+    "remediating" -> IncStage(2, "Fix running", "live")
+    "agent_report", "needs_action" -> IncStage(2, status.words(), "warn")
+    "known", "external_outage" -> IncStage(2, status.words(), "neutral")
+    "resolved" -> IncStage(3, "Resolved", "good")
+    else -> IncStage(3, status.words(), "good")   // false_positive, suppressed, benign, blip
+}
+
+private val INC_STEPS = listOf("Opened", "Investigating", "Identified", "Resolved")
+
+@Composable
+private fun IncidentStepper(status: String) {
+    val hub = LocalHub.current
+    val st = incStage(status)
+    val tone = when (st.tone) { "crit" -> hub.crit; "warn" -> hub.warn; "good" -> hub.good; "neutral" -> hub.neutral; else -> MaterialTheme.colorScheme.primary }
+    val done = MaterialTheme.colorScheme.primary
+    val todo = MaterialTheme.colorScheme.outlineVariant
+    Column(Modifier.fillMaxWidth().padding(top = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            INC_STEPS.forEachIndexed { i, _ ->
+                val c = when { i < st.step -> done; i == st.step -> tone; else -> todo }
+                Box(Modifier.size(22.dp).background(if (i <= st.step) c else Color.Transparent, CircleShape)
+                    .border(2.dp, c, CircleShape), contentAlignment = Alignment.Center) {
+                    when {
+                        i < st.step || (i == st.step && st.step == INC_STEPS.lastIndex) ->
+                            Icon(Icons.Outlined.Check, null, Modifier.size(14.dp), tint = onColor(c))
+                        i == st.step && st.tone == "crit" -> Icon(Icons.Outlined.Close, null, Modifier.size(14.dp), tint = onColor(c))
+                        i == st.step -> Box(Modifier.size(8.dp).background(onColor(c), CircleShape))
+                    }
+                }
+                if (i < INC_STEPS.lastIndex) Box(Modifier.weight(1f).padding(horizontal = Space.xs).height(2.dp)
+                    .background(if (i < st.step) done else todo, RoundedCornerShape(Radius.xs)))
             }
-            if (exec.isNotBlank()) TextButton(onClick = { vm.go(Screen.RunS(slug, exec)) }, contentPadding = PaddingValues(0.dp)) { Text("Open run #$exec") }
+        }
+        Row(Modifier.fillMaxWidth()) {
+            INC_STEPS.forEachIndexed { i, l ->
+                val here = i == st.step
+                Text(if (here) st.label else l, Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall, fontWeight = if (here) FontWeight.SemiBold else null,
+                    color = if (here) tone else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2,
+                    textAlign = when (i) { 0 -> TextAlign.Start; INC_STEPS.lastIndex -> TextAlign.End; else -> TextAlign.Center })
+            }
         }
     }
 }

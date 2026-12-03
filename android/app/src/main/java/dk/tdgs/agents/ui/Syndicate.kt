@@ -19,6 +19,12 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -44,11 +50,9 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-// The Syndicate look (web: hub/static/syndicate.js + syndicate.css): a dark control-room panel with the
-// agents on a ring around the Syndex hub, hex avatars, and duty states.
+// The Syndicate look (web: hub/static/syndicate.js + syndicate.css): the agents on a ring around the Syndex hub,
+// hex avatars and duty states. Colours come from the theme (agent series colours, Material roles).
 object Syn {
-    val ops = Color(0xFF0B1B26); val ops2 = Color(0xFF10283A); val ink = Color(0xFFD9EEF2); val dim = Color(0xFF8FB1BA)
-    val wire = Color(0xFF2A4A58); val amber = Color(0xFFFFD27A)
     val short = mapOf("wazuh" to "Wazuh", "kuma" to "Kuma", "matrix" to "Matrix", "dispatcher" to "Dispatcher", "overseer" to "Overseer", "scout" to "Scout")
     val role = mapOf("wazuh" to "Security triage", "kuma" to "Uptime responder", "matrix" to "Chat assistant",
         "dispatcher" to "Fixer you send", "overseer" to "CMDB steward", "scout" to "Night scout")
@@ -87,3 +91,63 @@ fun HexAvatar(a: Agent, size: Int = 40) {
 private fun Color.compositeOver(bg: Color) = Color(
     red = red * alpha + bg.red * (1 - alpha), green = green * alpha + bg.green * (1 - alpha),
     blue = blue * alpha + bg.blue * (1 - alpha), alpha = 1f)
+
+/** Where agent [i] of [n] sits on the ring: angle in radians, the first one at the top, clockwise. */
+internal fun ringAngle(i: Int, n: Int): Double = -PI / 2 + 2 * PI * i / n.coerceAtLeast(1)
+
+/**
+ * The live syndicate map: Syndex in the centre, the agents on a ring in their series colours. An agent with running
+ * work is lit, pulses and has a live connector to the hub; an agent off duty is dimmed.
+ */
+@Composable
+fun SyndicateMap(agents: List<Agent>, modifier: Modifier = Modifier, height: Dp = 232.dp, onAgent: (Agent) -> Unit = {}) {
+    val hub = LocalHub.current
+    val cs = MaterialTheme.colorScheme
+    val t = rememberInfiniteTransition(label = "syn")
+    val pulse by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart), label = "pulse")
+    val flow by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart), label = "flow")
+    val node = 34.dp
+    val hubSize = 58.dp
+    BoxWithConstraints(modifier.fillMaxWidth().height(height)) {
+        val w = maxWidth; val hgt = maxHeight
+        val ringR = (minOf(w, hgt) / 2) - node / 2 - 18.dp
+        Canvas(Modifier.fillMaxSize().semantics { contentDescription = "Syndicate map: " + agents.joinToString { Syn.short(it) + " " + Syn.duty(it).lowercase() } }) {
+            val c = center
+            val r = ringR.toPx()
+            drawCircle(cs.outlineVariant, r, c, style = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 8f))))
+            agents.forEachIndexed { i, a ->
+                val ang = ringAngle(i, agents.size)
+                val p = Offset(c.x + r * cos(ang).toFloat(), c.y + r * sin(ang).toFloat())
+                val col = hub.series(a.color)
+                val working = a.running.isNotEmpty()
+                when {
+                    working -> {
+                        drawLine(col.copy(alpha = 0.55f), c, p, 2.dp.toPx())
+                        val f = Offset(c.x + (p.x - c.x) * flow, c.y + (p.y - c.y) * flow)
+                        drawCircle(col, 3.dp.toPx(), f)
+                        drawCircle(col.copy(alpha = 0.35f * (1 - pulse)), node.toPx() / 2 + 12.dp.toPx() * pulse, p)
+                    }
+                    a.active -> drawLine(cs.outlineVariant, c, p, 1.dp.toPx())
+                }
+                drawCircle(if (a.active || working) col else col.copy(alpha = 0.28f), node.toPx() / 2, p)
+                if (!a.active && !working) drawCircle(cs.outline, node.toPx() / 2, p, style = Stroke(1.dp.toPx()))
+            }
+            drawPath(hexPath(c, hubSize.toPx() / 2 + 6.dp.toPx()), cs.tertiary.copy(alpha = 0.14f))
+            drawPath(hexPath(c, hubSize.toPx() / 2), cs.tertiary)
+        }
+        Icon(Icons.Outlined.Hub, "Syndex", Modifier.align(Alignment.Center).size(26.dp), tint = onColor(cs.tertiary))
+        agents.forEachIndexed { i, a ->
+            val ang = ringAngle(i, agents.size)
+            val x = w / 2 + ringR * cos(ang).toFloat(); val y = hgt / 2 + ringR * sin(ang).toFloat()
+            val col = hub.series(a.color)
+            val lit = a.active || a.running.isNotEmpty()
+            Box(Modifier.offset(x - node / 2, y - node / 2).size(node).clip(CircleShape).clickable { onAgent(a) }, contentAlignment = Alignment.Center) {
+                Icon(agentIcon(a.icon), Syn.short(a), Modifier.size(18.dp), tint = if (lit) onColor(col) else cs.onSurfaceVariant)
+            }
+            val below = sin(ang) > -0.3
+            Text(Syn.short(a), Modifier.width(84.dp).offset(x - 42.dp, if (below) y + node / 2 + 2.dp else y - node / 2 - 18.dp),
+                style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center, maxLines = 1,
+                color = if (a.running.isNotEmpty()) col else if (lit) cs.onSurface else cs.onSurfaceVariant)
+        }
+    }
+}

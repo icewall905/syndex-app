@@ -83,9 +83,13 @@ enum class Btn(val label: String) {
     // Scout findings: approve = keep/add (new) or remove (quiet); dismiss = ignore (new) or keep (quiet)
     ScoutKeepNew("Keep it"), ScoutAdd("Add to CMDB"), ScoutIgnore("Ignore device"), ScoutRemove("Remove"), ScoutRemoveNow("Remove now"),
     ScoutKeep("Keep it"), ScoutWatch("Keep watching"), ScoutExpected("Expected"), ScoutQuiet("Quiet 7 days"), Cmdb("Open in CMDB"),
-    Reanalyze("Re-investigate"), TryFix("Try another fix"), WWatch("Watch for a patch"), ApproveSaved("Approve and run"),
+    Reanalyze("Re-investigate"), TryFix("Try another fix"), WWatch("Watch for a patch"), ApproveSaved("Approve and run"), DismissSaved("Dismiss plan"),
     // Wazuh bundle: one decision for every member (wazuh_bulk in the hub's sql/wazuh_agent.sql)
-    BWatch("Watch all for a patch"), BReanalyze("Re-investigate all"), BSnooze("Snooze all 1 day"), BKnown("Known issue (all)"), BFp("Not an issue (all)");
+    BWatch("Watch all for a patch"), BReanalyze("Re-investigate all"), BSnooze("Snooze all 1 day"), BKnown("Known issue (all)"), BFp("Not an issue (all)"),
+    // Health incident: hide it from the Inbox for a while, or until it recovers (lab_health_action in the hub's sql/health.sql)
+    HSnoozeDay("Snooze 1 day"), HSnoozeWeek("Snooze 7 days"), HIgnore("Ignore");
+    /** Days a health snooze button hides the incident for; 0 = ignore until it recovers; null = not a health snooze. */
+    val healthDays get() = when (this) { HSnoozeDay -> 1; HSnoozeWeek -> 7; HIgnore -> 0; else -> null }
     val scoutDecision get() = when (this) { ScoutKeepNew, ScoutAdd, ScoutRemove, ScoutRemoveNow, ScoutExpected -> "approve"; ScoutIgnore, ScoutKeep, ScoutWatch, ScoutQuiet -> "dismiss"; else -> null }
 }
 data class Described(val tone: Tone, val need: String, val suggestion: String?, val suggestCommand: String?, val buttons: List<Btn>, val hint: String? = null)
@@ -113,7 +117,7 @@ fun describe(x: Attention): Described {
         val check = x.check?.let { " Check “$it”" + (x.checkKind?.let { k -> " ($k)" } ?: "") + (x.host?.let { h -> " on $h" } ?: "") + "." } ?: ""
         val ticket = x.ticket?.let { " $it." } ?: ""
         return Described(Tone.Crit, "$what$hint$check$ticket", null, null,
-            listOf(Btn.Ack, Btn.Dispatch, Btn.Cmdb))
+            listOf(Btn.Dispatch, Btn.Ack, Btn.Cmdb, Btn.HSnoozeDay, Btn.HSnoozeWeek, Btn.HIgnore))
     }
     if (x.slug == "scout" && x.kind?.startsWith("scout_") == true) { // a failed Scout run falls through to the generic run failure
         val d = x.raw.optJSONObject("scout")
@@ -171,7 +175,7 @@ fun describe(x: Attention): Described {
     if (x.slug == "kuma") {
     x.raw.optJSONObject("saved_plan")?.let { p ->
         return Described(Tone.Crit, "A repair plan was ready ${ago(parseTime(p.str("at")))} on ${p.str("host") ?: x.host ?: "?"}, but nobody approved it within the time limit. Approve and run starts this exact script now; it re-checks its preconditions first and stops if anything changed.",
-            p.str("plan")?.let { short(it, 600) }, p.str("command"), listOf(Btn.ApproveSaved, Btn.Reanalyze, Btn.SnoozeWeek, Btn.Open))
+            p.str("plan")?.let { short(it, 600) }, p.str("command"), listOf(Btn.ApproveSaved, Btn.DismissSaved, Btn.Open))
     }
         val up = x.nowUp == true
         val mon = x.monitor ?: x.host ?: "the monitor"

@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Syndex</string>
+    <string name="widget_desc">What needs you, and what is down</string>
+    <string name="widget_tap">Tap to open</string>
 </resources>

@@ -73,11 +73,14 @@ fun SyndexTheme(prefs: Prefs, content: @Composable () -> Unit) {
     val hub = when (pal.id) {
         "syndex-night" -> HubColors(true, Color(0xFF2FBF2F), Color(0xFFFAB219), Color(0xFFE66767), Color(0xFF5D5C57), Color(0xFF0A0B0C), Color(0xFFD7DAE0), Color(0xFF8B919C), Color(0xFFEC835A))
         "syndex-day" -> HubColors(false, Color(0xFF0CA30C), Color(0xFFC98500), Color(0xFFD03B3B), Color(0xFFA8A69F), Color(0xFF101113), Color(0xFFD7DAE0), Color(0xFF8B919C), Color(0xFFD9692F))
-        else -> HubColors(isDark, Color(pal.good), Color(pal.warn), Color(pal.crit), Color(pal.neutral), Color(0xFF0A0B0C), Color(0xFFD7DAE0), Color(0xFF8B919C), Color(pal.serious),
+        // terminal: a shade below the palette's page in dark mode (keeps the palette's hue), deep ink in light mode
+        else -> HubColors(isDark, Color(pal.good), Color(pal.warn), Color(pal.crit), Color(pal.neutral),
+            if (isDark) lerp(Color(pal.page), Color.Black, 0.45f) else lerp(Color(pal.ink), Color.Black, 0.55f),
+            if (isDark) Color(pal.ink) else Color(0xFFE3E6EB), if (isDark) Color(pal.muted) else Color(0xFF9AA1AC), Color(pal.serious),
             palette = (1..8).associate { "--s$it" to pal.series[it - 1] } + ("--neutral" to pal.neutral))
     }
     androidx.compose.runtime.CompositionLocalProvider(LocalHub provides hub) {
-        MaterialTheme(colorScheme = scheme, content = content)
+        MaterialTheme(colorScheme = scheme, typography = SyndexTypography, shapes = SyndexShapes, content = content)
     }
 }
 

@@ -106,5 +106,15 @@ class Api(private val prefs: Prefs) {
     suspend fun tokens(): JSONObject = call("/api/tokens")
     suspend fun tokenOp(vararg kv: Pair<String, Any?>): JSONObject = call("/api/tokens", obj(*kv))
 
+    /** Settings > ntfy: GET config, POST op (admins). */
+    suspend fun ntfy(): JSONObject = call("/api/ntfy")
+    suspend fun ntfyOp(vararg kv: Pair<String, Any?>): JSONObject = call("/api/ntfy", obj(*kv))
+
+    /** Security page header numbers (GET /wazuh/api/stats). */
+    suspend fun wazuhStats(): JSONObject = call("/wazuh/api/stats")
+
+    /** GET /api/metrics?<query>, e.g. "metric=agents" or "agent=x&window=24h". */
+    suspend fun metrics(query: String): JSONObject = call("/api/metrics" + if (query.isNotEmpty()) "?$query" else "")
+
     private fun obj(vararg kv: Pair<String, Any?>) = JSONObject().apply { kv.forEach { (k, v) -> put(k, v ?: JSONObject.NULL) } }
 }

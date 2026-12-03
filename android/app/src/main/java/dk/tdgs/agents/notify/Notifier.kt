@@ -74,7 +74,7 @@ object Notifier {
 
     private fun base(ctx: Context, ch: String) = NotificationCompat.Builder(ctx, ch)
         .setSmallIcon(R.drawable.ic_notif)
-        .setColor(0xFF3987E5.toInt())
+        .setColor(0xFF0E8A93.toInt()) // Syndex teal (tertiary), readable on light and dark shades
         .setAutoCancel(true)
 
     private fun post(ctx: Context, id: Int, n: android.app.Notification) {

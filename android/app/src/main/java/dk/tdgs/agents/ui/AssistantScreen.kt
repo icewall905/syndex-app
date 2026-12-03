@@ -1,5 +1,16 @@
 package dk.tdgs.agents.ui
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -97,6 +108,8 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
     var sending by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
@@ -142,9 +155,18 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
         }
     }
 
+    if (renaming) PromptDialog("Rename chat", "A short title that says what this chat is about.", chat?.title ?: "Title", "Rename", needText = true) { t ->
+        renaming = false
+        val c = chat
+        if (t != null && c != null) scope.launch {
+            try { chat = parseAsChat(vm.api.assistantOp("op" to "rename", "id" to c.id, "title" to t)); loadList() }
+            catch (e: Exception) { vm.snack("Could not rename: ${e.message}", true) }
+        }
+    }
+
     Column(modifier.fillMaxSize().imePadding()) {
         // chat picker + actions
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = Space.s, vertical = Space.xs), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) {
                 TextButton({ menu = true }) {
                     Text(chat?.title ?: "Assistant", maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, false))
@@ -162,13 +184,20 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
                 val c = chat ?: return@IconButton
                 scope.launch { try { chat = parseAsChat(vm.api.assistantOp("op" to "refresh", "id" to c.id)) } catch (e: Exception) { vm.snack("${e.message}", true) } }
             }, enabled = chat != null && chat?.busy != true) { Icon(Icons.Outlined.Refresh, "Refresh snapshot") }
-            IconButton({ confirmDelete = true }, enabled = chat != null) { Icon(Icons.Outlined.Delete, "Delete chat") }
+            Box {
+                IconButton({ more = true }, enabled = chat != null) { Icon(Icons.Outlined.MoreVert, "Chat actions") }
+                DropdownMenu(more, { more = false }) {
+                    DropdownMenuItem(text = { Text("Rename chat") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { more = false; renaming = true })
+                    DropdownMenuItem(text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) }, onClick = { more = false; confirmDelete = true })
+                }
+            }
         }
         chat?.takeIf { it.tokens > 0 }?.let {
-            Text("Expert · ~${it.tokens / 1000}k tokens · snapshot ${it.taken.drop(11).take(5)}", Modifier.padding(horizontal = 16.dp),
+            Text("Expert · ~${it.tokens / 1000}k tokens · snapshot ${it.taken.drop(11).take(5)}", Modifier.padding(horizontal = Space.l),
                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        error?.let { Text(it, Modifier.padding(16.dp), color = LocalHub.current.crit) }
+        error?.let { ErrorState(it, Modifier.padding(Space.l)) }
 
         val c = chat
         val loading = c?.busy == true && c.job?.status in setOf("loading", "warming")
@@ -178,8 +207,8 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
                 else LoadingExpert(c.job?.stage ?: "", c.job?.started ?: now, now)
             }
         } else {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = Space.m, vertical = Space.m),
+                verticalArrangement = Arrangement.spacedBy(Space.l)) {
                 items(c.messages) { m -> AsBubble(m) }
                 if (c.busy) item {
                     if (loading) LoadingExpert(c.job?.stage ?: "", c.job?.started ?: now, now)
@@ -187,7 +216,7 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().padding(Space.s), verticalAlignment = Alignment.Bottom) {
             OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { Text("Ask about the lab, or ask it to fix something…") },
                 maxLines = 6, enabled = c != null && !c.busy && c.tokens > 0)
             FilledIconButton({
@@ -199,7 +228,7 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
                     catch (e: Exception) { vm.snack("${e.message}", true) }
                     sending = false
                 }
-            }, Modifier.padding(start = 6.dp, bottom = 4.dp), enabled = !sending && c != null && !c.busy && c.tokens > 0 && text.isNotBlank()) {
+            }, Modifier.padding(start = Space.s - Space.xxs, bottom = Space.xs), enabled = !sending && c != null && !c.busy && c.tokens > 0 && text.isNotBlank()) {
                 Icon(Icons.AutoMirrored.Filled.Send, "Send")
             }
         }
@@ -208,9 +237,9 @@ fun AssistantScreen(vm: AppVm, modifier: Modifier) {
 
 @Composable
 private fun LoadingExpert(stage: String, started: Long, now: Long) {
-    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        CircularProgressIndicator(color = LocalHub.current.series("--s4"))
-        Text("Loading expert...", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxWidth().padding(Space.xl), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.gap)) {
+        CircularProgressIndicator(color = MaterialTheme.colorScheme.tertiary)
+        Text("Loading expert...", style = MaterialTheme.typography.titleMedium)
         Text(stage.ifBlank { "Reading the lab" } + " · " + dur((now - started) / 1000), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Text("Live state, CMDB, health checks, incidents and the homelab docs go into its context. The first answer takes a while; later ones are quicker.",
@@ -218,40 +247,64 @@ private fun LoadingExpert(stage: String, started: Long, now: Long) {
     }
 }
 
+/** Small round avatar in front of the assistant's messages. */
+@Composable
+private fun AsAvatar() {
+    val c = MaterialTheme.colorScheme.tertiary
+    Box(Modifier.size(28.dp).background(c.copy(alpha = 0.16f), CircleShape), contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.SmartToy, "Assistant", Modifier.size(16.dp), tint = c)
+    }
+}
+
+private val asShape = RoundedCornerShape(Radius.card, Radius.card, Radius.card, Radius.xs)
+private val userShape = RoundedCornerShape(Radius.card, Radius.card, Radius.xs, Radius.card)
+
 @Composable
 private fun Thinking(secs: Long) {
     val a by rememberInfiniteTransition(label = "t").animateFloat(0.3f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "a")
-    Column {
-        Box(Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text("thinking · ${dur(secs)}", Modifier.alpha(a), style = MaterialTheme.typography.bodyMedium)
+    Row(verticalAlignment = Alignment.Top) {
+        AsAvatar(); Spacer(Modifier.width(Space.s))
+        Column {
+            Box(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow, asShape).padding(horizontal = Space.l - Space.xxs, vertical = Space.gap)) {
+                Text("thinking · ${dur(secs)}", Modifier.alpha(a), style = MaterialTheme.typography.bodyMedium)
+            }
+            if (secs > 45) Text("Working through tools. If it asked to change something, approve it in Needs you.",
+                Modifier.padding(top = Space.xs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (secs > 45) Text("Working through tools. If it asked to change something, approve it in Needs you.",
-            Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun AsBubble(m: AsMsg) {
-    val h = LocalHub.current
+    val cs = MaterialTheme.colorScheme
     val meta = listOfNotNull(m.at?.let { ago(it) }, m.ms.takeIf { it > 0 }?.let { "%.1f s".format(it / 1000.0) }).joinToString(" · ")
     when (m.role) {
-        "user" -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        "user" -> Column(Modifier.fillMaxWidth().padding(start = Space.xxl), horizontalAlignment = Alignment.End) {
             SelectionContainer {
-                Text(m.text, Modifier.widthIn(max = 520.dp).background(h.series("--s4").copy(alpha = 0.16f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
-                    .padding(horizontal = 13.dp, vertical = 9.dp), style = MaterialTheme.typography.bodyMedium)
+                Text(m.text, Modifier.widthIn(max = 520.dp).background(cs.primaryContainer, userShape)
+                    .padding(horizontal = Space.l - Space.xxs, vertical = Space.gap), style = MaterialTheme.typography.bodyMedium, color = cs.onPrimaryContainer)
             }
-            Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (meta.isNotEmpty()) Text(meta, Modifier.padding(top = Space.xs), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
         }
-        "event" -> Text("— ${m.text} —", Modifier.fillMaxWidth(), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        else -> Column(Modifier.fillMaxWidth()) {
-            if (m.greeting) Text("EXPERT READY", style = MaterialTheme.typography.labelSmall, color = h.series("--s4"), fontWeight = FontWeight.Bold)
-            Box(Modifier.background(if (m.role == "error") h.crit.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerHigh,
-                RoundedCornerShape(14.dp, 14.dp, 14.dp, 4.dp)).padding(horizontal = 14.dp, vertical = 10.dp)) {
-                if (m.role == "error") Text("Something went wrong. ${m.text}", style = MaterialTheme.typography.bodyMedium) else Markdown(m.text)
+        "event" -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            HorizontalDivider(Modifier.weight(1f), color = cs.outlineVariant)
+            Text(m.text, Modifier.padding(horizontal = Space.m), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+            HorizontalDivider(Modifier.weight(1f), color = cs.outlineVariant)
+        }
+        else -> Row(Modifier.fillMaxWidth().padding(end = Space.l), verticalAlignment = Alignment.Top) {
+            AsAvatar(); Spacer(Modifier.width(Space.s))
+            Column(Modifier.weight(1f)) {
+                if (m.greeting) Overline("Expert ready", color = cs.tertiary, modifier = Modifier.padding(bottom = Space.xs))
+                val err = m.role == "error"
+                Box(Modifier.background(if (err) cs.errorContainer else cs.surfaceContainerLow, asShape).padding(horizontal = Space.l - Space.xxs, vertical = Space.gap)) {
+                    if (err) Row(verticalAlignment = Alignment.Top) {
+                        Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(18.dp), tint = cs.error); Spacer(Modifier.width(Space.s))
+                        Text("Something went wrong. ${m.text}", style = MaterialTheme.typography.bodyMedium, color = cs.onErrorContainer)
+                    } else Markdown(m.text)
+                }
+                if (m.steps.isNotEmpty()) Steps(m.steps)
+                if (meta.isNotEmpty()) Text(meta, Modifier.padding(top = Space.xs), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
             }
-            if (m.steps.isNotEmpty()) Steps(m.steps)
-            Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -260,9 +313,14 @@ private fun AsBubble(m: AsMsg) {
 private fun Steps(steps: List<AsStep>) {
     var open by remember { mutableStateOf(false) }
     val h = LocalHub.current
-    Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("${if (open) "▾" else "▸"} ${steps.size} tool call${if (steps.size > 1) "s" else ""}: ${steps.map { it.tool }.distinct().take(4).joinToString(", ")}",
-            Modifier.clickable { open = !open }.padding(vertical = 2.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(Modifier.padding(top = Space.xs).animateContentSize(), verticalArrangement = Arrangement.spacedBy(Space.s - Space.xxs)) {
+        Row(Modifier.clickable { open = !open }.padding(vertical = Space.xxs), verticalAlignment = Alignment.CenterVertically) {
+            Icon(if (open) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight, if (open) "Hide tool calls" else "Show tool calls",
+                Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(Space.xs))
+            Text("${steps.size} tool call${if (steps.size > 1) "s" else ""}: ${steps.map { it.tool }.distinct().take(4).joinToString(", ")}",
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         if (open) steps.forEachIndexed { i, s ->
             val inp = try { JSONObject(s.input) } catch (e: Exception) { null }
             val cmd = inp?.optString("command")?.takeIf { it.isNotBlank() }

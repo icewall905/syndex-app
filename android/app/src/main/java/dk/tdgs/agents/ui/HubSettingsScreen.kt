@@ -20,6 +20,34 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.CancellationException
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -79,12 +107,39 @@ val HUB_SECTIONS = listOf(
         "Which model each agent uses, and how many calls a role may run at once. Low priority roles wait while any other role has a call running, so a background agent never takes the endpoint from the ones that matter.", admin = true),
     HubSection("maintenance", "Maintenance window", "Pause automatic runs",
         "Pause automatic agent runs during backups and updates. Enter times in 24-hour format (HH:MM), using Copenhagen local time. The window can cross midnight."),
+    HubSection("ntfy", "ntfy notifications", "Push a summary to an ntfy topic",
+        "Get a summary when new approvals or Inbox items need your attention.", admin = true),
     HubSection("accounts", "Accounts", "Who can sign in",
         "Who can sign in to Syndex and this app. Admins can do everything; view-only accounts can look but not approve, change or run anything.", admin = true),
     HubSection("tokens", "API tokens", "For scripts and MCP",
         "For shell agents and scripts: send Authorization: Bearer <token> to the /api/... endpoints, or add Syndex as an MCP server at /mcp. Read tokens see everything but change nothing; write tokens can also dispatch, acknowledge, add notes and close findings. No token can approve a repair plan or change settings or accounts.", admin = true),
     HubSection("me", "My account", "Role, password", ""),
 )
+
+/** Leading icon and tint of a settings section (the web uses the agent's icon and colour). */
+fun hubSectionIcon(key: String): ImageVector = when (key) {
+    "scout" -> Icons.Outlined.Radar
+    "overseer" -> Icons.Outlined.Hub
+    "kuma" -> Icons.Outlined.MonitorHeart
+    "wazuh" -> Icons.Outlined.Shield
+    "wiki" -> Icons.AutoMirrored.Outlined.MenuBook
+    "llm" -> Icons.Outlined.Memory
+    "maintenance" -> Icons.Outlined.Build
+    "ntfy" -> Icons.Outlined.NotificationsActive
+    "accounts" -> Icons.Outlined.Group
+    "tokens" -> Icons.Outlined.Key
+    else -> Icons.Outlined.Person
+}
+
+@Composable
+fun hubSectionTint(key: String): Color {
+    val h = LocalHub.current
+    return when (key) {
+        "scout" -> h.series("--s7"); "overseer" -> h.series("--s1"); "kuma" -> h.series("--s3"); "wazuh" -> h.series("--s2")
+        "wiki" -> h.series("--s6"); "llm" -> h.series("--s5"); "maintenance" -> h.series("--s4"); "ntfy" -> h.series("--s8")
+        else -> MaterialTheme.colorScheme.tertiary
+    }
+}
 
 private val ROLES = listOf("admin" to "Admin", "viewer" to "View only")
 private val TIME_RE = Regex("^([01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -118,6 +173,7 @@ fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit, onSearch: 
                 "accounts" -> if (admin) vm.api.users() else null
                 "llm" -> if (admin) vm.api.llm() else null
                 "tokens" -> if (admin) vm.api.tokens() else null
+                "ntfy" -> if (admin) vm.api.ntfy() else null
                 "me" -> null
                 else -> vm.api.settings()
             }
@@ -130,26 +186,41 @@ fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit, onSearch: 
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             actions = { SearchAction(onSearch); IconButton(onClick = { reload++ }) { Icon(Icons.Filled.Refresh, "Reload") } })
     }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (sec.lede.isNotBlank()) Text(sec.lede, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            err?.let { Text("Could not load: $it", color = LocalHub.current.crit) }
+        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(ScreenPad),
+            verticalArrangement = Arrangement.spacedBy(Space.gap)) {
+            if (loading && me != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (sec.lede.isNotBlank()) Row(verticalAlignment = Alignment.Top) {
+                IconTile(hubSectionIcon(sec.key), hubSectionTint(sec.key), size = 40.dp)
+                Spacer(Modifier.width(Space.m))
+                Text(sec.lede, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            err?.let { ErrorState("Could not load: $it") { reload++ } }
+            if (me == null && loading) SkeletonList(3)
             val m = me ?: return@Column
             val ro = m.optString("role") != "admin" || m.optString("user").startsWith("token:")
-            if (ro && sec.key != "me") Panel { Text("This is a view-only account: you can see every setting, but only an admin can change them.", style = MaterialTheme.typography.bodyMedium) }
+            if (ro && sec.admin) {
+                EmptyState(Icons.Outlined.Lock, "Admins only", "Ask an admin if you need to change this.", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                return@Column
+            }
+            if (ro && sec.key != "me") SyndexCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Visibility, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.width(Space.m))
+                    Text("This is a view-only account: you can see every setting, but only an admin can change them.", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
             when (sec.key) {
                 "me" -> MyAccount(vm, m)
                 "accounts" -> if (!ro) data?.let { Accounts(vm, m, it.optJSONArray("users").objs()) { j -> data = j } }
                 "tokens" -> if (!ro) data?.let { Tokens(vm, it.optJSONArray("tokens").objs()) { reload++ } }
                 "llm" -> if (!ro) data?.let { AiModels(vm, it) { j -> data = j } }
+                "ntfy" -> if (!ro) data?.let { Ntfy(vm, it) { j -> data = j } }
                 else -> data?.let { d ->
                     if (sec.key == "scout") ScoutBar(vm, d.optJSONObject("scout"), ro) { reload++ }
                     val rows = d.optJSONArray("settings").objs().filter { it.optString("section") == sec.key }
-                    if (rows.isEmpty() && !loading) Empty("No settings here.")
+                    if (rows.isEmpty() && !loading) EmptyState(Icons.Outlined.Tune, "No settings here")
                     rows.forEach { SettingRow(vm, it, ro) { reload++ } }
                 }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -157,8 +228,16 @@ fun HubSettingsScreen(vm: AppVm, section: String, onBack: () -> Unit, onSearch: 
 /* ---------------------------------------------------------------- agent settings (lab_syndex_setting) */
 
 @Composable
-private fun RowStatus(status: Pair<Boolean, String>?) {
-    status?.let { (ok, t) -> Text(t, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = if (ok) LocalHub.current.good else LocalHub.current.crit) }
+internal fun RowStatus(status: Pair<Boolean, String>?) {
+    val (ok, t) = status ?: return
+    val busy = ok && t.endsWith("…")
+    val tone = when { busy -> MaterialTheme.colorScheme.onSurfaceVariant; ok -> LocalHub.current.good; else -> LocalHub.current.crit }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = tone)
+        else Icon(if (ok) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = tone)
+        Spacer(Modifier.width(Space.s))
+        Text(t, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = tone)
+    }
 }
 
 private fun valueText(kind: String, v: Any?, opts: JSONObject?): String = when {
@@ -196,7 +275,7 @@ private fun SettingRow(vm: AppVm, s: JSONObject, ro: Boolean, saved: () -> Unit)
     }
 
     Panel {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(s.optString("label"), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
@@ -210,14 +289,14 @@ private fun SettingRow(vm: AppVm, s: JSONObject, ro: Boolean, saved: () -> Unit)
                     if (ro) Text(valueText(kind, value, opts), fontWeight = FontWeight.SemiBold)
                     else Chips(choices, value?.toString() ?: "") { c -> if (c != value?.toString()) { value = c; save(c) } }
                 }
-                "int" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                "int" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(text, { text = it.filter { c -> c.isDigit() || c == '-' } }, singleLine = true, enabled = !ro, modifier = Modifier.weight(1f),
                         supportingText = opts?.let { o -> if (o.has("min") && o.has("max")) ({ Text("${o.optInt("min")}–${o.optInt("max")}") }) else null },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { if (dirty) save(text.toIntOrNull() ?: text) }))
                     if (!ro) Button(onClick = { save(text.toIntOrNull() ?: text) }, enabled = dirty && !busy) { Text("Save") }
                 }
-                "time" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                "time" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(text, { text = it.take(5) }, singleLine = true, enabled = !ro, modifier = Modifier.weight(1f), placeholder = { Text("HH:MM") },
                         isError = text.isNotEmpty() && !TIME_RE.matches(text),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
@@ -228,7 +307,7 @@ private fun SettingRow(vm: AppVm, s: JSONObject, ro: Boolean, saved: () -> Unit)
                     OutlinedTextField(text, { text = it; if (status?.second == "Saved") status = null }, enabled = !ro, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 8,
                         placeholder = { Text(if (kind == "cidrs") "198.51.100.0/24" else "one per line") },
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
-                    if (!ro) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!ro) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                         Button(onClick = { save(JSONArray(text.split(Regex("[\\n,]+")).map { it.trim() }.filter { it.isNotEmpty() })) }, enabled = dirty && !busy) { Text("Save list") }
                         if (dirty) Text("Not saved yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -266,7 +345,7 @@ private fun ScoutBar(vm: AppVm, b: JSONObject?, ro: Boolean, refresh: () -> Unit
         Text(last, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
         Text(if (b.str("next_run").isNotBlank()) "Next nightly run ${ago(parseTime(b.str("next_run")))}." else "Nightly run is off.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (!ro) Button(enabled = !running && status?.second != "Starting…", modifier = Modifier.padding(top = 8.dp), onClick = {
+        if (!ro) Button(enabled = !running && status?.second != "Starting…", modifier = Modifier.padding(top = Space.s), onClick = {
             status = true to "Starting…"
             scope.launch {
                 status = try { vm.api.act("action" to "scout_run"); true to "Scout started. It takes a minute or two; findings appear in Needs you." }
@@ -300,16 +379,22 @@ private fun Accounts(vm: AppVm, me: JSONObject, users: List<JSONObject>, update:
     users.forEach { u ->
         val name = u.optString("name"); val self = name == me.optString("user"); val owner = u.optBoolean("owner"); val lock = owner || self
         Panel {
-            Text(name + (if (owner) "  · owner" else "") + (if (self) "  · you" else ""), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                IconTile(if (u.optString("role") == "admin") Icons.Outlined.AdminPanelSettings else Icons.Outlined.Person,
+                    if (u.optString("role") == "admin") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, size = 32.dp)
+                Text(name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f, fill = false))
+                if (owner) Pill("owner", MaterialTheme.colorScheme.tertiary)
+                if (self) Pill("you", MaterialTheme.colorScheme.primary)
+            }
             Text(if (owner) "Signs in with the password in the hub's .env. Always an admin."
                 else "${if (u.str("last_login").isNotBlank()) "Last signed in " + ago(parseTime(u.str("last_login"))) else "Has not signed in yet"} · added ${ago(parseTime(u.str("created_at")))}" +
                     (if (u.str("created_by").isNotBlank()) " by ${u.str("created_by")}" else ""),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(Space.s))
             if (lock) Text(ROLES.toMap()[u.optString("role")] ?: u.optString("role"), fontWeight = FontWeight.SemiBold)
             else {
                 Chips(ROLES, u.optString("role")) { r -> if (r != u.optString("role")) op(name, "$name is now ${ROLES.toMap()[r]?.lowercase()}. They need to sign in again.", "op" to "role", "name" to name, "role" to r) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedButton(onClick = { reset = name }) { Text("Reset password") }
                     OutlinedButton(onClick = { confirm = name }) { Text("Remove", color = LocalHub.current.crit) }
                 }
@@ -325,11 +410,11 @@ private fun Accounts(vm: AppVm, me: JSONObject, users: List<JSONObject>, update:
         Text("Add an account", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
         Text("Give them the username and password. They sign in on the web or in this app, and can change the password under My account.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.s), modifier = Modifier.padding(top = Space.s)) {
             OutlinedTextField(nName, { nName = it.lowercase().trim() }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 isError = nName.isNotEmpty() && !NAME_RE.matches(nName), supportingText = { Text("2-32 lowercase letters, digits, dot, dash or underscore") })
             Chips(ROLES, nRole) { nRole = it }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 OutlinedTextField(nPw, { nPw = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.weight(1f),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace))
                 OutlinedButton(onClick = { nPw = newPassword() }) { Text("Generate") }
@@ -361,7 +446,7 @@ private fun Accounts(vm: AppVm, me: JSONObject, users: List<JSONObject>, update:
             text = {
                 Column {
                     Text("At least 8 characters. They are signed out everywhere and use this one from now on.", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(Space.gap))
                     OutlinedTextField(pw, { pw = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace))
                 }
             },
@@ -387,22 +472,26 @@ private fun Tokens(vm: AppVm, toks: List<JSONObject>, refresh: () -> Unit) {
         val cmd = "claude mcp add --scope user --transport http syndex ${vm.prefs.baseUrl}/mcp --header \"Authorization: Bearer ${t.optString("token")}\""
         Panel(accent = LocalHub.current.good) {
             Text("Token ${t.optString("name")}: copy it now, it is not shown again", fontWeight = FontWeight.SemiBold)
-            Text(t.optString("token"), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(t.optString("token"), style = MonoStyle, modifier = Modifier.padding(vertical = Space.s))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 OutlinedButton(onClick = { copy(ctx, t.optString("token")); status = true to "Token copied" }) { Text("Copy token") }
                 OutlinedButton(onClick = { copy(ctx, cmd); status = true to "Command copied" }) { Text("Copy MCP command") }
             }
         }
     }
-    if (toks.isEmpty()) Empty("No tokens yet.")
+    if (toks.isEmpty()) EmptyState(Icons.Outlined.Key, "No tokens yet", "Make one below for scripts or an MCP client.")
     toks.forEach { t ->
         val name = t.optString("name")
         Panel {
-            Text("$name  · ${scopes.toMap()[t.optString("scope")] ?: t.optString("scope")}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                IconTile(Icons.Outlined.Key, if (t.optString("scope") == "write") LocalHub.current.warn else MaterialTheme.colorScheme.primary, size = 32.dp)
+                Text(name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f, fill = false), fontFamily = FontFamily.Monospace)
+                Pill(scopes.toMap()[t.optString("scope")] ?: t.optString("scope"), if (t.optString("scope") == "write") LocalHub.current.warn else MaterialTheme.colorScheme.primary)
+            }
             Text("${if (t.str("last_used").isNotBlank()) "Last used " + ago(parseTime(t.str("last_used"))) else "Not used yet"} · made ${ago(parseTime(t.str("created_at")))}" +
                 (if (t.str("created_by").isNotBlank()) " by ${t.str("created_by")}" else ""),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedButton(onClick = { confirm = name }, modifier = Modifier.padding(top = 6.dp)) { Text("Revoke", color = LocalHub.current.crit) }
+            OutlinedButton(onClick = { confirm = name }, modifier = Modifier.padding(top = Space.s)) { Text("Revoke", color = LocalHub.current.crit) }
         }
     }
     var nName by remember { mutableStateOf("") }
@@ -410,7 +499,7 @@ private fun Tokens(vm: AppVm, toks: List<JSONObject>, refresh: () -> Unit) {
     Panel {
         Text("New token", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
         Text("The token is shown once.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.s), modifier = Modifier.padding(top = Space.s)) {
             OutlinedTextField(nName, { nName = it.lowercase().trim() }, label = { Text("Name, e.g. claude-laptop") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 isError = nName.isNotEmpty() && !NAME_RE.matches(nName))
             Chips(scopes, nScope) { nScope = it }
@@ -457,7 +546,7 @@ private fun MyAccount(vm: AppVm, me: JSONObject) {
     Panel {
         Text("Change password", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
         Text("At least 8 characters. Your other sign-ins (the web, another phone) need the new one.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.s), modifier = Modifier.padding(top = Space.s)) {
             OutlinedTextField(cur, { cur = it }, label = { Text("Current password") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                 visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
             OutlinedTextField(pw, { pw = it }, label = { Text("New password") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -475,7 +564,6 @@ private fun MyAccount(vm: AppVm, me: JSONObject) {
             RowStatus(status)
         }
     }
-    HorizontalDivider()
 }
 
 /** Settings > AI models (hub /api/llm): primary / fallback model per role, and its concurrency limits (set_limits). */
@@ -496,17 +584,17 @@ private fun AiModels(vm: AppVm, d: JSONObject, update: (JSONObject) -> Unit) {
         }
         fun limits() = run("op" to "set_limits", "role" to slug, "max_concurrent" to (maxc.toIntOrNull() ?: 0), "low_priority" to low, "queue_seconds" to (wait.toIntOrNull() ?: 600))
         Panel {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Text(r.str("label"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text("syndex-$slug · ${r.str("help")}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 ModelPick("Primary", r.str("primary"), names, allowNone = false) { run("op" to "set_role", "role" to slug, "primary" to it, "fallback" to r.str("fallback").ifBlank { null }) }
                 ModelPick("Fallback", r.str("fallback"), names, allowNone = true) { run("op" to "set_role", "role" to slug, "primary" to r.str("primary"), "fallback" to it) }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(maxc, { maxc = it.filter(Char::isDigit).take(2) }, Modifier.width(96.dp), label = { Text("At once") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                     OutlinedTextField(wait, { wait = it.filter(Char::isDigit).take(4) }, Modifier.width(110.dp), label = { Text("Wait (s)") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    Row(verticalAlignment = Alignment.CenterVertically) { Switch(low, { low = it; limits() }); Spacer(Modifier.width(6.dp)); Text("Low priority", style = MaterialTheme.typography.bodySmall) }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Switch(low, { low = it; limits() }); Spacer(Modifier.width(Space.s)); Text("Low priority", style = MaterialTheme.typography.bodySmall) }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { limits() }) { Text("Save limits") }
@@ -514,7 +602,7 @@ private fun AiModels(vm: AppVm, d: JSONObject, update: (JSONObject) -> Unit) {
                         status = "Asking the model…"
                         status = try { val t = vm.api.llmOp("op" to "test", "role" to slug); if (t.optBoolean("ok")) "Answered in ${t.optInt("ms") / 1000.0} s" else t.optString("error") } catch (e: Exception) { e.message ?: "Failed" }
                     } }) { Text("Test") }
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(Space.s))
                     Text(listOfNotNull(status.ifBlank { null }, r.optInt("in_flight").takeIf { it > 0 }?.let { "$it running" }).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -522,19 +610,19 @@ private fun AiModels(vm: AppVm, d: JSONObject, update: (JSONObject) -> Unit) {
             }
         }
     }
-    Text("Models", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    SectionHeader("Models", "Endpoints the roles above call")
     models.forEach { m ->
         var status by remember(m) { mutableStateOf("") }
         var maxc by remember(m) { mutableStateOf(m.optInt("max_concurrent").toString()) }
         Panel {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Text(m.str("name").ifBlank { m.str("id") }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text("${m.str("model")} · ${m.str("endpoint").ifBlank { m.str("base_url") }}", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val cap = m.optInt("endpoint_cap")
                 Text("Endpoint: ${if (cap > 0) "$cap at once" else "no limit"} · ${m.optInt("endpoint_in_flight")} running now",
                     style = MaterialTheme.typography.bodySmall)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                     OutlinedTextField(maxc, { maxc = it.filter(Char::isDigit).take(2) }, Modifier.width(96.dp), label = { Text("At once") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                     TextButton(enabled = (maxc.toIntOrNull() ?: -1) in 0..32 && maxc != m.optInt("max_concurrent").toString(), onClick = { scope.launch {
@@ -577,6 +665,97 @@ private fun ModelPick(label: String, current: String, names: Map<String, String>
         DropdownMenu(open, { open = false }) {
             if (allowNone) DropdownMenuItem(text = { Text("none") }, onClick = { open = false; pick(null) })
             names.forEach { (id, n) -> DropdownMenuItem(text = { Text(n) }, onClick = { open = false; pick(id) }) }
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- ntfy notifications (/api/ntfy, admins) */
+
+/** Same form as the web Settings page: server URL, topic, on/off, optional access token (blank keeps it), save, then test. */
+@Composable
+private fun Ntfy(vm: AppVm, cfg: JSONObject, update: (JSONObject) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var server by remember(cfg) { mutableStateOf(cfg.str("server")) }
+    var topic by remember(cfg) { mutableStateOf(cfg.str("topic")) }
+    var enabled by remember(cfg) { mutableStateOf(cfg.optBoolean("enabled")) }
+    var token by remember(cfg) { mutableStateOf("") }
+    var removeToken by remember(cfg) { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val topicOk = topic.isBlank() && !enabled || Regex("^[A-Za-z0-9_-]{1,64}$").matches(topic.trim())
+    val serverOk = Regex("^https?://[^/\\s]+/?$").matches(server.trim())
+    val saved = cfg.str("server").isNotBlank() && cfg.str("topic").isNotBlank()
+    val hub = LocalHub.current
+
+    SyndexCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            HaloDot(if (cfg.optBoolean("enabled") && saved) hub.good else hub.neutral, 6.dp)
+            Spacer(Modifier.width(Space.s))
+            Column(Modifier.weight(1f)) {
+                Text(if (cfg.optBoolean("enabled") && saved) "Sending notifications" else "Automatic notifications are off", style = MaterialTheme.typography.titleSmall)
+                Text(if (saved) "${cfg.str("server")}/${cfg.str("topic")}" else "No server and topic saved yet",
+                    style = MonoStyle, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Pill(if (cfg.optBoolean("has_token")) "token saved" else "no token",
+                if (cfg.optBoolean("has_token")) hub.good else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    SyndexCard {
+        Column(verticalArrangement = Arrangement.spacedBy(Space.m)) {
+            OutlinedTextField(server, { server = it.take(300) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                label = { Text("Server URL") }, placeholder = { Text("https://ntfy.example.net") },
+                leadingIcon = { Icon(Icons.Outlined.Dns, null) }, isError = server.isNotBlank() && !serverOk,
+                supportingText = { Text("Base URL of your ntfy server, with the port if needed.") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+            OutlinedTextField(topic, { topic = it.take(64) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                label = { Text("Topic") }, leadingIcon = { Icon(Icons.Outlined.Tag, null) }, isError = topic.isNotBlank() && !topicOk,
+                supportingText = { Text("1-64 letters, digits, underscores or hyphens.") })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Automatic notifications", style = MaterialTheme.typography.bodyLarge)
+                    Text("Check for new approvals and Inbox items once a minute.", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(enabled, { enabled = it }, enabled = !busy)
+            }
+            OutlinedTextField(token, { token = it.take(512) }, Modifier.fillMaxWidth(), enabled = !busy && !removeToken, singleLine = true,
+                label = { Text("Access token (optional)") }, placeholder = { Text("Unchanged unless entered") },
+                leadingIcon = { Icon(Icons.Outlined.Key, null) },
+                visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                supportingText = { Text((if (cfg.optBoolean("has_token")) "A token is saved. " else "No token is saved. ") +
+                    "Leave blank to keep it. Changing the server clears it unless you enter a replacement.") })
+            if (cfg.optBoolean("has_token")) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(removeToken, { removeToken = it; if (it) token = "" }, enabled = !busy)
+                Text("Remove saved token", style = MaterialTheme.typography.bodyMedium)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically) {
+                Button(enabled = !busy && serverOk && topicOk, onClick = {
+                    busy = true; status = true to "Saving…"
+                    val body = mutableListOf<Pair<String, Any?>>("op" to "save", "server" to server.trim(), "topic" to topic.trim(), "enabled" to enabled)
+                    if (removeToken) body += "token" to "" else if (token.isNotBlank()) body += "token" to token.trim()
+                    scope.launch {
+                        status = try {
+                            val r = vm.api.ntfyOp(*body.toTypedArray()); update(r)
+                            true to "Saved. Effective target: ${r.str("server")}/${r.str("topic")}"
+                        } catch (e: CancellationException) { throw e } catch (e: Exception) { false to (e.message ?: "Failed") }
+                        busy = false
+                    }
+                }) { Icon(Icons.Outlined.Save, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Save") }
+                OutlinedButton(enabled = !busy && saved, onClick = {
+                    busy = true; status = true to "Sending test…"
+                    scope.launch {
+                        status = try {
+                            val r = vm.api.ntfyOp("op" to "test")
+                            r.optBoolean("ok") to ((if (r.optBoolean("ok")) "Test sent" else "Test failed") +
+                                (if (r.str("server").isNotBlank() && r.str("topic").isNotBlank()) ". Destination: ${r.str("server")}/${r.str("topic")}" else ""))
+                        } catch (e: CancellationException) { throw e } catch (e: Exception) { false to "Test failed: ${e.message}" }
+                        busy = false
+                    }
+                }) { Icon(Icons.AutoMirrored.Outlined.Send, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Send test") }
+            }
+            Text("Save first; the test uses the saved server, topic and token. Automatic notifications may stay off while testing.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            RowStatus(status)
         }
     }
 }

@@ -6,21 +6,30 @@ complete overview; the hub serves both as a web dashboard and an API ([main READ
 to your own hub (e.g. https://agents.example.net; hub source `hub/server.py`), so you need a running hub first
 ([docs/SETUP.md](../docs/SETUP.md)). The public package ID is `dk.tdgs.syndex`. It can be installed alongside the older `dk.tdgs.agents` app. Set your hub address and sign in after installation.
 
-Two groups in the bottom bar, as on the web: **Syndicate** (Needs you · Agents · Assistant) and **Index**
-(CMDB · Service health · Incidents · History · Wiki). Each group has a tab row at the top. Service health and the Index
-button carry the web top bar's count (`health_badge`): red = CIs down, amber = only degraded (stale backups).
+Four tabs in the bottom bar: **Needs you · Health · Incidents · CMDB**. **More** opens a grid with Agents, Assistant,
+History, Wiki, Security, Uptime, Devices, Metrics and Map, plus Settings. Health carries the web top bar's count
+(`health_badge`): red = CIs down, amber = only degraded (stale backups). The search button on every screen searches
+CMDB items, incidents and wiki pages at once.
 
-| Tab / screen | What it does |
-|---|---|
-| **Needs you** | Command approvals (big Approve / Deny, deny note, live expiry countdown, link to the asking run) and the Inbox: what is needed per item, evidence, Dispatcher status, and the same buttons as the web page: Acknowledge (with Undo), Dispatch agent (with instructions), Mute (1 d / 7 d / forever, with Undo), Wazuh *Send fix agent* / *Known issue* / *Not an issue*, Scout findings (new device: *Keep it* / *Ignore device*; quiet device: *Remove* / *Keep it*, soft removal), bulk "acknowledge all up again". Dispatcher runs. |
-| **History** | Every recent run across agents, filter by agent or failed, full-text search. |
-| **Agents** | "Your syndicate": the live map (agents around the Syndex hub, lit while working, approvals badge) and a status sentence, as on the web. Hub KPIs and one card per agent (hex avatar, role, duty, headline numbers, 14-day sparkline, models, tools). Tap for the agent page: KPIs, 30-day runs chart, tools, hosts, every run. |
-| **Assistant** | Same chats as the web Assistant page (`/api/assistant`). A new chat shows *Loading expert...* while the hub loads ~64k tokens of lab state into the agent (n8n `syndex-assistant`), then you chat: answers in markdown, tool calls collapsible, host changes go to Needs you for approval. Chat picker, New chat, Refresh snapshot, Delete. |
-| **CMDB** | Native version of the web CMDB app (`hub/static/cmdb.html`). Overview KPIs (`cmdb_summary`), search, down checks, hotspots, workers, recent changes. **Configuration items** (`cmdb_cis`): type tabs, search, filters. **CI detail** (`cmdb_ci`): overview, relationships (approve / reject / retire), health check config, incidents, history with actor, discovery agent. **Blast radius** (`blast`): severity summary and grouped list with dependency path, optionally at incident time. **Data quality** (`cmdb_review`, `cmdb_jobs`): review links, gap actions, stale links, jobs, closed gaps. **Incidents**. Writes send `actor:"android"`. |
+**Look and feel.** One design system (`ui/Design.kt`): spacing and radius tokens, a tightened Material 3 type scale
+with tabular numbers, one card, section headers, stat tiles, haloed status dots, skeleton loading, empty and error
+states, and pull-to-refresh on every list. The 16 web palettes (light and dark) drive every colour, and text on status
+colours picks its own contrast (`onColor`, unit-tested across all palettes).
+
+| **Needs you** | A summary card (approvals, inbox, agents working; "All clear" when nothing waits). Command approvals (big Approve / Deny, deny note, countdown ring, Snooze 1 d / 7 d, saved plans you can still run or dismiss, late runs that failed, link to the asking run) and the Inbox: what is needed per item, evidence, Dispatcher status, and the same buttons as the web page: Acknowledge (with Undo), Dispatch agent (with instructions), Mute (1 d / 7 d / forever, with Undo), Wazuh *Send fix agent* / *Known issue* / *Not an issue*, Scout findings (new device: *Keep it* / *Ignore device*; quiet device: *Remove* / *Keep it*, soft removal), bulk "acknowledge all up again", health incidents: Snooze 1 d / 7 d / Ignore (with Undo). Dispatcher runs. |
+| **History** | Every recent run across agents under Today / Yesterday / date headers, filter by agent or failed, full-text search. |
+| **Agents** | "Your syndicate": the live map (agents on a ring around the Syndex hub, pulsing while working; tap one to open it), "Coming up" schedules, and one card per agent (hex avatar, role, duty, headline numbers, 14-day sparkline, models, tools). Tap for the agent page: KPIs, 30-day runs chart, tools, hosts, every run. |
+| **Assistant** | Same chats as the web Assistant page (`/api/assistant`). A new chat shows *Loading expert...* while the hub loads ~64k tokens of lab state into the agent (n8n `syndex-assistant`), then you chat: answers in markdown, tool calls collapsible, host changes go to Needs you for approval. Chat picker, New chat, Refresh snapshot, Rename, Delete. |
+| **CMDB** | Native version of the web CMDB app (`hub/static/cmdb.html`). Overview KPIs (`cmdb_summary`), search, down checks, hotspots, workers, recent changes. **Configuration items** (`cmdb_cis`): type tabs, search, filters. **CI detail** (`cmdb_ci`): overview, relationships (approve / reject / retire), health check config, incidents, history with actor, discovery agent. **Blast radius** (`blast`): severity summary and grouped list with dependency path, optionally at incident time. **Data quality** (`cmdb_review`, `cmdb_jobs`): review links, gap actions, stale links, jobs, closed gaps. **Incidents**: search and filters; an incident shows a state stepper (opened → investigating → identified → resolved) and its timeline. Writes send `actor:"android"`. |
 | **Service health** | Every CI with a check (typed checks and legacy TCP ports, `lab_health_cis()` set), one card per host plus one **Backups** card per PBS (`group:backup:<pbs>:<guest>`), down / warning counts, filters incl. Degraded and Check broken. A CI's Health tab lists its typed checks (`health_ci`) with detail and 24 h / 7 d uptime, and as on the web: **Send agent** on a degraded/down item (`health_dispatch`), **Edit** a check field by field (types and help from the hub's `health-fields.json`; `health_edit`), **Revert to file** (`health_revert`), **Remove** a check for a service that no longer exists (`health_remove`), Ignore health. |
-| **Wiki** | Search (`wiki_search`), filters (flagged, deleted, tags), pages rendered with `[[Page]]` / `[[ci:<key>]]` links (red when missing), CMDB items / links / backlinks, history (open and revert a revision), wiki agent checks, lock from agent, delete. Editor with preview, formatting buttons, page and CMDB-item link pickers, tags and change note; a stale edit gets the hub's conflict message instead of overwriting. A CI's overview lists the pages that link it. |
-| **Settings** | Hub sections as on the web, including **Wiki agent** and **AI models** (primary / fallback per role, concurrency: at once, low priority, wait; Test; per-model **At once** = endpoint cap across every role and model on one host:port, running now; gateway usage per role and model). |
-| **Run** | Trigger, the agent's answer (markdown), each tool call as a terminal step with its output, error + Acknowledge, links to the web Replay Theater and the n8n execution. |
+| **Wiki** | Search (`wiki_search`), filters (flagged, deleted, tags), pages rendered with `[[Page]]` / `[[ci:<key>]]` links (red when missing), CMDB items / links / backlinks, history (open and revert a revision), wiki agent checks, lock from agent, move to another parent, delete. Editor with preview, formatting buttons, page and CMDB-item link pickers, tags and change note; a stale edit gets the hub's conflict message instead of overwriting. A CI's overview lists the pages that link it. |
+| **Security** | The web Security page (`/wazuh/`): stats, issues by status, alerts with filters, insights (daily handling, top hosts and rules), not-an-issue rules. An issue opens a sheet with the analysis, evidence, timeline, notes, host notes and the decisions (re-investigate, send fix agent, snooze, known issue, not an issue, resolve, reopen). |
+| **Uptime** | The Uptime responder page (`kuma.html`): approval mode (ask / block), approvals waiting, Kuma inbox, down now, muted monitors (unmute), monitors with notes and acknowledge, recent alerts. |
+| **Devices** | The Scout's device inventory (`scout_devices`): filters, search, and a device sheet with ports, addresses, CMDB link, cases, history and scans. |
+| **Metrics** | Resource charts per probe host (`/api/metrics`): metric and 1 h / 24 h / 7 d choice, smooth line charts with axes; drag to read a value. |
+| **Map** | The CMDB topology (`topology`) as a zoomable graph: nodes by type with a health ring, unverified links dashed; tap opens the CI, long-press refocuses. |
+| **Settings** | Appearance (16 palettes, light / dark / system), notifications, hub sections as on the web, **ntfy** (server, topic, token, send test; admins), including **Wiki agent** and **AI models** (primary / fallback per role, concurrency: at once, low priority, wait; Test; per-model **At once** = endpoint cap across every role and model on one host:port, running now; gateway usage per role and model). |
+| **Run** | Trigger, the agent's answer (markdown), each tool call as a terminal step with its output, error + Acknowledge, tool calls as a timeline, link to the web Replay Theater. |
 
 ## Notifications
 
@@ -49,6 +58,11 @@ New events become notifications, each opening the item in the app:
 The first poll after sign-in only remembers what is already open (except approvals), so you are
 not flooded. Every channel can be tuned in Android's notification settings or switched off in the
 app's Settings.
+
+## Home-screen widget
+
+Add the **Syndex** widget for what needs you at a glance: CIs down, approvals, inbox count, or "All clear", tinted by
+severity and updated by every poll. Tap opens Needs you.
 
 ## Sign-in
 
@@ -128,6 +142,9 @@ set `-PappVersionCode` to the commit count and `-PappVersionName` to `1.0.<commi
 | `notify/AlertService.kt` | foreground watcher + 15-min WorkManager fallback |
 | `notify/Notifier.kt` | channels, notifications, deep-link extras |
 | `notify/Receivers.kt` | Approve/Deny from the notification, restart on boot/update |
+| `data/Security.kt`, `Uptime.kt`, `Devices.kt`, `Metrics.kt`, `Topology.kt` | parsers for the Security, Uptime, Devices, Metrics and Map screens |
+| `notify/Widget.kt` | home-screen widget |
+| `ui/Design.kt` | design system: tokens, type scale, cards, states, `RefreshList` |
 | `ui/` | Compose screens |
 
 When the hub's JSON or actions change (`sql/lab_agent.sql`, `common.js`), mirror it in

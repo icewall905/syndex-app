@@ -20,6 +20,32 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.BatteryAlert
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Gavel
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -63,7 +89,7 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
     var user by remember { mutableStateOf(p.user) }
     var pass by remember { mutableStateOf(p.password) }
     var testing by remember { mutableStateOf(false) }
-    var msg by remember { mutableStateOf<String?>(null) }
+    var msg by remember { mutableStateOf<Pair<Boolean, String>?>(null) }   // ok, text
     var live by remember { mutableStateOf(p.liveAlerts) }
     var poll by remember { mutableStateOf(p.pollSeconds) }
     var nA by remember { mutableStateOf(p.notifyApprovals) }
@@ -81,11 +107,13 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
     val connection: @Composable () -> Unit = {
         if (firstRun) Text("Sign in with the same username and password as the Syndex web page. They stay on this phone.", style = MaterialTheme.typography.bodyMedium)
         OutlinedTextField(url, { url = it }, label = { Text("Hub URL") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-        OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            leadingIcon = { Icon(Icons.Outlined.Link, null) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+        OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            leadingIcon = { Icon(Icons.Outlined.Person, null) })
         OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            leadingIcon = { Icon(Icons.Outlined.Key, null) },
             visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        msg?.let { Text(it, color = if (it.startsWith("✓")) LocalHub.current.good else LocalHub.current.crit, style = MaterialTheme.typography.bodySmall) }
+        RowStatus(msg)
         Button(enabled = !testing && url.isNotBlank() && user.isNotBlank() && pass.isNotBlank(), modifier = Modifier.fillMaxWidth().height(50.dp), onClick = {
             testing = true; msg = null
             scope.launch {
@@ -93,15 +121,18 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
                 p.baseUrl = url.ifBlank { Prefs.DEFAULT_URL }; p.user = user.trim(); p.password = pass
                 try {
                     val ov = Api(p).overview()
-                    msg = "✓ Connected · ${ov.agents.size} agents"
+                    msg = true to "Connected · ${ov.agents.size} agents"
                     saveToggles(); p.changed(); onSaved()
                 } catch (e: Exception) {
                     p.baseUrl = old.first; p.user = old.second; p.password = old.third
-                    msg = "✕ ${e.message}"
+                    msg = false to (e.message ?: "Could not connect")
                 }
                 testing = false
             }
-        }) { Text(if (testing) "Checking…" else if (firstRun) "Connect" else "Test & save") }
+        }) {
+            if (testing) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(Space.s)) }
+            Text(if (testing) "Checking…" else if (firstRun) "Connect" else "Test & save")
+        }
     }
 
     Scaffold(topBar = {
@@ -109,55 +140,94 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
             navigationIcon = { if (onBack != null) IconButton(onClick = { saveToggles(); onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             actions = { onSearch?.let { SearchAction(it, enabled = !testing) } })
     }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(ScreenPad),
+            verticalArrangement = Arrangement.spacedBy(Space.gap)) {
             if (firstRun) {
-                connection()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Icons.Outlined.Hub, MaterialTheme.colorScheme.tertiary, size = 48.dp); Spacer(Modifier.width(Space.m))
+                    Text("Syndex", style = MaterialTheme.typography.headlineSmall)
+                }
+                SyndexCard { Column(verticalArrangement = Arrangement.spacedBy(Space.m)) { connection() } }
             } else {
                 ThemePicker(p)
 
-                SectionTitle("Hub settings", "The same settings as the Syndex web page. Agent settings apply from the next run.")
-                HUB_SECTIONS.forEach { sec ->
-                    Panel(onClick = { saveToggles(); vm.go(Screen.HubSettings(sec.key)) }) {
-                        Text(sec.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-                        Text(sec.short, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SectionHeader("Hub settings", "The same settings as the Syndex web page. Agent settings apply from the next run.")
+                SyndexCard(padding = 0.dp) {
+                    HUB_SECTIONS.filter { !it.admin || vm.isAdmin }.forEachIndexed { i, sec ->
+                        if (i > 0) HorizontalDivider(Modifier.padding(start = 64.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                        NavRow(hubSectionIcon(sec.key), hubSectionTint(sec.key), sec.title, sec.short) { saveToggles(); vm.go(Screen.HubSettings(sec.key)) }
                     }
                 }
 
-
-                SectionTitle("Notifications", "Tapping one opens the item here")
-                if (!Notifier.allowed(ctx)) OutlinedButton(onClick = {
+                SectionHeader("Notifications", "Tapping one opens the item here")
+                if (!Notifier.allowed(ctx)) SyndexCard(accent = LocalHub.current.warn, onClick = {
                     ctx.startActivity(Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, ctx.packageName))
-                }) { Text("Notifications are off - turn them on") }
-                Toggle("Command approvals", "Approve or deny from the notification (unlock needed)", nA) { nA = it; saveToggles() }
-                Toggle("New Inbox items", "Down monitors, Wazuh issues, failed agents", nI) { nI = it; saveToggles() }
-                Toggle("Dispatcher reports", "A dispatched agent finished", nD) { nD = it; saveToggles() }
-                Toggle("Failed runs", "Any agent run that errored", nF) { nF = it; saveToggles() }
+                }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(Icons.Outlined.NotificationsOff, LocalHub.current.warn); Spacer(Modifier.width(Space.m))
+                        Column(Modifier.weight(1f)) {
+                            Text("Notifications are off", style = MaterialTheme.typography.titleSmall)
+                            Text("Tap to turn them on in Android settings", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                SyndexCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.m)) {
+                        val h = LocalHub.current
+                        Toggle(Icons.Outlined.Gavel, h.warn, "Command approvals", "Approve or deny from the notification (unlock needed)", nA) { nA = it; saveToggles() }
+                        Toggle(Icons.Outlined.Inbox, MaterialTheme.colorScheme.primary, "New Inbox items", "Down monitors, Wazuh issues, failed agents", nI) { nI = it; saveToggles() }
+                        Toggle(Icons.Outlined.SmartToy, h.series("--s7"), "Dispatcher reports", "A dispatched agent finished", nD) { nD = it; saveToggles() }
+                        Toggle(Icons.Outlined.ErrorOutline, h.crit, "Failed runs", "Any agent run that errored", nF) { nF = it; saveToggles() }
+                    }
+                }
 
-                SectionTitle("Delivery", "Without a push service the phone asks the hub. The watcher keeps a silent notification while it runs.")
-                Toggle("Live watcher", "Check every ${pollLabel(poll)}. Off: every 15 min (Android's minimum), too slow for approvals.", live) { live = it; saveToggles() }
-                if (live) Chips(listOf(30, 60, 120, 300).map { it.toString() to pollLabel(it) }, poll.toString()) { poll = it.toInt(); saveToggles() }
-                val pm = ctx.getSystemService(PowerManager::class.java)
-                if (live && !pm.isIgnoringBatteryOptimizations(ctx.packageName)) OutlinedButton(onClick = {
-                    ctx.startActivity(Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
-                }) { Text("Let the watcher run in the background") }
-                Text(
-                    if (p.lastPollError.isNotBlank()) "Last check failed: ${p.lastPollError}" else "Last check ${ago(p.lastPollOk.takeIf { it > 0 })}",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedButton(onClick = {
-                    vm.snack("Checking now…"); vm.refresh(true)
-                }) { Text("Check now") }
+                SectionHeader("Delivery", "Without a push service the phone asks the hub. The watcher keeps a silent notification while it runs.")
+                SyndexCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(Space.m)) {
+                        Toggle(Icons.Outlined.Sync, MaterialTheme.colorScheme.tertiary, "Live watcher",
+                            "Check every ${pollLabel(poll)}. Off: every 15 min (Android's minimum), too slow for approvals.", live) { live = it; saveToggles() }
+                        AnimatedVisibility(live) {
+                            Chips(listOf(30, 60, 120, 300).map { it.toString() to pollLabel(it) }, poll.toString()) { poll = it.toInt(); saveToggles() }
+                        }
+                        val pm = ctx.getSystemService(PowerManager::class.java)
+                        if (live && !pm.isIgnoringBatteryOptimizations(ctx.packageName)) OutlinedButton(onClick = {
+                            ctx.startActivity(Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
+                        }) { Icon(Icons.Outlined.BatteryAlert, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Let the watcher run in the background") }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val failed = p.lastPollError.isNotBlank()
+                            HaloDot(if (failed) LocalHub.current.crit else if (p.lastPollOk > 0) LocalHub.current.good else LocalHub.current.neutral, 5.dp)
+                            Spacer(Modifier.width(Space.s))
+                            Text(if (failed) "Last check failed: ${p.lastPollError}" else "Last check ${ago(p.lastPollOk.takeIf { it > 0 })}", Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall, color = if (failed) LocalHub.current.crit else MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { vm.snack("Checking now…"); vm.refresh(true) }) {
+                                Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Check now")
+                            }
+                        }
+                    }
+                }
 
-                SectionTitle("Connection", "Hub address and the account this phone signs in with")
-                connection()
+                SectionHeader("Connection", "Hub address and the account this phone signs in with")
+                SyndexCard { Column(verticalArrangement = Arrangement.spacedBy(Space.m)) { connection() } }
 
-                SectionTitle("About")
-                Text("Syndex ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodySmall)
-                OutlinedButton(onClick = {
-                    p.password = ""; p.seen = null; p.changed(); AlertService.sync(ctx)
-                    onBack?.invoke()
-                }) { Text("Sign out") }
-                Spacer(Modifier.height(24.dp))
+                SectionHeader("About")
+                SyndexCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(Icons.Outlined.Info, MaterialTheme.colorScheme.tertiary); Spacer(Modifier.width(Space.m))
+                        Column(Modifier.weight(1f)) {
+                            Text("Syndex ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleSmall)
+                            Text("Build ${BuildConfig.VERSION_CODE}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        OutlinedButton(onClick = {
+                            p.password = ""; p.seen = null; p.changed(); AlertService.sync(ctx)
+                            onBack?.invoke()
+                        }) {
+                            Icon(Icons.AutoMirrored.Outlined.Logout, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error); Spacer(Modifier.width(Space.s))
+                            Text("Sign out", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
             }
         }
     }
@@ -166,12 +236,29 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
 private fun pollLabel(s: Int) = if (s < 60) "${s}s" else "${s / 60} min"
 
 @Composable
-private fun Toggle(title: String, sub: String, on: Boolean, set: (Boolean) -> Unit) {
+private fun Toggle(icon: ImageVector, tint: Color, title: String, sub: String, on: Boolean, set: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        IconTile(icon, if (on) tint else MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(Space.m))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        Spacer(Modifier.width(Space.s))
         Switch(on, set)
+    }
+}
+
+/** One line of a grouped settings card: tinted icon tile, title, one-line summary, chevron. */
+@Composable
+private fun NavRow(icon: ImageVector, tint: Color, title: String, sub: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = Space.card, vertical = Space.m), verticalAlignment = Alignment.CenterVertically) {
+        IconTile(icon, tint)
+        Spacer(Modifier.width(Space.m))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

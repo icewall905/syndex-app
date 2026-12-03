@@ -46,6 +46,8 @@ enum class Tab(val label: String, val short: String, val main: Boolean) {
     Needs("Needs you", "Needs you", true), Health("Service health", "Health", true), Incidents("Incidents", "Incidents", true),
     Lab("CMDB", "CMDB", true),
     Agents("Agents", "Agents", false), Assistant("Assistant", "Assistant", false), Activity("History", "History", false), Wiki("Wiki", "Wiki", false),
+    Security("Security findings", "Security", false), Uptime("Uptime responder", "Uptime", false), Devices("Devices", "Devices", false),
+    Metrics("Resources", "Metrics", false), Map("Topology map", "Map", false),
 }
 
 data class Snack(val text: String, val undo: (suspend () -> Unit)? = null, val error: Boolean = false)
