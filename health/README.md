@@ -131,7 +131,11 @@ server; it only anchors the one incident and does not count toward that server's
   (reboot-required flag or newer kernel installed) longer than `max_reboot_days`; never down; `error` when the data is
   missing or stale. One per apt host on `server:<ip>`: `tools/patch_checks.py --write` adds missing ones.
 - `certs`: `host` = a Traefik address, `warn_days` (14 → degraded), `crit_days` (3 → down), `stale_hours` (50). Judges
-  every public hostname in that Traefik's Host rules (`lab_tls_cert`); an untrusted or unreachable certificate is down.
+  the certificates served on port 443 for literal hostnames on enabled TLS HTTP routers from `traefik.api`
+  (`lab_tls_cert`). Names under `site.domains` also require a trusted chain and hostname match. Other aliases
+  are checked for expiry. An unreachable certificate or failed required verification is down.
+  After `fails_to_alert` consecutive warning or down results, Syndex opens an Inbox incident. Set up separate
+  `trusted` and `expiry_only` scopes if you want independent incidents for the two groups.
 `tools/health.py test` fetches the same data; use `interval = 3600` (the data changes daily).
 
 ## Check settings reference
@@ -235,6 +239,7 @@ server; it only anchors the one incident and does not count toward that server's
 | `warn_days` | 14 | lower remaining days reports degraded |
 | `crit_days` | 3 | lower remaining days reports down |
 | `stale_hours` | 50 | maximum age of certificate data in hours |
+| `scope` | `all` | `trusted` for names under site.domains, `expiry_only` for other aliases, or `all` |
 
 The resource-thresholds HTTP check reads active resource alerts. Its Health editor shows the deployed trigger, clear and sustain values. Set per-probe limits in `site/health/resource-policy.toml`, then deploy the metrics rules. To silence one firing series (one guest, mount or sensor) without a deploy, press Mute next to it in the check row: the hub keeps it in `data/resource_mutes.json` and leaves it out of the check's `alerts` (listed under `muted`). Unmute is next to it. Admins only.
 

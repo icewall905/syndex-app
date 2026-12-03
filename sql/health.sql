@@ -184,10 +184,10 @@ BEGIN
 END $$;
 
 
--- A failing result: down, or degraded on a backup check (stale / unverified PBS snapshot = warning incident,
--- no auto-dispatch, no escalation; it still dispatches if it turns down).
+-- Backup and certificate warnings open Inbox incidents before they become critical.
+-- Only down results can trigger outage escalation or dispatch.
 CREATE OR REPLACE FUNCTION lab_health_failing(kind text, status text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
-  SELECT status = 'down' OR (status = 'degraded' AND kind = 'backup');
+  SELECT status = 'down' OR (status = 'degraded' AND kind IN ('backup', 'certs'));
 $$;
 
 
@@ -227,11 +227,11 @@ DECLARE open_i lab_health_incident; parent_id bigint; ign boolean; new_id bigint
 BEGIN
   SELECT * INTO open_i FROM lab_health_incident WHERE check_id = c.id AND resolved_at IS NULL;
   ign := muted OR EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = c.entity AND (i.until IS NULL OR i.until > now()));
-  IF NOT ign AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
+  IF NOT ign AND c.kind <> 'certs' AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
      AND (open_i.id IS NULL OR c.entity LIKE 'group:route:%' OR c.entity LIKE 'service:%') THEN
     -- dependency-aware: an open incident on what this CI runs on (or another check of the same CI) carries it
     SELECT i.id INTO parent_id FROM lab_health_incident i
-    WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL
+    WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL AND i.kind <> 'certs'
       AND i.id IS DISTINCT FROM open_i.id
       AND i.check_name NOT IN ('resource-metrics', 'resource-thresholds')
       AND c.name NOT IN ('resource-metrics', 'resource-thresholds') AND (

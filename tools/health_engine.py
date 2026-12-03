@@ -29,6 +29,7 @@ HOSTNAME = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*(?:"
 # [health] allowlists: (host, PBS datastore) for backup checks, (host, dataset) for artifact checks
 PBS_STORES = tuple(tuple(x) for x in get("health.pbs_stores", []))
 ARTIFACT_DATASETS = tuple(tuple(x) for x in get("health.artifact_datasets", []))
+CERT_TRUST_DOMAINS = tuple(domain.lower().strip(".") for domain in get("site.domains", []))
 # for error messages: "a.b.c.x" for a /24 (else the CIDR), and "*.<domain> / *.<domain>"
 _NETS_TEXT = ", ".join(".".join(str(n.network_address).split(".")[:3]) + ".x" if n.version == 4 and n.prefixlen == 24
                        else str(n) for n in NETWORKS)
@@ -60,7 +61,7 @@ KINDS = {
     "inventory": {"except": list, "max_age_hours": int},
     # judged from collected data (sql/patching.sql, health_due "feeds"), not a live probe
     "patches": {"host": str, "max_security_days": int, "max_reboot_days": int, "stale_hours": int},
-    "certs": {"host": str, "warn_days": int, "crit_days": int, "stale_hours": int},
+    "certs": {"host": str, "warn_days": int, "crit_days": int, "stale_hours": int, "scope": str},
 }
 REQUIRED = {"http": ("url",), "tcp": ("host", "port"), "tls": ("host",), "dns": ("server", "query"),
             "container": ("host", "container"), "systemd": ("host", "unit"), "disk": ("host", "volume"),
@@ -232,6 +233,8 @@ def validate(check):
         if not 1 <= check.get("max_security_days", 30) <= 365 or not 1 <= check.get("max_reboot_days", 30) <= 365:
             errs.append("patches: max_security_days and max_reboot_days 1-365")
     elif kind == "certs":
+        if check.get("scope", "all") not in ("all", "trusted", "expiry_only"):
+            errs.append("certs scope: all, trusted or expiry_only")
         if not 0 <= check.get("crit_days", 3) <= check.get("warn_days", 14) <= 365:
             errs.append("certs: 0 <= crit_days <= warn_days <= 365")
     if kind in ("patches", "certs") and not 1 <= check.get("stale_hours", 50) <= 720:
@@ -601,11 +604,20 @@ def run_patches(c, feeds):
     return _res("degraded" if bad else "up", "; ".join(parts) or "no pending updates")
 
 
+def certificate_requires_trust(hostname):
+    return any(hostname == domain or hostname.endswith("." + domain) for domain in CERT_TRUST_DOMAINS)
+
+
 def run_certs(c, feeds):
     """Certificates of every hostname the given Traefik routes (sql/patching.sql lab_tls_cert)."""
     now, rows = feeds.get("now") or time.time(), (feeds.get("certs") or {}).get(c["host"])
     if not rows:
         return _res("error", "no certificate data for this Traefik yet (cmdb_worker.py certs)")
+    scope = c.get("scope", "all")
+    if scope != "all":
+        rows = [r for r in rows if certificate_requires_trust(r["host"]) == (scope == "trusted")]
+    if not rows:
+        return _res("error", f"no certificate data for scope {scope}")
     fresh = [r for r in rows if now - (r.get("observed_at") or 0) <= c.get("stale_hours", 50) * 3600]
     if not fresh:
         return _res("error", "certificate data is stale (cmdb_worker.py certs has not run for over "
@@ -617,7 +629,8 @@ def run_certs(c, feeds):
     fmt = lambda r: f"{r['host']} {((r['not_after'] - now) / 86400):.0f}d"
     if crit or bad:
         why = [fmt(r) for r in crit[:4]] + [f"{r['host']}: {r.get('error') or 'certificate not valid for this name'}" for r in bad[:3]]
-        return _res("down", f"{len(crit) + len(bad)} of {len(fresh)} hostnames: " + "; ".join(why))
+        affected = {r["host"] for r in crit + bad}
+        return _res("down", f"{len(affected)} of {len(fresh)} hostnames: " + "; ".join(why))
     soon = dated[0] if dated else None
     if warn:
         return _res("degraded", f"{len(warn)} of {len(fresh)} certificates expire within {c.get('warn_days', 14)} days: "

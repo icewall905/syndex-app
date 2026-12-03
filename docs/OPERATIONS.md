@@ -351,8 +351,11 @@ host the pending apt updates split into security (from a `-security` pocket) and
 running vs newest installed kernel (not for containers) and the age of the package lists; and per Traefik hostname
 the certificate's expiry, issuer and whether it verifies. `infra_health` shows both (`kind=patches`, `kind=certs`).
 Health checks: `server:<ip>#patches` per apt host (degraded after 30 days of pending security updates or a pending
-reboot), a `certs` check on the Traefik service (degraded under 14 days, down under 3 or untrusted). The collector
-does not run `apt-get update`; hosts refresh their lists through `apt-daily`.
+reboot), and a `certs` check on the Traefik service. It opens an Inbox incident below 14 days and becomes
+critical below 3 days. The configured automatic notification channel picks up the new Inbox item.
+Run `tools/cmdb_worker.py certs --dry-run` to check the live HTTPS routes and see TLS failures without storing
+results. Routers that lack concrete hostnames are listed as coverage gaps.
+The patch collector relies on the hosts' own `apt-daily` refresh.
 
 `tools/patch_agent.py` (worker host, `agents-cmdb-patch.timer`, Sundays 02:00, inside the maintenance window) works
 per host, LXC guests first, then VMs:
@@ -546,7 +549,7 @@ Infrastructure feeds and their sources (every reply carries `observed_at` / `ref
 | CMDB health checks | `lab_cmdb_health` (`agents-cmdb-health.timer` on the worker host) | ~2 min |
 | selected backup and capacity checks | PBS snapshot freshness and verification, app database dumps, selected filesystem thresholds | per check |
 | pending updates (security vs other), reboot flag, running vs installed kernel | `lab_host_patch` (`cmdb_worker.py patches`, end of the sweep: `apt-get -s dist-upgrade`, read-only) | daily 04:20 |
-| TLS certificate expiry | `lab_tls_cert` (`cmdb_worker.py certs`, end of the sweep: every public hostname in the internal Traefik's Host rules, SNI probe at that Traefik) | daily 04:20 |
+| TLS certificate expiry | `lab_tls_cert` (`cmdb_worker.py certs`, end of the sweep: literal hostnames from enabled TLS HTTP routers at `traefik.api`, SNI probe on port 443) | daily 04:20 |
 
 `lab_brief` act_now also gets restarting/unhealthy containers (snapshot under 48 h old) and CMDB health checks that
 are down; agent_problems gets a stale (> 8 h) or failed topology refresh. Token writes (MCP and REST) are logged to

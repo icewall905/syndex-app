@@ -74,4 +74,42 @@ BEGIN
   IF parent IS NULL OR (SELECT suppressed_by FROM lab_health_incident WHERE entity = tls) IS DISTINCT FROM parent
   THEN RAISE EXCEPTION 'Still-down routes did not regroup after backend recovery'; END IF;
 END $$;
+-- An expiring certificate alerts independently of an outage on the proxy.
+DO $$
+DECLARE
+  proxy text := 'service:192.0.2.22:proxy';
+  cert_id text := proxy || '#certs';
+  web_id text := proxy || '#web';
+  result jsonb;
+  cert_incident bigint;
+  observed timestamptz := clock_timestamp() - interval '1 minute';
+BEGIN
+  INSERT INTO lab_health_check(id, entity, name, kind, spec, hash, fails_to_alert) VALUES
+    (cert_id, proxy, 'certs', 'certs', '{}', 'test', 2),
+    (web_id, proxy, 'web', 'http', '{}', 'test', 1);
+  result := jsonb_build_object('action', 'health_results', 'internal', true, 'results',
+    jsonb_build_array(jsonb_build_object('id', cert_id, 'hash', 'test', 'status', 'degraded',
+      'detail', '1 certificate expires within 14 days', 'observed_at', observed)));
+  PERFORM lab_health_action(result);
+  IF EXISTS (SELECT 1 FROM lab_health_incident WHERE check_id = cert_id) THEN
+    RAISE EXCEPTION 'Certificate warned before its configured threshold';
+  END IF;
+  PERFORM lab_health_action(jsonb_set(result, '{results,0,observed_at}', to_jsonb(observed + interval '1 second')));
+  SELECT id INTO cert_incident FROM lab_health_incident
+    WHERE check_id = cert_id AND resolved_at IS NULL AND suppressed_by IS NULL;
+  IF cert_incident IS NULL OR EXISTS (SELECT 1 FROM lab_dispatch WHERE source_slug = 'health' AND ref = cert_incident::text) THEN
+    RAISE EXCEPTION 'Certificate warning should open an incident without dispatch';
+  END IF;
+  PERFORM lab_health_action(jsonb_set(result, '{results}', jsonb_build_array(jsonb_build_object(
+    'id', web_id, 'hash', 'test', 'status', 'down', 'detail', 'HTTP 503', 'observed_at', observed))));
+  IF NOT EXISTS (SELECT 1 FROM lab_health_incident WHERE check_id = web_id AND suppressed_by IS NULL) THEN
+    RAISE EXCEPTION 'Certificate warning suppressed a proxy outage';
+  END IF;
+  result := jsonb_set(result, '{results,0,status}', '"up"');
+  PERFORM lab_health_action(jsonb_set(result, '{results,0,observed_at}', to_jsonb(observed + interval '2 seconds')));
+  PERFORM lab_health_action(jsonb_set(result, '{results,0,observed_at}', to_jsonb(observed + interval '3 seconds')));
+  IF NOT EXISTS (SELECT 1 FROM lab_health_incident WHERE id = cert_incident AND resolution = 'recovered') THEN
+    RAISE EXCEPTION 'Certificate incident did not resolve after renewal';
+  END IF;
+END $$;
 ROLLBACK;

@@ -173,7 +173,7 @@ def patches(action, jump, hosts, workers=8):
     return True
 
 
-def cert_probe(hostname, traefik, timeout=8):
+def cert_probe(hostname, traefik, timeout=8, *, verify=True):
     """Certificate Traefik serves for this SNI name: expiry, issuer, whether it verifies for the name."""
     out = {"hostname": hostname, "traefik": traefik}
     raw_ctx = ssl.create_default_context()
@@ -186,6 +186,8 @@ def cert_probe(hostname, traefik, timeout=8):
     out["not_after"] = int(ssl.cert_time_to_seconds(cert["notAfter"]))
     out["issuer"] = dict(x[0] for x in cert.get("issuer", ())).get("organizationName") or dict(x[0] for x in cert.get("issuer", ())).get("commonName", "?")
     out["subject"] = ",".join(v for k, v in cert.get("subjectAltName", ()) if k == "DNS")[:200]
+    if not verify:
+        return out
     try:
         with socket.create_connection((traefik, 443), timeout=timeout) as raw, \
                 ssl.create_default_context().wrap_socket(raw, server_hostname=hostname):
@@ -197,13 +199,70 @@ def cert_probe(hostname, traefik, timeout=8):
     return out
 
 
-def certs(action, workers=16):
-    """TLS expiry of every public hostname in the internal Traefik's Host rules, probed at that Traefik with SNI."""
-    targets = list({t["hostname"]: t for t in action({"action": "patch_view", "view": "patch_tls_targets"})["targets"]}.values())   # one probe per hostname
+# Literal hostnames from v3 rules and multi-argument Host matchers in legacy rules.
+HOST_MATCHER = re.compile(r'\bHost\(\s*((?:`[^`]+`|"[^"]+")(?:\s*,\s*(?:`[^`]+`|"[^"]+"))*)\s*\)')
+DNS_NAME = re.compile(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*')
+
+
+def tls_router_hosts(api):
+    """One SNI probe per literal hostname, independent of CMDB backend discovery."""
+    hosts = {}
+    uncovered = []
+    page = 1
+    while page:
+        with urlopen(f"{api.rstrip('/')}/api/http/routers?per_page=1000&page={page}", timeout=10) as response:
+            routers = json.load(response)
+            next_page = int(response.headers.get("X-Next-Page", 0))
+        if not isinstance(routers, list) or (next_page and next_page < page):
+            raise ValueError("invalid Traefik router inventory")
+        for router in routers:
+            if router.get("status") != "enabled" or router.get("tls") is None:
+                continue
+            name = router["name"]
+            rule = router.get("rule", "")
+            names = {
+                host.lower()
+                for args in HOST_MATCHER.findall(rule)
+                for host in re.findall(r'[`"]([^`"]+)[`"]', args)
+                if DNS_NAME.fullmatch(host.lower())
+            }
+            if not names or "HostRegexp(" in rule:
+                uncovered.append(name)
+            for host in names:
+                hosts.setdefault(host, name)
+        # On the last page Traefik can return the current page as X-Next-Page.
+        page = next_page if next_page > page else 0
+    return hosts, uncovered
+
+
+def certs(action, workers=16, *, dry_run=False):
+    """Probe the certificates served by the configured Traefik API instance on port 443."""
+    if not TRAEFIK_API:
+        print("Certs: no Traefik API configured")
+        return True
+    instance = next((i["address"] for i in get("traefik.instances", []) if i.get("role") == "internal"), None)
+    traefik = target(instance or urlsplit(TRAEFIK_API).hostname)
+    hosts, uncovered = tls_router_hosts(TRAEFIK_API)
+    if uncovered:
+        print("Certs: no finite hostname coverage for routers " + ", ".join(sorted(uncovered)))
+    if not hosts:
+        print("Certs: no TLS router hostnames found")
+        return False
+
+    def probe(item):
+        host, router = item
+        verify = health_engine.certificate_requires_trust(host)
+        return {**cert_probe(host, traefik, verify=verify), "router": router}
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        rows = list(pool.map(lambda t: {**cert_probe(t["hostname"], t["traefik"]), "router": t.get("router")}, targets))
-    for i in range(0, len(rows), 50):
-        action({"action": "patch_tls", "certs": rows[i:i + 50], "finish": i + 50 >= len(rows)})
+        rows = list(pool.map(probe, sorted(hosts.items())))
+    if not dry_run:
+        for i in range(0, len(rows), 50):
+            action({"action": "patch_tls", "certs": rows[i:i + 50], "finish": i + 50 >= len(rows)})
+    else:
+        for row in rows:
+            if row.get("error"):
+                print(f"  {row['hostname']}: {row['error']}")
     now = time.time()
     soon = sorted((r for r in rows if r.get("not_after")), key=lambda r: r["not_after"])
     print(f"Certs: {len(rows)} hostnames, {sum(1 for r in rows if r.get('error'))} with errors"
@@ -567,7 +626,7 @@ def main():
                         help="discover: queue every primary server that answers SSH, then drain in parallel")
     parser.add_argument("--only", metavar="ENTITY|CHECK_ID", help="health: just this CI or check (runs even if not due)")
     parser.add_argument("--all", action="store_true", help="health: run every typed check, due or not")
-    parser.add_argument("--dry-run", action="store_true", help="health: run and print, record nothing")
+    parser.add_argument("--dry-run", action="store_true", help="health or certs: run and print, record nothing")
     args = parser.parse_args()
     if args.mode == "probe":   # no DB access: just run the given specs with this host's ro key
         specs = json.load(sys.stdin)
@@ -577,6 +636,8 @@ def main():
         rof = ro if os.path.exists(RO_KEY) else None
         print(json.dumps([{"id": health_engine.check_id(c), **health_engine.run(c, ro=rof, secrets=load_secrets())} for c in specs]))
         return
+    if args.mode == "certs" and args.dry_run:
+        raise SystemExit(0 if certs(None, dry_run=True) else 1)
     token_path = args.token_file or Path(__file__).resolve().parents[1] / ".secrets/lab_token"
     token = os.environ.get("LAB_TOKEN") if args.token_file is None else None
     token = token or token_path.read_text().strip()

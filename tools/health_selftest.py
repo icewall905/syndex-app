@@ -118,6 +118,17 @@ expect("unit active", u("ok.service"), "up")
 expect("unit failed", u("bad.service"), "down")
 expect("unit on v1 host", he.run({"kind": "systemd", "host": "192.0.2.23", "unit": "x"}, ro=lambda *a: (_ for _ in ()).throw(RuntimeError("not allowed: unit")))["status"], "error")
 
+now = 1800000000
+proxy = "192.0.2.60"
+cert_feed = {"now": now, "certs": {proxy: [
+    {"host": "app.example.net", "verified": True, "observed_at": now, "not_after": now + 13 * 86400},
+    {"host": "app.home.arpa", "observed_at": now, "not_after": now - 86400},
+]}}
+cert_check = {"kind": "certs", "host": proxy}
+expect("certificate warning with an expired internal alias", he.run({**cert_check, "scope": "trusted"}, feeds=cert_feed)["status"], "degraded")
+expect("expired internal alias", he.run({**cert_check, "scope": "expiry_only"}, feeds=cert_feed)["status"], "down")
+expect("all certificates by default", he.run(cert_check, feeds=cert_feed)["status"], "down")
+
 srv.shutdown()
 import subprocess  # noqa: E402
 if subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "health_fields.py"), "--check"]).returncode:

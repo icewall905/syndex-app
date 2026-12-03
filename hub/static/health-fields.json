@@ -94,7 +94,8 @@
    "host": "text",
    "warn_days": "number",
    "crit_days": "number",
-   "stale_hours": "number"
+   "stale_hours": "number",
+   "scope": "text"
   }
  },
  "required": {
@@ -441,6 +442,10 @@
    "stale_hours": [
     "50",
     "maximum age of certificate data in hours"
+   ],
+   "scope": [
+    "all",
+    "`trusted` for names under site.domains, `expiry_only` for other aliases, or `all`"
    ]
   }
  }
