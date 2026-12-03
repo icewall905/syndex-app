@@ -615,7 +615,10 @@ LLM_DEFAULTS = {
 }
 # per-role limits (Settings > AI models): max_concurrent (0 = no limit), low_priority (wait while any normal-priority role has a
 # call in flight), queue_seconds (how long a call may wait before 503). The wiki role starts low priority, one at a time.
-LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue_seconds": 600}}
+LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue_seconds": 600},
+                      # status runs every 2 min and keeps its template text when the model is busy; a long wait holds an
+                      # n8n worker slot that page loads need
+                      "status": {"queue_seconds": 60}}
 # Priority (0 = first). A role waits while a higher-priority role has a call in flight, and briefly (LLM_LEASE_WAIT) while
 # one finished a call in the last LLM_LEASE seconds - the gap while its tools run - so an agent run keeps the model's prompt
 # cache warm instead of a background agent evicting it between steps. Legacy low_priority = 4.

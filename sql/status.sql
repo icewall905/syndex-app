@@ -131,13 +131,39 @@ CREATE OR REPLACE FUNCTION lab_status_affected(iid bigint) RETURNS text[] LANGUA
      OR (c.status IN ('down', 'degraded') AND c.entities && (SELECT array_agg(entity) FROM e3))
 $$;
 
+-- lab_status_affected for every open incident at once: lab_status_components() runs once, not once per incident
+-- (about 1 s each, so a reboot with ~90 open incidents made every tick take minutes).
+CREATE OR REPLACE FUNCTION lab_status_affected_open() RETURNS TABLE (iid bigint, comps text[]) LANGUAGE sql STABLE AS $$
+  WITH c AS MATERIALIZED (SELECT name, status, entities FROM lab_status_components()),
+  o AS (SELECT id FROM lab_status_open_incidents),
+  e1 AS (
+    SELECT o.id AS iid, h.entity FROM o JOIN lab_health_incident h
+      ON (h.id = o.id OR (h.suppressed_by = o.id AND h.resolved_at IS NULL))
+    WHERE lab_status_availability(h.kind, h.check_name)
+  ),
+  e2 AS (SELECT iid, entity FROM e1 UNION SELECT e1.iid, r.child FROM lab_cmdb_relation r JOIN e1 ON r.parent = e1.entity
+          WHERE r.state = 'current' AND r.kind IN ('runs_on', 'hosted_on')),
+  e3 AS (SELECT iid, entity FROM e2 UNION SELECT e2.iid, r.child FROM lab_cmdb_relation r JOIN e2 ON r.parent = e2.entity
+          WHERE r.state = 'current' AND r.kind IN ('runs_on', 'hosted_on')),
+  a1 AS (SELECT iid, array_agg(entity) AS ents FROM e1 GROUP BY iid),
+  a3 AS (SELECT iid, array_agg(entity) AS ents FROM e3 GROUP BY iid)
+  SELECT o.id, coalesce((SELECT array_agg(DISTINCT c.name ORDER BY c.name) FROM c
+                         WHERE c.entities && a1.ents OR (c.status IN ('down', 'degraded') AND c.entities && a3.ents)), '{}')
+  FROM o LEFT JOIN a1 ON a1.iid = o.id LEFT JOIN a3 ON a3.iid = o.id
+$$;
+
 -- The Status agent's clock (every 2 min): open / identify / resolve incidents, return what still needs wording.
 CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE i lab_health_incident; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int;
+DECLARE i lab_health_incident; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb;
 BEGIN
-  PERFORM pg_advisory_xact_lock(hashtext('lab-status'));
+  -- A tick still running owns this round: queueing behind it would pile n8n executions up (a host reboot opens many
+  -- incidents at once) until they fill every worker slot.
+  IF NOT pg_try_advisory_xact_lock(hashtext('lab-status')) THEN
+    RETURN jsonb_build_object('pending', '[]'::jsonb, 'busy', true);
+  END IF;
+  SELECT coalesce(jsonb_object_agg(a.iid::text, to_jsonb(a.comps)), '{}') INTO aff FROM lab_status_affected_open() a;
   FOR i IN SELECT * FROM lab_status_open_incidents ORDER BY id LOOP
-    comps := lab_status_affected(i.id);
+    comps := ARRAY(SELECT jsonb_array_elements_text(coalesce(aff -> i.id::text, '[]')));
     CONTINUE WHEN cardinality(comps) = 0;
     SELECT * INTO si FROM lab_status_incident WHERE i.id = ANY(health_incidents);
     IF NOT FOUND THEN   -- an open status incident on the same services takes it in
