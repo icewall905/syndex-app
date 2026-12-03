@@ -547,7 +547,7 @@ Infrastructure feeds and their sources (every reply carries `observed_at` / `ref
 are down; agent_problems gets a stale (> 8 h) or failed topology refresh. Token writes (MCP and REST) are logged to
 `data/api_audit.jsonl`; `howto` code/deploy notes live in `data/howto.json` (seeded from `HOWTO_SEED`). Make one
 token per client so the audit log says who did what. Results over 40k chars are cut. REST works with the same header:
-`GET /api/lab/view?view=<overview|incidents|cmdb_*|topology|gaps|scout_devices|kuma|overseer|watchdog>&slug=<arg>`,
+`GET /api/lab/view?view=<overview|incidents|incident_timeline|cmdb_*|topology|gaps|scout_devices|kuma|overseer|watchdog>&slug=<arg>`,
 `POST /api/lab/action`, `POST /wazuh/api/action`, `GET /wazuh/api/stats`.
 
 ## Incident register
@@ -556,6 +556,11 @@ Open `/incidents.html` for health check incidents (`INC-H-<n>`), Wazuh alert-gro
 and, from before Uptime Kuma was retired, Kuma outage tickets (`INC-K-<execution ID>`). Tickets link to the original
 record. The correlate view combines service, server, server type, severity, source, status, date range and text
 filters. Wazuh tickets represent groups, which may contain multiple alerts.
+
+The incident timeline (`/cmdb.html#/timeline`) charts incidents opened per 15 minutes (1m to 1d) over a window
+(1h to 30d, or a custom UTC range), stacked by severity, with the matching tickets listed below newest first. Click a
+bar or drag across bars to zoom in; Back zooms out. It takes the register's filters and comes from
+`lab_incident_timeline(filters)` (`view=incident_timeline`), which widens the bar width so a window has at most 2000 bars.
 
 Everything an agent investigates has a ticket. Every Overseer case (a Syndex browser, server or n8n error, or a CMDB
 patrol item) is `INC-O-<case ID>`, including errors it skipped (status "not investigated", with the reason). A

@@ -217,7 +217,7 @@ const PAGE_FOR = a => a.kind === 'wazuh' ? '/wazuh/' : a.kind === 'kuma' ? '/kum
 
 const CM_NAV = [
   ['overview', 'Overview'], ['map', 'Topology map'], ['impact', 'Blast radius'], ['cis', 'Configuration items'],
-  ['incidents', 'Incidents'], ['health', 'Service health'], ['quality', 'Data quality'], ['wiki', 'Wiki'],
+  ['incidents', 'Incidents'], ['timeline', 'Incident timeline'], ['health', 'Service health'], ['quality', 'Data quality'], ['wiki', 'Wiki'],
 ];
 function cmHref(name, params = {}) {
   const p = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));

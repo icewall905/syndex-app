@@ -229,6 +229,56 @@ SET jit = off AS $$
   );
 $$;
 
+-- Incident timeline (CMDB #/timeline): incidents OPENED per bucket in a window, stacked by severity, plus the rows.
+-- filters: lab_incident_match keys (q, source, severity, status, server, service, ...) and
+--   from / to (ISO, else period 1h|6h|24h|3d|7d|30d before now, default 24h), interval 1m|5m|15m|1h|6h|1d (default 15m,
+--   widened until the window has at most 2000 buckets), page (200 rows each, newest first).
+CREATE OR REPLACE FUNCTION lab_incident_timeline(filters jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE
+SET jit = off AS $$
+DECLARE
+  steps text[] := ARRAY['1m', '5m', '15m', '1h', '6h', '1d'];
+  lens interval[] := ARRAY[interval '1 minute', interval '5 minutes', interval '15 minutes', interval '1 hour', interval '6 hours', interval '1 day'];
+  f jsonb := coalesce(filters, '{}');
+  t_to timestamptz; t_from timestamptz; idx int; step interval; pg int; res jsonb;
+BEGIN
+  t_to := CASE WHEN f->>'to' ~ '^\d{4}-\d\d-\d\d' THEN (f->>'to')::timestamptz ELSE now() END;
+  t_from := CASE WHEN f->>'from' ~ '^\d{4}-\d\d-\d\d' THEN (f->>'from')::timestamptz
+    ELSE t_to - CASE f->>'period' WHEN '1h' THEN interval '1 hour' WHEN '6h' THEN interval '6 hours'
+      WHEN '3d' THEN interval '3 days' WHEN '7d' THEN interval '7 days' WHEN '30d' THEN interval '30 days'
+      ELSE interval '24 hours' END END;
+  IF t_from >= t_to THEN t_from := t_to - interval '1 hour'; END IF;
+  idx := coalesce(array_position(steps, f->>'interval'), 3);
+  WHILE idx < 6 AND extract(epoch FROM t_to - t_from) / extract(epoch FROM lens[idx]) > 2000 LOOP idx := idx + 1; END LOOP;
+  step := lens[idx];
+  IF t_to - t_from > step * 2000 THEN t_from := t_to - step * 2000; END IF;
+  pg := CASE WHEN f->>'page' ~ '^[0-9]{1,5}$' THEN greatest(1, (f->>'page')::int) ELSE 1 END;
+
+  WITH m AS MATERIALIZED (
+    SELECT * FROM lab_incident_match(f - 'period' - 'page') i WHERE i.opened_at >= t_from AND i.opened_at < t_to
+  ), grid AS (
+    SELECT g AS t FROM generate_series(date_bin(step, t_from, timestamptz '2000-01-01 00:00+00'), t_to - interval '1 microsecond', step) g
+  ), counts AS (
+    SELECT date_bin(step, opened_at, timestamptz '2000-01-01 00:00+00') AS t, severity, count(*) AS n FROM m GROUP BY 1, 2
+  ), buckets AS (
+    SELECT g.t, coalesce(sum(c.n), 0) AS total,
+           coalesce(jsonb_object_agg(c.severity, c.n) FILTER (WHERE c.severity IS NOT NULL), '{}') AS sev
+    FROM grid g LEFT JOIN counts c ON c.t = g.t GROUP BY g.t
+  ), page AS (
+    SELECT ticket, source, source_id, opened_at, updated_at, severity, status, title, lab_left(summary, 500) AS summary,
+           host, server, server_type, service, target, monitor
+    FROM m ORDER BY opened_at DESC, ticket DESC LIMIT 200 OFFSET (pg - 1) * 200
+  )
+  SELECT jsonb_build_object(
+    'from', t_from, 'to', t_to, 'interval', steps[idx], 'interval_s', extract(epoch FROM step)::int, 'page', pg, 'page_size', 200,
+    'total', (SELECT count(*) FROM m),
+    'by_severity', coalesce((SELECT jsonb_object_agg(severity, n) FROM (SELECT severity, count(*) n FROM m GROUP BY 1) x), '{}'),
+    'by_source', coalesce((SELECT jsonb_object_agg(source, n) FROM (SELECT source, count(*) n FROM m GROUP BY 1) x), '{}'),
+    'buckets', coalesce((SELECT jsonb_agg(jsonb_build_object('t', t, 'n', total, 'sev', sev) ORDER BY t) FROM buckets), '[]'),
+    'rows', coalesce((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.opened_at DESC, r.ticket DESC) FROM page r), '[]'))
+  INTO res;
+  RETURN res;
+END $$;
+
 -- One incident, whole story: the Incidents page row, a merged timeline (source events, dispatches, guarded
 -- commands), the raw per-source detail and linked incidents. lab_view(tok, 'incident', 'INC-H-12'); MCP incident_get.
 CREATE OR REPLACE FUNCTION lab_incident_detail(t text) RETURNS jsonb LANGUAGE plpgsql

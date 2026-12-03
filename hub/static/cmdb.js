@@ -33,6 +33,7 @@ const CM_PATHS = {
   edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>', check: '<path d="M20 6 9 17l-5-5"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/>', link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
 };
+CM_PATHS.timeline = '<path d="M3 3v18h18"/><path d="M7 16v-3M11 16V8M15 16v-5M19 16V6"/>';
 CM_PATHS.wiki = '<path d="M4 4.5A2.5 2.5 0 0 1 6.5 2H20v17H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 21.5A2.5 2.5 0 0 1 6.5 19H20v3H6.5M8 7h8M8 11h6"/>';
 const cmI = name => CM_SVG(CM_PATHS[name] || CM_PATHS.unknown);
 const CM_TYPES = {
@@ -183,7 +184,7 @@ function cmShell() {
   };
   const top = () => document.documentElement.style.setProperty('--cm-top', ($('header.top')?.offsetHeight || 52) + 'px');
   top();
-  new ResizeObserver(top).observe($('header.top'));
+  new ResizeObserver(() => requestAnimationFrame(top)).observe($('header.top'));   // rAF: no 'ResizeObserver loop' error
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-ci]');
     if (b && !b.closest('.cm-menu')) { e.preventDefault(); cmOpen(b.dataset.ci, b.dataset.tab); }
@@ -970,7 +971,7 @@ CM.views.incidents = async (el, params) => {
       <select class="cm-input" name="status"><option value="">Any status</option>${['needs_action', 'analyzing', 'not_investigated', 'agent_report', 'agent_error', 'resolved', 'false_positive', 'suppressed', 'benign', 'blip', 'known', 'external_outage'].map(s => `<option value="${s}">${s.replaceAll('_', ' ')}</option>`).join('')}</select>
       <select class="cm-input" name="period"><option value="">All time</option><option value="24h">24 hours</option><option value="7d">7 days</option><option value="30d">30 days</option></select>
       <select class="cm-input" name="server_type"><option value="">Any server</option><option value="pve">Proxmox VE</option></select>
-      <button class="btn primary sm" type="submit">Search</button><a class="btn sm ghost" href="#/incidents">Clear</a>
+      <button class="btn primary sm" type="submit">Search</button><a class="btn sm ghost" href="#/incidents">Clear</a><a class="btn sm ghost" id="cm-inc-tl" href="#/timeline">${cmI('timeline')} Timeline</a>
     </form><div id="cm-inc-around"></div><div class="cm-tools" id="cm-inc-bulk" style="margin:8px 0"></div>
     <div class="cm-scroll"><table class="cm-table"><thead><tr><th>Ticket</th><th>Incident</th><th class="hide-sm">Affected CI</th><th>Severity</th><th class="hide-sm">Status</th><th class="hide-sm">Updated</th><th></th></tr></thead><tbody id="cm-inc-rows"></tbody></table>
       <div class="cm-empty" id="cm-inc-foot"></div></div></div>`;
@@ -983,6 +984,7 @@ CM.views.incidents = async (el, params) => {
     const sig = JSON.stringify(req); if (sig === last) return; last = sig;
     for (const k of CM_INC_KEYS) if (f.elements[k]) f.elements[k].value = p[k] || '';
     $('#cm-inc-around').innerHTML = p.around ? `<p class="cm-muted" style="margin:0">Incidents on the same server within 30 minutes of <b class="cm-mono">${esc(p.around)}</b></p>` : '';
+    $('#cm-inc-tl').href = cmHref('timeline', { q: req.q, service: req.service, server: req.server, severity: req.severity, source: req.source, status: req.status, period: req.period === '24h' ? null : req.period });
     $('#cm-inc-rows').innerHTML = ''; $('#cm-inc-foot').innerHTML = cmLoading('Searching…');
     const d = await cmData('incidents', JSON.stringify(req));
     $('#cm-inc-rows').innerHTML = d.rows.map(r => {
@@ -1035,6 +1037,149 @@ CM.views.incidents = async (el, params) => {
   }
   await load(params);
   return { update: p => load(p).catch(e => { $('#cm-inc-foot').textContent = e.message; }) };
+};
+
+// ---------------------------------------------------------------- incident timeline (sql/incidents.sql lab_incident_timeline)
+// Incidents opened per bucket (default 15 min) over a window, stacked by severity; Discover-style rows below.
+// Click a bar or drag across bars to zoom in; browser Back zooms out again. Times are UTC like clock().
+const CM_TL_KEYS = ['q', 'service', 'server', 'severity', 'source', 'status', 'period', 'from', 'to', 'interval'];
+const CM_TL_SEV = [['critical', '--critical'], ['high', '--serious'], ['medium', '--warning'], ['low', '--accent'], ['info', '--neutral'], ['unrated', '--muted']];
+const CM_TL_STEPS = [['1m', 60], ['5m', 300], ['15m', 900], ['1h', 3600], ['6h', 21600], ['1d', 86400]];
+const cmUtcTime = ts => new Date(ts).toLocaleTimeString(DISPLAY_LOCALE, { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const cmUtcInput = ts => new Date(ts).toISOString().slice(0, 16);
+function cmTlZoom(fromMs, toMs, p) {   // keep the chosen interval unless the new window would hold fewer than 12 bars
+  const span = (toMs - fromMs) / 1000, cur = CM_TL_STEPS.find(s => s[0] === (p.interval || '15m'))?.[1] || 900;
+  const step = span / cur >= 12 ? p.interval : ([...CM_TL_STEPS].reverse().find(s => span / s[1] >= 12) || CM_TL_STEPS[0])[0];
+  return { ...p, period: null, from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), interval: step === '15m' ? null : step };
+}
+CM.views.timeline = async (el, params) => {
+  el.innerHTML = `<div class="cm-pad" style="max-width:none">
+    <form class="cm-tools" id="tl-f">
+      <div class="tl-periods" id="tl-periods">${['1h', '6h', '24h', '3d', '7d', '30d'].map(p => `<button type="button" class="btn sm ghost" data-period="${p}">${p}</button>`).join('')}</div>
+      <label class="tl-range"><input class="cm-input" type="datetime-local" name="from" title="From (UTC)"> – <input class="cm-input" type="datetime-local" name="to" title="To (UTC)"> <span class="cm-muted">UTC</span></label>
+      <select class="cm-input" name="interval" title="Bar width">${CM_TL_STEPS.map(([s]) => `<option value="${s}">per ${s}</option>`).join('')}</select>
+      <input class="cm-input" type="search" name="q" placeholder="Ticket, title, host or monitor" maxlength="160">
+      <input class="cm-input" name="server" placeholder="Server or IP" maxlength="120" style="width:130px">
+      <input class="cm-input" name="service" placeholder="Service" maxlength="120" style="width:120px">
+      <select class="cm-input" name="severity"><option value="">Any severity</option>${CM_TL_SEV.map(([s]) => `<option>${s}</option>`).join('')}</select>
+      <select class="cm-input" name="source"><option value="">Any source</option><option value="health">Health checks</option><option value="kuma">Kuma</option><option value="wazuh">Wazuh</option><option value="overseer">Overseer</option><option value="dispatch">Dispatcher</option></select>
+      <select class="cm-input" name="status"><option value="">Any status</option>${['needs_action', 'analyzing', 'not_investigated', 'agent_report', 'agent_error', 'resolved', 'false_positive', 'suppressed', 'benign', 'blip', 'known', 'external_outage'].map(s => `<option value="${s}">${s.replaceAll('_', ' ')}</option>`).join('')}</select>
+      <button class="btn primary sm" type="submit">Apply</button><a class="btn sm ghost" href="#/timeline">Reset</a>
+    </form>
+    <div class="tl-head" id="tl-head"></div>
+    <div class="tl-chart" id="tl-chart"></div>
+    <div class="cm-scroll"><table class="cm-table tl-rows"><thead><tr><th>Opened (UTC)</th><th>Ticket</th><th>Severity</th><th class="hide-sm">Source</th><th class="hide-sm">Affected CI</th><th>Incident</th></tr></thead><tbody id="tl-rows"></tbody></table>
+      <div class="cm-empty" id="tl-foot"></div></div></div>`;
+  const f = $('#tl-f');
+  let p = {}, last = '', d = null, rows = [];
+  const req = () => { const r = {}; for (const k of CM_TL_KEYS) if (p[k]) r[k] = p[k]; return r; };
+  f.onsubmit = e => {
+    e.preventDefault();
+    const v = Object.fromEntries([...new FormData(f)].filter(([, x]) => String(x).trim()));
+    if (!p.from && d && v.from === cmUtcInput(d.from) && v.to === cmUtcInput(d.to)) { delete v.from; delete v.to; }   // untouched rolling window
+    for (const k of ['from', 'to']) if (v[k]) v[k] = new Date(v[k] + 'Z').toISOString();
+    if (v.from || v.to) { v.from ||= d?.from; v.to ||= d?.to; } else if (p.period) v.period = p.period;
+    if (v.interval === '15m') delete v.interval;
+    cmGo('timeline', v);
+  };
+  $('#tl-periods').onclick = e => { const b = e.target.closest('[data-period]'); if (b) cmGo('timeline', { ...req(), from: null, to: null, period: b.dataset.period === '24h' ? null : b.dataset.period }); };
+
+  function chart() {
+    const b = d.buckets, n = b.length, max = Math.max(1, ...b.map(x => x.n)), H = 100, span = Date.parse(d.to) - Date.parse(d.from);
+    const bars = b.map((x, i) => {
+      let y = H;
+      return CM_TL_SEV.map(([s, c]) => {
+        const v = x.sev[s] || 0; if (!v) return '';
+        const h = v / max * H; y -= h;
+        return `<rect x="${i + 0.1}" y="${y.toFixed(3)}" width="0.8" height="${h.toFixed(3)}" fill="var(${c})"/>`;
+      }).join('');
+    }).join('');
+    const every = Math.max(1, Math.ceil(n / 8)), long = span > 86400e3;
+    const ticks = b.map((x, i) => i % every ? '' : `<span style="left:${(i + 0.5) / n * 100}%">${esc(long ? clock(x.t) : cmUtcTime(x.t))}</span>`).join('');
+    $('#tl-chart').innerHTML = `<div class="tl-y"><span>${num(max)}</span><span>${num(Math.round(max / 2))}</span><span>0</span></div>
+      <div class="tl-plot" id="tl-plot"><svg viewBox="0 0 ${n} ${H}" preserveAspectRatio="none" role="img" aria-label="Incidents opened per ${esc(d.interval)}">
+        ${[0.5, 1].map(f => `<line x1="0" x2="${n}" y1="${H - f * H}" y2="${H - f * H}" class="tl-grid"/>`).join('')}${bars}</svg>
+        <div class="tl-brush" id="tl-brush" hidden></div><div class="tl-tip" id="tl-tip" hidden></div></div>
+      <div class="tl-x">${ticks}</div>
+      <div class="cm-legend tl-legend">${CM_TL_SEV.map(([s, c]) => `<a href="${esc(cmHref('timeline', { ...req(), severity: s }))}"><i style="--c:var(${c})"></i>${s} <b>${num(d.by_severity[s] || 0)}</b></a>`).join('')}</div>`;
+    const plot = $('#tl-plot'), brush = $('#tl-brush'), tip = $('#tl-tip');
+    const at = e => { const r = plot.getBoundingClientRect(); return Math.min(n - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * n))); };
+    const pct = i => i / n * 100;
+    let start = null;
+    plot.onpointermove = e => {
+      const i = at(e), x = b[i];
+      if (start !== null) {
+        const a = Math.min(start, i), z = Math.max(start, i);
+        Object.assign(brush.style, { left: pct(a) + '%', width: pct(z - a + 1) + '%' }); brush.hidden = false;
+      }
+      tip.innerHTML = `<b>${esc(clock(x.t))} – ${esc(cmUtcTime(Date.parse(x.t) + d.interval_s * 1000))}</b><br>${num(x.n)} incident${x.n === 1 ? '' : 's'}`
+        + CM_TL_SEV.filter(([s]) => x.sev[s]).map(([s, c]) => `<br><i style="--c:var(${c})"></i>${s} ${num(x.sev[s])}`).join('');
+      tip.style.left = pct(i + 0.5) + '%'; tip.classList.toggle('flip', i > n / 2); tip.hidden = false;
+    };
+    plot.onpointerleave = () => { tip.hidden = true; };
+    plot.onpointerdown = e => { start = at(e); plot.setPointerCapture(e.pointerId); };
+    plot.onpointerup = e => {
+      if (start === null) return;
+      const a = Math.min(start, at(e)), z = Math.max(start, at(e)); start = null; brush.hidden = true;
+      if (a === z && !b[a].n) return;   // a click on an empty bar does nothing
+      cmGo('timeline', cmTlZoom(Date.parse(b[a].t), Date.parse(b[z].t) + d.interval_s * 1000, req()));
+    };
+  }
+  const row = r => {
+    const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
+    return `<tr class="tl-row" data-t="${esc(r.ticket)}"><td class="cm-mono" style="white-space:nowrap">${esc(clock(r.opened_at))}</td><td>${incLink(r.ticket)}</td>
+      <td>${cmSevTag(r.severity)}</td><td class="hide-sm">${esc(r.source)}</td>
+      <td class="hide-sm">${sk ? cmCiLink(sk, r.service) + ' <span class="cm-muted">on</span> ' : ''}${hk ? cmCiLink(hk, r.server || r.host) : '—'}</td>
+      <td><b>${esc(r.title)}</b></td></tr>`;
+  };
+  const detail = r => {
+    const hk = r.host ? 'server:' + r.host : null, src = cmIncSrc(r);
+    const kv = [['ticket', incLink(r.ticket)], ['status', esc((r.status || '').replaceAll('_', ' '))], ['opened', esc(clock(r.opened_at))], ['updated', `${esc(clock(r.updated_at))} (${esc(ago(r.updated_at))})`],
+      ['source', `${esc(r.source)} · <a href="${esc(src[1])}">${esc(src[0])}</a>`], ['host', esc(r.server || r.host || '—')], ['service', esc(r.service || '—')],
+      ...(r.monitor ? [['monitor', esc(r.monitor)]] : []), ...(r.target ? [['target', esc(r.target)]] : [])];
+    return `<tr class="tl-detail"><td colspan="6"><dl class="tl-kv">${kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
+      ${r.summary ? `<p class="tl-sum">${esc(r.summary)}</p>` : ''}
+      <div class="cm-btns"><a class="btn sm" href="/cmdb.html#/incident?t=${esc(r.ticket)}">Open incident</a>${hk ? `<a class="btn sm ghost" href="${esc(cmHref('impact', { root: hk, at: r.opened_at, ticket: r.ticket }))}">Blast radius then</a>` : ''}
+        <a class="btn sm ghost" href="${esc(cmHref('timeline', cmTlZoom(Date.parse(r.opened_at) - 3600e3, Date.parse(r.opened_at) + 3600e3, { ...req(), interval: '5m' })))}">±1 h around it</a></div></td></tr>`;
+  };
+  el.querySelector('#tl-rows').onclick = e => {
+    if (e.target.closest('a,button')) return;
+    const tr = e.target.closest('tr.tl-row'); if (!tr) return;
+    if (tr.nextElementSibling?.classList.contains('tl-detail')) { tr.nextElementSibling.remove(); tr.classList.remove('open'); return; }
+    const r = rows.find(x => x.ticket === tr.dataset.t); if (!r) return;
+    tr.insertAdjacentHTML('afterend', detail(r)); tr.classList.add('open');
+  };
+  function foot() {
+    const more = rows.length < d.total;
+    $('#tl-foot').innerHTML = d.total ? `Showing ${num(rows.length)} of ${num(d.total)}${more ? ` · <button type="button" class="btn sm ghost" id="tl-more">Load ${num(Math.min(d.page_size, d.total - rows.length))} more</button>` : ''}` : 'No incidents opened in this window.';
+    const m = $('#tl-more');
+    if (m) m.onclick = async () => {
+      m.disabled = true;
+      const nx = await cmData('incident_timeline', JSON.stringify({ ...req(), from: d.from, to: d.to, page: d.page + 1 }));
+      d.page = nx.page; rows.push(...nx.rows); $('#tl-rows').insertAdjacentHTML('beforeend', nx.rows.map(row).join('')); foot();
+    };
+  }
+  async function load(np) {
+    p = { ...np }; const r = req(), sig = JSON.stringify(r); if (sig === last) return; last = sig;
+    for (const k of CM_TL_KEYS) if (f.elements[k]) f.elements[k].value = (k === 'from' || k === 'to') ? (p[k] ? cmUtcInput(p[k]) : '') : p[k] || (k === 'interval' ? '15m' : '');
+    for (const b of el.querySelectorAll('[data-period]')) { const on = !p.from && (p.period || '24h') === b.dataset.period; b.classList.toggle('primary', on); b.classList.toggle('ghost', !on); }
+    $('#tl-rows').innerHTML = ''; $('#tl-foot').innerHTML = cmLoading('Loading timeline…');
+    d = await cmData('incident_timeline', sig);
+    rows = d.rows;
+    if (!p.from) { f.elements.from.value = cmUtcInput(d.from); f.elements.to.value = cmUtcInput(d.to); }
+    f.elements.interval.value = d.interval;
+    const srcs = Object.entries(d.by_source).sort((a, b) => b[1] - a[1]);
+    $('#tl-head').innerHTML = `<b>${num(d.total)}</b> incident${d.total === 1 ? '' : 's'} opened ${esc(clock(d.from))} – ${esc(clock(d.to))} UTC · per ${esc(d.interval)}${d.interval !== (p.interval || '15m') ? ' <span class="cm-muted">(widened: at most 2000 bars)</span>' : ''}
+      ${srcs.length ? ' · ' + srcs.map(([s, c]) => `<a href="${esc(cmHref('timeline', { ...r, source: s }))}">${esc(s)} ${num(c)}</a>`).join(' · ') : ''}
+      ${p.from ? ` · <a href="#" id="tl-out">zoom out</a>` : ''}`;
+    const out = $('#tl-out');
+    if (out) out.onclick = e => { e.preventDefault(); const a = Date.parse(d.from), z = Date.parse(d.to), w = z - a; cmGo('timeline', cmTlZoom(a - w / 2, Math.min(Date.now(), z + w / 2), r)); };
+    chart();
+    $('#tl-rows').innerHTML = rows.map(row).join('');
+    foot();
+  }
+  await load(params);
+  return { update: np => load(np).catch(e => { $('#tl-foot').textContent = e.message; }) };
 };
 
 // ---------------------------------------------------------------- one incident (sql/incidents.sql lab_incident_detail)

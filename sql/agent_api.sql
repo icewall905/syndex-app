@@ -6,6 +6,7 @@ CREATE OR REPLACE FUNCTION lab_view(tok text, v text, s text) RETURNS jsonb LANG
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   IF v = 'incidents' THEN RETURN lab_incident_search(coalesce(nullif(s, ''), '{}')::jsonb);
+  ELSIF v = 'incident_timeline' THEN RETURN lab_incident_timeline(coalesce(nullif(s, ''), '{}')::jsonb);
   ELSIF v = 'incident' THEN RETURN lab_incident_detail(s);   -- one ticket, sql/incidents.sql
   ELSIF v = 'header' THEN RETURN lab_header();
   -- every CMDB view (inventory, cmdb_*, topology, blast, gaps) lives in lab_cmdb_view (sql/cmdb_topology.sql)
