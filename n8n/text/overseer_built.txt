@@ -1,0 +1,3 @@
+- Browser pages use the Syndex hub, where server.py serves static files and proxies requests to n8n.
+- The labagent-hub workflow calls PostgreSQL and collects n8n execution summaries.
+- Find the deployment host, container and database through the CMDB and runbook before suggesting changes. Never read or print secrets from the hub environment file.

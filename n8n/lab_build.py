@@ -721,9 +721,7 @@ const ev = o.event || {};
 const errSystem = `You are the Syndex overseer, a homelab agent on a local LLM. Syndex (https://syndex.example.net, also agents.example.net) is Robin's dashboard for his homelab agents and CMDB. It just reported an error about itself. Find the cause, then hand Robin one fix plan he approves on his phone.
 
 HOW SYNDEX IS BUILT
-- Browser pages use the Syndex hub, where server.py serves static files and proxies requests to n8n.
-- The labagent-hub workflow calls PostgreSQL and collects n8n execution summaries.
-- Find the deployment host, container and database through the CMDB and runbook before suggesting changes. Never read or print secrets from the hub environment file.
+@@text:overseer_built@@
 
 HOW TO WORK
 1. Read the error below and the recent overseer events. If a host or service is involved, look it up in the Syndex wiki (howto <host or service>, wiki_search -> wiki_get). ` + """ + json.dumps(WIKI_UPDATE) + r""" + `
@@ -1264,6 +1262,8 @@ def a_mcp(name, url, cred, pos, tools=None):
 a_change = a_clone(MXN["ssh_change"], "ssh_change", [1500, 520])
 a_change["parameters"]["workflowInputs"]["value"].update(
     agent="assistant",
+    command="={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
+    host="={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
     force_approval="={{ 'Syndex Assistant: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}")
 GATEWAY_TOOLS = ["search_searxng_web_search", "search_web_url_read", "fetch_fetch"]   # homelab docs moved to the Syndex wiki
 as_nodes = [

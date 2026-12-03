@@ -60,6 +60,18 @@ def source(name):
     sys.exit(f"no n8n/generated/{name}.json or n8n/workflows/{name}.json")
 
 
+TEXT_RX = re.compile(r"@@text:([a-z0-9_]+)@@")
+
+
+def site_text(name):
+    """@@text:name@@ = prompt text about this installation: site/n8n/text/<name>.txt, else the generic n8n/text/ copy."""
+    for d in (os.path.join(os.path.dirname(n8nids.ids_path()), "text"), os.path.join(ROOT, "n8n", "text")):
+        p = os.path.join(d, name + ".txt")
+        if os.path.exists(p):
+            return open(p, encoding="utf-8").read().rstrip("\n")
+    sys.exit(f"no n8n/text/{name}.txt")
+
+
 def site_mapper():
     """Builders and published workflows carry the example config's values (prompts naming the database, hub,
     jumphost ...). Map each example value to this installation's value for the same key, boundary-safe like
@@ -68,7 +80,11 @@ def site_mapper():
     import siteconf
     import sitevals
     ex = tomllib.load(open(os.path.join(ROOT, "site.example", "syndex.toml"), "rb"))
-    pairs = {}
+    seen = {}                                           # example value -> {installation value: times}
+
+    def add(e, a):
+        seen.setdefault(e, {})
+        seen[e][a] = seen[e].get(a, 0) + 1
 
     def walk(e, a):
         if isinstance(e, dict) and isinstance(a, dict):
@@ -78,12 +94,15 @@ def site_mapper():
         elif isinstance(e, list) and isinstance(a, list) and len(e) == len(a):
             for x, y in zip(e, a):
                 walk(x, y)
-        elif isinstance(e, str) and isinstance(a, str) and e != a and len(e) >= 4:
-            pairs[e] = a
+        elif isinstance(e, str) and isinstance(a, str) and len(e) >= 4:   # e == a counts too: a vote to keep it
+            add(e, a)
             if "@" in e and "@" in a:                       # root@192.0.2.1 -> its bare address too
-                pairs[e.rsplit("@", 1)[1]] = a.rsplit("@", 1)[1]
+                add(e.rsplit("@", 1)[1], a.rsplit("@", 1)[1])
     walk(ex, siteconf.conf())
-    return sitevals._compile([("text", e, a) for e, a in pairs.items()]) if pairs else (lambda t: t)
+    # one example value can stand for several hosts (192.0.2.7 is a node and a health source): take the usual one
+    pairs = {e: a for e, a in ((e, max(c, key=c.get)) for e, c in seen.items()) if a != e}
+    return sitevals._compile([("token" if re.fullmatch(r"[A-Za-z][\w-]*", e) else "text", e, a)
+                              for e, a in pairs.items()]) if pairs else (lambda t: t)
 
 
 def check_code(wf):
@@ -130,6 +149,7 @@ def push(path, ids, dry, diff, forced_id=None):
     for k in lost:
         print(f"  note: {k} not in {secrets_p}; needed to push for real")
         secrets[k] = ""
+    body_text = TEXT_RX.sub(lambda m: json.dumps(site_text(m.group(1)))[1:-1], body_text)
     body = json.loads(SECRET_RX.sub(lambda m: json.dumps(secrets[m.group(1)])[1:-1], body_text))
     # Agents may reach MCP over a different network than the browser.
     for node in body["nodes"]:

@@ -351,8 +351,8 @@
         "workflowInputs": {
           "mappingMode": "defineBelow",
           "value": {
-            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run`, 'string') }}",
-            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname`, 'string') }}",
+            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
             "agent": "assistant",
             "parent_exec": "={{ String($execution.id) }}",
             "service": "",

@@ -48,6 +48,9 @@ def _compile(pairs):
         if kind == "word":
             # letters only: needs_robin and JSON "\nRobin" count as words
             k = r"(?:(?<=\\[nrt])|(?<![A-Za-z0-9]))" + k + r"(?![A-Za-z0-9])"
+        elif kind == "token":
+            # a bare name (database, host): never part of syndex-overseer, syndex_chat or syndex.example.net
+            k = r"(?<![\w.-])" + k + r"(?![\w-]|\.\w)"
         elif src[:1].isdigit():
             k = r"(?<![0-9.])" + k          # a.b.c. never inside 1a.b.c.
             if src[-1:].isdigit():
