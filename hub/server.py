@@ -610,7 +610,7 @@ LLM_ROLES = [   # (slug, label, help) - the workflows request model "syndex-<slu
 LLM_ROLE_SLUGS = [r[0] for r in LLM_ROLES]
 # defaults from the site config [llm] until changed on the Settings page (data/llm.json wins)
 LLM_DEFAULTS = {
-    "models": [{"api_key": "", "timeout": 600, "big": False, **m} for m in site("llm.models", []) if isinstance(m, dict) and m.get("id")],
+    "models": [{"api_key": "", "timeout": 300, "big": False, **m} for m in site("llm.models", []) if isinstance(m, dict) and m.get("id")],
     "roles": {slug: {"primary": site("llm.primary", "") or None, "fallback": site("llm.fallback", "") or None} for slug in LLM_ROLE_SLUGS},
 }
 # per-role limits (Settings > AI models): max_concurrent (0 = no limit), low_priority (wait while any normal-priority role has a
@@ -624,7 +624,7 @@ LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue
 # cache warm instead of a background agent evicting it between steps. Legacy low_priority = 4.
 LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1, "retry": 1,
                          "wazuh": 2, "default": 2, "overseer": 3, "scout": 3, "wiki": 4}
-LLM_LEASE, LLM_LEASE_WAIT = 90, 120
+LLM_LEASE, LLM_LEASE_WAIT = 90, 30   # 120 s starved background roles behind a dispatcher backlog
 # Thinking (Settings > AI models, per role): "first" = think on the planning call only (no tool results yet) and answer
 # tool steps directly; "off"; "on". Local reasoning models spend 5-15k hidden tokens per tool step otherwise. Applied only
 # to models marked thinking_switch (they accept chat_template_kwargs.enable_thinking).
@@ -967,7 +967,7 @@ def llm_op(j):
             if not model:
                 return 400, {"error": "Enter an OpenCode Go model ID."}
         try:
-            timeout = int(m.get("timeout") or 600)
+            timeout = int(m.get("timeout") or 300)
         except (TypeError, ValueError):
             return 400, {"error": "Timeout is a number of seconds."}
         if not 10 <= timeout <= 3600:

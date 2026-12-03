@@ -195,7 +195,7 @@ function llmForm() {
       <label class="wide">API key <span class="tag">${m.has_key ? 'saved' : 'optional'}</span><input name="api_key" type="password" autocomplete="new-password" placeholder="${m.has_key ? 'Unchanged unless entered' : 'Leave empty for local servers'}"></label>
       ${m.has_key ? '<label class="chk wide"><input type="checkbox" name="remove_key"> Remove the saved key</label>' : ''}
       <label class="wide">Model name<span class="pwrow"><input name="model" list="lm-models" value="${esc(m.model || '')}" placeholder="e.g. anthropic/claude-sonnet-4.5" required><button class="btn sm" type="button" id="lm-fetch">List models</button></span><datalist id="lm-models"></datalist></label>
-      <label>Timeout (s)<input name="timeout" type="number" min="10" max="3600" value="${esc(m.timeout || 600)}"></label>
+      <label>Timeout (s)<input name="timeout" type="number" min="10" max="3600" value="${esc(m.timeout || 300)}"></label>
       <label>At once<input name="max_concurrent" type="number" min="0" max="32" value="${esc(m.max_concurrent || 0)}" aria-describedby="lm-cap"><small id="lm-cap">Calls at once to this endpoint (host:port), across every role and every model on it. 0 = no limit.</small></label>
       <label class="chk"><input type="checkbox" name="big" ${m.big ? 'checked' : ''}> Big model (for hard tasks)</label>
       <label class="chk wide"><input type="checkbox" name="thinking_switch" ${m.thinking_switch ? 'checked' : ''}> Thinking switch: a local reasoning model (Qwen3, llama.cpp/vLLM) that accepts <code>chat_template_kwargs.enable_thinking</code>; the roles' Thinking and Step cap settings apply</label>
@@ -301,7 +301,7 @@ function wireLlm() {
     status(fst, '', 'Saving…');
     try {
       llm = await api('/api/llm', { op: 'save_model', new: isNew, api_key: el.api_key.value, remove_key: !!(el.remove_key && el.remove_key.checked),
-        model: { id: el.id.value.trim().toLowerCase(), name: el.name.value.trim(), base_url: el.base_url.value.trim(), model: el.model.value.trim(), timeout: Number(el.timeout.value) || 600, big: el.big.checked, thinking_switch: el.thinking_switch.checked,
+        model: { id: el.id.value.trim().toLowerCase(), name: el.name.value.trim(), base_url: el.base_url.value.trim(), model: el.model.value.trim(), timeout: Number(el.timeout.value) || 300, big: el.big.checked, thinking_switch: el.thinking_switch.checked,
           max_concurrent: Number(el.max_concurrent.value) || 0 } });
       const id = el.id.value.trim().toLowerCase();
       llmEdit = null; redrawLlm(); toast(isNew ? 'Model added. Test it, then pick it for a role.' : 'Model saved');
