@@ -85,7 +85,7 @@ enum class Btn(val label: String) {
     ScoutKeep("Keep it"), ScoutWatch("Keep watching"), ScoutExpected("Expected"), ScoutQuiet("Quiet 7 days"), Cmdb("Open in CMDB"),
     Reanalyze("Re-investigate"), TryFix("Try another fix"), WWatch("Watch for a patch"), ApproveSaved("Approve and run"), DismissSaved("Dismiss plan"),
     // Wazuh bundle: one decision for every member (wazuh_bulk in the hub's sql/wazuh_agent.sql)
-    BWatch("Watch all for a patch"), BReanalyze("Re-investigate all"), BSnooze("Snooze all 1 day"), BKnown("Known issue (all)"), BFp("Not an issue (all)"),
+    BWatch("Watch all for a patch"), BSnooze("Snooze all 1 day"), BKnown("Known issue (all)"), BFp("Not an issue (all)"),
     // Health incident: hide it from the Inbox for a while, or until it recovers (lab_health_action in the hub's sql/health.sql)
     HSnoozeDay("Snooze 1 day"), HSnoozeWeek("Snooze 7 days"), HIgnore("Ignore");
     /** Days a health snooze button hides the incident for; 0 = ignore until it recovers; null = not a health snooze. */
@@ -143,7 +143,7 @@ fun describe(x: Attention): Described {
         ).joinToString(" ")
         val tone = if (Regex("high|critical").containsMatchIn(x.severity ?: "")) Tone.Crit else Tone.Warn
         return Described(tone, "$n findings for ${r.str("package") ?: "the same rule"} on $hosts. $bits".trim(), x.detail?.let { short(it, 300) }, null,
-            listOf(Btn.BWatch, Btn.BReanalyze, Btn.BSnooze, Btn.BKnown, Btn.BFp))
+            listOf(Btn.BWatch, Btn.BSnooze, Btn.BKnown, Btn.BFp))
     }
     if (x.slug == "wazuh") x.raw.optJSONObject("saved_plan")?.let { p ->
         return Described(Tone.Crit, "A repair plan was ready ${ago(parseTime(p.str("at")))} on ${p.str("host") ?: x.host ?: "?"}, but nobody approved it within the time limit. Approve and run starts this exact script now; it re-checks its preconditions first and stops if anything changed.",

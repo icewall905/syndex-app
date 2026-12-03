@@ -2,9 +2,12 @@
 
 import argparse
 import json
+import re
 import tomllib
 
 GUEST_RUNNING = " and on(agent,vmid,type) (syndex_probe_pve_guest_running == 1)"
+HARDWARE_EXCLUDED = " unless on(agent) syndex_resource:HardwareExcluded"
+HARDWARE_ALERTS = {"HostTemperature", "GpuTemperature", "DriveTemperature"}
 POLICIES = {
     "HostCpu": ("syndex_probe_cpu_used_percent{cpu=\"cpu\"}", (98, 93), {"agent"}),
     "HostMemory": (
@@ -45,9 +48,23 @@ def selector(labels):
     return "{" + ",".join(f"{key}={json.dumps(value)}" for key, value in labels.items()) + "}"
 
 
-def generate(overrides):
+def generate(overrides, hardware_agents=None):
     rules = []
+    if hardware_agents is not None:
+        if not isinstance(hardware_agents, list) or any(
+            not isinstance(agent, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", agent)
+            for agent in hardware_agents
+        ):
+            raise ValueError("hardware_agents must be a list of probe IDs")
+        # A registered probe outside this list still reports its usual resource metrics.
+        source = "syndex_probe_up"
+        if hardware_agents:
+            allowlist = "|".join(agent.replace(".", "[.]") for agent in sorted(set(hardware_agents)))
+            source += "{agent!~" + json.dumps(allowlist) + "}"
+        rules.append({"record": "syndex_resource:HardwareExcluded", "expr": source})
     for name, (source, defaults, allowed_labels) in POLICIES.items():
+        if name in HARDWARE_ALERTS and hardware_agents is not None:
+            source = f"({source})" + HARDWARE_EXCLUDED
         metric = "syndex_resource:" + name
         rules.append({"record": metric, "expr": source})
         branches = []
@@ -87,12 +104,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site-policy")
     args = parser.parse_args()
-    overrides = []
+    policy = {}
     if args.site_policy:
         with open(args.site_policy, "rb") as policy_file:
-            overrides = tomllib.load(policy_file).get("override", [])
+            policy = tomllib.load(policy_file)
+    overrides = policy.get("override", [])
     for item in overrides:
         if item["alert"] not in POLICIES or not item["match"]:
             parser.error("each override needs a supported alert and nonempty label match")
     # JSON objects are also valid YAML. The base file remains usable on its own.
-    print("  - " + json.dumps(generate(overrides)))
+    print("  - " + json.dumps(generate(overrides, policy.get("hardware_agents"))))

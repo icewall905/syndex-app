@@ -824,7 +824,7 @@ function describeAttention(x) {
       x.plan_decided ? `${x.plan_decided === n ? 'All' : x.plan_decided + ' of ' + n} had a repair plan that ran (or was declined) without closing the finding; the agent will not ask again.` : ''].filter(Boolean).join(' ');
     return { tone: /high|critical/.test(x.severity || '') ? 'crit' : 'warn',
       need: `${n} findings for ${esc(x.package || 'the same rule')} on ${esc(hosts)}. ${esc(bits)}${x.detail ? `<div class="sugg"><b>Most common suggestion:</b> ${esc(short(x.detail, 220))}</div>` : ''}`,
-      raw: true, buttons: [B('b_watch', `Watch all ${n} for a patch`, true), B('b_reanalyze', 'Re-investigate all'), B('b_snooze', 'Snooze all 1 day'), B('b_known', 'Known issue (all)'), B('b_fp', 'Not an issue (all)')] };
+      raw: true, buttons: [B('b_watch', `Watch all ${n} for a patch`, true), B('b_snooze', 'Snooze all 1 day'), B('b_known', 'Known issue (all)'), B('b_fp', 'Not an issue (all)')] };
   }
   if (x.slug === 'wazuh' && x.saved_plan) {
     const p = x.saved_plan;
@@ -999,13 +999,12 @@ function wireInbox(root, items) {
 }
 // one decision for every finding in a bundle (wazuh_bulk in sql/wazuh_agent.sql)
 async function bundleAct(x, a, b, card) {
-  const ids = x.ids || [], n = ids.length, op = { b_watch: 'watch', b_snooze: 'snooze', b_reanalyze: 'reanalyze', b_known: 'known', b_fp: 'fp' }[a];
+  const ids = x.ids || [], n = ids.length, op = { b_watch: 'watch', b_snooze: 'snooze', b_known: 'known', b_fp: 'fp' }[a];
   const body = { action: 'bulk', op, group_ids: ids };
   if (op === 'snooze') body.days = 1;
-  if (op === 'reanalyze') { const t = await ask(`Re-investigate ${n} findings?`, 'They are queued and analysed one at a time within the hourly budget. The verdicts land on each finding.', 'Optional context for the agent', 'Queue all'); if (t === null) return; body.note = t; }
   if (op === 'known') { const t = await ask(`Mark ${n} findings as known issues?`, 'They stay visible but stop asking for attention.', 'Optional note', 'Known issue'); if (t === null) return; body.note = t; }
   if (op === 'fp') { const t = await ask(`Not an issue: ${n} findings?`, 'Creates a rule on each host: matching alerts are no longer analysed.', 'Why is it harmless?', 'Not an issue', true); if (t === null) return; body.reason = t; }
-  const msg = { watch: r => `Watching ${r.changed} for a patch: checked weekly`, snooze: r => `Snoozed ${r.changed} for 1 day`, reanalyze: r => `Queued ${r.changed} (${r.queue_total} in the queue)`, known: r => `Marked ${r.changed} as known`, fp: r => `Rules created for ${r.changed}` }[op];
+  const msg = { watch: r => `Watching ${r.changed} for a patch: checked weekly`, snooze: r => `Snoozed ${r.changed} for 1 day`, known: r => `Marked ${r.changed} as known`, fp: r => `Rules created for ${r.changed}` }[op];
   const undo = { watch: 'unsnooze', snooze: 'unsnooze', known: 'reopen' }[op];
   b.disabled = true; card.classList.add('gone');
   try {

@@ -256,7 +256,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                     vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to cmd))
                 }
                 Btn.BWatch, Btn.BSnooze -> bulk(vm, hidden, x, if (b == Btn.BWatch) "watch" else "snooze", null)
-                Btn.BReanalyze, Btn.BKnown, Btn.BFp -> dlg = Dlg.Bulk(x, b)
+                Btn.BKnown, Btn.BFp -> dlg = Dlg.Bulk(x, b)
                 Btn.Reanalyze, Btn.TryFix -> dlg = Dlg.Reanalyze(x)
                 else -> b.scoutDecision?.let { dec ->
                     hide()
@@ -341,9 +341,6 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
         is Dlg.Bulk -> {
             val n = d.x.ids.size
             when (d.b) {
-                Btn.BReanalyze -> PromptDialog("Re-investigate $n findings?", "They are queued and analysed one at a time within the hourly budget. The verdicts land on each finding.", "Optional context for the agent", "Queue all") { t ->
-                    dlg = null; if (t != null) bulk(vm, hidden, d.x, "reanalyze", t)
-                }
                 Btn.BKnown -> PromptDialog("Mark $n findings as known issues?", "They stay visible but stop asking for attention.", "Optional note", "Known issue") { t ->
                     dlg = null; if (t != null) bulk(vm, hidden, d.x, "known", t)
                 }
@@ -365,7 +362,7 @@ private fun bulk(vm: AppVm, hidden: androidx.compose.runtime.MutableState<Set<St
     if (note != null) body += (if (op == "fp") "reason" else "note") to note
     vm.act({ r ->
         val n = r.optInt("changed")
-        when (op) { "watch" -> "Watching $n for a patch - checked weekly"; "snooze" -> "Snoozed $n for 1 day"; "reanalyze" -> "Queued $n (${r.optInt("queue_total")} in the queue)"; "known" -> "Marked $n as known"; else -> "Rules created for $n" } +
+        when (op) { "watch" -> "Watching $n for a patch - checked weekly"; "snooze" -> "Snoozed $n for 1 day"; "known" -> "Marked $n as known"; else -> "Rules created for $n" } +
             (r.optInt("skipped").takeIf { it > 0 }?.let { " · $it skipped" } ?: "")
     }, wazuh = true, onFail = { hidden.value -= x.key },
         undo = undoOp?.let { u -> { r -> arrayOf("action" to "bulk", "op" to u, "group_ids" to r.optJSONArray("ids")) } },

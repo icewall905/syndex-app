@@ -1061,22 +1061,10 @@ CM.views.incidents = async (el, params) => {
           ? `Queued as #${x.position || '?'} - starts when the running fix agent finishes` : 'Dispatcher sent - it reports in Agents in a few minutes');
       if (!ok) b.disabled = false; else reload();
     });
-    const n = d.recheckable || 0, q = d.rechecks_queued || 0, per = d.budget_per_hour || 12;
-    $('#cm-inc-bulk').innerHTML = (n ? `<button type="button" class="btn sm" id="cm-inc-all">${n > 1 ? `Re-investigate all ${num(n)} Wazuh findings` : 'Re-investigate 1 Wazuh finding'}</button>` : '')
-      + (q ? `<span class="cm-muted" style="font-size:12.5px">${num(q)} queued for re-investigation; the agent works through ${per} per hour</span>` : '');
-    const all = $('#cm-inc-all');
-    if (all) all.onclick = async () => {
-      const take = Math.min(n, 100), hrs = take / per;
-      const note = await ask(`Re-investigate ${num(take)} finding${take > 1 ? 's' : ''}?`,
-        `Every Wazuh finding matching these filters${n > 100 ? ' (the 100 most recent)' : ''} is queued for a fresh analysis: web search for new advisories and patches, read-only checks on the host.\n`
-        + `The agent keeps its budget of ${per} analyses per hour, so this takes about ${hrs < 1 ? Math.max(5, Math.round(hrs * 60)) + ' minutes' : num(hrs, { maximumFractionDigits: 1 }) + ' hours'}. Kuma outages and findings with a check already scheduled (snoozed or mitigated) are skipped.`,
-        'Optional context for every analysis, e.g. "a few days have passed: look for fixed versions"', 'Queue them');
-      if (note === null) return;
-      all.disabled = true;
-      const res = await wazuhAct({ action: 'queue_recheck', filters: req, note }, x => `${num(x.queued)} queued${x.busy ? ` · ${x.busy} already running` : ''}${x.skipped_scheduled ? ` · ${x.skipped_scheduled} already have a check scheduled` : ''} · done in about ${x.eta_hours} h`);
-      if (res && res.ids && res.ids.length) toast(`${num(res.queued)} queued for re-investigation · about ${res.eta_hours} h`, { undo: () => api('/wazuh/api/action', { action: 'cancel_recheck', ids: res.ids }).then(reload) });
-      if (res) reload(); else all.disabled = false;
-    };
+    const queued = d.rechecks_queued || 0, perHour = d.budget_per_hour || 12;
+    $('#cm-inc-bulk').innerHTML = queued
+      ? `<span class="cm-muted" style="font-size:12.5px">${num(queued)} queued for re-investigation; the agent works through ${perHour} per hour</span>`
+      : '';
   }
   await load(params);
   return { update: p => load(p).catch(e => { $('#cm-inc-foot').textContent = e.message; }) };

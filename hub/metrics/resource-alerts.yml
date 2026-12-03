@@ -2,7 +2,7 @@ groups:
   - name: syndex-resource-alerts
     rules:
       - alert: SmartFailure
-        expr: (syndex_probe_smart_passed == 0) or (syndex_probe_smart_nvme_critical_warning > 0)
+        expr: ((syndex_probe_smart_passed == 0) or (syndex_probe_smart_nvme_critical_warning > 0)) unless on(agent) syndex_resource:HardwareExcluded
         for: 2m
         labels:
           syndex_resource: "true"

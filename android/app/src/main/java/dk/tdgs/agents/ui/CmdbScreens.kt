@@ -1681,7 +1681,6 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
     var revision by remember { mutableIntStateOf(0) }
     val r = remote(submitted to page, revision + vm.acted.intValue) { vm.view("incidents", JSONObject(submitted).put("page", page).toString()) }
     val rows = r.data?.rows("rows").orEmpty(); val total = r.data?.optInt("total") ?: 0
-    var bulk by remember { mutableStateOf(false) }
     fun apply() { submitted = request(); page = 1; revision++ }
     CmList(modifier, r.loading, { revision++ }) {
         if (route.around != null) item { Muted("Incidents on the same server within 30 minutes of ${route.around}") }
@@ -1716,14 +1715,9 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
         }
         loadState(r) { revision++ }
         r.data?.let { d ->
-            val recheckable = d.optInt("recheckable"); val queued = d.optInt("rechecks_queued"); val perHour = d.optInt("budget_per_hour", 12)
+            val queued = d.optInt("rechecks_queued"); val perHour = d.optInt("budget_per_hour", 12)
             item { Muted((if (total == 0) "No incidents match these filters." else "${num(total.toLong())} incidents") +
                 (if (queued > 0) " · $queued queued for re-investigation, the Wazuh agent works through $perHour per hour" else "")) }
-            if (recheckable > 0) item {
-                OutlinedButton(onClick = { bulk = true }) {
-                    Text(if (recheckable > 1) "Re-investigate all ${num(recheckable.toLong())} Wazuh findings" else "Re-investigate 1 Wazuh finding")
-                }
-            }
         }
         items(rows, key = { "i:" + it.text("ticket") }) { row -> IncidentCard(vm, row, null) }
         if (page > 1 || page * 50 < total) item {
@@ -1732,23 +1726,6 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
                 Text("Page $page of ${(total + 49) / 50}")
                 TextButton(onClick = { page++ }, enabled = page * 50 < total) { Text("Next") }
             }
-        }
-    }
-    val d0 = r.data
-    if (bulk && d0 != null) {
-        val recheckable = d0.optInt("recheckable"); val perHour = d0.optInt("budget_per_hour", 12)
-        val take = minOf(recheckable, 100); val hrs = take.toDouble() / perHour.coerceAtLeast(1)
-        PromptDialog("Re-investigate $take finding${if (take > 1) "s" else ""}?",
-            "Every Wazuh finding matching these filters${if (recheckable > 100) " (the 100 most recent)" else ""} is queued for a fresh analysis: web search for new advisories and patches, read-only checks on the host.\n\n" +
-                "The agent keeps its budget of $perHour per hour, so this takes about " +
-                (if (hrs < 1) "${maxOf(5, (hrs * 60).toInt())} minutes" else "%.1f hours".format(hrs).replace(".0 ", " ")) +
-                ". Kuma outages and findings with a check already scheduled (snoozed or mitigated) are skipped.",
-            "Optional context for every analysis", "Queue them") { t ->
-            bulk = false
-            if (t != null) vm.act({ x -> "${x.optInt("queued")} queued" + (if (x.optInt("busy") > 0) " · ${x.optInt("busy")} already running" else "") +
-                    (if (x.optInt("skipped_scheduled") > 0) " · ${x.optInt("skipped_scheduled")} already scheduled" else "") + " · done in about ${x.optString("eta_hours")} h" }, wazuh = true,
-                undo = { x -> arrayOf("action" to "cancel_recheck", "ids" to x.optJSONArray("ids")) },
-                body = arrayOf("action" to "queue_recheck", "filters" to JSONObject(submitted), "note" to t))
         }
     }
 }

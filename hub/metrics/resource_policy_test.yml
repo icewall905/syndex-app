@@ -1,16 +1,23 @@
-# In a temporary directory, concatenate resource-alerts.yml and resource_policy.py stdout
-# into resource-rules.generated.yml, then place this test file alongside it.
+# Generate resource-rules.generated.yml by concatenating resource-alerts.yml and
+# resource_policy.py stdout. Pass a test policy with hardware_agents = ["example"]
+# to the generator, then place this test file alongside the generated rules.
 rule_files:
   - resource-rules.generated.yml
 evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
+      - series: syndex_probe_up{agent="example"}
+        values: '1+0x9'
+      - series: syndex_probe_up{agent="container"}
+        values: '1+0x9'
       - series: syndex_probe_cpu_used_percent{agent="example",cpu="cpu"}
         values: '80 99 99 99 99 99 99 95 93 92'
       - series: syndex_probe_sensor_celsius{agent="example",chip="nct6799",label="AUXTIN5",id="/test/nct6775.656:temp9"}
         values: '105+0x9'
       - series: syndex_probe_smart_passed{agent="example",device="/dev/nvme1"}
+        values: '0+0x9'
+      - series: syndex_probe_smart_passed{agent="container",device="/dev/nvme1"}
         values: '0+0x9'
       - series: syndex_probe_pve_guest_filesystem_used_percent{agent="example",vmid="600",type="qemu",mount="/",fstype="ext4"}
         values: '93+0x9'
@@ -70,3 +77,38 @@ tests:
           - exp_labels: {agent: example, vmid: '601', type: qemu, syndex_resource: 'true'}
             exp_annotations:
               syndex_policy: '[{"match": {}, "trigger": 95, "clear": 90}]'
+  - interval: 1m
+    input_series:
+      - series: syndex_probe_up{agent="example"}
+        values: '1+0x9'
+      - series: syndex_probe_up{agent="container"}
+        values: '1+0x9'
+      - series: syndex_probe_sensor_celsius{agent="example",chip="k10temp",label="Tctl"}
+        values: '95+0x9'
+      - series: syndex_probe_sensor_celsius{agent="container",chip="k10temp",label="Tctl"}
+        values: '95+0x9'
+      - series: syndex_probe_gpu_temperature_c{agent="container",device="gpu0"}
+        values: '95+0x9'
+      - series: syndex_probe_smart_temperature_c{agent="container",device="/dev/nvme1"}
+        values: '70+0x9'
+      - series: syndex_probe_filesystem_used_percent{agent="container",mount="/",type="ext4"}
+        values: '94+0x9'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HostTemperature
+        exp_alerts:
+          - exp_labels: {agent: example, chip: k10temp, label: Tctl, syndex_resource: 'true'}
+            exp_annotations:
+              syndex_policy: '[{"match": {}, "trigger": 90, "clear": 85}]'
+      - eval_time: 8m
+        alertname: GpuTemperature
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: DriveTemperature
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: FilesystemCapacity
+        exp_alerts:
+          - exp_labels: {agent: container, mount: '/', type: ext4, syndex_resource: 'true'}
+            exp_annotations:
+              syndex_policy: '[{"match": {}, "trigger": 92, "clear": 87}]'
