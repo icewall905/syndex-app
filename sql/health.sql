@@ -335,7 +335,7 @@ END $$;
 
 
 CREATE OR REPLACE FUNCTION lab_health_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0;
+DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0; sus text[];
         gateway text; previous lab_health_state; observed timestamptz;
   http_up text[] := '{}'; followups jsonb;
   touched text[] := '{}'; k text; removed jsonb; kept jsonb; lat int; iid text; nspec jsonb; bad text;
@@ -463,9 +463,10 @@ BEGIN
     -- Serialize recovery and automatic queue claims. No network probes run under this lock.
     PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
     gateway := lab_site_text('network.recovery_check');
+    sus := ARRAY(SELECT entity FROM lab_health_suspended);   -- once per batch: the view costs ~0.3 s
     FOR r IN SELECT * FROM jsonb_array_elements(a->'results') LOOP
       SELECT * INTO c FROM lab_health_check WHERE id = r->>'id' AND hash = r->>'hash' AND enabled
-        AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=lab_health_check.entity);
+        AND NOT (lab_health_check.entity = ANY(sus));
       st := r->>'status';
       IF NOT FOUND OR st IS NULL OR st NOT IN ('up','degraded','down','asleep','error') THEN stale := stale + 1; CONTINUE; END IF;
       observed := (r->>'observed_at')::timestamptz;
@@ -674,7 +675,13 @@ END $$;
 
 
 CREATE OR REPLACE FUNCTION lab_health_row(c lab_health_check) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
-DECLARE s lab_health_state; paused boolean := EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity);
+BEGIN
+  RETURN lab_health_row(c, EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity = c.entity));
+END $$;
+
+-- paused given by the caller: lab_health_suspended costs ~0.3 s, so a list computes it once, not once per check
+CREATE OR REPLACE FUNCTION lab_health_row(c lab_health_check, paused boolean) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
+DECLARE s lab_health_state;
 BEGIN
   SELECT * INTO s FROM lab_health_state WHERE check_id = c.id;
   RETURN jsonb_build_object('id', c.id, 'entity', c.entity, 'name', c.name, 'kind', c.kind, 'file', c.file, 'enabled', c.enabled,
@@ -748,8 +755,9 @@ BEGIN
                  FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id WHERE c.enabled
                    AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)),
       'open_incidents', (SELECT count(*) FROM lab_health_incident WHERE resolved_at IS NULL),
-      'checks', coalesce((SELECT jsonb_agg(lab_health_row(c) ORDER BY lab_health_rank(x.status) DESC, c.id)
+      'checks', coalesce((SELECT jsonb_agg(lab_health_row(c, c.entity = ANY(sus.a)) ORDER BY lab_health_rank(x.status) DESC, c.id)
         FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
+        CROSS JOIN (SELECT coalesce(array_agg(entity), '{}') AS a FROM lab_health_suspended) sus
         WHERE s = '' OR coalesce(x.status, 'pending') = s OR (s = 'error' AND x.status = 'error')), '[]'));
   ELSIF v = 'health_ci' THEN
     RETURN jsonb_build_object('entity', s,
