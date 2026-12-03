@@ -24,6 +24,7 @@ CREATE INDEX IF NOT EXISTS lab_wiki_page_tsv ON lab_wiki_page USING gin (tsv);
 -- the CMDB changed something this page links: the wiki agent checks it first (lab_wiki_cmdb_changed)
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_at timestamptz;
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_reason text;
+ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_change_id bigint;
 -- page tree (Confluence-style): parent page slug, null = top level
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS parent text;
 CREATE INDEX IF NOT EXISTS lab_wiki_page_parent ON lab_wiki_page (parent);
@@ -306,6 +307,9 @@ BEGIN
   upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug RETURNING x.*)
   SELECT jsonb_agg(jsonb_build_object('slug', u.slug, 'title', u.title, 'rev', u.rev, 'tags', to_jsonb(u.tags), 'body', u.body,
            'updated_by', u.updated_by, 'updated_at', u.updated_at, 'due_reason', u.due_reason,
+           'due_change', (SELECT jsonb_build_object('ci', h.entity, 'kind', h.kind, 'at', h.at,
+              'relation', h.evidence->>'kind', 'operation', h.evidence->>'change', 'related_ci', h.evidence->>'parent')
+              FROM lab_cmdb_history h WHERE h.id = u.due_change_id),
            'links', coalesce((SELECT jsonb_agg(l.target) FROM lab_wiki_link l WHERE l.from_slug = u.slug), '[]'))) INTO pages FROM upd u;
   IF pages IS NULL THEN RETURN jsonb_build_object('start', false, 'why', 'every page is checked'); END IF;
   RETURN jsonb_build_object('start', true, 'pages', pages, 'max_steps', coalesce(lab_setting('wiki.max_steps')::int, 15));
@@ -328,7 +332,7 @@ BEGIN
       IF NOT (res->>'ok')::boolean THEN st := 'flagged'; nt := 'Could not apply: ' || coalesce(res->>'error', '?') || '. ' || nt; END IF;
     END IF;
   END IF;
-  UPDATE lab_wiki_page SET review_status = st, review_note = nullif(nt, ''), reviewed_at = now(), due_at = NULL, due_reason = NULL,
+  UPDATE lab_wiki_page SET review_status = st, review_note = nullif(nt, ''), reviewed_at = now(), due_at = NULL, due_reason = NULL, due_change_id = NULL,
     tags = CASE WHEN st = 'updated' THEN array_remove(tags, 'stub') ELSE tags END
   WHERE slug = in_slug RETURNING * INTO p;
   INSERT INTO lab_wiki_review_log (slug, status, note, rev, exec_id) VALUES (in_slug, st, nullif(nt, ''), p.rev, nullif(exec, '')::bigint);
@@ -354,7 +358,7 @@ BEGIN
   why := lab_left(format('%s %s%s by %s', NEW.kind, NEW.entity,
            CASE WHEN NEW.kind = 'relation' THEN format(' (%s %s %s)', NEW.evidence->>'change', NEW.evidence->>'kind', NEW.evidence->>'parent') ELSE '' END,
            coalesce(nullif(NEW.actor, ''), 'discovery')), 300);
-  UPDATE lab_wiki_page p SET due_at = coalesce(p.due_at, now()), due_reason = coalesce(p.due_reason, why)
+  UPDATE lab_wiki_page p SET due_at = coalesce(p.due_at, now()), due_reason = coalesce(p.due_reason, why), due_change_id = coalesce(p.due_change_id, NEW.id)
     FROM lab_wiki_link l
    WHERE l.from_slug = p.slug AND l.target IN ('ci:' || NEW.entity, 'ci:' || coalesce(NEW.evidence->>'parent', ''))
      AND p.deleted_at IS NULL AND (p.reviewed_at IS NULL OR p.reviewed_at < now() - interval '1 day');

@@ -26,7 +26,7 @@ async function loadOverview(fresh) {
   $('#refresh-overview').disabled = true;
   try {
     const next = await view('overview', null, fresh);
-    const { generated, ...state } = next;
+    const { generated, snapshot_age_seconds: age = 0, ...state } = next;
     const key = JSON.stringify([state, Math.floor(Date.now() / 60000)]);
     if (!refreshAgain && (key !== snapshot || LAB.failed)) {
       data = next;
@@ -35,7 +35,8 @@ async function loadOverview(fresh) {
     }
     LAB.last = Date.now();
     LAB.failed = false;
-    error.hidden = true;
+    error.hidden = age < 15;
+    if (!error.hidden) error.textContent = 'Showing an overview from ' + dur(age) + ' ago. Refreshing in the background.';
   } catch (e) {
     LAB.failed = true;
     oops(e, 'Overview');
@@ -140,6 +141,14 @@ function render() {
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink'), callbacks: { label: c => c.raw + ' runs' } } }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } } } });
     });
 
+  }
+
+  const acknowledged = d.acknowledged_health || [];
+  const acknowledgedSection = $('#acknowledged-health');
+  if (changed('acknowledged-health', acknowledged)) {
+    acknowledgedSection.hidden = !acknowledged.length;
+    acknowledgedSection.innerHTML = '<h2>Acknowledged health issues still open</h2><ul>' + acknowledged.map(item =>
+      `<li><a href="/cmdb.html#/incident?t=INC-H-${encodeURIComponent(item.id)}">${esc(item.title)}</a></li>`).join('') + '</ul>';
   }
 
   // inbox

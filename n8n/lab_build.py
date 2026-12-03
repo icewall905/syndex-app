@@ -375,17 +375,20 @@ If a change on a host would fix or mitigate the problem, include proposed_fix. R
 Verify the cause and the fix with read-only checks before you propose it. Use proposed_fix null only when no change on a host would help, and then say in the text what Robin has to do."""
 FIX_SCHEMA = '"proposed_fix": {"host": "192.0.x.y", "summary": "one sentence Robin reads first: what is broken and what the fix does", "change": "what the script changes", "verification": "how the script checks it worked", "risk": "low|medium|high", "command": "the script"} | null'
 
-def ssh_check(name, pos, exec_expr, ns=D):
+def ssh_check(name, pos, exec_expr, ns=D, unit_state=False):
     """Read-only SSH via wazuh-ssh-guard: only allowlisted read commands outside an approved Wazuh fix run."""
     # $fromAI defaults make host/command optional in the tool schema: a call missing one reaches the guard, which
     # tells the model what is missing, instead of the schema check failing the whole agent run.
     col = lambda i: {"id": i, "displayName": i, "required": False, "defaultMatch": False, "display": True,
                      "canBeUsedToMatch": True, "type": "string", "removed": False}
     return node(ns, name, "@n8n/n8n-nodes-langchain.toolWorkflow", 2.2, {
-        "description": "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
+        "description": "Read the load, active and substate of one systemd service." if unit_state else "Run one READ-ONLY shell command on a homelab host (by IP or hostname), as the agent account with sudo (root). Write commands return BLOCKED.",
         "workflowId": {"__rl": True, "value": wf_ref("wazuh-ssh-guard"), "mode": "list", "cachedResultName": "wazuh-ssh-guard"},
         "workflowInputs": {"mappingMode": "defineBelow", "value": {
-            "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
+            "command": ("={{ (() => { const unit = $fromAI('unit', 'Exact systemd service name', 'string'); "
+                        "return /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,180}[.]service$/.test(unit) "
+                        "? 'systemctl show --property=LoadState,ActiveState,SubState -- ' + unit : ''; })() }}"
+                        if unit_state else "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}"),
             "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
             "parent_exec": exec_expr},
             "matchingColumns": [], "schema": [col("command"), col("host"), col("parent_exec")],
@@ -530,7 +533,10 @@ if (attempts.length) {
   // Robin answered the first plan: the outcome goes to the app without a second notification.
   rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);
   rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\n$ ${a.plan.command}\n${a.res.slice(0, 1500)}`);
-  rep.fix_status = fixed ? 'fixed' : 'needs_human';
+  const probe = read('Check independent recovery')?.probe;
+  rep.repair_verification = fixed ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';
+  if (probe) rep.independent_probe = probe;
+  rep.fix_status = fixed ? 'fixed' : probe?.status === 'up' ? 'not_needed' : 'needs_human';
   // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline
   // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.
   const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));
@@ -540,6 +546,7 @@ if (attempts.length) {
     : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '
     : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '
     : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '
+    : probe?.status === 'up' ? 'The independent health check passed after the repair. The plan verifier failed. '
     : 'The approved plan did not pass its verification. ') + (rep.summary || '');
 } else if (rep.fix_status === 'needs_fix') {
   rep.fix_status = 'needs_human';
@@ -583,7 +590,7 @@ Write the report now from this evidence. Answer with the JSON object only - no p
 return [{ json: { system: p.system, user } }];
 """
 
-FAILED_FIRST = "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^REJECTED:/.test(r) || /PLAN_STALE/.test(r)) return false;\n  " + PLAN_OK_JS + "\n  return !ok(r);\n})() }}"
+FAILED_FIRST = "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  " + PLAN_OK_JS + "\n  return !ok(r);\n})() }}"
 
 agent_params = {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
                 "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 25}}
@@ -615,6 +622,7 @@ disp_nodes = [
      "id": str(uuid.uuid5(uuid.NAMESPACE_URL, D + "/consolecurrentmodel (fallback)"))},
     wiki_tool(D, [760, 520]),
     ssh_check("ssh_check", [900, 520], "={{ String($execution.id) }}"),
+    ssh_check("service_state", [980, 620], "={{ String($execution.id) }}", unit_state=True),
     searx(D, "web_search", [1040, 520]),
     if_true("Report usable?", REPORT_USABLE, [820, 300]),
     code(D, "Build Repair Prompt", REPAIR_PROMPT_JS, [820, 160]),
@@ -629,7 +637,16 @@ disp_nodes = [
         [1290, -20]),
     if_true("First plan published?", "={{ $json.published === true }}", [1490, -20]),
     approval("Request plan approval", [1400, 200]),
-    if_true("Retry fix?", FAILED_FIRST, [1620, 200]),
+    if_true("Needs independent check?", FAILED_FIRST.replace("return !ok(r);",
+        "return $('Claim').first().json.d.source === 'health' && !ok(r);"), [1430, 390]),
+    code(D, "First repair returned", "return [{json: {at: new Date().toISOString()}}];", [1460, 390]),
+    node(D, "Wait for scheduled probe", "n8n-nodes-base.wait", 1.1,
+         {"resume": "timeInterval", "amount": 125, "unit": "seconds"}, [1510, 460]),
+    pgq(D, "Check independent recovery",
+        "SELECT lab_dispatch_probe($1::int, $2::bigint, $3::timestamptz) AS probe;",
+        "={{ [ String($('Claim').first().json.d.id), String($execution.id), $('First repair returned').first().json.at ] }}",
+        [1580, 390]),
+    if_true("Retry fix?", FAILED_FIRST.replace("return !ok(r);", "return $json.probe?.status !== 'up' && !ok(r);"), [1620, 200]),
     code(D, "Build Retry Prompt", RETRY_PROMPT_JS, [1840, 100]),
     node(D, "Dispatcher Retry", "@n8n/n8n-nodes-langchain.agent", 2.2, agent_params, [2060, 100], onError="continueRegularOutput"),
     ssh_check("ssh_check (retry)", [2060, -120], "={{ String($execution.id) + ':retry' }}"),
@@ -654,7 +671,10 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "Build plan": conn("Has plan?"),
     "Has plan?": conn(out=[["Publish first plan"], ["Parse Report"]]),
     "Publish first plan": conn("First plan published?"), "First plan published?": conn(out=[["Request plan approval"], []]),
-    "Request plan approval": conn("Retry fix?"),
+    "Request plan approval": conn("Needs independent check?"),
+    "Needs independent check?": conn(out=[["First repair returned"], ["Retry fix?"]]),
+    "First repair returned": conn("Wait for scheduled probe"), "Wait for scheduled probe": conn("Check independent recovery"),
+    "Check independent recovery": conn("Retry fix?"),
     "Retry fix?": conn(out=[["Build Retry Prompt"], ["Parse Report"]]),
     "Build Retry Prompt": conn("Dispatcher Retry"), "Dispatcher Retry": conn("Build retry plan"),
     "Build retry plan": conn("Has retry plan?"),
@@ -666,6 +686,7 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
                                                          {"node": "Repair report", "type": "ai_languageModel", "index": 0}]]},
     "Fallback LLM": {"ai_languageModel": both("ai_languageModel", 1)},
     "Syndex wiki": {"ai_tool": both("ai_tool")},
+    "service_state": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
     "ssh_check": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
     "ssh_check (retry)": {"ai_tool": [[{"node": "Dispatcher Retry", "type": "ai_tool", "index": 0}]]},
     "web_search": {"ai_tool": both("ai_tool")},
@@ -1125,8 +1146,7 @@ Phases:
   "Several media services are down". Text: 1-2 sentences: what is affected, that it is being investigated.
 - identified: the cause is known (field "cause", from the investigating agent). Text: 1-2 sentences: the cause in
   everyday words, and that a fix is being worked on. No title.
-- resolved: it works again. Text: 1 sentence that it is working normally again, with how long it lasted when started_at
-  and resolved_at are given. No title.
+- resolved: it works again. Text: 1 sentence that it is working normally again, with how long it lasted when duration_minutes is given. No title. Never include a clock time or time zone.
 
 Rules: no IP addresses, hostnames, ports, container or unit names, ticket numbers, commands or log text. No blame, no
 guesses beyond the cause given, no promises of times. Don't repeat earlier updates word for word.
@@ -1134,18 +1154,22 @@ Answer with JSON only: {"items": [{"id": <id>, "title": "<only for phase new>", 
 ST_PROMPT_JS = r"""
 const p = ($('Tick').first().json.t || {}).pending || [];
 const items = p.map(i => ({ id: i.id, phase: i.phase, components: i.components, impact: i.impact, current_title: i.title,
-  started_at: i.started_at, resolved_at: i.resolved_at, what_failed: i.check_result, cause: i.cause, earlier_updates: i.previous_updates }));
-return [{ json: { ids: p.map(i => i.id), system: RULES, user: 'Incidents to write:\n' + JSON.stringify(items, null, 1) } }];
+  duration_minutes: i.resolved_at ? Math.round((Date.parse(i.resolved_at) - Date.parse(i.started_at)) / 60000) : null, what_failed: i.check_result, cause: i.cause }));
+return [{ json: { claims: p.map(i => ({id: i.id, claim: i.claim})), system: RULES, user: 'Incidents to write:\n' + JSON.stringify(items, null, 1) } }];
 """.replace("RULES", json.dumps(ST_RULES), 1)
 ST_PARSE_JS = r"""
-const ids = $('Build Prompt').first().json.ids;
+const claims = $('Build Prompt').first().json.claims;
 const raw = String($input.first().json.output || '').trim().replace(/^```(json)?|```$/g, '');
 let items = [];
 try { const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); items = Array.isArray(j.items) ? j.items : []; } catch (e) {}
 const clean = s => String(s || '').replace(/\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b/g, '').replace(/\bINC-[A-Z]-\d+\b/g, '').replace(/\s+/g, ' ').trim();
-const byId = Object.fromEntries(items.map(i => [Number(i.id), i]));
+const byId = Object.fromEntries(items.filter(i => i && typeof i === 'object').map(i => [Number(i.id), i]));
+const wording = id => {
+  const value = clean(byId[id]?.text);
+  return /\b\d{1,2}[:.]\d{2}\b|\b(?:UTC|CET|CEST|GMT|[ap]\.?m\.?)\b/i.test(value) ? '' : value;
+};
 // every pending id goes back, worded or not, so lab_status_write clears it
-return [{ json: { items: ids.map(id => ({ id, title: clean((byId[id] || {}).title), text: clean((byId[id] || {}).text) })) } }];
+return [{ json: { items: claims.map(({id, claim}) => ({ id, claim, title: clean((byId[id] || {}).title), text: wording(id) })) } }];
 """
 st_llm = lambda name, cred, pos, model="currentmodel", **kw: node(ST, name, "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,
     {"model": {"__rl": True, "value": model, "mode": "list", "cachedResultName": model}, "responsesApiEnabled": False,
@@ -1328,7 +1352,8 @@ Rules:
 - Never delete a section or shorten the page. You may add a missing [[ci:<key>]] link next to a CI the page names, using
   the exact key from cmdb_search.
 - No secrets, tokens or passwords in the page.
-- "Why now" names a CMDB change (Scout, discovery, Overseer, an edit): check that change first and bring the page in line.
+- When "Why now" identifies a CMDB change, verify the named CI and the affected passage first.
+  Stop once that change is verified and the passage agrees. Expand the review only when another fact is needed to verify it.
 - A page tagged stub was created for a device the CMDB just found: fill its sections from cmdb_ci / howto / routes (what it
   is, address, what runs on it, how to reach it, what depends on it). Keep the headings; leave what you cannot verify empty.
 - status "ok": everything you checked is right. "updated": you corrected facts; body is the WHOLE corrected page.
@@ -1342,6 +1367,7 @@ const rules = RULES.replace('MAXSTEPS', String(t.max_steps || 15));
 return (t.pages || []).map(p => ({ json: { slug: p.slug, rev: p.rev, system: rules, max_steps: Number(t.max_steps || 15),
   user: 'Wiki page to check (slug ' + p.slug + ', revision ' + p.rev + ', last edited by ' + (p.updated_by || '?') + ' at ' + p.updated_at + ')\n'
     + 'Title: ' + p.title + '\nTags: ' + (p.tags || []).join(', ') + '\nLinks: ' + (p.links || []).join(', ')
+    + (p.due_change ? '\nTriggering CMDB change (evidence): ' + JSON.stringify(p.due_change) : '')
     + (p.due_reason ? '\nWhy now: ' + p.due_reason : '') + '\n\n----- page -----\n' + p.body } }));
 """.replace("RULES", json.dumps(W_RULES), 1)
 W_PARSE_JS = r"""

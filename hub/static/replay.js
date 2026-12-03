@@ -321,7 +321,8 @@ async function openTheater(slug, id, opt = {}) {
     <div class="thbot"><span class="mono small" id="thpos"></span><div class="thscrub" id="thscrub"></div><span class="mono small" id="thtot"></span></div></div>`);
   document.documentElement.classList.add('thopen');
   if (!/^#(replay|live)=/.test(location.hash)) TH.prevHash = location.hash;   // restored on close, so page filters survive
-  const hv = `#${TH.live ? 'live' : 'replay'}=${slug}:${id}`; if (location.hash !== hv) history.replaceState(null, '', location.pathname + location.search + hv);
+  const diagnostic = !TH.live && ['guard', 'budget', 'verification'].includes(opt.diagnostic) ? opt.diagnostic : '';
+  const hv = `#${TH.live ? 'live' : 'replay'}=${slug}:${id}${diagnostic ? '&diagnostic=' + diagnostic : ''}`; if (location.hash !== hv) history.replaceState(null, '', location.pathname + location.search + hv);
   const theater = $('#theater');
   $('#thclose').onclick = closeTheater;
   try {
@@ -355,7 +356,11 @@ async function openTheater(slug, id, opt = {}) {
     thWireGraphNav(); thFitView(false); thCtlState();
     if (TH.live && r.live && !(run.path || []).length) $('#thgraph').insertAdjacentHTML('beforeend', '<div class="thnote" id="thwait">Running now. This workflow only saves its steps when the run ends (n8n setting “Save execution progress” is off), so the replay fills in when it finishes.</div>');
     if (TH.live) { thGo(Math.max(0, TH.steps.length - 1), false); TH.liveFollow = true; if (r.live) TH.poll = setTimeout(thPoll, 3000); else thLiveDone(); }
-    else { thGo(0, false); if (TH.follow) setTimeout(() => { if (theater.isConnected) thFocusNode(TH.steps[0].node, true); }, 700); }
+    else {
+      const match = { guard: /^BLOCKED:/i, budget: /TOOL BUDGET USED/i }[opt.diagnostic];
+      const index = match ? TH.steps.findIndex(step => step.kind === 'tool' && match.test(step.tool?.output || ''))
+        : opt.diagnostic === 'verification' ? TH.steps.findIndex(step => step.kind === 'answer') : 0;
+      thGo(Math.max(index, 0), false); if (TH.follow) setTimeout(() => { if (theater.isConnected) thFocusNode(TH.steps[TH.i].node, true); }, 700); }
   } catch (e) { if (theater.isConnected) { $('#thttl').textContent = `Run #${id}`; $('#thgraph').innerHTML = `<div class="${e.message === TH_GONE ? 'empty' : 'err'}" style="padding:20px">${esc(e.message)}</div>`; } }
 }
 const TH_KEEP_DAYS = 3;   // n8n execution retention (measured 2026-11-28: oldest kept execution ~2.7 days old)
@@ -407,4 +412,4 @@ document.addEventListener('keydown', e => {
   else if (/^[1-5]$/.test(k)) { TH.speed = [0.5, 1, 2, 4, 8][+k - 1]; thCtlState(); }
 }, true);
 window.addEventListener('resize', () => { if ($('#theater') && TH.steps.length) TH.follow ? thFocusNode(TH.steps[TH.i].node, false) : thFitView(false); });
-function replayFromHash() { const m = location.hash.match(/^#(replay|live)=([\w-]+):(\d+)/); if (m) openTheater(m[2], m[3], { live: m[1] === 'live' }); }
+function replayFromHash() { const m = location.hash.match(/^#(replay|live)=([\w-]+):(\d+)(?:&diagnostic=(guard|budget|verification))?$/); if (m) openTheater(m[2], m[3], { live: m[1] === 'live', diagnostic: m[4] }); }

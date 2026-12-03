@@ -338,6 +338,77 @@ def check_reply(path, body):
         report_error("server", f"{path}: {str(j['error'])[:240]}", {"path": path, "reply": str(j)[:1500]})
 
 
+OPERATOR_SNAPSHOT_FILE = os.path.join(os.path.dirname(USERS_FILE), "operator-overview.json")
+_operator_snapshot = None
+_operator_refreshing = False
+_operator_last_saved = 0
+
+
+def load_operator_snapshot():
+    global _operator_snapshot
+    try:
+        with open(OPERATOR_SNAPSHOT_FILE, encoding="utf-8") as file:
+            body = json.load(file)
+        if isinstance(body["data"]["attention"], list):
+            _operator_snapshot = (float(body["saved_at"]), body["data"])
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+
+def persist_operator_snapshot(saved_at, data):
+    global _operator_last_saved
+    if saved_at - _operator_last_saved < 30:
+        return
+    try:
+        tmp = OPERATOR_SNAPSHOT_FILE + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
+            json.dump({"saved_at": saved_at, "data": data}, file)
+        os.replace(tmp, OPERATOR_SNAPSHOT_FILE)
+        _operator_last_saved = saved_at
+    except OSError as error:
+        print(f"saving operator snapshot: {error}", file=sys.stderr, flush=True)
+
+
+def operator_overview(qs, fresh):
+    """Serve the last usable operator view while one short refresh runs."""
+    global _operator_refreshing, _operator_snapshot
+
+    def refresh():
+        global _operator_refreshing, _operator_snapshot
+        try:
+            result = json.loads(n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=5))
+            if not isinstance(result, dict) or not isinstance(result.get("attention"), list):
+                raise ValueError("Invalid overview response")
+            saved_at = time.time()
+            with _lock:
+                _operator_snapshot = (saved_at, result)
+            persist_operator_snapshot(saved_at, result)
+            return result
+        finally:
+            with _lock:
+                _operator_refreshing = False
+
+    def background():
+        try:
+            refresh()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+
+    with _lock:
+        snapshot = _operator_snapshot
+        start = not _operator_refreshing and (snapshot is None or fresh or time.time() - snapshot[0] >= CACHE_SECONDS)
+        if start:
+            _operator_refreshing = True
+    if snapshot is None:
+        if not start:
+            return b'{"ok":false,"error":"Overview is loading. Try again shortly."}'
+        return json.dumps(refresh()).encode()
+    if start:
+        threading.Thread(target=background, daemon=True).start()
+    saved_at, data = snapshot
+    return json.dumps(dict(data, snapshot_age_seconds=max(0, round(time.time() - saved_at)))).encode()
+
+
 def cached(key, fresh, fetch):
     with _lock:
         cache = _cache
@@ -2692,7 +2763,8 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/lab/view":
                 v, s = q.get("view", ["overview"])[0], q.get("slug", [""])[0]
                 qs = urllib.parse.urlencode({"view": v, "slug": s})
-                out = cached("lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v)))
+                out = operator_overview(qs, fresh) if v == "overview" and not s else cached(
+                    "lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
                 check_reply(f"/api/lab/view?view={v}", out)
                 return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory"))
             if u.path == "/api/lab/live":
@@ -2784,6 +2856,23 @@ class Handler(SimpleHTTPRequestHandler):
         with _llm_lock:
             cfg = load_llm()
         slug = llm_role_for(body.get("model"))
+        messages = body.get("messages")
+        if slug in {"dispatcher", "retry", "overseer", "wazuh"} and body.get("tools") and isinstance(messages, list):
+            for message in reversed(messages):
+                if not isinstance(message, dict):
+                    continue
+                if message.get("role") in {"user", "system"}:
+                    break
+                content = message.get("content")
+                if message.get("role") == "tool" and isinstance(content, str) and re.search(
+                    r"BLOCKED:[^\n]*(?:TOOL BUDGET USED|commands in this run were already BLOCKED)", content, re.I
+                ):
+                    body = dict(body, messages=messages + [{
+                        "role": "user", "content": "The diagnostic budget is exhausted. Return the final report in the requested format using the evidence collected."
+                    }])
+                    for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
+                        body.pop(key, None)
+                    break
         chain = llm_chain(cfg, slug)
         if not chain:
             return fail(503, f"No model is set for role {slug} (Settings > AI models).")
@@ -3030,6 +3119,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    load_operator_snapshot()
     if sys.argv[1:2] == ["token"]:   # docker exec syndex-hub python server.py token create|list|revoke ...
         args = sys.argv[2:]
         if args[:1] == ["list"]:

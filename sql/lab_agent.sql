@@ -821,6 +821,9 @@ BEGIN
     'tokens', (SELECT jsonb_build_object('in', coalesce(sum(tokens_in), 0), 'out', coalesce(sum(tokens_out), 0),
         'model_secs', round(coalesce(sum(model_ms), 0) / 1000.0), 'calls', coalesce(sum(llm_calls), 0))
         FROM lab_activity WHERE started_at > now() - interval '30 days'),
+    'acknowledged_health', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', i.id, 'title', lab_health_alert_title(i))
+      ORDER BY i.updated_at DESC), '[]') FROM lab_health_incident i WHERE i.ack_at IS NOT NULL
+      AND i.resolved_at IS NULL AND i.suppressed_by IS NULL),
     'fix_queue', lab_fix_queue(),
     'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'slug', d.source_slug, 'ref', d.ref,
         'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
@@ -1127,6 +1130,17 @@ CREATE OR REPLACE FUNCTION lab_dispatch_record_fast(did int, exec bigint, assess
 $$;
 
 -- Dispatcher workflow: store the report; a verified fix closes the item it was sent for
+CREATE OR REPLACE FUNCTION lab_dispatch_probe(dispatch_id int, execution_id bigint, after_sample timestamptz) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail)
+  FROM lab_dispatch d JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
+  JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
+  JOIN lab_health_state s ON s.check_id = c.id
+  WHERE d.id = dispatch_id AND d.exec_id = execution_id AND d.status = 'running'
+    AND coalesce(s.observed_at, s.checked_at) >= after_sample
+    AND coalesce(s.observed_at, s.checked_at) >= now() - make_interval(secs => greatest(c.interval_s * 2, 120))
+$$;
+
 CREATE OR REPLACE FUNCTION lab_dispatch_done(did int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE d lab_dispatch; fixed boolean := NOT failed AND lower(coalesce(rep->>'fix_status', '')) IN ('fixed', 'not_needed');
 BEGIN
@@ -1160,12 +1174,21 @@ CREATE OR REPLACE FUNCTION lab_history(a jsonb) RETURNS jsonb LANGUAGE sql STABL
     WHERE (p.slug IS NULL OR x.slug = p.slug)
       AND x.started_at > now() - CASE p.period WHEN '24h' THEN interval '24 hours' WHEN '7d' THEN interval '7 days' WHEN '30d' THEN interval '30 days' ELSE interval '100 years' END
       AND (p.q IS NULL OR lower(coalesce(x.trigger, '') || ' ' || coalesce(x.output, '') || ' ' || coalesce(x.error, '') || ' ' || x.tools::text) LIKE '%' || p.q || '%')),
+  diagnostics AS (
+    SELECT b AS run,
+      EXISTS (SELECT 1 FROM jsonb_array_elements(b.tools) t WHERE t->>'output' ~* '^BLOCKED:') AS guard_denied,
+      EXISTS (SELECT 1 FROM jsonb_array_elements(b.tools) t WHERE t->>'output' ~* 'TOOL BUDGET USED') AS budget_used,
+      coalesce(b.output ~* 'did not pass its verification|verification failed|plan verifier failed', false) AS verification_failed
+    FROM base b),
   f AS (
-    SELECT b.* FROM base b, p WHERE CASE p.f WHEN 'failed' THEN b.status IN ('error', 'crashed') WHEN 'tools' THEN b.tool_count > 0
-      WHEN 'ssh' THEN b.tools::text ILIKE '%ssh%' WHEN 'fallback' THEN b.fallback WHEN 'llm' THEN b.llm_calls > 0 OR b.tool_count > 0 WHEN 'open' THEN b.status IN ('error', 'crashed') AND b.ack_at IS NULL ELSE true END)
+    SELECT (b.run).* FROM diagnostics b, p WHERE CASE p.f WHEN 'guard' THEN guard_denied
+      WHEN 'budget' THEN budget_used WHEN 'verification' THEN verification_failed WHEN 'failed' THEN (b.run).status IN ('error', 'crashed') WHEN 'tools' THEN (b.run).tool_count > 0
+      WHEN 'ssh' THEN (b.run).tools::text ILIKE '%ssh%' WHEN 'fallback' THEN (b.run).fallback WHEN 'llm' THEN (b.run).llm_calls > 0 OR (b.run).tool_count > 0 WHEN 'open' THEN (b.run).status IN ('error', 'crashed') AND (b.run).ack_at IS NULL ELSE true END)
   SELECT jsonb_build_object('ok', true,
     'total', (SELECT count(*) FROM f),
-    'counts', jsonb_build_object('all', (SELECT count(*) FROM base), 'failed', (SELECT count(*) FROM base WHERE status IN ('error', 'crashed')),
+    'counts', jsonb_build_object('all', (SELECT count(*) FROM base),
+       'guard', (SELECT count(*) FROM diagnostics WHERE guard_denied), 'budget', (SELECT count(*) FROM diagnostics WHERE budget_used),
+       'verification', (SELECT count(*) FROM diagnostics WHERE verification_failed), 'failed', (SELECT count(*) FROM base WHERE status IN ('error', 'crashed')),
        'tools', (SELECT count(*) FROM base WHERE tool_count > 0), 'ssh', (SELECT count(*) FROM base WHERE tools::text ILIKE '%ssh%'),
        'fallback', (SELECT count(*) FROM base WHERE fallback), 'llm', (SELECT count(*) FROM base WHERE llm_calls > 0 OR tool_count > 0), 'open', (SELECT count(*) FROM base WHERE status IN ('error', 'crashed') AND ack_at IS NULL)),
     'by_agent', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (SELECT slug, count(*) n FROM f GROUP BY slug) s),

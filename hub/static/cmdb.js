@@ -1269,6 +1269,7 @@ CM.views.incident = async (el, params) => {
     const bar = (det.hourly || []).map(b => `<i title="${esc(clock(b.hour))}: ${b.down} down / ${b.n} checks" style="--c:var(${b.down ? '--critical' : b.error ? '--warning' : b.n ? '--good' : '--neutral'})"></i>`).join('');
     const sec = (title, html) => html ? `<section class="cm-card"><header><h2>${title}</h2></header>${html}</section>` : '';
     const dispatches = d.dispatches || [];
+    const lastRepair = dispatches.findLast(dispatch => dispatch.fix_status);
     const onlyRun = dispatches.length === 1 ? cmDispatchHref(dispatches[0]) : '';
     const dispatchRows = dispatches.map(dispatch => {
       const href = cmDispatchHref(dispatch);
@@ -1291,6 +1292,10 @@ CM.views.incident = async (el, params) => {
           <dt>Opened</dt><dd>${esc(clock(r.opened_at))} (${esc(ago(r.opened_at))})</dd>
           ${end ? `<dt>Resolved</dt><dd>${esc(clock(end))} · lasted ${esc(dur((new Date(end) - new Date(r.opened_at)) / 1000))}${hi?.resolution ? ' · ' + esc(hi.resolution) : ''}</dd>` : `<dt>Updated</dt><dd>${esc(ago(r.updated_at))}</dd>`}
           ${chk ? `<dt>Check</dt><dd><b>${esc(chk.name)}</b> <span class="cm-tag">${esc(chk.kind)}</span> every ${Math.round(chk.interval_s / 60)} min, alerts after ${esc(chk.fails_to_alert)}${st ? `<div class="cm-mono cm-muted">now: ${esc(st.status)} · ${esc(st.detail)} · ${esc(ago(st.checked_at))}</div>` : ''}</dd>` : ''}
+          ${lastRepair ? `<dt>Latest repair report</dt><dd>${esc(lastRepair.fix_status.replaceAll('_', ' '))}
+            · ${esc(clock(lastRepair.finished_at || lastRepair.at))}
+            ${st?.status === 'up' && lastRepair.fix_status === 'needs_human'
+              ? '<div class="cm-muted">The latest probe passed. Review any remaining issue in the repair report.</div>' : ''}</dd>` : ''}
           ${bar ? `<dt>Hourly</dt><dd><span class="cm-hbar">${bar}</span></dd>` : ''}</dl>
         ${r.summary ? `<p style="white-space:pre-wrap;font-size:13px;margin:10px 0 0">${esc(r.summary)}</p>` : ''}
         <div class="cm-btns" style="margin-top:10px">${hk ? `<a class="btn sm ghost" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')} Blast at that time</a>` : ''}

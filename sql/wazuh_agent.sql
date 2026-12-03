@@ -1182,7 +1182,15 @@ BEGIN
          ORDER BY o.analyzed_at DESC LIMIT 4) s), '[]'::jsonb),
     'same_package_here', coalesce((SELECT jsonb_agg(x) FROM (
         SELECT jsonb_build_object('group', o.id, 'cve', substring(o.description FROM 'CVE-[0-9]{4}-[0-9]+'), 'status', o.status,
-                 'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'), 'summary', lab_left(o.summary, 300)) x
+                 'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'), 'summary', lab_left(o.summary, 300),
+                 'recent_observations', CASE WHEN o.analyzed_at > now() - interval '15 minutes'
+                   AND NOT EXISTS (SELECT 1 FROM lab_cmdb_history h WHERE h.at > o.analyzed_at
+                     AND (h.entity LIKE 'service:%:' || v_pkg OR h.entity LIKE 'server:%' AND
+                       h.entity IN (SELECT e.entity FROM lab_cmdb_entity e WHERE e.details->>'name' = g.agent)))
+                   THEN (SELECT jsonb_agg(lab_left(value, 350)) FROM
+                     (SELECT value FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(o.analysis->'evidence') = 'array'
+                       THEN o.analysis->'evidence' ELSE '[]' END) LIMIT 5) e)
+                   END) x
           FROM wazuh_alert_group o
          WHERE v_pkg IS NOT NULL AND o.id <> p_group AND o.agent = g.agent AND o.rule_id LIKE '235%'
            AND o.description LIKE '% affects ' || v_pkg AND o.analyzed_at > now() - interval '30 days' AND o.summary IS NOT NULL

@@ -171,8 +171,13 @@ END $$;
 -- (one "it came back" update, no new "is unavailable" post and no second cause). Still affected = any open public
 -- INC-H of the incident, including one suppressed by an open parent (it is still down, only grouped under the parent).
 -- lab_status_components() (about 1 s) runs once per tick, inside lab_status_affected_open().
+ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS wording_lease_until timestamptz;
+ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS wording_revision integer;
+CREATE SEQUENCE IF NOT EXISTS lab_status_wording_claim_seq;
+ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS wording_claim bigint;
+
 CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE i record; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb; live bigint[];
+DECLARE i record; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb; live bigint[]; result jsonb;
 BEGIN
   -- A tick still running owns this round: queueing behind it would pile n8n executions up (a host reboot opens many
   -- incidents at once) until they fill every worker slot.
@@ -240,18 +245,25 @@ BEGIN
     UPDATE lab_status_incident SET pending = NULL WHERE pending IS NOT NULL;
     RETURN jsonb_build_object('pending', '[]'::jsonb);
   END IF;
-  RETURN jsonb_build_object('pending', coalesce((
-    SELECT jsonb_agg(jsonb_build_object('id', s.id, 'phase', s.pending, 'components', s.components, 'title', s.title,
+  WITH claimed AS (
+    UPDATE lab_status_incident s SET wording_lease_until = clock_timestamp() + interval '15 minutes',
+      wording_revision = jsonb_array_length(s.updates), wording_claim = nextval('lab_status_wording_claim_seq')
+    WHERE s.pending IS NOT NULL AND (s.wording_lease_until IS NULL OR s.wording_lease_until <= clock_timestamp()
+      OR s.wording_revision IS DISTINCT FROM jsonb_array_length(s.updates))
+    RETURNING s.*
+  )
+  SELECT jsonb_build_object('pending', coalesce((
+    SELECT jsonb_agg(jsonb_build_object('id', s.id, 'phase', s.pending, 'claim', s.wording_claim::text, 'components', s.components, 'title', s.title,
       'impact', s.impact, 'started_at', s.started_at, 'resolved_at', s.resolved_at,
       'check', h.check_name, 'check_result', lab_left(h.last_detail, 300),
       'cause', (SELECT lab_left(coalesce(dd.report->>'root_cause', '') || ' ' || coalesce(dd.report->>'summary', ''), 1500)
                 FROM lab_dispatch dd WHERE dd.id = s.dispatch_id),
       'previous_updates', (SELECT jsonb_agg(u->>'text') FROM jsonb_array_elements(s.updates) u)) ORDER BY s.id)
-    FROM lab_status_incident s LEFT JOIN lab_health_incident h ON h.id = s.health_incident
-    WHERE s.pending IS NOT NULL), '[]'));
+    FROM claimed s LEFT JOIN lab_health_incident h ON h.id = s.health_incident), '[]')) INTO result;
+  RETURN result;
 END $$;
 
--- The agent's wording: [{id, title?, text}]. Every pending item it was given is cleared, worded or not (no retry loops).
+-- The agent's wording: [{id, claim, title?, text}]. Only the current lease can clear an item's pending update.
 CREATE OR REPLACE FUNCTION lab_status_write(items jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE it jsonb; n int := 0;
 BEGIN
@@ -263,8 +275,10 @@ BEGIN
                        updates->(jsonb_array_length(updates) - 1) || jsonb_build_object('text', lab_left(trim(it->>'text'), 600), 'by', 'agent'))
         ELSE updates END,
       pending = NULL
-    WHERE id = (it->>'id')::bigint AND pending IS NOT NULL;
-    n := n + 1;
+    WHERE id = (it->>'id')::bigint AND pending IS NOT NULL
+      AND wording_claim::text = it->>'claim' AND wording_lease_until > clock_timestamp()
+      AND wording_revision = jsonb_array_length(updates);
+    IF FOUND THEN n := n + 1; END IF;
   END LOOP;
   RETURN jsonb_build_object('ok', true, 'written', n);
 END $$;

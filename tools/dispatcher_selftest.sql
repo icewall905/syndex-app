@@ -46,6 +46,23 @@ BEGIN
     OR (SELECT ack_at FROM lab_health_incident WHERE id = iid) IS NOT NULL THEN
     RAISE EXCEPTION 'publishing a plan rewrote the decision or acknowledged the incident';
   END IF;
+  UPDATE lab_health_state SET status = 'up' WHERE lab_health_state.check_id = ci || '#unit';
+  IF lab_dispatch_probe(did, 21, now())->>'status' IS DISTINCT FROM 'up'
+    OR lab_dispatch_probe(did, 22, now()) IS NOT NULL
+    OR lab_dispatch_probe(did, 21, now() + interval '1 second') IS NOT NULL
+  THEN RAISE EXCEPTION 'Independent verification did not enforce execution and sample freshness'; END IF;
+
+  INSERT INTO lab_agent(slug, workflow_id, name) VALUES ('dispatcher', 'test-dispatcher', 'Dispatcher')
+    ON CONFLICT (slug) DO NOTHING;
+  INSERT INTO lab_activity(slug, exec_id, started_at, status, output, tools, tool_count, tool_errors)
+    VALUES ('dispatcher', 984321, now(), 'success', 'Example plan verifier failed.',
+      '[{"tool":"ssh_check","output":"BLOCKED: TOOL BUDGET USED"}]', 1, 1);
+  IF (lab_history('{"slug":"dispatcher","q":"Example plan verifier failed","f":"guard"}')->>'total')::int <> 1
+    OR (lab_history('{"slug":"dispatcher","q":"Example plan verifier failed","f":"budget"}')->>'total')::int <> 1
+    OR (lab_history('{"slug":"dispatcher","q":"Example plan verifier failed","f":"verification"}')->>'total')::int <> 1
+    OR (lab_history('{"slug":"dispatcher","q":"Example plan verifier failed","f":"failed"}')->>'total')::int <> 0
+  THEN RAISE EXCEPTION 'History did not distinguish diagnostic issues from workflow failure'; END IF;
+
   PERFORM lab_dispatch_done(did, '{"summary":"Waiting for owner","fix_status":"needs_human"}', false);
   IF (SELECT decision_at FROM lab_dispatch WHERE id = did) IS DISTINCT FROM decision_at_before THEN
     RAISE EXCEPTION 'completion rewrote the first-decision timestamp';

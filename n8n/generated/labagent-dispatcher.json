@@ -394,6 +394,68 @@
       }
     },
     {
+      "id": "2b712501-7031-549e-b271-dca5d89c56b2",
+      "name": "service_state",
+      "type": "@n8n/n8n-nodes-langchain.toolWorkflow",
+      "typeVersion": 2.2,
+      "position": [
+        980,
+        620
+      ],
+      "parameters": {
+        "description": "Read the load, active and substate of one systemd service.",
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:wazuh-ssh-guard@@",
+          "mode": "list",
+          "cachedResultName": "wazuh-ssh-guard"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "command": "={{ (() => { const unit = $fromAI('unit', 'Exact systemd service name', 'string'); return /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,180}[.]service$/.test(unit) ? 'systemctl show --property=LoadState,ActiveState,SubState -- ' + unit : ''; })() }}",
+            "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
+            "parent_exec": "={{ String($execution.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "parent_exec",
+              "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
       "id": "9bf27460-97ce-5a08-bfbf-4de521f0411c",
       "name": "web_search",
       "type": "n8n-nodes-searxng.searxngTool",
@@ -667,6 +729,91 @@
       "onError": "continueRegularOutput"
     },
     {
+      "id": "7b4698be-928e-56d8-9636-858ff03ca28f",
+      "name": "Needs independent check?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1430,
+        390
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1ab0f74e-f2fa-592c-a227-c2813e8f88ed",
+              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  return $('Claim').first().json.d.source === 'health' && !ok(r);\n})() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b9e6ba11-a960-5546-9943-8279b7203bef",
+      "name": "First repair returned",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        390
+      ],
+      "parameters": {
+        "jsCode": "return [{json: {at: new Date().toISOString()}}];"
+      }
+    },
+    {
+      "id": "49e97f7d-c8c6-54f2-bd43-220531b24b8a",
+      "name": "Wait for scheduled probe",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1510,
+        460
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 125,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "5d4a1141-f673-541e-bc93-534adf779389",
+      "name": "Check independent recovery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1580,
+        390
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_dispatch_probe($1::int, $2::bigint, $3::timestamptz) AS probe;",
+        "options": {
+          "queryReplacement": "={{ [ String($('Claim').first().json.d.id), String($execution.id), $('First repair returned').first().json.at ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
       "id": "6935194e-4b90-5971-8db0-313be0b6136d",
       "name": "Retry fix?",
       "type": "n8n-nodes-base.if",
@@ -686,7 +833,7 @@
           "conditions": [
             {
               "id": "a09715c1-5797-5977-9e42-6fa668362665",
-              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^REJECTED:/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  return !ok(r);\n})() }}",
+              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  return $json.probe?.status !== 'up' && !ok(r);\n})() }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -932,7 +1079,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const id = $('Claim').first().json.d.id;\nconst ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\nconst read = n => { try { return $(n).first().json; } catch (e) { return null; } };\nconst fast = read('Record fast assessment')?.fast?.report;\nconst repaired = read('Repair report');\nconst j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n  || read('Dispatcher') || (fast ? { output: fast } : {});\nlet out = j.output, rep = null;\nif (typeof out === 'string') {\n  const s = out.replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const m = s.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { rep = JSON.parse(m[0]); } catch (e) {} }\n  if (!rep) rep = { summary: s.trim().slice(0, 3000), fix_status: 'needs_human' };\n} else if (out && typeof out === 'object') rep = out;\nconst failed = !rep;\nif (!rep) rep = { summary: 'The dispatcher agent stopped without an answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 1000), fix_status: 'failed' };\n\nconst attempts = [];\nfor (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Request retry approval', 'Build retry plan']]) {\n  const r = read(node), p = read(planNode);\n  if (r) attempts.push({ res: String(r.result || (r.error && r.error.message) || r.error || ''), plan: (p && p.plan) || {} });\n}\nif (attempts.length) {\n  const last = attempts[attempts.length - 1];\n  const fixed = ok(last.res);\n  // Robin answered the first plan: the outcome goes to the app without a second notification.\n  rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);\n  rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\\n$ ${a.plan.command}\\n${a.res.slice(0, 1500)}`);\n  rep.fix_status = fixed ? 'fixed' : 'needs_human';\n  // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline\n  // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.\n  const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));\n  rep.plan_saved = waiting;\n  rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '\n    : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '\n    : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '\n    : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '\n    : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '\n    : 'The approved plan did not pass its verification. ') + (rep.summary || '');\n} else if (rep.fix_status === 'needs_fix') {\n  rep.fix_status = 'needs_human';\n}\ndelete rep.proposed_fix;\nrep.needs_action = (Array.isArray(rep.needs_action) ? rep.needs_action : rep.needs_action ? [rep.needs_action] : [])\n  .map(x => String(typeof x === 'object' ? JSON.stringify(x) : x).trim().slice(0, 300)).filter(Boolean).slice(0, 5);\nif (rep.needs_action.length && rep.fix_status === 'not_needed') rep.fix_status = 'needs_human';\nreturn [{ json: { id, rep, failed } }];"
+        "jsCode": "const id = $('Claim').first().json.d.id;\nconst ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\nconst read = n => { try { return $(n).first().json; } catch (e) { return null; } };\nconst fast = read('Record fast assessment')?.fast?.report;\nconst repaired = read('Repair report');\nconst j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n  || read('Dispatcher') || (fast ? { output: fast } : {});\nlet out = j.output, rep = null;\nif (typeof out === 'string') {\n  const s = out.replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const m = s.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { rep = JSON.parse(m[0]); } catch (e) {} }\n  if (!rep) rep = { summary: s.trim().slice(0, 3000), fix_status: 'needs_human' };\n} else if (out && typeof out === 'object') rep = out;\nconst failed = !rep;\nif (!rep) rep = { summary: 'The dispatcher agent stopped without an answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 1000), fix_status: 'failed' };\n\nconst attempts = [];\nfor (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Request retry approval', 'Build retry plan']]) {\n  const r = read(node), p = read(planNode);\n  if (r) attempts.push({ res: String(r.result || (r.error && r.error.message) || r.error || ''), plan: (p && p.plan) || {} });\n}\nif (attempts.length) {\n  const last = attempts[attempts.length - 1];\n  const fixed = ok(last.res);\n  // Robin answered the first plan: the outcome goes to the app without a second notification.\n  rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);\n  rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\\n$ ${a.plan.command}\\n${a.res.slice(0, 1500)}`);\n  const probe = read('Check independent recovery')?.probe;\n  rep.repair_verification = fixed ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';\n  if (probe) rep.independent_probe = probe;\n  rep.fix_status = fixed ? 'fixed' : probe?.status === 'up' ? 'not_needed' : 'needs_human';\n  // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline\n  // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.\n  const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));\n  rep.plan_saved = waiting;\n  rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '\n    : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '\n    : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '\n    : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '\n    : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '\n    : probe?.status === 'up' ? 'The independent health check passed after the repair. The plan verifier failed. '\n    : 'The approved plan did not pass its verification. ') + (rep.summary || '');\n} else if (rep.fix_status === 'needs_fix') {\n  rep.fix_status = 'needs_human';\n}\ndelete rep.proposed_fix;\nrep.needs_action = (Array.isArray(rep.needs_action) ? rep.needs_action : rep.needs_action ? [rep.needs_action] : [])\n  .map(x => String(typeof x === 'object' ? JSON.stringify(x) : x).trim().slice(0, 300)).filter(Boolean).slice(0, 5);\nif (rep.needs_action.length && rep.fix_status === 'not_needed') rep.fix_status = 'needs_human';\nreturn [{ json: { id, rep, failed } }];"
       }
     },
     {
@@ -1343,6 +1490,57 @@
       "main": [
         [
           {
+            "node": "Needs independent check?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs independent check?": {
+      "main": [
+        [
+          {
+            "node": "First repair returned",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retry fix?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First repair returned": {
+      "main": [
+        [
+          {
+            "node": "Wait for scheduled probe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for scheduled probe": {
+      "main": [
+        [
+          {
+            "node": "Check independent recovery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check independent recovery": {
+      "main": [
+        [
+          {
             "node": "Retry fix?",
             "type": "main",
             "index": 0
@@ -1505,6 +1703,17 @@
           },
           {
             "node": "Dispatcher Retry",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "service_state": {
+      "ai_tool": [
+        [
+          {
+            "node": "Dispatcher",
             "type": "ai_tool",
             "index": 0
           }
