@@ -67,6 +67,25 @@ CREATE TABLE IF NOT EXISTS lab_health_state (
 
 ALTER TABLE lab_health_state ADD COLUMN IF NOT EXISTS observed_at timestamptz;
 
+-- A check muted from the Health tab: it keeps running and shows its real result, but it never counts toward
+-- its CI's status, the per-check counts or the status page, and never opens an incident. until NULL = until unmuted.
+CREATE TABLE IF NOT EXISTS lab_health_mute (
+  check_id text PRIMARY KEY REFERENCES lab_health_check(id) ON DELETE CASCADE,
+  until    timestamptz,
+  reason   text NOT NULL DEFAULT '',
+  muted_by text NOT NULL DEFAULT '',
+  at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION lab_health_muted(check_id text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM lab_health_mute m WHERE m.check_id = $1 AND (m.until IS NULL OR m.until > now()));
+$$;
+
+-- The status a check counts with: its result, or 'ignored' while muted.
+CREATE OR REPLACE FUNCTION lab_health_effective(check_id text, status text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN status IS NOT NULL AND lab_health_muted($1) THEN 'ignored' ELSE status END;
+$$;
+
 -- checks edited in the app: the live spec differs from its file until `tools/health.py edits --write` copies it back.
 -- file_spec/file_hash = the file's version when first edited; sync keeps the app edit while the file still has that version.
 CREATE TABLE IF NOT EXISTS lab_health_edited (
@@ -140,14 +159,15 @@ $$;
 CREATE OR REPLACE FUNCTION lab_health_aggregate(k text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE w record; prev text; st text; det text; ign boolean;
 BEGIN
-  SELECT c.name, s.status, s.detail, s.checked_at INTO w
+  SELECT c.name, lab_health_effective(c.id, s.status) AS status, s.status AS real, s.detail, s.checked_at INTO w
   FROM lab_health_check c JOIN lab_health_state s ON s.check_id = c.id
   WHERE c.entity = k AND c.enabled AND c.kind <> 'inventory'
-  ORDER BY lab_health_rank(s.status) DESC, s.checked_at DESC LIMIT 1;
+  ORDER BY lab_health_rank(lab_health_effective(c.id, s.status)) DESC, s.checked_at DESC LIMIT 1;
   IF NOT FOUND THEN RETURN NULL; END IF;
   ign := EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = k AND (i.until IS NULL OR i.until > now()));
   st := CASE WHEN ign THEN 'ignored' ELSE w.status END;
   det := lab_left(CASE WHEN ign THEN 'Last check: ' || w.status || ' (' || w.name || ': ' || w.detail || ')'
+                       WHEN w.status = 'ignored' THEN 'Muted check: ' || w.real || ' (' || w.name || ': ' || w.detail || ')'
                        WHEN w.status = 'up' THEN w.name || ': ' || w.detail
                        ELSE w.name || ': ' || lab_health_detail_text(k, w.detail) END, 240);   -- plain words (sql/lab_agent.sql)
   SELECT status INTO prev FROM lab_cmdb_health WHERE entity = k;
@@ -200,10 +220,10 @@ $$;
 -- Open / update / resolve the check's incident after a result was stored.
 CREATE OR REPLACE FUNCTION lab_health_incident_step(c lab_health_check, s lab_health_state) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE open_i lab_health_incident; parent_id bigint; ign boolean; new_id bigint;
-        failing boolean := lab_health_failing(c.kind, s.status);
+        failing boolean := lab_health_failing(c.kind, s.status); muted boolean := lab_health_muted(c.id);
 BEGIN
   SELECT * INTO open_i FROM lab_health_incident WHERE check_id = c.id AND resolved_at IS NULL;
-  ign := EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = c.entity AND (i.until IS NULL OR i.until > now()));
+  ign := muted OR EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = c.entity AND (i.until IS NULL OR i.until > now()));
   IF NOT ign AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
      AND (open_i.id IS NULL OR c.entity LIKE 'group:route:%' OR c.entity LIKE 'service:%') THEN
     -- dependency-aware: an open incident on what this CI runs on (or another check of the same CI) carries it
@@ -227,7 +247,7 @@ BEGIN
   IF open_i.id IS NOT NULL THEN
     IF ign OR s.status = 'asleep' OR (s.status IN ('up', 'degraded') AND NOT failing AND s.oks >= 2) THEN
       UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), last_detail = s.detail,
-        resolution = CASE WHEN ign THEN 'ignored' WHEN s.status = 'asleep' THEN 'stopped by Sablier' ELSE 'recovered' END
+        resolution = CASE WHEN muted THEN 'muted' WHEN ign THEN 'ignored' WHEN s.status = 'asleep' THEN 'stopped by Sablier' ELSE 'recovered' END
       WHERE id = open_i.id;
       IF open_i.suppressed_by IS NOT NULL AND c.spec->'critical' = 'true'::jsonb
         AND s.fails >= c.fails_to_alert AND s.since <= now() - interval '45 minutes' THEN
@@ -570,6 +590,32 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'changed', n,
       'snoozed_until', (SELECT snoozed_until FROM lab_health_incident WHERE id = (a->>'id')::bigint));
 
+  ELSIF op IN ('health_mute', 'health_unmute') THEN
+    -- Mute one check (Health tab): it keeps running, but its CI, counts and Inbox ignore it. days blank = until unmuted.
+    SELECT * INTO c FROM lab_health_check WHERE id = a->>'id';
+    IF c.id IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'Unknown check'); END IF;
+    IF op = 'health_mute' AND coalesce(a->>'days', '') !~ '^([1-9][0-9]{0,2})?$' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'days: blank or 1-999');
+    END IF;
+    IF op = 'health_mute' THEN
+      INSERT INTO lab_health_mute(check_id, until, reason, muted_by)
+      VALUES (c.id, CASE WHEN coalesce(a->>'days', '') = '' THEN NULL ELSE now() + make_interval(days => (a->>'days')::int) END,
+              lab_left(coalesce(a->>'reason', ''), 300), lab_left(coalesce(nullif(a->>'by', ''), current_setting('lab.actor', true), ''), 60))
+      ON CONFLICT (check_id) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason, muted_by = EXCLUDED.muted_by, at = now();
+    ELSE
+      DELETE FROM lab_health_mute WHERE check_id = c.id;
+    END IF;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    SELECT * INTO s FROM lab_health_state WHERE check_id = c.id;
+    IF s.check_id IS NOT NULL THEN
+      PERFORM lab_health_incident_step(c, s);   -- muting resolves its open incident; unmuting may open one again
+      PERFORM lab_health_aggregate(c.entity);
+    END IF;
+    INSERT INTO lab_cmdb_history(entity, kind, evidence) VALUES (c.entity, 'health_check', jsonb_build_object(
+      'change', CASE op WHEN 'health_mute' THEN 'check muted' ELSE 'check unmuted' END, 'check', c.name,
+      'reason', nullif(a->>'reason', '')));
+    RETURN jsonb_build_object('ok', true, 'changed', n);
+
   ELSIF op = 'health_unsnooze' THEN
     IF coalesce(a->>'id', '') !~ '^[0-9]{1,18}$' THEN RETURN jsonb_build_object('error', 'Invalid incident'); END IF;
     UPDATE lab_health_incident SET snoozed_until = NULL, updated_at = now() WHERE id = (a->>'id')::bigint AND resolved_at IS NULL;
@@ -681,16 +727,19 @@ END $$;
 
 -- paused given by the caller: lab_health_suspended costs ~0.3 s, so a list computes it once, not once per check
 CREATE OR REPLACE FUNCTION lab_health_row(c lab_health_check, paused boolean) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
-DECLARE s lab_health_state;
+DECLARE s lab_health_state; m lab_health_mute;
 BEGIN
   SELECT * INTO s FROM lab_health_state WHERE check_id = c.id;
+  SELECT * INTO m FROM lab_health_mute WHERE check_id = c.id AND (until IS NULL OR until > now());
   RETURN jsonb_build_object('id', c.id, 'entity', c.entity, 'name', c.name, 'kind', c.kind, 'file', c.file, 'enabled', c.enabled,
     'interval', c.interval_s, 'fails_to_alert', c.fails_to_alert, 'note', c.spec->>'note',
     'target', coalesce(c.spec->>'url', c.spec->>'host' || coalesce(':' || (c.spec->>'port'), '') || coalesce(' ' || (c.spec->>'container'), '')
                        || coalesce(' ' || (c.spec->>'unit'), ''), (c.spec->>'server') || ' ' || (c.spec->>'query')),
-    'status', CASE WHEN paused THEN 'ignored' ELSE s.status END,
+    'status', CASE WHEN paused OR m.check_id IS NOT NULL THEN 'ignored' ELSE s.status END,
+    'real_status', s.status,
+    'muted', CASE WHEN m.check_id IS NOT NULL THEN jsonb_build_object('until', m.until, 'reason', m.reason, 'by', m.muted_by, 'at', m.at) END,
     'detail', CASE WHEN paused THEN 'Monitoring suspended' ELSE s.detail END, 'latency_ms', s.latency_ms,
-    'summary', CASE WHEN NOT paused AND s.status IN ('down', 'degraded', 'error') THEN lab_health_detail_text(c.entity, s.detail) END,
+    'summary', CASE WHEN NOT paused AND m.check_id IS NULL AND s.status IN ('down', 'degraded', 'error') THEN lab_health_detail_text(c.entity, s.detail) END,
     'checked_at', s.checked_at, 'since', s.since,
     'fails', s.fails, 'errors', s.errors);
 END $$;
@@ -746,19 +795,22 @@ BEGIN
   ELSIF v = 'health' THEN
     RETURN jsonb_build_object(
       'counts', (SELECT jsonb_build_object('checks', count(*), 'cis', count(DISTINCT c.entity),
-                   'up', count(*) FILTER (WHERE x.status = 'up'), 'degraded', count(*) FILTER (WHERE x.status = 'degraded'),
-                   'down', count(*) FILTER (WHERE x.status = 'down'), 'asleep', count(*) FILTER (WHERE x.status = 'asleep'),
-                   'error', count(*) FILTER (WHERE x.status = 'error'), 'pending', count(*) FILTER (WHERE x.status IS NULL),
+                   'up', count(*) FILTER (WHERE x.st = 'up'), 'degraded', count(*) FILTER (WHERE x.st = 'degraded'),
+                   'down', count(*) FILTER (WHERE x.st = 'down'), 'asleep', count(*) FILTER (WHERE x.st = 'asleep'),
+                   'error', count(*) FILTER (WHERE x.st = 'error'), 'pending', count(*) FILTER (WHERE x.st IS NULL),
+                   'muted', count(*) FILTER (WHERE x.st = 'ignored'),
                    'stale', count(*) FILTER (WHERE x.checked_at < now() - make_interval(secs => c.interval_s * 3 + 120)),
                    'by_kind', (SELECT jsonb_object_agg(kind, n) FROM (SELECT kind, count(*) n FROM lab_health_check c WHERE enabled
                      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) GROUP BY kind) q))
-                 FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id WHERE c.enabled
+                 FROM lab_health_check c LEFT JOIN LATERAL (SELECT y.*, lab_health_effective(c.id, y.status) AS st
+                   FROM lab_health_state y WHERE y.check_id = c.id) x ON true WHERE c.enabled
                    AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)),
       'open_incidents', (SELECT count(*) FROM lab_health_incident WHERE resolved_at IS NULL),
-      'checks', coalesce((SELECT jsonb_agg(lab_health_row(c, c.entity = ANY(sus.a)) ORDER BY lab_health_rank(x.status) DESC, c.id)
-        FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
+      'checks', coalesce((SELECT jsonb_agg(lab_health_row(c, c.entity = ANY(sus.a)) ORDER BY lab_health_rank(x.st) DESC, c.id)
+        FROM lab_health_check c LEFT JOIN LATERAL (SELECT y.*, lab_health_effective(c.id, y.status) AS st
+          FROM lab_health_state y WHERE y.check_id = c.id) x ON true
         CROSS JOIN (SELECT coalesce(array_agg(entity), '{}') AS a FROM lab_health_suspended) sus
-        WHERE s = '' OR coalesce(x.status, 'pending') = s OR (s = 'error' AND x.status = 'error')), '[]'));
+        WHERE s = '' OR coalesce(x.st, 'pending') = s OR (s = 'muted' AND x.st = 'ignored')), '[]'));
   ELSIF v = 'health_ci' THEN
     RETURN jsonb_build_object('entity', s,
       'monitoring_suspended', EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=s),

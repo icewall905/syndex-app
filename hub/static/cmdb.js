@@ -495,8 +495,9 @@ function cmTypedChecks(hc) {
   return `<section><h3>Checks <span class="cm-muted" style="font-weight:400">defined in health/checks/${esc(checks[0].file || '')}</span></h3>
     <table class="cm-table cm-hchk"><thead><tr><th>Check</th><th>Status</th><th class="hide-sm">Uptime 24h / 7d</th><th class="hide-sm">Last 48 h</th></tr></thead><tbody>
     ${checks.map(c => `<tr><td><b>${esc(c.name)}</b> <span class="cm-tag">${esc(c.kind)}</span>${c.enabled ? '' : ' <span class="cm-tag">off</span>'}${c.edited ? ` <span class="cm-tag" title="Edited in the app ${esc(ago(c.edited))}; differs from ${esc(c.file || 'its file')} until tools/health.py edits --write">edited</span>` : ''}<div class="cm-mono cm-muted" style="font-size:12px">${esc(c.target || '')}</div><div class="cm-muted" style="font-size:12px">${esc(c.note || '')}</div></td>
-      <td>${cmState(c.status || 'unchecked', CM_HEALTH_LABEL[c.status] || 'Pending')}${c.summary ? `<div style="font-size:13px">${esc(c.summary.charAt(0).toUpperCase() + c.summary.slice(1))}</div><div class="cm-mono cm-muted" style="font-size:11px">${esc(c.detail || '')}</div>` : `<div class="cm-mono" style="font-size:12px">${esc(c.detail || '')}</div>`}<div class="cm-muted" style="font-size:12px">${c.checked_at ? esc(ago(c.checked_at)) + (c.latency_ms != null ? ' · ' + c.latency_ms + ' ms' : '') : 'awaiting first run'} · every ${Math.round(c.interval / 60)} min, alerts after ${c.fails_to_alert}</div>
+      <td>${cmState(c.status || 'unchecked', c.muted ? 'Muted' : CM_HEALTH_LABEL[c.status] || 'Pending')}${c.muted ? `<div class="cm-muted" style="font-size:12px">Real result: ${esc(CM_HEALTH_LABEL[c.real_status] || c.real_status || 'pending')} · muted ${esc(ago(c.muted.at))}${c.muted.by ? ' by ' + esc(c.muted.by) : ''}${c.muted.until ? ' until ' + esc(clock(c.muted.until)) : ''}${c.muted.reason ? ': ' + esc(c.muted.reason) : ''}</div>` : ''}${c.summary ? `<div style="font-size:13px">${esc(c.summary.charAt(0).toUpperCase() + c.summary.slice(1))}</div><div class="cm-mono cm-muted" style="font-size:11px">${esc(c.detail || '')}</div>` : `<div class="cm-mono" style="font-size:12px">${esc(c.detail || '')}</div>`}<div class="cm-muted" style="font-size:12px">${c.checked_at ? esc(ago(c.checked_at)) + (c.latency_ms != null ? ' · ' + c.latency_ms + ' ms' : '') : 'awaiting first run'} · every ${Math.round(c.interval / 60)} min, alerts after ${c.fails_to_alert}</div>
         <button class="btn sm ghost" type="button" data-hed="${esc(c.id)}">Edit</button>${c.edited ? `<button class="btn sm ghost" type="button" data-hrv="${esc(c.id)}" title="Drop the app edit and run the version in ${esc(c.file || 'its file')} again">Revert to file</button>` : ''}
+        <button class="btn sm ghost" type="button" data-hmute="${esc(c.id)}" title="${c.muted ? 'Count this check again' : 'Keep running this check and showing its result, but never count it toward the item\'s status or open an incident'}">${c.muted ? 'Unmute' : 'Mute'}</button>
         <button class="btn sm ghost" type="button" data-hrm="${esc(c.id)}" title="The service no longer exists: stop checking it. Later syncs leave it out until it is deleted from ${esc(c.file || 'its file')}.">Remove</button></td>
       <td class="hide-sm num">${c.uptime_24h ?? '—'}% / ${c.uptime_7d ?? '—'}%</td><td class="hide-sm"><span class="cm-hbar">${bar(c)}</span></td></tr>`).join('')}</tbody></table></section>
     ${inc.length ? `<section><h3>Incidents</h3><div class="cm-timeline">${inc.map(i => `<div><i style="--c:var(${i.resolved_at ? '--good' : '--critical'})"></i><div><div class="t">${esc(clock(i.opened_at))} · ${incLink(i.ticket)}${i.resolved_at ? ' · ' + esc(i.resolution || 'resolved') + ' ' + esc(ago(i.resolved_at)) : ' · open'}</div><div class="d">${esc(i.check_name)}: ${esc(i.last_detail)}</div></div></div>`).join('')}</div></section>` : ''}`;
@@ -672,6 +673,16 @@ function cmTabHealth(body, d, key) {
         await cmInspReload();
       } catch (err) { toast(err.message, { err: true }); sb.disabled = false; }
     };
+  });
+  body.querySelectorAll('[data-hmute]').forEach(b => b.onclick = async () => {
+    const c = hchecks[b.dataset.hmute];
+    if (!c) return;
+    b.disabled = true;
+    try {
+      await cmAct(c.muted ? { action: 'health_unmute', id: c.id } : { action: 'health_mute', id: c.id, by: LAB.me?.user });
+      toast(c.muted ? `Unmuted ${c.name}; it counts again from its next result` : `Muted ${c.name}: it keeps running, but no longer counts or alerts`);
+      await cmInspReload();
+    } catch (err) { toast(err.message, { err: true }); b.disabled = false; }
   });
   body.querySelectorAll('[data-hrv]').forEach(b => b.onclick = async () => {
     b.disabled = true;

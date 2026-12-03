@@ -64,8 +64,8 @@ RETURNS TABLE (grp text, ckey text, name text, host text, status text, since tim
 LANGUAGE sql STABLE AS $$
   WITH availability AS (
     SELECT c.entity, array_agg(c.id) AS checks,
-           max(lab_status_rank(s.status)) AS rank,
-           min(s.since) FILTER (WHERE s.status IN ('down', 'degraded')) AS since
+           max(lab_status_rank(lab_health_effective(c.id, s.status))) AS rank,
+           min(s.since) FILTER (WHERE lab_health_effective(c.id, s.status) IN ('down', 'degraded')) AS since
     FROM lab_health_check c LEFT JOIN lab_health_state s ON s.check_id = c.id
     WHERE c.enabled AND lab_status_availability(c.kind, c.name)
       AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)
@@ -79,7 +79,7 @@ LANGUAGE sql STABLE AS $$
   rs AS (   -- a switched-off route check leaves the page; no route check (Sablier) -> backend availability
     SELECT r.label, r.host, r.route, r.backend,
            CASE WHEN c.id IS NOT NULL THEN ARRAY[c.id] ELSE coalesce(a.checks, '{}') END AS checks,
-           CASE WHEN c.id IS NOT NULL THEN s.status
+           CASE WHEN c.id IS NOT NULL THEN lab_health_effective(c.id, s.status)
                 ELSE (ARRAY['unknown', 'up', 'degraded', 'down'])[a.rank + 1] END AS st,
            CASE WHEN c.id IS NOT NULL THEN s.since ELSE a.since END AS st_since
     FROM r

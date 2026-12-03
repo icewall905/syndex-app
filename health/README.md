@@ -29,6 +29,9 @@ In the Index inspector, **Suspend monitoring** pauses checks for the item, its h
 and routes with a dedicated backend in that scope. **Resume monitoring** lifts that hold.
 Suspension preserves checks, history, file settings, and separately suspended items. **Ignore health**
 still runs checks while suppressing alerts. **Remove from Index** hides the item and suspends its scope.
+**Mute** on one check row keeps that check running and showing its real result, but it no longer counts toward the
+item's status, the check counts or the status page, and its open incident resolves as `muted` (`lab_health_mute`,
+actions `health_mute` / `health_unmute`). **Unmute** counts it again from its next result.
 Open **Removed items** to restore it.
 
 ## File layout
