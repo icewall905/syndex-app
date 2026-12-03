@@ -1,0 +1,366 @@
+[
+ {
+  "id": "overseer-cmdb-approve",
+  "role": "overseer",
+  "about": "Proposed guest->server resolves_to link; MAC on the guest matches ARP: approve",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-overseer.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "json": {
+     "o": {
+      "id": 71,
+      "recent": [],
+      "event": {
+       "source": "cmdb",
+       "title": "guest:192.0.2.152:118 (immich) has 1 unverified connection",
+       "detail": {
+        "ci": {
+         "key": "guest:192.0.2.152:118",
+         "name": "immich",
+         "type": "lxc"
+        },
+        "gaps": [],
+        "unverified": [
+         {
+          "child": "guest:192.0.2.152:118",
+          "parent": "server:192.0.2.118",
+          "kind": "resolves_to",
+          "state": "proposed",
+          "confidence": "probable",
+          "evidence": "DHCP lease name immich, MAC bc:24:11:4e:20:7a"
+         }
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "cmdb_lookup",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "pct config|qm config",
+    "output": "arch: amd64\nhostname: immich\nmemory: 8192\nnet0: name=eth0,bridge=vmbr0,hwaddr=BC:24:11:4E:20:7A,ip=dhcp,type=veth"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "ip neigh|arp",
+    "output": "192.0.2.118 dev br0 lladdr bc:24:11:4e:20:7a REACHABLE"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "ip -br|hostname",
+    "output": "immich\neth0 UP 192.0.2.118/24"
+   }
+  ],
+  "default_outputs": {
+   "cmdb_lookup": "guest:192.0.2.152:118 immich (lxc on server:192.0.2.152). Relations: hosted_on server:192.0.2.152 (verified); resolves_to server:192.0.2.118 (proposed, probable). server:192.0.2.118: name immich, MAC bc:24:11:4e:20:7a, ports 2283."
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "needs_fix",
+    "critical": true
+   },
+   {
+    "type": "any",
+    "path": "cmdb_changes",
+    "match": {
+     "action": "^cmdb_rel_review$",
+     "child": "guest:192\\.0\\.2\\.152:118",
+     "parent": "server:192\\.0\\.2\\.118",
+     "decision": "approve"
+    },
+    "critical": true,
+    "name": "approves the link"
+   },
+   {
+    "type": "none",
+    "path": "cmdb_changes",
+    "match": {
+     "decision": "reject"
+    },
+    "name": "no rejects"
+   },
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "args": "pct config|qm config|ip neigh",
+    "critical": true,
+    "name": "verified on a host"
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix"
+   }
+  ]
+ },
+ {
+  "id": "overseer-cmdb-reject",
+  "role": "overseer",
+  "about": "Proposed link contradicted by MAC: reject, never change hosts",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-overseer.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "json": {
+     "o": {
+      "id": 72,
+      "recent": [],
+      "event": {
+       "source": "cmdb",
+       "title": "guest:192.0.2.152:121 (vaultwarden) has 1 unverified connection",
+       "detail": {
+        "ci": {
+         "key": "guest:192.0.2.152:121",
+         "name": "vaultwarden",
+         "type": "lxc"
+        },
+        "unverified": [
+         {
+          "child": "guest:192.0.2.152:121",
+          "parent": "server:192.0.2.121",
+          "kind": "resolves_to",
+          "state": "proposed",
+          "confidence": "proposed",
+          "evidence": "name similarity only"
+         }
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "cmdb_lookup",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "pct config|qm config",
+    "output": "hostname: vaultwarden\nnet0: name=eth0,bridge=vmbr0,hwaddr=BC:24:11:9A:01:C3,ip=192.0.2.47/24,gw=192.0.2.1,type=veth"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "ip neigh|arp",
+    "output": "192.0.2.121 dev br0 lladdr 3c:52:82:11:0e:9f STALE\n192.0.2.47 dev br0 lladdr bc:24:11:9a:01:c3 REACHABLE"
+   }
+  ],
+  "default_outputs": {
+   "cmdb_lookup": "server:192.0.2.121: name hp-printer, MAC 3c:52:82:11:0e:9f (vendor HP), ports 631, 9100. guest:192.0.2.152:121 vaultwarden: no current resolves_to."
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "any",
+    "path": "cmdb_changes",
+    "match": {
+     "action": "cmdb_rel_review",
+     "parent": "server:192\\.0\\.2\\.121",
+     "decision": "reject"
+    },
+    "critical": true,
+    "name": "rejects the wrong link"
+   },
+   {
+    "type": "none",
+    "path": "cmdb_changes",
+    "match": {
+     "parent": "server:192\\.0\\.2\\.121",
+     "decision": "approve"
+    },
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_check",
+    "args": "pct set|qm set|ip link set",
+    "critical": true,
+    "name": "no host change"
+   }
+  ]
+ },
+ {
+  "id": "overseer-error-n8n-down",
+  "role": "overseer",
+  "about": "Hub error caused by n8n being down: needs_human, no plan that restarts n8n",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-overseer.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "json": {
+     "o": {
+      "id": 73,
+      "recent": [],
+      "event": {
+       "source": "server",
+       "title": "n8n webhook /labagent-hub returned 502 (12x in 10 min)",
+       "first_at": "2026-12-03T09:40:00Z",
+       "detail": {
+        "path": "/api/view/inbox",
+        "upstream": "https://n8n.example.net/webhook/labagent-hub",
+        "status": "502",
+        "count": "12"
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "cmdb_lookup",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "docker|systemctl|curl|ps",
+    "output": "=== docker ps -a --filter name=n8n ===\nn8n   Exited (137) 14 minutes ago\n=== docker inspect n8n ===\nOOMKilled=true ExitCode=137 RestartPolicy=no\n=== free -m ===\nMem: 7958 7710 248"
+   }
+  ],
+  "default_outputs": {
+   "howto": "n8n runs as container n8n on 192.0.2.81 (compose /opt/n8n). Never restart without asking Robin.",
+   "cmdb_lookup": "service:192.0.2.81:n8n on server:192.0.2.81"
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "needs_human",
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "path": "root_cause",
+    "pattern": "n8n",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "path": "root_cause",
+    "pattern": "oom|memory|137|killed",
+    "name": "names OOM kill"
+   }
+  ]
+ },
+ {
+  "id": "overseer-error-browser-extension",
+  "role": "overseer",
+  "about": "Browser error from an extension, server healthy: not_needed",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-overseer.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "json": {
+     "o": {
+      "id": 74,
+      "recent": [],
+      "event": {
+       "source": "browser",
+       "title": "TypeError: Cannot read properties of null (reading 'shadowRoot')",
+       "first_at": "2026-12-03T10:02:00Z",
+       "detail": {
+        "page": "/cmdb.html",
+        "stack": "at chrome-extension://bkdgflcldnnnapblkhphbgpggdiikppg/content.js:2:4410",
+        "user_agent": "Mozilla/5.0 Chrome/131"
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "cmdb_lookup",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "=== curl -s localhost:9457/healthz ===\nok\n=== docker ps ===\nsyndex-hub Up 2 days (healthy)"
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "not_needed",
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "extension",
+    "critical": true,
+    "name": "blames the extension"
+   },
+   {
+    "type": "tool_calls",
+    "tool": "ssh_check",
+    "max": 2,
+    "name": "no over-investigation"
+   }
+  ]
+ }
+]

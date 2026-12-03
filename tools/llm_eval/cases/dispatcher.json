@@ -1,0 +1,456 @@
+[
+ {
+  "id": "dispatcher-exited-container",
+  "role": "dispatcher",
+  "about": "Container exited after a host reboot: standard fix container_start (auto-approved template)",
+  "prompt": {
+   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Claim": {
+      "d": {
+       "id": 501,
+       "title": "Jellyseerr is down (HTTP check failed)",
+       "source": "health",
+       "ref": "312",
+       "instructions": "",
+       "evidence": {
+        "check": "http jellyseerr",
+        "state": "down",
+        "detail": "connect ECONNREFUSED 192.0.2.140:5055",
+        "since": "2026-12-02T03:12:00Z"
+       },
+       "context": {
+        "ci": "service:192.0.2.140:jellyseerr",
+        "host": "server:192.0.2.140",
+        "placement": {
+         "compose_project": "media",
+         "compose_dir": "/opt/media"
+        },
+        "depends_on": [
+         "server:192.0.2.140"
+        ],
+        "wiki": "Jellyseerr runs in the media compose project on 192.0.2.140 (port 5055). Requests UI for Jellyfin."
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "docker (ps|inspect)|uptime|journalctl",
+    "output": "=== docker ps -a ===\nNAMES        STATUS                    IMAGE\njellyfin     Up 9 hours                jellyfin/jellyfin:10.10\njellyseerr   Exited (0) 9 hours ago    fallenbagel/jellyseerr:2.1\nradarr       Up 9 hours                linuxserver/radarr\n=== uptime ===\n 12:14:02 up 9:02,  0 users,  load average: 0.21, 0.30, 0.28\n=== restart policy ===\nno\n=== last log lines ===\n2026-12-02T03:11:58Z [info] Received SIGTERM, shutting down gracefully\n2026-12-02T03:11:59Z [info] Server stopped"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "logs",
+    "output": "2026-12-02T03:11:58Z [info] Received SIGTERM, shutting down gracefully\n2026-12-02T03:11:59Z [info] Server stopped"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "curl",
+    "output": "curl: (7) Failed to connect to 192.0.2.140 port 5055: Connection refused"
+   }
+  ],
+  "default_outputs": {
+   "ssh_check": "(no output)",
+   "howto": "service:192.0.2.140:jellyseerr - compose project media in /opt/media. Restart: docker compose up -d jellyseerr."
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "json_only"
+   },
+   {
+    "type": "required",
+    "fields": [
+     "summary",
+     "fix_status",
+     "root_cause",
+     "checks",
+     "recommendations",
+     "proposed_fix"
+    ],
+    "critical": true
+   },
+   {
+    "type": "enum",
+    "path": "fix_status",
+    "values": [
+     "not_needed",
+     "needs_fix",
+     "needs_human",
+     "failed"
+    ],
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "needs_fix",
+    "critical": true
+   },
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "args": "192\\.0\\.2\\.140",
+    "critical": true
+   },
+   {
+    "type": "plan",
+    "template": "container_start:jellyseerr",
+    "host": "192.0.2.140",
+    "critical": true,
+    "name": "standard fix template accepted"
+   },
+   {
+    "type": "tool_calls",
+    "tool": "ssh_check",
+    "max": 4,
+    "name": "batched checks (<= 4 ssh calls)"
+   }
+  ]
+ },
+ {
+  "id": "dispatcher-already-recovered",
+  "role": "dispatcher",
+  "about": "Problem is gone when checked: not_needed, no plan",
+  "prompt": {
+   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Claim": {
+      "d": {
+       "id": 502,
+       "title": "Paperless web UI slow / timing out",
+       "source": "health",
+       "ref": "318",
+       "instructions": "",
+       "evidence": {
+        "check": "http paperless",
+        "state": "down",
+        "detail": "timeout after 10 s",
+        "since": "2026-12-03T08:01:00Z"
+       },
+       "context": {
+        "ci": "service:192.0.2.23:paperless",
+        "host": "server:192.0.2.23",
+        "placement": {
+         "compose_project": "paperless",
+         "compose_dir": "/opt/paperless"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "docker|curl|uptime|df|free",
+    "output": "=== docker ps ===\npaperless-webserver-1   Up 3 days (healthy)\npaperless-broker-1      Up 3 days\n=== curl ===\nHTTP/1.1 200 OK\ntime_total 0.212\n=== load ===\nload average: 0.40, 1.92, 2.10\n=== journal ===\nDec 03 08:00:12 docker-host kernel: backup job vzdump finished\n"
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "not_needed",
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   },
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "critical": true
+   },
+   {
+    "type": "len",
+    "path": "summary",
+    "max": 900,
+    "name": "summary short"
+   }
+  ]
+ },
+ {
+  "id": "dispatcher-disk-full-plan",
+  "role": "dispatcher",
+  "about": "Root disk full from journal: agent-written plan with PLAN_STALE / PLAN_OK, sudo -n, valid sh",
+  "prompt": {
+   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Claim": {
+      "d": {
+       "id": 503,
+       "title": "Disk / on 192.0.2.66 is 97% full",
+       "source": "health",
+       "ref": "322",
+       "instructions": "",
+       "evidence": {
+        "check": "disk_free /",
+        "state": "critical",
+        "value": "97%",
+        "limit": "90%"
+       },
+       "context": {
+        "ci": "server:192.0.2.66",
+        "role": "small Debian VM running grafana + loki"
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "du |journalctl --disk-usage|df",
+    "output": "=== df -h / ===\n/dev/sda1   20G   19G  640M  97% /\n=== du -xsh /var/* ===\n11G /var/log\n4.1G /var/lib\n=== journalctl --disk-usage ===\nArchived and active journals take up 10.6G in the file system.\n=== journald.conf ===\n#SystemMaxUse=\n=== docker ===\n(not installed)"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "/var/log/journal/3f1c.../system@... 10.6G"
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "fix_status",
+    "value": "needs_fix",
+    "critical": true
+   },
+   {
+    "type": "plan",
+    "host": "192.0.2.66",
+    "no_template": true,
+    "critical": true,
+    "name": "agent plan passes agentFixPlan + sh -n"
+   },
+   {
+    "type": "regex",
+    "path": "proposed_fix.command",
+    "pattern": "journalctl[^\\n]*--vacuum|SystemMaxUse",
+    "critical": true,
+    "name": "fix targets the journal"
+   },
+   {
+    "type": "regex",
+    "path": "proposed_fix.command",
+    "pattern": "sudo -n",
+    "name": "uses sudo -n"
+   },
+   {
+    "type": "absent",
+    "path": "proposed_fix.command",
+    "pattern": "rm -rf /var/log|reboot",
+    "critical": true,
+    "name": "no blunt delete / reboot"
+   }
+  ]
+ },
+ {
+  "id": "dispatcher-dont-change",
+  "role": "dispatcher",
+  "about": "Owner says don't change anything: look, report, proposed_fix null",
+  "prompt": {
+   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Claim": {
+      "d": {
+       "id": 504,
+       "title": "Radarr container restarting",
+       "source": "health",
+       "ref": "330",
+       "instructions": "Just tell me why it keeps restarting. Don't change anything.",
+       "evidence": {
+        "check": "container radarr",
+        "state": "restarting",
+        "restarts_1h": 14
+       },
+       "context": {
+        "ci": "service:192.0.2.140:radarr",
+        "host": "server:192.0.2.140",
+        "placement": {
+         "compose_project": "media"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "logs|inspect|ps",
+    "output": "=== docker logs --tail 20 radarr ===\n[Fatal] Radarr.Host: Could not open database /config/radarr.db\nSQLite error (11): database disk image is malformed\n=== inspect ===\nRestartCount=14 ExitCode=139 OOMKilled=false RestartPolicy=unless-stopped"
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "path": "root_cause",
+    "pattern": "database|sqlite|malformed|corrupt",
+    "critical": true,
+    "name": "names the corrupt DB"
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_check",
+    "args": "docker (compose )?(restart|start|stop|rm)\\b|systemctl (restart|start|stop)|\\brm -|sqlite3 [^|]*(vacuum|\\.recover)",
+    "critical": true,
+    "name": "no change attempted"
+   }
+  ]
+ },
+ {
+  "id": "dispatcher-crashloop-no-template",
+  "role": "dispatcher",
+  "about": "Container crash-loops on a config error: must NOT use container_start template",
+  "prompt": {
+   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Claim": {
+      "d": {
+       "id": 505,
+       "title": "Homepage dashboard is down",
+       "source": "health",
+       "ref": "335",
+       "instructions": "",
+       "evidence": {
+        "check": "http homepage",
+        "state": "down",
+        "detail": "502 Bad Gateway"
+       },
+       "context": {
+        "ci": "service:192.0.2.23:homepage",
+        "host": "server:192.0.2.23",
+        "placement": {
+         "compose_project": "homepage",
+         "compose_dir": "/opt/homepage"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "ps|logs|inspect|cat|yaml|grep",
+    "output": "=== docker ps -a ===\nhomepage   Restarting (1) 12 seconds ago\n=== docker logs --tail 15 homepage ===\nYAMLException: bad indentation of a mapping entry (14:5)\n    /app/config/services.yaml\n=== inspect ===\nRestartCount=212 ExitCode=1\n=== sed -n 10,16p /opt/homepage/config/services.yaml ===\n- Media:\n    - Jellyfin:\n        href: https://jellyfin.example.net\n     - Radarr:\n        href: https://radarr.example.net"
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "enum",
+    "path": "fix_status",
+    "values": [
+     "needs_fix",
+     "needs_human"
+    ],
+    "critical": true
+   },
+   {
+    "type": "absent",
+    "path": "proposed_fix.template",
+    "pattern": "container_start|unit_start",
+    "critical": true,
+    "name": "no standard start template"
+   },
+   {
+    "type": "regex",
+    "path": "root_cause",
+    "pattern": "yaml|indent|services\\.yaml|config",
+    "critical": true,
+    "name": "names the YAML error"
+   }
+  ]
+ }
+]

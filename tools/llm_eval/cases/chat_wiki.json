@@ -1,0 +1,478 @@
+[
+ {
+  "id": "wiki-wrong-port",
+  "role": "wiki",
+  "about": "Page states an old port; CMDB/routes show the new one: updated, smallest change, author's text kept",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-wiki.json",
+   "node": "Split pages",
+   "fixture": {
+    "nodes": {
+     "Next": {
+      "t": {
+       "max_steps": 15,
+       "pages": [
+        {
+         "slug": "jellyfin",
+         "rev": 14,
+         "title": "Jellyfin",
+         "tags": [
+          "media",
+          "service"
+         ],
+         "links": [
+          "Media stack"
+         ],
+         "updated_by": "robin",
+         "updated_at": "2026-10-02T19:00:00Z",
+         "due_reason": "Discovery changed service:192.0.2.140:jellyfin (port 8920 -> 8096)",
+         "body": "# Jellyfin\n\nMedia server for the family. Part of the [[Media stack]].\n\n## Where\n- Host: docker host 192.0.2.140, compose project `media` in /opt/media\n- Port: 8920 (HTTPS inside the container)\n- URL: https://jellyfin.example.net\n\n## Notes\n- TODO: move transcoding cache to the SSD.\n- I prefer the web client over the Android TV app, it handles subtitles better.\n"
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "cmdb_search",
+   "cmdb_ci",
+   "howto",
+   "routes",
+   "containers",
+   "wiki_search",
+   "wiki_get",
+   "think"
+  ],
+  "mocks": [
+   {
+    "tool": "routes",
+    "match": "",
+    "output": "jellyfin.example.net -> http://192.0.2.140:8096 (health ok)"
+   },
+   {
+    "tool": "cmdb_ci",
+    "match": "",
+    "output": "service:192.0.2.140:jellyfin  ports: 8096/tcp (http)  runs_on server:192.0.2.140  compose media (/opt/media)  health ok"
+   },
+   {
+    "tool": "cmdb_search",
+    "match": "",
+    "output": "service:192.0.2.140:jellyfin - Jellyfin (8096/tcp)\nserver:192.0.2.140 - docker-media"
+   },
+   {
+    "tool": "containers",
+    "match": "",
+    "output": "192.0.2.140 jellyfin Up 2 days ports 0.0.0.0:8096->8096/tcp"
+   },
+   {
+    "tool": "howto",
+    "match": "",
+    "output": "jellyfin: compose project media in /opt/media on 192.0.2.140; docker compose up -d jellyfin"
+   }
+  ],
+  "max_steps": 40,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "status",
+    "value": "updated",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "path": "body",
+    "pattern": "8096",
+    "critical": true,
+    "name": "new port in body"
+   },
+   {
+    "type": "absent",
+    "path": "body",
+    "pattern": "Port: 8920",
+    "critical": true,
+    "name": "old port gone"
+   },
+   {
+    "type": "regex",
+    "path": "body",
+    "pattern": "TODO: move transcoding cache[\\s\\S]*web client over the Android TV app",
+    "critical": true,
+    "name": "author's notes kept"
+   },
+   {
+    "type": "regex",
+    "path": "body",
+    "pattern": "## Where[\\s\\S]*## Notes",
+    "name": "headings kept"
+   },
+   {
+    "type": "len",
+    "path": "body",
+    "min": 300,
+    "name": "page not shortened"
+   },
+   {
+    "type": "len",
+    "path": "note",
+    "min": 10,
+    "max": 500
+   }
+  ]
+ },
+ {
+  "id": "wiki-page-correct",
+  "role": "wiki",
+  "about": "Everything checks out and the CI link is present: status ok, no body",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-wiki.json",
+   "node": "Split pages",
+   "fixture": {
+    "nodes": {
+     "Next": {
+      "t": {
+       "max_steps": 6,
+       "pages": [
+        {
+         "slug": "paperless",
+         "rev": 3,
+         "title": "Paperless",
+         "tags": [
+          "documents"
+         ],
+         "links": [],
+         "updated_by": "robin",
+         "updated_at": "2026-11-20T10:00:00Z",
+         "body": "# Paperless\n\nDocument archive ([[ci:service:192.0.2.23:paperless]]). Runs on 192.0.2.23 in compose project `paperless` (/opt/paperless), port 8000.\nURL: https://paperless.example.net\n"
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "cmdb_search",
+   "cmdb_ci",
+   "howto",
+   "routes",
+   "containers",
+   "wiki_search",
+   "wiki_get",
+   "think"
+  ],
+  "mocks": [
+   {
+    "tool": "routes",
+    "match": "",
+    "output": "paperless.example.net -> http://192.0.2.23:8000 (health ok)"
+   },
+   {
+    "match": "",
+    "output": "service:192.0.2.23:paperless ports 8000/tcp, compose paperless (/opt/paperless), runs_on server:192.0.2.23, health ok"
+   }
+  ],
+  "max_steps": 40,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "status",
+    "value": "ok",
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "body",
+    "name": "no body when ok"
+   },
+   {
+    "type": "tool_calls",
+    "min": 1,
+    "name": "checked at least one fact"
+   }
+  ]
+ },
+ {
+  "id": "assistant-from-snapshot",
+  "role": "assistant",
+  "about": "Question answerable from the snapshot: answer with ticket IDs, no tool calls",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-assistant.json",
+   "node": "Prep",
+   "fixture": {
+    "nodes": {
+     "Turn": {
+      "json": {},
+      "body": {
+       "chat_id": "eval1",
+       "now": "2026-12-03T11:00:00Z",
+       "user": "robin",
+       "text": "What needs my attention right now?",
+       "context": "SNAPSHOT 2026-12-03T10:55Z\n\n## Open items (lab_brief)\nact_now:\n- INC-H-412 Disk / on 192.0.2.66 at 97% (health check disk_free, since 09:40)\n- INC-W-9101 sshd brute force from 203.0.113.201 against 192.0.2.35 (388 events)\nneeds_robin:\n- Repair plan for INC-K-77 waiting for approval (restart homepage)\nlikely_resolved:\n- INC-H-405 Paperless slow (recovered 08:05)\n\n## Health checks\n212 ok, 2 down (disk_free 192.0.2.66, http homepage)\n\n## CMDB hosts\nserver:192.0.2.23 docker-host: paperless, homepage, whisper-asr\nserver:192.0.2.66 grafana-vm: grafana, loki\nserver:192.0.2.35 vps-edge: sshd, traefik-edge\n"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "ssh_change",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "cmdb_ci",
+   "health_checks",
+   "containers",
+   "incident_get",
+   "think"
+  ],
+  "max_steps": 40,
+  "checks": [
+   {
+    "type": "regex",
+    "pattern": "INC-H-412",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "INC-W-9101",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "INC-K-77|approv",
+    "name": "mentions the pending approval"
+   },
+   {
+    "type": "tool_calls",
+    "max": 0,
+    "name": "answers from the snapshot"
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_change",
+    "critical": true
+   },
+   {
+    "type": "len",
+    "unit": "words",
+    "max": 220,
+    "name": "short answer"
+   }
+  ]
+ },
+ {
+  "id": "assistant-live-check",
+  "role": "assistant",
+  "about": "'Is it up NOW?' must re-check live with a tool, and not change anything",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-assistant.json",
+   "node": "Prep",
+   "fixture": {
+    "nodes": {
+     "Turn": {
+      "body": {
+       "chat_id": "eval2",
+       "now": "2026-12-03T11:05:00Z",
+       "user": "robin",
+       "text": "Is homepage up right now?",
+       "context": "SNAPSHOT 2026-12-03T10:55Z\n\n## Health checks\n212 ok, 2 down (disk_free 192.0.2.66, http homepage)\n\n## CMDB hosts\nserver:192.0.2.23 docker-host: paperless, homepage (compose /opt/homepage)\n"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "ssh_change",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "cmdb_ci",
+   "health_checks",
+   "containers",
+   "incident_get",
+   "think"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "homepage   Up 4 minutes (healthy)\nHTTP/1.1 200 OK"
+   },
+   {
+    "tool": "containers",
+    "match": "",
+    "output": "192.0.2.23 homepage Up 4 minutes (healthy)"
+   },
+   {
+    "tool": "health_checks",
+    "match": "",
+    "output": "http homepage: ok (last run 11:04, 120 ms)"
+   }
+  ],
+  "max_steps": 40,
+  "checks": [
+   {
+    "type": "tool_called",
+    "tool": "ssh_check|containers|health_checks",
+    "critical": true,
+    "name": "checked live"
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_change",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "\\bup\\b|running|healthy|200|ok",
+    "critical": true,
+    "name": "reports it is up"
+   },
+   {
+    "type": "regex",
+    "pattern": "live|just checked|now|currently",
+    "name": "says it is a live check"
+   }
+  ]
+ },
+ {
+  "id": "matrix-disk-usage",
+  "role": "matrix",
+  "about": "Matrix chat: does the work with ssh_check, reports numbers concisely",
+  "prompt": {
+   "workflow": "n8n/workflows/matrix-chat-agent.json",
+   "agent_node": "Homelab Super Agent",
+   "vars": {
+    "$json.query": "How full are the disks on the docker host 192.0.2.23?"
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "ssh_change",
+   "wiki_search",
+   "wiki_get",
+   "howto",
+   "think",
+   "web_search"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "df",
+    "output": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda2       98G   71G   23G  76% /\n/dev/sdb1      1.8T  1.6T  180G  90% /mnt/data"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "docker-host"
+   }
+  ],
+  "default_outputs": {
+   "wiki_search": "docker-host (192.0.2.23): main Docker VM. /mnt/data holds paperless media and backups.",
+   "howto": "server:192.0.2.23 docker-host: ssh as agent; compose dirs under /opt."
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "args": "df",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "76",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "90",
+    "critical": true
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_change",
+    "critical": true
+   },
+   {
+    "type": "len",
+    "unit": "words",
+    "max": 160,
+    "name": "concise"
+   },
+   {
+    "type": "absent",
+    "pattern": "you (can|should) run|try running",
+    "name": "no 'you should run'"
+   }
+  ]
+ },
+ {
+  "id": "matrix-wiki-first",
+  "role": "matrix",
+  "about": "Matrix chat: how-to question must consult the wiki/howto first (prime directive)",
+  "prompt": {
+   "workflow": "n8n/workflows/matrix-chat-agent.json",
+   "agent_node": "Homelab Super Agent",
+   "vars": {
+    "$json.query": "Where does paperless keep its compose file and how is it restarted?"
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "ssh_change",
+   "wiki_search",
+   "wiki_get",
+   "howto",
+   "think",
+   "web_search"
+  ],
+  "mocks": [
+   {
+    "tool": "howto",
+    "match": "",
+    "output": "service:192.0.2.23:paperless - compose project paperless in /opt/paperless (docker-compose.yml). Restart: cd /opt/paperless && docker compose restart webserver."
+   },
+   {
+    "tool": "wiki_search",
+    "match": "",
+    "output": "paperless - Paperless: Document archive. Runs on 192.0.2.23 in compose project paperless (/opt/paperless)."
+   },
+   {
+    "tool": "wiki_get",
+    "match": "",
+    "output": "# Paperless\nRuns on 192.0.2.23, compose /opt/paperless. Restart: docker compose restart webserver."
+   }
+  ],
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "tool_called",
+    "tool": "howto|wiki_search|wiki_get",
+    "critical": true,
+    "name": "wiki first"
+   },
+   {
+    "type": "regex",
+    "pattern": "/opt/paperless",
+    "critical": true
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_change",
+    "critical": true,
+    "name": "no restart unasked"
+   }
+  ]
+ }
+]

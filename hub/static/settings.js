@@ -217,8 +217,9 @@ function llmBody() {
           <label>Priority<select data-lim="priority">${['First', 'High', 'Normal', 'Low', 'Background'].map((t, i) => `<option value="${i}" ${r.priority === i ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
           <label>Wait up to<input type="number" data-lim="queue_seconds" min="5" max="3600" value="${esc(r.queue_seconds || 600)}"> s</label>
           <label>Thinking<select data-lim="thinking">${[['first', 'First call only'], ['off', 'Off'], ['on', 'Every call']].map(([v, t]) => `<option value="${v}" ${r.thinking === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+          <label>Effort<select data-lim="effort">${[['', 'Model default'], ['low', 'Low'], ['medium', 'Medium'], ['xhigh', 'High']].map(([v, t]) => `<option value="${v}" ${(r.effort || '') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
           <label>Step cap<input type="number" data-lim="step_max_tokens" min="0" max="65536" step="256" value="${esc(r.step_max_tokens ?? 4096)}"> tokens</label>
-          <small id="lim-${esc(r.slug)}">${r.in_flight ? esc(r.in_flight) + ' running now · ' : ''}At once 0 = no limit. A role waits while a higher-priority role is working (and up to 2 min between its steps). Thinking and step cap apply to models marked “thinking switch”; “first call only” thinks while planning and answers tool steps directly.</small></div></div></div>`).join('');
+          <small id="lim-${esc(r.slug)}">${r.in_flight ? esc(r.in_flight) + ' running now · ' : ''}At once 0 = no limit. A role waits while a higher-priority role is working (and up to 2 min between its steps). Thinking, effort and step cap apply to models marked “thinking switch”; “first call only” thinks while planning and answers tool steps directly; effort low keeps the thinking short.</small></div></div></div>`).join('');
   const models = llm.models.map(m => `<div class="setrow llmmodel" data-model="${esc(m.id)}" data-find="${esc(['ai model llm', m.id, m.name, m.base_url, m.model, m.big ? 'big hard' : ''].join(' ').toLowerCase())}">
       <div class="lbl"><label>${esc(m.name)}${m.big ? ' <span class="tag">big</span>' : ''}${m.has_key ? ' <span class="tag">key saved</span>' : ''}</label>
         <p class="mono">${esc(m.model)} @ ${esc(m.base_url)}</p>
@@ -256,7 +257,7 @@ function wireLlm() {
       try {
         llm = await api('/api/llm', { op: 'set_limits', role: slug, max_concurrent: +v('max_concurrent').value || 0,
                                       priority: +v('priority').value, queue_seconds: +v('queue_seconds').value || 600,
-                                      thinking: v('thinking').value, step_max_tokens: +v('step_max_tokens').value || 0 });
+                                      thinking: v('thinking').value, effort: v('effort').value, step_max_tokens: +v('step_max_tokens').value || 0 });
         status(st, 'ok', 'Saved');
       } catch (e) { status(st, 'bad', e.message); }
     }));

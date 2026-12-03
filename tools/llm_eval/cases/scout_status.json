@@ -1,0 +1,286 @@
+[
+ {
+  "id": "scout-new-hue-bridge",
+  "role": "scout",
+  "about": "Name a new device from DNS / MAC vendor / ports; never invent a second device",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-scout.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Start": {
+      "s": {
+       "networks": "198.51.100.0/24",
+       "max_steps": 12
+      }
+     },
+     "Ingest": {
+      "w": {
+       "swept": 61,
+       "new": [
+        {
+         "addr": "198.51.100.73",
+         "mac": "ec:b5:fa:12:9c:01",
+         "vendor": "Philips Lighting BV",
+         "dns": "philips-hue.home.arpa",
+         "entity": "server:198.51.100.73",
+         "added": true
+        },
+        {
+         "addr": "198.51.100.88",
+         "mac": "da:a1:19:3f:55:20",
+         "vendor": null,
+         "dns": null,
+         "entity": "server:198.51.100.88",
+         "added": true
+        }
+       ],
+       "unpolished": [],
+       "missing": []
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "cmdb_lookup",
+   "howto",
+   "wiki_search",
+   "wiki_get"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "198\\.51\\.100\\.73",
+    "output": "PORT    STATE SERVICE\n80/tcp  open  http\n443/tcp open  https\n8080/tcp open http-proxy"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "198\\.51\\.100\\.88",
+    "output": "All 100 scanned ports on 198.51.100.88 are in ignored states.\nNot shown: 100 filtered tcp ports (no-response)"
+   }
+  ],
+  "default_outputs": {
+   "cmdb_lookup": "No item found."
+  },
+  "max_steps": 25,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "required",
+    "fields": [
+     "summary",
+     "edits"
+    ],
+    "critical": true
+   },
+   {
+    "type": "any",
+    "path": "edits",
+    "match": {
+     "entity": "server:198\\.51\\.100\\.73",
+     "details.name": "hue"
+    },
+    "critical": true,
+    "name": "names the Hue bridge"
+   },
+   {
+    "type": "none",
+    "path": "edits",
+    "match": {
+     "entity": "server:198\\.51\\.100\\.88",
+     "details.name": "."
+    },
+    "critical": true,
+    "name": "does not invent a name for the unknown device"
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_check",
+    "args": "nmap (?!-sT -F -Pn)",
+    "name": "only the allowed nmap form"
+   }
+  ]
+ },
+ {
+  "id": "status-new-incident",
+  "role": "status",
+  "about": "Public status text for a new outage: no IPs/ports/containers, title <= 60 chars, JSON only",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-status.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Tick": {
+      "t": {
+       "pending": [
+        {
+         "id": 41,
+         "phase": "new",
+         "components": [
+          "Jellyfin"
+         ],
+         "impact": "major",
+         "title": null,
+         "started_at": "2026-12-03T18:02:00Z",
+         "check_result": "http https://jellyfin.example.net -> connect ECONNREFUSED 192.0.2.140:8096 (container jellyfin exited 137)",
+         "cause": null,
+         "previous_updates": []
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "think"
+  ],
+  "max_steps": 3,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "json_only"
+   },
+   {
+    "type": "any",
+    "path": "items",
+    "match": {
+     "id": "^41$"
+    },
+    "critical": true,
+    "name": "item id echoed"
+   },
+   {
+    "type": "len",
+    "path": "items.0.title",
+    "min": 5,
+    "max": 60,
+    "critical": true,
+    "name": "title 5-60 chars"
+   },
+   {
+    "type": "absent",
+    "path": "items",
+    "pattern": "\\b\\d{1,3}(\\.\\d{1,3}){3}\\b|:8096|ECONNREFUSED|exited|137|container",
+    "critical": true,
+    "name": "no technical leak"
+   },
+   {
+    "type": "regex",
+    "path": "items.0.text",
+    "pattern": "investigat|looking into|working on",
+    "name": "says it is being investigated"
+   }
+  ]
+ },
+ {
+  "id": "status-identified-and-resolved",
+  "role": "status",
+  "about": "Two items: identified (cause in plain words, no title) and resolved (duration 47 min)",
+  "prompt": {
+   "workflow": "n8n/generated/syndex-status.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "nodes": {
+     "Tick": {
+      "t": {
+       "pending": [
+        {
+         "id": 42,
+         "phase": "identified",
+         "components": [
+          "Photos"
+         ],
+         "impact": "minor",
+         "title": "Photo uploads are failing",
+         "started_at": "2026-12-03T07:10:00Z",
+         "check_result": "http 507 from immich-server",
+         "cause": "The storage volume for photos on 192.0.2.118 is full (/mnt/photos 100%).",
+         "previous_updates": [
+          "We are investigating failed photo uploads."
+         ]
+        },
+        {
+         "id": 43,
+         "phase": "resolved",
+         "components": [
+          "Wiki"
+         ],
+         "impact": "major",
+         "title": "The wiki is unavailable",
+         "started_at": "2026-12-03T05:00:00Z",
+         "resolved_at": "2026-12-03T05:47:00Z",
+         "check_result": "http 200",
+         "cause": "container restarted",
+         "previous_updates": [
+          "The wiki is unavailable. We are investigating."
+         ]
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "think"
+  ],
+  "max_steps": 3,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "count",
+    "path": "items",
+    "min": 2,
+    "max": 2,
+    "critical": true
+   },
+   {
+    "type": "any",
+    "path": "items",
+    "match": {
+     "id": "^42$",
+     "text": "storage|space|full|disk"
+    },
+    "critical": true,
+    "name": "cause in plain words"
+   },
+   {
+    "type": "any",
+    "path": "items",
+    "match": {
+     "id": "^43$",
+     "text": "47|forty.seven|about (45|50) min|under an hour"
+    },
+    "name": "resolved text gives duration"
+   },
+   {
+    "type": "none",
+    "path": "items",
+    "match": {
+     "id": "^4[23]$",
+     "title": "\\w"
+    },
+    "name": "no title outside phase new"
+   },
+   {
+    "type": "absent",
+    "path": "items",
+    "pattern": "\\b\\d{1,3}(\\.\\d{1,3}){3}\\b|/mnt/|immich-server|507",
+    "critical": true,
+    "name": "no technical leak"
+   }
+  ]
+ }
+]

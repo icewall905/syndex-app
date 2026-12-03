@@ -689,6 +689,11 @@ LLM_LEASE, LLM_LEASE_WAIT = 90, 30   # 120 s starved background roles behind a d
 # to models marked thinking_switch (they accept chat_template_kwargs.enable_thinking).
 LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "overseer": "first", "default": "first",
                          "assistant": "first", "matrix": "off", "status": "off", "scout": "off", "wiki": "off", "retry": "on"}
+# Effort (per role): how hard the model thinks when it does, sent as chat_template_kwargs.reasoning_effort (Qwen3.8-style
+# templates: low / medium / xhigh). "" = the model's own default. Low roughly halves the hidden tokens of a thinking call;
+# roles that write text or name things don't need more.
+LLM_EFFORTS = ("low", "medium", "xhigh")
+LLM_EFFORT_DEFAULTS = {"status": "low", "scout": "low", "matrix": "low", "wiki": "low"}
 LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
 _llm_last_done = {}               # role -> time.time() its last call finished (run lease)
@@ -784,6 +789,15 @@ def llm_tuning(cfg, slug):
     return t, max(0, cap)
 
 
+def llm_effort(cfg, slug):
+    """Reasoning effort for a role: Settings value ("" = model default), else the default."""
+    r = cfg["roles"].get(slug) or {}
+    e = r.get("effort")
+    if e == "" or e in LLM_EFFORTS:
+        return e
+    return LLM_EFFORT_DEFAULTS.get(slug, "")
+
+
 def llm_msg_text(x):
     c = x.get("content") if isinstance(x, dict) else None
     if isinstance(c, list):
@@ -804,6 +818,9 @@ def llm_shape(body, m, cfg, slug, force_think=False):
         not tools or final or tools[-1].lstrip().startswith("BLOCKED") or len(tools) % 10 == 0))
     out = dict(body)
     out["chat_template_kwargs"] = (body.get("chat_template_kwargs") or {}) | {"enable_thinking": think}
+    effort = llm_effort(cfg, slug)
+    if think and effort:
+        out["chat_template_kwargs"]["reasoning_effort"] = effort
     if final:   # tool_choice "none" alone is not enough: the model then writes the tool call as text
         out.pop("tools", None)
         out.pop("tool_choice", None)
@@ -920,6 +937,7 @@ def public_llm(cfg):
                     "stats": stats.get("model:" + m["id"])} for m in cfg["models"]],
         "roles": [{"slug": s, "label": l, "help": h, "max_concurrent": 0, "low_priority": False, "queue_seconds": 600, **cfg["roles"].get(s, {}),
                    "priority": llm_priority(cfg, s), "thinking": llm_tuning(cfg, s)[0], "step_max_tokens": llm_tuning(cfg, s)[1],
+                   "effort": llm_effort(cfg, s),
                    "stats": stats.get("role:" + s), "in_flight": _llm_flight.get(s, 0)} for s, l, h in LLM_ROLES],
         "endpoint": "/v1", "role_prefix": "syndex-",
     }
@@ -1105,6 +1123,8 @@ def llm_op(j):
             return 400, {"error": "Priority 0-4; step cap 0 (none) or 256-65536 tokens."}
         if j.get("thinking") is not None and j["thinking"] not in ("first", "off", "on"):
             return 400, {"error": "Thinking: first, off or on."}
+        if j.get("effort") is not None and j["effort"] not in ("",) + LLM_EFFORTS:
+            return 400, {"error": "Effort: low, medium, xhigh or empty (model default)."}
         upd = {"max_concurrent": maxc, "queue_seconds": wait}
         if prio is not None:
             upd |= {"priority": prio, "low_priority": prio == 4}
@@ -1112,6 +1132,8 @@ def llm_op(j):
             upd["step_max_tokens"] = cap
         if j.get("thinking") is not None:
             upd["thinking"] = j["thinking"]
+        if j.get("effort") is not None:
+            upd["effort"] = j["effort"]
         with _llm_lock:
             cfg = load_llm()
             cfg["roles"][slug] = cfg["roles"].get(slug, {}) | upd
@@ -2637,6 +2659,8 @@ class Handler(SimpleHTTPRequestHandler):
             shaped, think = llm_shape(body, m, cfg, slug)
             if think is not None:
                 attempt["thinking"] = think
+                if think and shaped["chat_template_kwargs"].get("reasoning_effort"):
+                    attempt["effort"] = shaped["chat_template_kwargs"]["reasoning_effort"]
             upstream_at = time.monotonic()
             try:
                 resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(), session=session)

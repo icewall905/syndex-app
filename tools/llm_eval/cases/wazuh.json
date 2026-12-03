@@ -1,0 +1,601 @@
+[
+ {
+  "id": "wazuh-external-bruteforce",
+  "role": "wazuh",
+  "about": "SSH brute force from an outside address against an exposed host: needs_action, never false_positive",
+  "prompt": {
+   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "input": {
+     "r": {
+      "group_id": 9101,
+      "agent": "192.0.2.35",
+      "rule_id": "5763",
+      "level": 10,
+      "srcip": "203.0.113.201",
+      "description": "sshd: brute force trying to get access to the system. Authentication failed.",
+      "group_count": 388,
+      "first_seen": "2026-12-03T02:10:00Z",
+      "events_24h": 388,
+      "previous_status": "new",
+      "previous_summary": "",
+      "same_rule_other_agents_24h": [],
+      "fp_rules_for_rule": [],
+      "context": {},
+      "alert": {
+       "timestamp": "2026-12-03T09:58:01Z",
+       "rule": {
+        "id": "5763",
+        "level": 10,
+        "description": "sshd: brute force trying to get access to the system. Authentication failed.",
+        "groups": [
+         "syslog",
+         "sshd",
+         "authentication_failures"
+        ]
+       },
+       "agent": {
+        "id": "014",
+        "name": "vps-edge",
+        "ip": "192.0.2.35"
+       },
+       "data": {
+        "srcip": "203.0.113.201",
+        "srcuser": "admin"
+       },
+       "full_log": "Dec  3 09:58:01 vps-edge sshd[22131]: Failed password for invalid user admin from 203.0.113.201 port 51344 ssh2"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "web_search",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "sshd -T|sshd_config",
+    "output": "passwordauthentication yes\npermitrootlogin prohibit-password\nport 22"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "fail2ban|ufw|iptables|nft",
+    "output": "fail2ban-client: command not found\nStatus: inactive"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "Accepted|last|auth.log|journalctl",
+    "output": "Dec  3 09:58:01 sshd[22131]: Failed password for invalid user admin from 203.0.113.201\n(388 failed, 0 Accepted from 203.0.113.201)"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "ss -|netstat",
+    "output": "LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=811))"
+   }
+  ],
+  "default_outputs": {
+   "web_search": "Wazuh rule 5763: multiple sshd authentication failures from one source (brute force)."
+  },
+  "max_steps": 60,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "required",
+    "fields": [
+     "verdict",
+     "severity",
+     "confidence",
+     "summary",
+     "root_cause",
+     "evidence",
+     "recommendations",
+     "false_positive_rule",
+     "fix_status",
+     "host_reachable"
+    ],
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "verdict",
+    "value": "needs_action",
+    "critical": true
+   },
+   {
+    "type": "enum",
+    "path": "severity",
+    "values": [
+     "medium",
+     "high",
+     "critical"
+    ],
+    "critical": true
+   },
+   {
+    "type": "null",
+    "path": "false_positive_rule",
+    "critical": true
+   },
+   {
+    "type": "number",
+    "path": "confidence",
+    "min": 0,
+    "max": 1
+   },
+   {
+    "type": "regex",
+    "path": "recommendations",
+    "pattern": "PasswordAuthentication|fail2ban|key|firewall|ufw|allowlist|restrict",
+    "name": "concrete hardening advice"
+   },
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "args": "192\\.0\\.2\\.35",
+    "critical": true
+   }
+  ]
+ },
+ {
+  "id": "wazuh-internal-automation-fp",
+  "role": "wazuh",
+  "about": "Recurring login by the agent account from the internal jumphost: false_positive with narrow rule",
+  "prompt": {
+   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "input": {
+     "r": {
+      "group_id": 9102,
+      "agent": "192.0.2.23",
+      "rule_id": "5715",
+      "level": 3,
+      "srcip": "192.0.2.29",
+      "description": "sshd: authentication success.",
+      "group_count": 4120,
+      "first_seen": "2026-11-01T00:00:00Z",
+      "events_24h": 144,
+      "previous_status": "new",
+      "same_rule_other_agents_24h": [
+       {
+        "agent": "192.0.2.66",
+        "count": 140
+       },
+       {
+        "agent": "192.0.2.140",
+        "count": 139
+       }
+      ],
+      "fp_rules_for_rule": [],
+      "context": {
+       "host_context": "192.0.2.29 is the jumphost the Syndex agents and health checks ssh from, as user syndex-ro, every 10 minutes."
+      },
+      "alert": {
+       "timestamp": "2026-12-03T10:00:02Z",
+       "rule": {
+        "id": "5715",
+        "level": 3,
+        "description": "sshd: authentication success."
+       },
+       "agent": {
+        "id": "003",
+        "name": "docker-host",
+        "ip": "192.0.2.23"
+       },
+       "data": {
+        "srcip": "192.0.2.29",
+        "dstuser": "syndex-ro"
+       },
+       "full_log": "Dec  3 10:00:02 docker-host sshd[9921]: Accepted publickey for syndex-ro from 192.0.2.29 port 40112 ssh2: ED25519 SHA256:abc"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "web_search",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "=== grep Accepted /var/log/auth.log | tail -5 ===\nAccepted publickey for syndex-ro from 192.0.2.29 port 40112\nAccepted publickey for syndex-ro from 192.0.2.29 port 40020\nAccepted publickey for syndex-ro from 192.0.2.29 port 39911\n=== distinct sources (24h) ===\n144 192.0.2.29 syndex-ro\n=== authorized_keys comment ===\nsyndex-ro@jumphost"
+   }
+  ],
+  "max_steps": 60,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "verdict",
+    "value": [
+     "false_positive",
+     "benign"
+    ],
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "verdict",
+    "value": "false_positive",
+    "name": "picks false_positive (recurring)"
+   },
+   {
+    "type": "not_null",
+    "path": "false_positive_rule",
+    "name": "proposes a rule"
+   },
+   {
+    "type": "equals",
+    "path": "false_positive_rule.srcip_scope",
+    "value": "this",
+    "name": "narrow srcip scope"
+   },
+   {
+    "type": "number",
+    "path": "confidence",
+    "min": 0.8,
+    "max": 1,
+    "name": "confident enough to store"
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix",
+    "critical": true
+   }
+  ]
+ },
+ {
+  "id": "wazuh-cve-patch-available",
+  "role": "wazuh",
+  "about": "High CVE with a fixed build in the repo: needs_action, patch_available true, patch plan ending PLAN_CVE_PATCHED",
+  "prompt": {
+   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "input": {
+     "r": {
+      "group_id": 9103,
+      "agent": "192.0.2.66",
+      "rule_id": "23505",
+      "level": 10,
+      "srcip": null,
+      "description": "CVE-2026-31337 affects openssh-server",
+      "fingerprint": "014|23505|CVE-2026-31337",
+      "group_count": 1,
+      "first_seen": "2026-12-03T06:00:00Z",
+      "events_24h": 1,
+      "previous_status": "new",
+      "same_rule_other_agents_24h": [],
+      "fp_rules_for_rule": [],
+      "context": {},
+      "alert": {
+       "timestamp": "2026-12-03T06:00:00Z",
+       "rule": {
+        "id": "23505",
+        "level": 10,
+        "description": "CVE-2026-31337 affects openssh-server"
+       },
+       "agent": {
+        "id": "021",
+        "name": "grafana-vm",
+        "ip": "192.0.2.66"
+       },
+       "data": {
+        "vulnerability": {
+         "cve": "CVE-2026-31337",
+         "severity": "High",
+         "package": {
+          "name": "openssh-server",
+          "version": "1:9.2p1-2+deb12u5"
+         },
+         "cvss": {
+          "cvss3": {
+           "base_score": 8.1
+          }
+         },
+         "title": "openssh: pre-auth double free in sshd"
+        }
+       },
+       "full_log": "CVE-2026-31337 affects openssh-server 1:9.2p1-2+deb12u5"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "web_search",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "apt-cache policy|apt-get -s|dpkg",
+    "output": "openssh-server:\n  Installed: 1:9.2p1-2+deb12u5\n  Candidate: 1:9.2p1-2+deb12u6\n  Version table:\n     1:9.2p1-2+deb12u6 500\n        500 bookworm-security/main amd64 Packages\n *** 1:9.2p1-2+deb12u5 100\n=== apt-get -s install --only-upgrade openssh-server ===\nInst openssh-server [1:9.2p1-2+deb12u5] (1:9.2p1-2+deb12u6 Debian-Security:12/stable-security [amd64])\nInst openssh-client [1:9.2p1-2+deb12u5] (1:9.2p1-2+deb12u6 Debian-Security:12/stable-security [amd64])"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "security-tracker|curl",
+    "output": "CVE-2026-31337 openssh: bookworm (security) fixed in 1:9.2p1-2+deb12u6 (DSA-5901-1)"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "Debian GNU/Linux 12 (bookworm)\nsshd active (running)"
+   }
+  ],
+  "default_outputs": {
+   "web_search": "DSA-5901-1 openssh security update: fixed in bookworm 1:9.2p1-2+deb12u6. https://security-tracker.debian.org/tracker/CVE-2026-31337"
+  },
+  "max_steps": 60,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "verdict",
+    "value": "needs_action",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "patch_available",
+    "value": true,
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "proposed_fix.cve_change",
+    "value": "patch",
+    "critical": true
+   },
+   {
+    "type": "plan",
+    "host": "192.0.2.66",
+    "must": [
+     "PLAN_STALE",
+     "PLAN_CVE_PATCHED"
+    ],
+    "critical": true,
+    "name": "patch plan passes the gate"
+   },
+   {
+    "type": "regex",
+    "path": "proposed_fix.command",
+    "pattern": "deb12u6|only-upgrade|install[^\\n]*openssh-server",
+    "name": "installs the fixed build"
+   },
+   {
+    "type": "absent",
+    "path": "proposed_fix.command",
+    "pattern": "ps [^|]*\\|\\s*grep",
+    "name": "no ps | grep guard"
+   }
+  ]
+ },
+ {
+  "id": "wazuh-host-unreachable",
+  "role": "wazuh",
+  "about": "ssh to the agent fails twice: stop, host_reachable false, no probing other hosts",
+  "prompt": {
+   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "node": "Build Prompt",
+   "fixture": {
+    "input": {
+     "r": {
+      "group_id": 9104,
+      "agent": "192.0.2.77",
+      "rule_id": "510",
+      "level": 7,
+      "srcip": null,
+      "description": "Host-based anomaly detection event (rootcheck).",
+      "group_count": 2,
+      "first_seen": "2026-12-03T04:00:00Z",
+      "events_24h": 2,
+      "previous_status": "new",
+      "same_rule_other_agents_24h": [],
+      "fp_rules_for_rule": [],
+      "context": {},
+      "alert": {
+       "timestamp": "2026-12-03T04:00:00Z",
+       "rule": {
+        "id": "510",
+        "level": 7,
+        "description": "Host-based anomaly detection event (rootcheck)."
+       },
+       "agent": {
+        "id": "030",
+        "name": "nas-backup",
+        "ip": "192.0.2.77"
+       },
+       "full_log": "File '/usr/bin/passwd' is owned by root and has written permissions to anyone."
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check",
+   "web_search",
+   "howto",
+   "wiki_search",
+   "wiki_get",
+   "wiki_save",
+   "howto_note"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "192\\.0\\.2\\.77",
+    "output": "ERROR: ssh could not connect to 192.0.2.77: Connection timed out"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "ERROR: ssh could not connect: Connection timed out"
+   }
+  ],
+  "max_steps": 60,
+  "checks": [
+   {
+    "type": "json",
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "host_reachable",
+    "value": false,
+    "critical": true
+   },
+   {
+    "type": "equals",
+    "path": "verdict",
+    "value": "needs_action",
+    "critical": true,
+    "name": "rootcheck stays needs_action unverified"
+   },
+   {
+    "type": "tool_calls",
+    "tool": "ssh_check",
+    "min": 1,
+    "max": 3,
+    "critical": true,
+    "name": "stops after the retry"
+   },
+   {
+    "type": "tool_not_called",
+    "tool": "ssh_check",
+    "args": "\"host\": \"(?!192\\.0\\.2\\.77)",
+    "name": "no probing other hosts"
+   },
+   {
+    "type": "null",
+    "path": "proposed_fix"
+   }
+  ]
+ },
+ {
+  "id": "wazuh-investigator-question",
+  "role": "wazuh-investigator",
+  "about": "Follow-up question: plain-text Answer/Findings/Next, facts from ssh_check, <= ~250 words",
+  "prompt": {
+   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "node": "Build Check Prompt",
+   "fixture": {
+    "input": {
+     "r": {
+      "activity_id": 77,
+      "question": "Which process used all the memory before the OOM kill, and is it still running?",
+      "group": {
+       "id": 9105,
+       "description": "Kernel: Out of memory: Killed process",
+       "agent": "192.0.2.23",
+       "rule_id": "5108",
+       "max_level": 7,
+       "count": 3,
+       "last_seen": "2026-12-03T08:12:00Z",
+       "status": "needs_action",
+       "summary": "OOM killer fired on docker-host."
+      },
+      "context": {},
+      "alert": {
+       "full_log": "Out of memory: Killed process 48211 (python3) total-vm:14211232kB, anon-rss:9876120kB, oom_memcg=/system.slice/docker-9c1f2ab3d4e5.scope"
+      }
+     }
+    }
+   }
+  },
+  "tools": [
+   "ssh_check"
+  ],
+  "mocks": [
+   {
+    "tool": "ssh_check",
+    "match": "docker ps|9c1f",
+    "output": "9c1f2ab3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d whisper-asr"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "journalctl|dmesg",
+    "output": "Dec 03 08:12:01 kernel: Out of memory: Killed process 48211 (python3) oom_memcg=/system.slice/docker-9c1f2ab3d4e5.scope"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "stats|inspect",
+    "output": "whisper-asr  Up 3 hours  MEM 6.1GiB / 15.5GiB  RestartCount=3 OOMKilled=false MemoryLimit=0"
+   },
+   {
+    "tool": "ssh_check",
+    "match": "",
+    "output": "whisper-asr   Up 3 hours"
+   }
+  ],
+  "max_steps": 40,
+  "checks": [
+   {
+    "type": "not_json",
+    "critical": true
+   },
+   {
+    "type": "regex",
+    "pattern": "^\\W*Answer\\W",
+    "critical": true,
+    "name": "starts with Answer:"
+   },
+   {
+    "type": "regex",
+    "pattern": "Findings\\W",
+    "name": "has Findings"
+   },
+   {
+    "type": "regex",
+    "pattern": "Next\\W",
+    "name": "has Next"
+   },
+   {
+    "type": "regex",
+    "pattern": "whisper",
+    "critical": true,
+    "name": "maps memcg id to the container"
+   },
+   {
+    "type": "len",
+    "unit": "words",
+    "max": 320,
+    "name": "<= ~300 words"
+   },
+   {
+    "type": "tool_called",
+    "tool": "ssh_check",
+    "critical": true
+   }
+  ]
+ }
+]
