@@ -85,7 +85,9 @@ class LogicTest {
         assertEquals("http", x.checkKind)
         assertEquals("INC-H-8", x.ticket)
         val d = describe(x)
-        assertTrue(d.need.contains("api (http) on node"))
+        assertTrue(d.need.startsWith("Connection refused."))
+        assertTrue(d.need.contains("Check “api” (http) on node."))
+        assertTrue(d.need.endsWith("INC-H-8."))
         assertEquals(listOf(Btn.Ack, Btn.Dispatch, Btn.Cmdb), d.buttons)
     }
 
