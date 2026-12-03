@@ -68,6 +68,7 @@ CREATE OR REPLACE VIEW lab_status_visible_incidents AS
   SELECT i.* FROM lab_health_incident i
   WHERE lab_status_availability(i.kind, i.check_name)
     AND coalesce(i.resolution, '') NOT IN ('ignored', 'monitoring suspended')
+    AND NOT lab_health_muted(i.check_id)
     AND (i.snoozed_until IS NULL OR i.snoozed_until <= coalesce(i.resolved_at, now()))
     AND NOT EXISTS (SELECT 1 FROM lab_status_hidden_entities p WHERE p.entity = i.entity);
 
@@ -83,6 +84,8 @@ LANGUAGE sql STABLE AS $$
   WITH hidden AS (SELECT entity FROM lab_status_hidden_entities),
   muted_checks AS (
     SELECT check_id FROM lab_health_incident WHERE resolved_at IS NULL AND snoozed_until > now()
+    UNION
+    SELECT id FROM lab_health_check WHERE lab_health_muted(id)
   ), availability AS (
     SELECT c.entity, array_agg(c.id) AS checks,
            max(lab_status_rank(s.status)) AS rank,

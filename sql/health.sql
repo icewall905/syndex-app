@@ -191,28 +191,54 @@ CREATE OR REPLACE FUNCTION lab_health_failing(kind text, status text) RETURNS bo
 $$;
 
 
--- Traefik routes to the same target share one Inbox incident. A service on a
--- backend host is a match only when its HTTP check identifies this route.
+-- Resolve a host-only route to a service only when one CI owns matching check
+-- evidence. The address of a shared host by itself does not identify a service.
+CREATE OR REPLACE FUNCTION lab_health_route_service(route text, route_host text)
+RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT min(candidate.entity)
+  FROM (
+    SELECT r.parent AS entity
+    FROM lab_cmdb_relation r
+    WHERE r.child = route AND r.kind = 'exposed_by' AND r.state = 'current'
+      AND r.requirement = 'required' AND r.parent LIKE 'service:%'
+    UNION
+    SELECT c.entity
+    FROM lab_cmdb_relation r
+    JOIN lab_cmdb_relation placement ON placement.parent = r.parent
+      AND placement.kind = 'runs_on' AND placement.state = 'current'
+    JOIN lab_health_check c ON c.entity = placement.child AND c.enabled
+    WHERE r.child = route AND r.kind = 'exposed_by' AND r.state = 'current'
+      AND r.requirement = 'required' AND r.parent LIKE 'server:%'
+      AND c.entity LIKE 'service:%'
+      AND c.name NOT IN ('resource-metrics', 'resource-thresholds')
+      AND (
+        (c.kind = 'http' AND (
+          lower(substring(c.spec->>'url' FROM '^https?://([^/?#]+)')) = lower(route_host)
+          OR lower(substring(c.spec->>'url' FROM '^https?://([^/?#]+)'))
+             = lower(substring(r.evidence->>'backend' FROM '^https?://([^/?#]+)'))))
+        OR (c.kind = 'tcp' AND lower((c.spec->>'host') || ':' || (c.spec->>'port'))
+            = lower(substring(r.evidence->>'backend' FROM '^https?://([^/?#]+)')))
+      )
+  ) candidate
+  HAVING count(*) = 1
+$$;
+
+-- Traefik routes to the same backend endpoint share one Inbox incident.
 CREATE OR REPLACE FUNCTION lab_health_route_parent(c lab_health_check, child_id bigint)
 RETURNS bigint LANGUAGE sql STABLE AS $$
   SELECT i.id
   FROM lab_cmdb_relation me
   JOIN lab_health_incident i ON i.resolved_at IS NULL AND i.suppressed_by IS NULL
   WHERE me.kind = 'exposed_by' AND me.state = 'current' AND me.child = c.entity
+    AND me.requirement = 'required'
     AND i.id IS DISTINCT FROM child_id
     AND i.kind IN ('http', 'tcp', 'dns', 'tls', 'container', 'systemd')
     AND i.check_name NOT IN ('resource-metrics', 'resource-thresholds')
     AND (i.entity = me.parent
-      OR EXISTS (
-        SELECT 1 FROM lab_cmdb_relation placement
-        JOIN lab_health_check web ON web.entity = placement.child AND web.enabled AND web.kind = 'http'
-        WHERE placement.child = i.entity AND placement.parent = me.parent
-          AND placement.kind = 'runs_on' AND placement.state = 'current'
-          AND lower(substring(web.spec->>'url' FROM '^https?://([^/?#]+)')) = lower(c.spec->>'host_header')
-      )
+      OR i.entity = lab_health_route_service(c.entity, c.spec->>'host_header')
       OR ((child_id IS NULL OR i.id < child_id) AND i.entity <> c.entity AND EXISTS (
         SELECT 1 FROM lab_cmdb_relation sib
-        WHERE sib.kind = 'exposed_by' AND sib.state = 'current' AND sib.parent = me.parent
+        WHERE sib.kind = 'exposed_by' AND sib.state = 'current' AND sib.requirement = 'required'
           AND sib.child = i.entity
           AND nullif(rtrim(sib.evidence->>'backend', '/'), '') = rtrim(me.evidence->>'backend', '/')
       )))
@@ -227,6 +253,14 @@ DECLARE open_i lab_health_incident; parent_id bigint; ign boolean; new_id bigint
 BEGIN
   SELECT * INTO open_i FROM lab_health_incident WHERE check_id = c.id AND resolved_at IS NULL;
   ign := muted OR EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = c.entity AND (i.until IS NULL OR i.until > now()));
+  -- Keep the original grouping through staggered recovery. A child becomes
+  -- eligible for its own alert only after its next failing observation.
+  IF NOT ign AND failing AND open_i.suppressed_by IS NOT NULL AND EXISTS (
+    SELECT 1 FROM lab_health_incident p WHERE p.id = open_i.suppressed_by AND p.resolved_at IS NOT NULL
+  ) THEN
+    UPDATE lab_health_incident SET suppressed_by = NULL WHERE id = open_i.id;
+    open_i.suppressed_by := NULL;
+  END IF;
   IF NOT ign AND c.kind <> 'certs' AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
      AND (open_i.id IS NULL OR c.entity LIKE 'group:route:%' OR c.entity LIKE 'service:%') THEN
     -- dependency-aware: an open incident on what this CI runs on (or another check of the same CI) carries it
@@ -245,6 +279,17 @@ BEGIN
     ORDER BY i.opened_at LIMIT 1;
     IF parent_id IS NULL AND c.entity LIKE 'group:route:%' THEN
       parent_id := lab_health_route_parent(c, open_i.id);
+    ELSIF parent_id IS NULL AND c.entity LIKE 'service:%'
+        AND c.kind IN ('http', 'tcp', 'dns', 'tls', 'container', 'systemd')
+        AND c.name NOT IN ('resource-metrics', 'resource-thresholds') THEN
+      -- When a route reported first, keep that incident as the visible alert.
+      SELECT i.id INTO parent_id
+      FROM lab_health_incident i JOIN lab_health_check route ON route.id = i.check_id AND route.enabled
+      WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL
+        AND i.entity LIKE 'group:route:%' AND i.check_name = 'route'
+        AND (open_i.id IS NULL OR i.id < open_i.id)
+        AND c.entity = lab_health_route_service(i.entity, route.spec->>'host_header')
+      ORDER BY i.id LIMIT 1;
     END IF;
   END IF;
   IF open_i.id IS NOT NULL THEN
@@ -252,20 +297,19 @@ BEGIN
       UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), last_detail = s.detail,
         resolution = CASE WHEN muted THEN 'muted' WHEN ign THEN 'ignored' WHEN s.status = 'asleep' THEN 'stopped by Sablier' ELSE 'recovered' END
       WHERE id = open_i.id;
-      IF open_i.suppressed_by IS NOT NULL AND c.spec->'critical' = 'true'::jsonb
-        AND s.fails >= c.fails_to_alert AND s.since <= now() - interval '45 minutes' THEN
-        UPDATE lab_health_incident SET escalated_at = now()
-        WHERE id = (SELECT p.id FROM lab_health_incident p
-          WHERE p.id = open_i.suppressed_by AND p.resolved_at IS NULL AND p.escalated_at IS NULL
-          FOR UPDATE SKIP LOCKED);
-      END IF;
-      -- what it carried is shown on its own again if still open
-      UPDATE lab_health_incident SET suppressed_by = NULL, updated_at = now() WHERE suppressed_by = open_i.id AND resolved_at IS NULL;
     ELSIF failing THEN
       IF parent_id IS NOT NULL THEN
         -- Keep the group flat when this incident was already carrying routes.
         UPDATE lab_health_incident SET suppressed_by = parent_id, updated_at = now()
         WHERE resolved_at IS NULL AND (id = open_i.id OR suppressed_by = open_i.id);
+      END IF;
+      IF c.spec->'critical' = 'true'::jsonb AND s.status = 'down'
+        AND s.fails >= c.fails_to_alert AND s.since <= now() - interval '45 minutes' THEN
+        UPDATE lab_health_incident SET escalated_at = now()
+        WHERE id = (SELECT p.id FROM lab_health_incident p
+          WHERE p.id = coalesce(parent_id, open_i.suppressed_by)
+            AND p.resolved_at IS NULL AND p.escalated_at IS NULL
+          FOR UPDATE SKIP LOCKED);
       END IF;
       UPDATE lab_health_incident SET last_detail = s.detail, fails = s.fails, updated_at = now(),
         escalated_at = CASE
