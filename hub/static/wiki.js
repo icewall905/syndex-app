@@ -118,15 +118,13 @@ CM.views.wiki = async (el, params) => {
   // ------------------------------------------------ overview (space home)
   async function home() {
     const l = await lists(), c = l.counts || {}, ag = l.agent || {}, titles = await wkTitles();
-    const start = titles.find(t => (t.tags || []).includes('home')) || titles.find(t => t.slug === 'homelab-overview');
     const recent = (l.pages || []).slice(0, 10);
     const tree = wkTree(titles);
     setCrumb(''); document.title = 'Wiki · Syndex';
     main().innerHTML = `<div class="wk-page wk-wide">
       <div class="wk-hero"><div><h1>Homelab wiki</h1>
         <p>Runbooks, service notes and how-tos for the lab, linked to the CMDB. Link pages with <code>[[Page name]]</code> and CMDB items with
-        <code>[[ci:&lt;key&gt;]]</code>; ${wkCanEdit() ? 'press <span class="cm-kbd">n</span> for a new page, ' : ''}<span class="cm-kbd">/</span> to search.</p></div>
-        ${start ? `<a class="btn" href="${wkHref({ p: start.slug })}">Start here: ${esc(start.title)}</a>` : ''}</div>
+        <code>[[ci:&lt;key&gt;]]</code>; ${wkCanEdit() ? 'press <span class="cm-kbd">n</span> for a new page, ' : ''}<span class="cm-kbd">/</span> to search.</p></div></div>
       <div class="wk-stats">
         <a href="${wkHref({ view: 'all' })}"><b>${num(c.pages || 0)}</b><span>pages</span></a>
         <a href="${wkHref({ f: 'flagged' })}"${c.flagged ? ' class="warn"' : ''}><b>${num(c.flagged || 0)}</b><span>flagged by the wiki agent</span></a>
