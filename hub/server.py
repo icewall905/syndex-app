@@ -1269,7 +1269,8 @@ reach, restart and fix something and where its code lives. changes(hours) explai
 repair plans, CMDB health flips). agent_health shows where the built-in agents keep failing. CMDB: cmdb_search ->
 cmdb_ci -> cmdb_depends / topology(focus) for blast radius. Infrastructure: infra_health (feed summary, failed units,
 guests, datastores, health checks), containers (unhealthy/restarting across hosts), routes (Traefik -> backend -> health). Tickets: INC-W-<n> = Wazuh group n, INC-K-<n> = Kuma run n,
-INC-H-<n> = native health check incident n (health_checks; dispatch with slug=health, ref=<n>).
+INC-H-<n> = native health check incident n (health_checks; dispatch with slug=health, ref=<n>), INC-O-<n> = Overseer case n
+(Syndex error or CMDB patrol), INC-D-<n> = Dispatcher run n sent at a CMDB item without an incident of its own.
 
 Write tools (write tokens only, every call audited under the token's name): incident_note, incident_resolve (only for
 items in likely_resolved, with evidence), reanalyze, ack_run, dispatch, wazuh_close, howto_note, wiki_save, cmdb_note, cmdb_relate.
@@ -1299,13 +1300,14 @@ MCP_TOOLS = [
     ("inbox", f"The app's Inbox as {SITE_OWNER} sees it: attention items, pending approvals, fix queue, recent dispatches (long texts trimmed).", _o(), False),
     ("incidents_search", "Search the incident register (50 per page, newest first, summaries trimmed unless full). Statuses: wazuh "
      "needs_action, error, analyzing, remediating, resolved, false_positive, benign, suppressed; kuma agent_report, agent_error, "
-     "not_investigated, blip, reboot_*, external_outage. around=<ticket> finds incidents on the same host within 30 min.",
-     _o(q=S | {"description": "text or a ticket like INC-W-133"}, source={"type": "string", "enum": ["wazuh", "kuma", "health"]}, status=S,
+     "not_investigated, blip, reboot_*, external_outage; overseer/dispatch analyzing, resolved, needs_action, agent_report, agent_error, "
+     "not_investigated. around=<ticket> finds incidents on the same host within 30 min.",
+     _o(q=S | {"description": "text or a ticket like INC-W-133"}, source={"type": "string", "enum": ["wazuh", "kuma", "health", "overseer", "dispatch"]}, status=S,
         severity=S, server=S, service=S, server_type=S, period=PERIOD, around=S, page=I, full=B), False),
     ("incident_get", "One incident, whole story: its row, a timeline (opened, analysis, notes, dispatches, guarded commands, resolve), "
      "linked incidents (parent/children, same check/monitor/bundle, status page, same host +-30 min) and the source record "
-     "(Wazuh group detail, Kuma run detail + the agent run's tool calls, or health check state/hourly).",
-     _o(ticket=S | {"description": "INC-W-<n>, INC-K-<n> or INC-H-<n>"}) | {"required": ["ticket"]}, False),
+     "(Wazuh group detail, Kuma run detail + the agent run's tool calls, health check state/hourly, Overseer case or dispatch report).",
+     _o(ticket=S | {"description": "INC-W-<n>, INC-K-<n>, INC-H-<n>, INC-O-<n> or INC-D-<n>"}) | {"required": ["ticket"]}, False),
     ("agents_status", "Every built-in agent: runs/errors last 24h/7d, last run, collector sync, headline.", _o(), False),
     ("agent_health", "Where the built-in agents keep failing over the last `days` (default 7): run failures grouped by node+error, LLM "
      "errors, tool errors, tool budgets used up, rate limits, PLAN_STALE reasons, repair plan and dispatch outcomes.", _o(days=I), False),
@@ -1568,7 +1570,7 @@ def mcp_call(name, a, me):
             r = _trim(r, 160)
         return r
     if name == "incident_get":
-        src, n = _ticket(a.get("ticket"), "KWH")
+        src, n = _ticket(a.get("ticket"), "KWHOD")
         out = lab_view("incident", f"INC-{src}-{n}")   # lab_incident_detail: row, timeline, related, source detail
         if src == "K" and out.get("ok"):
             try:

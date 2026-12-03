@@ -438,7 +438,7 @@ fun CmdbScreen(vm: AppVm, modifier: Modifier) {
                     NavLine(Icons.AutoMirrored.Outlined.List, "Configuration items", "Servers, VMs, services, routes and more") { vm.go(Screen.Cis()) }
                     NavLine(Icons.Outlined.Radar, "Blast radius", "Pick an item and simulate its failure") { vm.go(Screen.Cis(pickBlast = true)) }
                     NavLine(Icons.Outlined.VerifiedUser, "Data quality", "Review links, close gaps, discovery jobs") { vm.go(Screen.Quality()) }
-                    NavLine(Icons.Outlined.WarningAmber, "Incidents", "Search and correlate Kuma + Wazuh tickets") { vm.go(Screen.Incidents()) }
+                    NavLine(Icons.Outlined.WarningAmber, "Incidents", "Search and correlate every agent ticket") { vm.go(Screen.Incidents()) }
                     NavLine(Icons.Outlined.MonitorHeart, "Service health", "Native TCP checks, grouped by host") { vm.go(Screen.Health) }
                 }
             }
@@ -1636,7 +1636,7 @@ fun HealthScreen(vm: AppVm, modifier: Modifier) {
 }
 
 // ---------------------------------------------------------------- incidents
-private val INC_STATUS = listOf("needs_action", "not_investigated", "agent_report", "agent_error", "resolved", "false_positive",
+private val INC_STATUS = listOf("needs_action", "analyzing", "not_investigated", "agent_report", "agent_error", "resolved", "false_positive",
     "suppressed", "benign", "blip", "known", "external_outage")
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1682,7 +1682,7 @@ fun IncidentsScreen(vm: AppVm, route: Screen.Incidents, modifier: Modifier) {
                     Text("Status", style = MaterialTheme.typography.labelMedium)
                     ChipRow(listOf("" to "Any") + INC_STATUS.map { it to it.words() }, status) { status = it }
                     Text("Source and period", style = MaterialTheme.typography.labelMedium)
-                    ChipRow(listOf("" to "Kuma + Wazuh", "kuma" to "Kuma", "wazuh" to "Wazuh"), source) { source = it }
+                    ChipRow(listOf("" to "All", "health" to "Health", "kuma" to "Kuma", "wazuh" to "Wazuh", "overseer" to "Overseer", "dispatch" to "Dispatcher"), source) { source = it }
                     ChipRow(listOf("" to "All time", "24h" to "24 hours", "7d" to "7 days", "30d" to "30 days"), period) { period = it }
                     FilterChip(pve, { pve = !pve }, label = { Text("Proxmox VE hosts only") })
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1785,7 +1785,8 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
         items(timeline.size, key = { "ev:$it" }) { n -> IncidentEvent(vm, timeline[n]) }
         val rel = d.optJSONObject("related") ?: JSONObject()
         listOf("parent" to "Parent incident", "children" to "Carried incidents", "same_check" to "Same check before",
-            "same_monitor" to "Same monitor before", "same_bundle" to "Same kind of finding", "nearby" to "Same host, ±30 minutes").forEach { (k, label) ->
+            "same_monitor" to "Same monitor before", "same_bundle" to "Same kind of finding", "same_case" to "Same error before",
+            "same_target" to "Same item, other incidents", "nearby" to "Same host, ±30 minutes").forEach { (k, label) ->
             val list = rel.rows(k)
             if (list.isNotEmpty()) {
                 item { Header(label, "${list.size}") }
@@ -1808,6 +1809,9 @@ fun IncidentScreen(vm: AppVm, route: Screen.Incident, modifier: Modifier) {
         val target = row.text("target")
         if (source == "health" && target.isNotBlank()) item {
             CiRow(target, "Open health check", target, type = ciType(target)) { vm.go(Screen.Ci(target, tab = "health")) }
+        }
+        if (source in listOf("overseer", "dispatch") && target.isNotBlank()) item {
+            CiRow(target, "Open configuration item", target, type = ciType(target)) { vm.go(Screen.Ci(target)) }
         }
     }
     wazuhId?.let { WazuhFindingDialog(vm, it) { wazuhId = null } }

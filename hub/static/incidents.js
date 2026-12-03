@@ -18,7 +18,7 @@ if (correlate) {
 $(correlate ? '#correlate-link' : '#register-link').setAttribute('aria-current', 'page');
 
 const request = {};
-if (correlate && /^INC-[KW]-[0-9]+$/i.test(query.get('around') || '')) {
+if (correlate && /^INC-[KWHOD]-[0-9]+$/i.test(query.get('around') || '')) {
   request.around = query.get('around').toUpperCase();
   $('#around').textContent = `Incidents on the same server within 30 minutes of ${request.around}`;
   $('#around').hidden = false;
@@ -49,8 +49,8 @@ function incidentHealth(health, key) {
 }
 
 function incidentRow(row, health) {
-  const link = row.source === 'kuma' ? '/kuma.html#run' : '/wazuh/#g';
-  const source = row.source === 'kuma' ? 'Kuma' : 'Wazuh';
+  const [source, link] = { kuma: ['Kuma', '/kuma.html#run'], wazuh: ['Wazuh', '/wazuh/#g'], overseer: ['Overseer', '/agents.html#overseer-'],
+    dispatch: ['Dispatcher', '/agent.html?slug=dispatcher#d'] }[row.source] || ['Health check', '/cmdb.html#/incident?t=INC-H-'];
   const service = row.service ? '<a href="' + esc(incidentUrl({ mode: 'correlate', service: row.service })) + '">' + esc(row.service) + '</a>' : '—';
   const server = row.server ? '<a href="' + esc(incidentUrl({ mode: 'correlate', server: row.host })) + '">' + esc(row.server) + '</a>' : '—';
   const nearby = row.host ? '<small><a href="' + esc(incidentUrl({ mode: 'correlate', around: row.ticket })) + '">Nearby incidents</a></small>' : '';

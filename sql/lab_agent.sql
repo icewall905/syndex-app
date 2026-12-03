@@ -107,6 +107,25 @@ ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS evidence_ready_at timestamptz;
 ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS decision_at timestamptz;
 ALTER TABLE lab_dispatch ADD COLUMN IF NOT EXISTS fast_assessment jsonb;
 
+-- Overseer cases (sql/overseer.sql). Defined here because the incident view (incidents.sql, INC-O-<id>) reads it.
+CREATE TABLE IF NOT EXISTS lab_overseer (
+  id          serial PRIMARY KEY,
+  fingerprint text NOT NULL,
+  source      text NOT NULL,                  -- browser | server | n8n | cmdb
+  title       text NOT NULL,
+  detail      jsonb NOT NULL DEFAULT '{}',    -- first report: page, stack, status, workflow, node ...
+  hits        int NOT NULL DEFAULT 1,
+  first_at    timestamptz NOT NULL DEFAULT now(),
+  last_at     timestamptz NOT NULL DEFAULT now(),
+  status      text NOT NULL DEFAULT 'running', -- running | done | failed | skipped
+  why         text,                           -- skipped: busy / daily cap
+  exec_id     bigint,
+  report      jsonb,
+  finished_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS lab_overseer_fp ON lab_overseer (fingerprint, last_at DESC);
+CREATE INDEX IF NOT EXISTS lab_overseer_first ON lab_overseer (first_at DESC);
+
 -- Earlier versions reported closed-before-start health investigations as failures.
 UPDATE lab_dispatch d SET status = 'skipped',
   report = d.report || jsonb_build_object('summary', CASE h.resolution

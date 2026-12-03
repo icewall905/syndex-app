@@ -1,23 +1,7 @@
 -- Syndex overseer: errors in Syndex itself (browser, hub server, hub workflows) -> one investigation per
 -- distinct error, with a fix plan Robin approves on the phone. Idempotent. Apply after lab_agent.sql.
 
-CREATE TABLE IF NOT EXISTS lab_overseer (
-  id          serial PRIMARY KEY,
-  fingerprint text NOT NULL,
-  source      text NOT NULL,                  -- browser | server | n8n
-  title       text NOT NULL,
-  detail      jsonb NOT NULL DEFAULT '{}',    -- first report: page, stack, status, workflow, node ...
-  hits        int NOT NULL DEFAULT 1,
-  first_at    timestamptz NOT NULL DEFAULT now(),
-  last_at     timestamptz NOT NULL DEFAULT now(),
-  status      text NOT NULL DEFAULT 'running', -- running | done | failed | skipped
-  why         text,                           -- skipped: busy / daily cap
-  exec_id     bigint,
-  report      jsonb,
-  finished_at timestamptz
-);
-CREATE INDEX IF NOT EXISTS lab_overseer_fp ON lab_overseer (fingerprint, last_at DESC);
-CREATE INDEX IF NOT EXISTS lab_overseer_first ON lab_overseer (first_at DESC);
+-- The lab_overseer table lives in lab_agent.sql: the incident view (incidents.sql) reads it and is applied first.
 
 -- runs that never reported back (approval waits can take up to the approval timeout)
 CREATE OR REPLACE FUNCTION lab_overseer_sweep() RETURNS void LANGUAGE sql AS $$

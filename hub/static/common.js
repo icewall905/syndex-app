@@ -93,8 +93,8 @@ function dur(s) {
   if (s < 60) return s + 's'; if (s < 3600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
   return Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm';
 }
-// INC-K/W/H-<n> -> the incident page (cmdb.js CM.views.incident); anything else stays plain text
-const incLink = t => /^INC-[KWH]-\d+$/.test(String(t ?? '')) ? `<a class="inc-link" href="/cmdb.html#/incident?t=${esc(t)}" title="Open incident ${esc(t)}">${esc(t)}</a>` : esc(t);
+// INC-K/W/H/O/D-<n> -> the incident page (cmdb.js CM.views.incident); anything else stays plain text
+const incLink = t => /^INC-[KWHOD]-\d+$/.test(String(t ?? '')) ? `<a class="inc-link" href="/cmdb.html#/incident?t=${esc(t)}" title="Open incident ${esc(t)}">${esc(t)}</a>` : esc(t);
 const clock = ts => ts ? new Date(ts).toLocaleString(DISPLAY_LOCALE, { timeZone: 'UTC', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '–';
 const clockTime = (ts, options) => ts ? new Date(ts).toLocaleTimeString(DISPLAY_LOCALE, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...options }) : '–';
 /* small markdown: ``` blocks, `code`, **bold**, [links](https://..), # headings, - / 1. lists, | tables |, paragraphs.

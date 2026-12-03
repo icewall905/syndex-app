@@ -557,6 +557,13 @@ and, from before Uptime Kuma was retired, Kuma outage tickets (`INC-K-<execution
 record. The correlate view combines service, server, server type, severity, source, status, date range and text
 filters. Wazuh tickets represent groups, which may contain multiple alerts.
 
+Everything an agent investigates has a ticket. Every Overseer case (a Syndex browser, server or n8n error, or a CMDB
+patrol item) is `INC-O-<case ID>`, including errors it skipped (status "not investigated", with the reason). A
+Dispatcher run sent at something without an incident of its own (CMDB "Send agent" on a configuration item) is
+`INC-D-<dispatch ID>`. Their status follows the run: analyzing, resolved (fixed or no change needed), needs action
+(the agent needs a person), agent report or agent error. They are views over `lab_overseer` and `lab_dispatch`
+(`lab_incidents` in `sql/incidents.sql`), so they need no separate bookkeeping.
+
 The Inbox shows one card for a group of related health failures. Traefik routes
 with the same backend URL can share a card, and a matching service or host
 incident can carry both routes. Acknowledge the card to clear it from the

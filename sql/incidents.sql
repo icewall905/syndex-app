@@ -65,6 +65,17 @@ WHERE NOT EXISTS (SELECT FROM lab_incident_host existing WHERE existing.alias = 
   ))
 ORDER BY n.alias, d.name);
 
+-- Incident status of an agent case (Overseer case, stand-alone dispatch) from its run status and the agent's fix_status.
+CREATE OR REPLACE FUNCTION lab_case_status(run_status text, fix_status text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN run_status = 'running' THEN 'analyzing'
+    WHEN run_status = 'skipped' THEN 'not_investigated'
+    WHEN run_status = 'failed' THEN 'agent_error'
+    WHEN fix_status IN ('fixed', 'not_needed', 'resolved') THEN 'resolved'
+    WHEN fix_status IN ('needs_human', 'failed') THEN 'needs_action'
+    ELSE 'agent_report' END;
+$$;
+
 CREATE OR REPLACE VIEW lab_incidents AS
 WITH sources AS (
   SELECT 'INC-K-' || k.exec_id AS ticket, 'kuma'::text AS source, k.exec_id AS source_id,
@@ -125,6 +136,29 @@ WITH sources AS (
          lower(split_part(i.entity, ':', 3)), split_part(i.entity, ':', 2), i.entity, NULL,
          NULL::timestamptz, NULL::timestamptz, NULL::timestamptz
   FROM lab_health_incident i
+
+  UNION ALL   -- every Overseer case (sql/overseer.sql): Syndex errors and CMDB patrol, investigated or not
+
+  SELECT 'INC-O-' || o.id, 'overseer', o.id, o.first_at, greatest(o.last_at, o.finished_at),
+         CASE o.source WHEN 'cmdb' THEN o.title ELSE 'Syndex ' || o.source || ' error: ' || o.title END,
+         lab_left(coalesce(nullif(o.report->>'summary', ''), nullif(o.why, ''), o.title), 500),
+         CASE WHEN o.source IN ('cmdb', 'browser') THEN 'low' ELSE 'medium' END,
+         lab_case_status(o.status, o.report->>'fix_status'),
+         CASE WHEN o.source = 'cmdb' THEN lower(substring(o.title FROM '^CMDB ([^:]+):'))
+              WHEN o.source = 'n8n' THEN 'n8n' ELSE 'syndex' END,
+         CASE WHEN o.source = 'cmdb' THEN nullif(lower(split_part(o.detail->>'subject', ':', 2)), '') END,
+         CASE WHEN o.source = 'cmdb' THEN o.detail->>'subject' END, NULL,
+         NULL::timestamptz, NULL::timestamptz, NULL::timestamptz
+  FROM lab_overseer o
+
+  UNION ALL   -- Dispatcher runs sent at something without an incident of its own (CMDB "Send agent" on a CI)
+
+  SELECT 'INC-D-' || d.id, 'dispatch', d.id, d.created_at, coalesce(d.finished_at, d.started_at, d.created_at),
+         coalesce(d.title, d.ref), lab_left(coalesce(lab_dispatch_summary(d.report), d.instructions), 500), 'medium',
+         lab_case_status(CASE d.status WHEN 'queued' THEN 'running' ELSE d.status END, d.report->>'fix_status'),
+         nullif(lower(split_part(d.ref, ':', 3)), ''), nullif(lower(split_part(d.ref, ':', 2)), ''), d.ref, NULL,
+         NULL::timestamptz, NULL::timestamptz, NULL::timestamptz
+  FROM lab_dispatch d WHERE d.source_slug NOT IN ('health', 'wazuh', 'kuma')
 )
 SELECT s.ticket, s.source, s.source_id, s.opened_at, s.updated_at, s.title, s.summary,
        s.severity, s.status, s.service, coalesce(h.host, s.host_key) AS host,
@@ -155,7 +189,7 @@ CREATE OR REPLACE FUNCTION lab_incident_match(filters jsonb) RETURNS SETOF lab_i
   )
   SELECT i.* FROM lab_incidents i CROSS JOIN args a
   WHERE i.updated_at >= a.since
-    AND (a.q = '' OR CASE WHEN a.q ~ '^inc-[kwh]-[0-9]+$' THEN lower(i.ticket) = a.q
+    AND (a.q = '' OR CASE WHEN a.q ~ '^inc-[kwhod]-[0-9]+$' THEN lower(i.ticket) = a.q
          ELSE strpos(lower(concat_ws(' ', i.ticket, i.title, i.summary, i.service, i.host, i.server, i.monitor, i.target)), a.q) > 0 END)
     AND (a.service = '' OR i.service = a.service)
     AND (a.server = '' OR lower(i.server) = a.server OR i.host = a.server
@@ -204,10 +238,11 @@ DECLARE
   src text; sid bigint; slug text;
   inc jsonb; detail jsonb := '{}'; ev jsonb := '[]'; rel jsonb := '{}';
   disp jsonb; execs bigint[];
-  h lab_health_incident; g wazuh_alert_group; k kuma_agent_run;
+  h lab_health_incident; g wazuh_alert_group; k kuma_agent_run; o lab_overseer;
 BEGIN
-  IF tk !~ '^INC-[KWH]-[0-9]{1,18}$' THEN RETURN jsonb_build_object('ok', false, 'error', 'not a ticket'); END IF;
-  src := CASE substr(tk, 5, 1) WHEN 'K' THEN 'kuma' WHEN 'W' THEN 'wazuh' ELSE 'health' END;
+  IF tk !~ '^INC-[KWHOD]-[0-9]{1,18}$' THEN RETURN jsonb_build_object('ok', false, 'error', 'not a ticket'); END IF;
+  src := CASE substr(tk, 5, 1) WHEN 'K' THEN 'kuma' WHEN 'W' THEN 'wazuh' WHEN 'O' THEN 'overseer'
+                               WHEN 'D' THEN 'dispatch' ELSE 'health' END;
   sid := split_part(tk, '-', 3)::bigint;
   SELECT to_jsonb(i) INTO inc FROM lab_incidents i WHERE i.ticket = tk;
   IF inc IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'not found', 'ticket', tk); END IF;
@@ -220,7 +255,7 @@ BEGIN
            ORDER BY d.id), '[]'),
          array_agg(d.exec_id) FILTER (WHERE d.exec_id IS NOT NULL)
     INTO disp, execs
-    FROM lab_dispatch d WHERE d.source_slug = src AND d.ref = sid::text;
+    FROM lab_dispatch d WHERE CASE WHEN src = 'dispatch' THEN d.id = sid ELSE d.source_slug = src AND d.ref = sid::text END;
   ev := ev || coalesce((SELECT jsonb_agg(jsonb_build_object('at', x->'at', 'kind', 'dispatch', 'actor', 'Dispatcher',
             'text', coalesce(x->>'summary', x->>'instructions'), 'status', x->'status', 'fix_status', x->'fix_status',
             'slug', 'dispatcher', 'exec_id', x->'exec_id', 'replay', x->'replay', 'dispatch_id', x->'id')) FROM jsonb_array_elements(disp) x), '[]');
@@ -276,6 +311,41 @@ BEGIN
                         SELECT i.* FROM wazuh_alert_group o JOIN lab_incidents i ON i.ticket = 'INC-W-' || o.id
                         WHERE o.id <> g.id AND wazuh_bundle_key(o.description, o.rule_id) = wazuh_bundle_key(g.description, g.rule_id)
                         ORDER BY o.last_seen DESC LIMIT 15) i));
+
+  ELSIF src = 'overseer' THEN
+    SELECT * INTO o FROM lab_overseer WHERE id = sid;
+    slug := 'overseer';
+    detail := jsonb_build_object('case', to_jsonb(o));
+    ev := ev || jsonb_build_array(jsonb_build_object('at', o.first_at, 'kind', 'opened',
+            'actor', CASE o.source WHEN 'cmdb' THEN 'CMDB patrol' ELSE 'Syndex ' || o.source END, 'text', o.title));
+    IF o.hits > 1 THEN ev := ev || jsonb_build_array(jsonb_build_object('at', o.last_at, 'kind', 'update',
+            'text', 'Seen ' || o.hits || ' times, last here')); END IF;
+    IF o.status = 'skipped' THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', coalesce(o.finished_at, o.first_at), 'kind', 'status', 'actor', 'Overseer',
+              'text', 'Not investigated: ' || coalesce(o.why, 'skipped')));
+    ELSIF o.exec_id IS NOT NULL THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', o.first_at, 'kind', 'investigation', 'actor', 'Overseer',
+              'text', 'Investigation started', 'slug', 'overseer', 'exec_id', o.exec_id,
+              'replay', o.status = 'running' OR lab_replay_ok('overseer', o.exec_id::text)));
+      execs := coalesce(execs, '{}') || o.exec_id;
+    END IF;
+    IF o.finished_at IS NOT NULL AND o.status <> 'skipped' THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', o.finished_at, 'kind', 'analysis', 'actor', 'Overseer',
+              'text', coalesce(nullif(o.report->>'summary', ''), o.status), 'status', o.status, 'fix_status', o.report->>'fix_status',
+              'slug', 'overseer', 'exec_id', o.exec_id));
+    END IF;
+    rel := jsonb_build_object('same_case', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.opened_at DESC) FROM (
+             SELECT i.* FROM lab_overseer x JOIN lab_incidents i ON i.ticket = 'INC-O-' || x.id
+             WHERE x.fingerprint = o.fingerprint AND x.id <> o.id ORDER BY x.first_at DESC LIMIT 10) i));
+
+  ELSIF src = 'dispatch' THEN
+    slug := 'dispatcher';
+    detail := (SELECT jsonb_build_object('dispatch', to_jsonb(d) - 'report', 'report', d.report) FROM lab_dispatch d WHERE d.id = sid);
+    ev := ev || jsonb_build_array(jsonb_build_object('at', detail #>> '{dispatch,created_at}', 'kind', 'opened', 'actor', 'Send agent',
+            'text', coalesce(detail #>> '{dispatch,title}', detail #>> '{dispatch,ref}')));
+    rel := jsonb_build_object('same_target', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.updated_at DESC) FROM (
+             SELECT i.* FROM lab_incidents i WHERE i.target = detail #>> '{dispatch,ref}' AND i.ticket <> tk
+             ORDER BY i.updated_at DESC LIMIT 10) i));
 
   ELSE
     SELECT * INTO k FROM kuma_agent_run WHERE exec_id = sid;

@@ -966,8 +966,8 @@ CM.views.incidents = async (el, params) => {
       <input class="cm-input" name="service" placeholder="Service" maxlength="120" style="width:130px">
       <input class="cm-input" name="server" placeholder="Server or IP" maxlength="120" style="width:140px">
       <select class="cm-input" name="severity"><option value="">Any severity</option>${['critical', 'high', 'medium', 'low', 'info', 'unrated'].map(s => `<option>${s}</option>`).join('')}</select>
-      <select class="cm-input" name="source"><option value="">Any source</option><option value="health">Health checks</option><option value="kuma">Kuma</option><option value="wazuh">Wazuh</option></select>
-      <select class="cm-input" name="status"><option value="">Any status</option>${['needs_action', 'not_investigated', 'agent_report', 'agent_error', 'resolved', 'false_positive', 'suppressed', 'benign', 'blip', 'known', 'external_outage'].map(s => `<option value="${s}">${s.replaceAll('_', ' ')}</option>`).join('')}</select>
+      <select class="cm-input" name="source"><option value="">Any source</option><option value="health">Health checks</option><option value="kuma">Kuma</option><option value="wazuh">Wazuh</option><option value="overseer">Overseer</option><option value="dispatch">Dispatcher (no other ticket)</option></select>
+      <select class="cm-input" name="status"><option value="">Any status</option>${['needs_action', 'analyzing', 'not_investigated', 'agent_report', 'agent_error', 'resolved', 'false_positive', 'suppressed', 'benign', 'blip', 'known', 'external_outage'].map(s => `<option value="${s}">${s.replaceAll('_', ' ')}</option>`).join('')}</select>
       <select class="cm-input" name="period"><option value="">All time</option><option value="24h">24 hours</option><option value="7d">7 days</option><option value="30d">30 days</option></select>
       <select class="cm-input" name="server_type"><option value="">Any server</option><option value="pve">Proxmox VE</option></select>
       <button class="btn primary sm" type="submit">Search</button><a class="btn sm ghost" href="#/incidents">Clear</a>
@@ -993,7 +993,7 @@ CM.views.incidents = async (el, params) => {
         <td class="hide-sm">${sk ? cmCiLink(sk, r.service) + '<br>' : ''}${hk ? `<span class="cm-muted" style="font-size:12px">on </span>${cmCiLink(hk, r.server || r.host)}` : '—'}</td>
         <td>${cmSevTag(r.severity)}</td><td class="hide-sm">${esc((r.status || '').replaceAll('_', ' '))}${r.recheck_requested_at ? `<br><span class="cm-tag warn" title="Queued for re-investigation ${esc(clock(r.recheck_requested_at))}">queued</span>` : ''}${r.mitigation_applied_at ? `<br><span class="cm-tag warn" title="Temporary mitigation since ${esc(clock(r.mitigation_applied_at))}; the agent checks for a patch every 7 days">mitigated</span>` : ''}${r.snoozed_until && new Date(r.snoozed_until) > Date.now() ? `<br><span class="cm-muted" style="font-size:12px">next check ${esc(clock(r.snoozed_until))}</span>` : ''}</td>
         <td class="hide-sm" title="${esc(clock(r.updated_at))}">${esc(ago(r.updated_at))}</td>
-        <td><div class="cm-btns" style="flex-wrap:nowrap"><button type="button" class="btn sm ghost" style="white-space:nowrap" data-reinv="${esc(r.ticket)}" title="${r.source === 'wazuh' ? 'Analyse this finding again now (fresh web search and read-only checks)' : 'Send the Dispatcher to look at this outage again'}" ${['analyzing', 'remediating'].includes(r.status) || r.recheck_requested_at ? 'disabled' : ''}>Re-investigate</button>${hk ? `<a class="btn sm ghost" title="Blast radius at the time of the incident" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')}</a>
+        <td><div class="cm-btns" style="flex-wrap:nowrap">${['kuma', 'wazuh', 'health'].includes(r.source) ? `<button type="button" class="btn sm ghost" style="white-space:nowrap" data-reinv="${esc(r.ticket)}" title="${r.source === 'wazuh' ? 'Analyse this finding again now (fresh web search and read-only checks)' : 'Send the Dispatcher to look at this outage again'}" ${['analyzing', 'remediating'].includes(r.status) || r.recheck_requested_at ? 'disabled' : ''}>Re-investigate</button>` : ''}${hk ? `<a class="btn sm ghost" title="Blast radius at the time of the incident" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')}</a>
           <a class="btn sm ghost" title="Nearby incidents" href="${esc(cmHref('incidents', { around: r.ticket }))}">±30m</a>` : ''}</div></td></tr>`;
     }).join('');
     wireReinv(d);
@@ -1040,6 +1040,8 @@ CM.views.incidents = async (el, params) => {
 // ---------------------------------------------------------------- one incident (sql/incidents.sql lab_incident_detail)
 const cmIncSrc = r => r.source === 'kuma' ? ['Kuma run', '/kuma.html#run' + encodeURIComponent(r.source_id)]
   : r.source === 'wazuh' ? ['Wazuh finding', '/wazuh/#g' + encodeURIComponent(r.source_id)]
+  : r.source === 'overseer' ? ['Overseer case #' + r.source_id, '/agents.html#overseer']
+  : r.source === 'dispatch' ? ['Dispatch #' + r.source_id, '/agent.html?slug=dispatcher']
   : ['Health check', cmHref('health', { ci: r.target, tab: 'health' })];
 const CM_INC_DOT = { opened: '--critical', escalated: '--critical', resolved: '--good', update: '--warning', command: '--warning', fix: '--warning' };
 const cmIncList = (rows, empty) => rows?.length ? `<div class="cm-rel-group">${rows.map(i => `<div class="cm-rel"><div>${incLink(i.ticket)} <b style="font-size:13px">${esc(i.title)}</b>
@@ -1114,6 +1116,8 @@ CM.views.incident = async (el, params) => {
       ${sec(`Same check before (${num((rel.same_check || []).length)})`, cmIncList(rel.same_check))}
       ${sec(`Same monitor before (${num((rel.same_monitor || []).length)})`, cmIncList(rel.same_monitor))}
       ${sec(`Same kind of finding (${num((rel.same_bundle || []).length)})`, cmIncList(rel.same_bundle))}
+      ${sec(`Same error before (${num((rel.same_case || []).length)})`, cmIncList(rel.same_case))}
+      ${sec(`Same item, other incidents (${num((rel.same_target || []).length)})`, cmIncList(rel.same_target))}
       ${sec(`Same host, ±30 minutes (${num((rel.nearby || []).length)})`, cmIncList(rel.nearby, 'Nothing else on this host around that time.'))}
       <details class="cm-card"><summary class="cm-muted" style="cursor:pointer">Raw source record</summary><pre class="cm-mono" style="white-space:pre-wrap;max-height:480px;overflow:auto">${esc(JSON.stringify(det, null, 2))}</pre></details>
     </div>`;

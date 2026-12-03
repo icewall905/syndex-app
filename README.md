@@ -11,7 +11,7 @@ gives you the complete overview: every host, guest, service, relationship, check
   inventory), Syndex Status (public incident wording), Assistant and the Matrix chat agent. General host repair plans wait for owner approval. Automatic repair and patching have separate opt-in policies.
 - **The index**: a CMDB of servers, guests and services with typed relationships, topology and blast radius,
   typed health checks (Syndex's own service monitor, no external uptime tool needed), an incident register
-  (`INC-H` health, `INC-W` Wazuh), patch state, backups and change history.
+  (`INC-H` health, `INC-W` Wazuh, `INC-O` Overseer, `INC-D` stand-alone dispatches), patch state, backups and change history.
 - **The hub**: one web dashboard and operations console (e.g. https://agents.example.net) that ties both together:
   what needs you, what every agent did and why (Replay Theater), and the full inventory. An API and MCP server give
   shell agents the same view.

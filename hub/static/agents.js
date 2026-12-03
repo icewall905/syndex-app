@@ -175,14 +175,15 @@ function renderOverseer() {
   $('#ochips').querySelectorAll('.chip').forEach(b => b.onclick = () => { ofilter = b.dataset.k; renderOverseer(); });
   const rows = ev.filter(F[ofilter][1]);
   $('#olist').innerHTML = rows.length ? rows.map(e => `<div class="item" data-id="${e.id}">${badge('overseer')}
-      <div class="ttl">${esc(short(e.title, 160))}</div><div class="when">${ago(e.last_at)}</div>
+      <div class="ttl">${incLink('INC-O-' + e.id)} ${esc(short(e.title, 160))}</div><div class="when">${ago(e.last_at)}</div>
       <div class="det"><span class="st" style="--c:var(${OST[e.status] || '--neutral'})">${esc(e.status)}${e.fix_status ? ' · ' + esc(e.fix_status) : ''}</span> ${esc(e.source)} · ${e.hits}× ${e.why ? '· ' + esc(e.why) : ''}${e.summary ? ' — ' + esc(short(e.summary, 200)) : ''}</div>
       ${e.exec_id && e.replay ? `<button class="thmini" data-th="${e.exec_id}" title="Open Replay Theater">▶ replay</button>` : ''}</div>`).join('')
     : `<div class="empty">${ev.length ? 'None match.' : 'Nothing yet. The first CMDB case starts at the next patrol.'}</div>`;
   $('#olist').querySelectorAll('.item').forEach(el => el.onclick = x => {
+    if (x.target.closest('a')) return;
     const b = x.target.closest('[data-th]'); if (b) return openTheater('overseer', b.dataset.th);
     const e = ev.find(i => String(i.id) === el.dataset.id);
-    openDrawer(esc(short(e.title, 80)), `<p class="small">${esc(e.source)} · first ${clock(e.first_at)} · last ${clock(e.last_at)} · ${e.hits}×</p>
+    openDrawer(esc(short(e.title, 80)), `<p class="small">${incLink('INC-O-' + e.id)} · ${esc(e.source)} · first ${clock(e.first_at)} · last ${clock(e.last_at)} · ${e.hits}×</p>
       ${e.summary ? md(e.summary) : `<p class="muted">${esc(e.why || 'no report yet')}</p>`}<h4>Detail</h4><pre class="term">${esc(JSON.stringify(e.detail, null, 2))}</pre>
       ${e.exec_id ? `<p><a href="${esc(n8nHref('/workflow/' + wfId('syndex-overseer') + '/executions/' + e.exec_id))}" target="_blank" rel="noopener">n8n execution #${e.exec_id}</a></p>` : ''}`);
   });
