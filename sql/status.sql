@@ -152,25 +152,53 @@ CREATE OR REPLACE FUNCTION lab_status_affected_open() RETURNS TABLE (iid bigint,
   FROM o LEFT JOIN a1 ON a1.iid = o.id LEFT JOIN a3 ON a3.iid = o.id
 $$;
 
+-- Append a status update unless it would repeat the newest one (same phase, or the same words): a flapping check
+-- must not post "working normally again" twice in a row. phase = what the agent should word (NULL = keep template).
+CREATE OR REPLACE FUNCTION lab_status_post(sid bigint, st text, txt text, phase text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE last jsonb;
+BEGIN
+  SELECT updates -> (jsonb_array_length(updates) - 1) INTO last FROM lab_status_incident WHERE id = sid;
+  IF last IS NOT NULL AND (last->>'state' IS NOT DISTINCT FROM st OR last->>'text' IS NOT DISTINCT FROM txt) THEN
+    RETURN false;
+  END IF;
+  UPDATE lab_status_incident SET updates = updates || jsonb_build_array(jsonb_build_object('at', now(), 'state', st,
+    'by', 'status', 'text', txt)), pending = phase WHERE id = sid;
+  RETURN true;
+END $$;
+
 -- The Status agent's clock (every 2 min): open / identify / resolve incidents, return what still needs wording.
+-- Flapping: an INC-H that hits a component whose status incident resolved less than 30 min ago reopens that incident
+-- (one "it came back" update, no new "is unavailable" post and no second cause). Still affected = any open public
+-- INC-H of the incident, including one suppressed by an open parent (it is still down, only grouped under the parent).
+-- lab_status_components() (about 1 s) runs once per tick, inside lab_status_affected_open().
 CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE i lab_health_incident; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb;
+DECLARE i record; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb; live bigint[];
 BEGIN
   -- A tick still running owns this round: queueing behind it would pile n8n executions up (a host reboot opens many
   -- incidents at once) until they fill every worker slot.
   IF NOT pg_try_advisory_xact_lock(hashtext('lab-status')) THEN
     RETURN jsonb_build_object('pending', '[]'::jsonb, 'busy', true);
   END IF;
-  SELECT coalesce(jsonb_object_agg(a.iid::text, to_jsonb(a.comps)), '{}') INTO aff FROM lab_status_affected_open() a;
-  FOR i IN SELECT * FROM lab_status_open_incidents ORDER BY id LOOP
-    comps := ARRAY(SELECT jsonb_array_elements_text(coalesce(aff -> i.id::text, '[]')));
-    CONTINUE WHEN cardinality(comps) = 0;
-    SELECT * INTO si FROM lab_status_incident WHERE i.id = ANY(health_incidents);
+  -- every open public INC-H, suppressed children included: what keeps a status incident open
+  live := ARRAY(SELECT h.id FROM lab_health_incident h
+                WHERE h.resolved_at IS NULL AND lab_status_availability(h.kind, h.check_name)
+                  AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity = h.entity));
+  -- top-level ones (lab_status_open_incidents) with the components they hit, computed once
+  SELECT coalesce(jsonb_object_agg(a.iid::text, to_jsonb(a.comps)), '{}') INTO aff
+    FROM lab_status_affected_open() a WHERE cardinality(a.comps) > 0;
+  FOR i IN SELECT h.id, h.opened_at FROM lab_health_incident h
+           WHERE h.id IN (SELECT k::bigint FROM jsonb_object_keys(aff) k) ORDER BY h.id LOOP
+    comps := ARRAY(SELECT jsonb_array_elements_text(aff -> i.id::text));
+    SELECT * INTO si FROM lab_status_incident WHERE i.id = ANY(health_incidents) ORDER BY id DESC LIMIT 1;
     IF NOT FOUND THEN   -- an open status incident on the same services takes it in
       SELECT * INTO si FROM lab_status_incident WHERE state <> 'resolved' AND components && comps ORDER BY id LIMIT 1;
-      IF FOUND THEN
-        UPDATE lab_status_incident SET health_incidents = health_incidents || i.id WHERE id = si.id;
-      END IF;
+    END IF;
+    IF NOT FOUND THEN   -- ... or one on the same services that resolved a moment ago (flapping)
+      SELECT * INTO si FROM lab_status_incident s
+      WHERE s.state = 'resolved' AND s.resolved_at > now() - interval '30 minutes' AND s.components && comps
+        AND EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(s.health_incidents)
+                    AND lab_status_availability(h.kind, h.check_name))
+      ORDER BY s.resolved_at DESC LIMIT 1;
     END IF;
     IF NOT FOUND THEN
       infra := EXISTS (SELECT 1 FROM lab_status_infra WHERE name = ANY(comps));
@@ -182,28 +210,31 @@ BEGIN
               CASE WHEN infra OR n >= 3 THEN 'major' ELSE 'minor' END, comps, i.opened_at,
               jsonb_build_array(jsonb_build_object('at', now(), 'state', 'investigating', 'by', 'status',
                 'text', 'We are aware of a problem and are looking into it.')), 'new');
-    ELSE
-      UPDATE lab_status_incident SET components = (SELECT array_agg(DISTINCT x ORDER BY x) FROM unnest(components || comps) x)
-      WHERE id = si.id;
-      IF si.state = 'investigating' THEN   -- its Dispatcher run finished: the cause is known
-        SELECT * INTO d FROM lab_dispatch WHERE source_slug = 'health' AND ref IN (SELECT x::text FROM unnest(si.health_incidents || i.id) x)
-          AND status = 'done' ORDER BY id DESC LIMIT 1;
-        IF FOUND THEN
-          UPDATE lab_status_incident SET state = 'identified', dispatch_id = d.id, pending = 'identified',
-            updates = updates || jsonb_build_array(jsonb_build_object('at', now(), 'state', 'identified', 'by', 'status',
-              'text', 'The cause has been identified and a fix is being worked on.'))
-          WHERE id = si.id;
-        END IF;
+      CONTINUE;
+    END IF;
+    UPDATE lab_status_incident SET components = (SELECT array_agg(DISTINCT x ORDER BY x) FROM unnest(components || comps) x),
+      health_incidents = CASE WHEN i.id = ANY(health_incidents) THEN health_incidents ELSE health_incidents || i.id END
+    WHERE id = si.id;
+    IF si.state = 'resolved' THEN   -- it came back: reopen, keeping a cause that is already known
+      UPDATE lab_status_incident SET resolved_at = NULL, pending = NULL,
+        state = CASE WHEN dispatch_id IS NOT NULL THEN 'identified' ELSE 'investigating' END
+      WHERE id = si.id RETURNING * INTO si;
+      PERFORM lab_status_post(si.id, si.state, 'The problem has come back. We are looking into it again.', NULL);
+    ELSIF si.state = 'investigating' THEN   -- its Dispatcher run finished: the cause is known
+      SELECT * INTO d FROM lab_dispatch WHERE source_slug = 'health' AND ref IN (SELECT x::text FROM unnest(si.health_incidents || i.id) x)
+        AND status = 'done' ORDER BY id DESC LIMIT 1;
+      IF FOUND THEN
+        UPDATE lab_status_incident SET state = 'identified', dispatch_id = d.id WHERE id = si.id;
+        PERFORM lab_status_post(si.id, 'identified', 'The cause has been identified and a fix is being worked on.', 'identified');
       END IF;
     END IF;
   END LOOP;
-  UPDATE lab_status_incident s SET state = 'resolved', resolved_at = now(),
-    pending = CASE WHEN EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(s.health_incidents)
-      AND lab_status_availability(h.kind, h.check_name)) THEN 'resolved' END,
-    updates = updates || jsonb_build_array(jsonb_build_object('at', now(), 'state', 'resolved', 'by', 'status',
-      'text', 'This is working normally again.'))
-  WHERE s.state <> 'resolved'
-    AND NOT EXISTS (SELECT 1 FROM lab_status_open_incidents h WHERE h.id = ANY(s.health_incidents));
+  FOR si IN SELECT * FROM lab_status_incident s WHERE s.state <> 'resolved' AND NOT (s.health_incidents && live) LOOP
+    UPDATE lab_status_incident SET state = 'resolved', resolved_at = now() WHERE id = si.id;
+    PERFORM lab_status_post(si.id, 'resolved', 'This is working normally again.',
+      CASE WHEN EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(si.health_incidents)
+        AND lab_status_availability(h.kind, h.check_name)) THEN 'resolved' END);
+  END LOOP;
   IF lab_maintenance_active() THEN
     -- Keep the template updates and skip the model rewrite for them.
     UPDATE lab_status_incident SET pending = NULL WHERE pending IS NOT NULL;

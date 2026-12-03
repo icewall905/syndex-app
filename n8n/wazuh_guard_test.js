@@ -1,9 +1,9 @@
 // Tests the read-only guard (n8n/wazuh_guard.js, the Guard node of wazuh-ssh-guard): node n8n/wazuh_guard_test.js
 const fs = require('fs');
 const code = fs.readFileSync(process.argv[2] || require('path').join(__dirname, 'wazuh_guard.js'), 'utf8');
-const run = (command, granted = false) => {
+const run = (command, granted = false, blocked = 0) => {
   const $ = () => ({ first: () => ({ json: { host: '192.0.2.73', command } }) });
-  const $input = { first: () => ({ json: { granted, calls: 1, max_calls: 40 } }) };
+  const $input = { first: () => ({ json: { granted, calls: 1, max_calls: 40, blocked, max_blocked: 5 } }) };
   return new Function('$', '$input', code)($, $input)[0].json;
 };
 const ok = [
@@ -102,4 +102,8 @@ const bad = [
 let fail = 0;
 for (const c of ok) { const r = run(c); if (r.allowed !== 'yes') { fail++; console.log('SHOULD ALLOW:', c, '->', r.reason); } }
 for (const c of bad) { const r = run(c); if (r.allowed === 'yes') { fail++; console.log('SHOULD BLOCK:', c); } }
-console.log(fail ? `${fail} failures` : `all ${ok.length + bad.length} cases pass`);
+// after max_blocked BLOCKED replies even read-only commands are refused (write the report); approved fix runs are not affected
+if (run('uptime', false, 4).allowed !== 'yes') { fail++; console.log('SHOULD ALLOW below the blocked limit'); }
+if (run('uptime', false, 5).allowed === 'yes' || !/already BLOCKED/.test(run('uptime', false, 5).reason)) { fail++; console.log('SHOULD STOP after 5 blocked'); }
+if (run('systemctl restart nginx', true, 9).allowed !== 'yes') { fail++; console.log('approved fix run must ignore the blocked count'); }
+console.log(fail ? `${fail} failures` : `all ${ok.length + bad.length + 3} cases pass`);

@@ -192,11 +192,41 @@ function oops(e, where) {  // call from catch blocks that swallow an error into 
   if (!e || e.serverReported || e.message === 'signed out') return;
   reportError(`${where}: ${e.message || e}`, { stack: String(e.stack || '').slice(0, 2000) });
 }
+// One handler for uncaught errors and rejections; one filter decides for both the toast and the report.
+// Noise: ResizeObserver loop warnings, other origins (extensions, CDN scripts, "Script error."), aborted fetches,
+// and network failures while the hub still answers /healthz (navigation, sleep, a dropped Wi-Fi blip).
+const NET_ERR = /^(Failed to fetch|NetworkError when attempting to fetch resource\.?|Load failed|The network connection was lost\.?)$/i;
+function pageErrorNoise(msg, err, file) {
+  if (/ResizeObserver loop/i.test(msg) || /^Script error\.?$/i.test(msg)) return true;
+  if (file !== undefined && !(file && file.startsWith(location.origin))) return true;
+  if (err && (err.name === 'AbortError' || err.message === 'signed out')) return true;
+  return false;
+}
+let hubCheck = null;   // one /healthz probe at a time for a burst of network errors
+function hubAnswers() {
+  return hubCheck || (hubCheck = fetch('/healthz', { cache: 'no-store' }).then(r => r.ok, () => false)
+    .finally(() => setTimeout(() => { hubCheck = null; }, 5000)));
+}
+async function pageError(msg, err, where, file) {
+  msg = String(msg || '');
+  if (!msg || pageErrorNoise(msg, err, file)) return;
+  if (NET_ERR.test(msg)) {
+    if (await hubAnswers()) return;
+    if (typeof toast === 'function') toast('Syndex is not answering; retrying when you reload.', { err: true });
+    return;   // nothing would reach /api/error anyway
+  }
+  if (typeof toast === 'function') toast(`${where}: ${msg}`, { err: true });
+  if (!(err && err.serverReported)) reportError(`${msg}${where === 'Page error' ? '' : ` (${where})`}`, { stack: String((err && err.stack) || '').slice(0, 2000) });
+}
 window.addEventListener('error', e => {
-  if (!e.filename || !e.filename.startsWith(location.origin)) return;  // extensions, CDN scripts
-  reportError(`${e.message} (${e.filename.split('/').pop()}:${e.lineno})`, { stack: String((e.error && e.error.stack) || '').slice(0, 2000), col: e.colno });
+  if (!e.message) return;   // resource load errors (img/script) do not bubble here with a message
+  const file = e.filename || '';
+  pageError(file ? `${e.message} (${file.split('/').pop()}:${e.lineno})` : e.message, e.error, 'Page error', file);
 });
-window.addEventListener('unhandledrejection', e => oops(e.reason, 'Unhandled promise rejection'));
+window.addEventListener('unhandledrejection', e => {
+  const r = e.reason;
+  pageError((r && r.message) || r, r instanceof Error ? r : null, 'Something failed');
+});
 
 // ---------------------------------------------------------------- API
 async function api(path, body) {
@@ -500,8 +530,6 @@ function toast(msg, opt = {}) {
   if (opt.undo) t.querySelector('.undo').onclick = async () => { t.classList.remove('show'); try { await opt.undo(); toast('Undone'); if (LAB.refresh) LAB.refresh(true); } catch (e) { toast('Undo failed: ' + e.message, { err: true }); } };
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), opt.undo || opt.err ? 7000 : 3200);
 }
-window.addEventListener('unhandledrejection', e => toast('Something failed: ' + ((e.reason && e.reason.message) || e.reason), { err: true }));
-window.addEventListener('error', e => { if (e.message) toast('Page error: ' + e.message, { err: true }); });
 // run an action, toast the outcome (with Undo when given), refresh; never fails silently
 async function doAct(body, okMsg, undoBody) {
   try {

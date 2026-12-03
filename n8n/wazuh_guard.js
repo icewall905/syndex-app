@@ -14,6 +14,9 @@ if (!host) return block('missing host: call ssh_check again with host=<IP or hos
 if (!/^[A-Za-z0-9._:-]{1,253}$/.test(host)) return block(`invalid host "${host}" - pass a bare IP or hostname`);
 if (!command) return block('missing command: call ssh_check again with host=<IP or hostname> and command=<the command>');
 if (calls > maxCalls) return block(`TOOL BUDGET USED (${maxCalls} commands). Stop investigating and output the final JSON now`);
+const blocked = Number($input.first().json.blocked || 0), maxBlocked = Number($input.first().json.max_blocked || 5);
+if (!granted && blocked >= maxBlocked)
+  return block(`${blocked} commands in this run were already BLOCKED. Stop calling ssh_check and output the final JSON now; list what you could not check, and any change that is needed, in your recommendations`);
 
 // Only as a command word (start, after ; & | ( sudo, or as a systemctl verb) - not in paths like /var/run/reboot-required.
 const CMDPOS = '(?:^|[;&|(`]\\s*|\\bsudo\\s+(?:-\\S+\\s+)*|\\bnohup\\s+|\\btimeout\\s+\\S+\\s+)';

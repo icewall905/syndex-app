@@ -138,6 +138,21 @@ WHERE d.source_slug = 'health' AND d.ref = h.id::text AND d.status = 'failed'
   AND d.report->>'summary' = 'dropped: the incident resolved before an agent was free to look at it';
 
 -- ---------------------------------------------------------------- shared fix-agent queue (Dispatcher + Wazuh fix agent)
+-- The server a CI lives on: itself for a server, else its current runs_on / hosted_on parent (one or two hops).
+CREATE OR REPLACE FUNCTION lab_health_host(e text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE p text;
+BEGIN
+  IF e LIKE 'server:%' THEN RETURN e; END IF;
+  SELECT CASE WHEN r1.parent LIKE 'server:%' THEN r1.parent ELSE r2.parent END INTO p
+  FROM lab_cmdb_relation r1
+  LEFT JOIN lab_cmdb_relation r2 ON r2.child = r1.parent AND r2.state = 'current'
+    AND r2.kind IN ('runs_on', 'hosted_on') AND r2.parent LIKE 'server:%'
+  WHERE r1.child = e AND r1.state = 'current' AND r1.kind IN ('runs_on', 'hosted_on')
+    AND (r1.parent LIKE 'server:%' OR r2.parent IS NOT NULL)
+  ORDER BY (r1.parent LIKE 'server:%') DESC, r1.parent LIMIT 1;
+  RETURN p;
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS $$
   -- Do this before expiring waiting jobs: a closed check no longer needs automatic investigation.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
@@ -148,6 +163,30 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
   FROM lab_health_incident h
   WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
     AND h.id::text = d.ref AND h.resolved_at IS NOT NULL;
+  -- One investigation per root cause: an incident carried by a parent waits for the parent's investigation.
+  UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
+    report = jsonb_build_object('summary', 'Carried by INC-H-' || h.suppressed_by || '; that incident is investigated instead.',
+                                'carried_by', h.suppressed_by)
+  FROM lab_health_incident h
+  WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
+    AND h.id::text = d.ref AND h.resolved_at IS NULL AND h.suppressed_by IS NOT NULL;
+  -- ...and one per host: services on a host that an earlier automatic investigation (last 30 min) already covers.
+  UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
+    report = jsonb_build_object('summary', 'Same host (' || x.host || ') as INC-H-' || x.ref || ', already investigated by dispatch #' || x.id || '.',
+                                'covered_by', x.id)
+  FROM (SELECT d2.id AS did, o.id, o.ref, lab_health_host(h2.entity) AS host
+          FROM lab_dispatch d2 JOIN lab_health_incident h2 ON h2.id::text = d2.ref
+          JOIN LATERAL (
+            SELECT o.id, o.ref FROM lab_dispatch o JOIN lab_health_incident oh ON oh.id::text = o.ref
+            WHERE o.source_slug = 'health' AND o.instructions LIKE 'Auto:%' AND o.id <> d2.id
+              AND o.status IN ('queued', 'running', 'done')
+              AND o.created_at BETWEEN d2.created_at - interval '30 minutes' AND d2.created_at
+              AND (o.status <> 'queued' OR o.id < d2.id)
+              AND lab_health_host(oh.entity) = lab_health_host(h2.entity)
+            ORDER BY o.id LIMIT 1) o ON true
+         WHERE d2.status = 'queued' AND d2.source_slug = 'health' AND d2.instructions LIKE 'Auto:%'
+           AND lab_health_host(h2.entity) IS NOT NULL) x
+  WHERE d.id = x.did;
 $$;
 
 CREATE OR REPLACE FUNCTION lab_fix_sweep() RETURNS void LANGUAGE sql AS $$
@@ -785,6 +824,17 @@ BEGIN
         LEFT JOIN kuma_agent_run k ON d.source_slug = 'kuma' AND d.ref = k.exec_id::text),
     'tools_by_agent', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (
         SELECT slug, sum(tool_count) n FROM lab_activity WHERE started_at > now() - interval '30 days' GROUP BY 1) q),
+    -- model use per agent (Agents page "Model use"), and the 10 heaviest runs of the last 7 days
+    'model_use', (SELECT coalesce(jsonb_agg(jsonb_build_object('slug', slug, 'runs', runs, 'tokens_in', tin, 'tokens_out', tout,
+        'model_secs', secs, 'tokens_7d', t7) ORDER BY tin + tout DESC), '[]') FROM (
+        SELECT slug, count(*) FILTER (WHERE llm_calls > 0) runs, sum(tokens_in) tin, sum(tokens_out) tout,
+               round(sum(model_ms) / 1000.0) secs, sum(tokens_in + tokens_out) FILTER (WHERE started_at > now() - interval '7 days') t7
+          FROM lab_activity WHERE started_at > now() - interval '30 days' GROUP BY 1 HAVING sum(tokens_in + tokens_out) > 0) q),
+    'top_runs', (SELECT coalesce(jsonb_agg(jsonb_build_object('slug', slug, 'id', exec_id, 'at', started_at, 'tokens', tokens_in + tokens_out,
+        'llm_calls', llm_calls, 'tool_count', tool_count, 'secs', extract(epoch FROM stopped_at - started_at)::int,
+        'trigger', lab_left(coalesce(trigger, ''), 120), 'status', status, 'replay', path IS NOT NULL) ORDER BY tokens_in + tokens_out DESC), '[]')
+        FROM (SELECT * FROM lab_activity WHERE started_at > now() - interval '7 days' AND tokens_in + tokens_out > 0
+              ORDER BY tokens_in + tokens_out DESC LIMIT 10) q),
     'recent', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
         SELECT * FROM lab_activity WHERE agent_ran OR status IN ('error', 'crashed') OR slug = 'kuma'
         ORDER BY started_at DESC LIMIT 60) a)
@@ -922,6 +972,14 @@ BEGIN
       'resolved_at', hi.resolved_at, 'other_checks_of_this_ci', lab_health_view('health_ci', hi.entity)->'checks',
       'carried_incidents', (SELECT coalesce(jsonb_agg(jsonb_build_object('ci', entity, 'check', check_name, 'detail', last_detail)), '[]')
                             FROM lab_health_incident WHERE suppressed_by = hi.id AND resolved_at IS NULL));
+    IF hi.kind = 'inventory' THEN   -- fleet-wide sweep: the CI is only where the sweep runs, the problems are elsewhere
+      ctx := ctx || jsonb_build_object(
+        'fleet_wide', 'This check covers every host the discovery sweep reaches; ' || hi.entity
+          || ' is only where the sweep runs. Investigate each item on the host it names, not on ' || hi.entity || '.',
+        'failing_items', (SELECT coalesce(jsonb_agg(jsonb_build_object('host', p.host, 'host_name', p.host_name, 'kind', p.kind,
+                                 'name', p.name, 'state', p.state, 'observed_at', p.observed_at) ORDER BY p.host, p.name), '[]')
+                            FROM lab_inventory_problems() p WHERE NOT p.excepted AND NOT p.stale));
+    END IF;
   ELSIF src = 'ci' THEN   -- "Send agent" on a degraded/down CMDB item with no open INC-H (lab_health_action 'health_dispatch')
     IF lab_cmdb_node(ref) IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'CMDB item not found'); END IF;
     -- lab_cmdb_health.detail is '<check>: <raw detail>'

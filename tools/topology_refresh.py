@@ -358,7 +358,7 @@ def collect_identity(snapshot, refresh_macs=False):
                                 "no inventoried host reports this guest's MAC: inventory the guest at its address, "
                                 "then refresh identity"),
                      "evidence": {"host": f"server:{g['host']}", "vmid": g["vmid"], "name": g["name"],
-                                  "macs": info["macs"], "clones": clones},
+                                  "macs": info["macs"], "clones": clones, "status": g.get("status")},
                      "weight": 10 + clones * 2 + (3 if g.get("status") == "running" else 0)})
     verified = sum(1 for e in edges if e["confidence"] == "verified")
     proposed = sum(1 for e in edges if e.get("state") == "proposed")

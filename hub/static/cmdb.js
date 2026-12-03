@@ -973,7 +973,7 @@ CM.views.incidents = async (el, params) => {
       <select class="cm-input" name="server_type"><option value="">Any server</option><option value="pve">Proxmox VE</option></select>
       <button class="btn primary sm" type="submit">Search</button><a class="btn sm ghost" href="#/incidents">Clear</a><a class="btn sm ghost" id="cm-inc-tl" href="#/timeline">${cmI('timeline')} Timeline</a>
     </form><div id="cm-inc-around"></div><div class="cm-tools" id="cm-inc-bulk" style="margin:8px 0"></div>
-    <div class="cm-scroll"><table class="cm-table"><thead><tr><th>Ticket</th><th>Incident</th><th class="hide-sm">Affected CI</th><th>Severity</th><th class="hide-sm">Status</th><th class="hide-sm">Updated</th><th></th></tr></thead><tbody id="cm-inc-rows"></tbody></table>
+    <div class="cm-scroll"><table class="cm-table"><thead><tr><th style="width:28px"><input type="checkbox" id="cm-inc-selall" title="Select every health incident on this page" aria-label="Select every health incident on this page"></th><th>Ticket</th><th>Incident</th><th class="hide-sm">Affected CI</th><th>Severity</th><th class="hide-sm">Status</th><th class="hide-sm">Updated</th><th></th></tr></thead><tbody id="cm-inc-rows"></tbody></table>
       <div class="cm-empty" id="cm-inc-foot"></div></div></div>`;
   const f = $('#cm-inc-f');
   f.onsubmit = e => { e.preventDefault(); const v = Object.fromEntries([...new FormData(f)].filter(([, x]) => String(x).trim())); if (cmParse().params.around) v.around = cmParse().params.around; cmGo('incidents', v); };
@@ -990,6 +990,7 @@ CM.views.incidents = async (el, params) => {
     $('#cm-inc-rows').innerHTML = d.rows.map(r => {
       const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
       return `<tr data-row>
+        <td>${r.source === 'health' ? `<input type="checkbox" data-sel="${esc(r.source_id)}" aria-label="Select ${esc(r.ticket)}">` : ''}</td>
         <td>${incLink(r.ticket)}<br><a class="cm-muted" style="font-size:12px" href="${esc(cmIncSrc(r)[1])}">${esc(cmIncSrc(r)[0])}</a></td>
         <td style="max-width:460px">${r.summary ? `<details><summary><b>${esc(r.title)}</b></summary><p class="cm-muted" style="white-space:pre-wrap;font-size:12.5px">${esc(r.summary)}</p></details>` : `<b>${esc(r.title)}</b>`}</td>
         <td class="hide-sm">${sk ? cmCiLink(sk, r.service) + '<br>' : ''}${hk ? `<span class="cm-muted" style="font-size:12px">on </span>${cmCiLink(hk, r.server || r.host)}` : '—'}</td>
@@ -998,9 +999,37 @@ CM.views.incidents = async (el, params) => {
         <td><div class="cm-btns" style="flex-wrap:nowrap">${['kuma', 'wazuh', 'health'].includes(r.source) ? `<button type="button" class="btn sm ghost" style="white-space:nowrap" data-reinv="${esc(r.ticket)}" title="${r.source === 'wazuh' ? 'Analyse this finding again now (fresh web search and read-only checks)' : 'Send the Dispatcher to look at this outage again'}" ${['analyzing', 'remediating'].includes(r.status) || r.recheck_requested_at ? 'disabled' : ''}>Re-investigate</button>` : ''}${hk ? `<a class="btn sm ghost" title="Blast radius at the time of the incident" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')}</a>
           <a class="btn sm ghost" title="Nearby incidents" href="${esc(cmHref('incidents', { around: r.ticket }))}">±30m</a>` : ''}</div></td></tr>`;
     }).join('');
-    wireReinv(d);
+    wireReinv(d); wireSelect();
     const pages = Math.ceil(d.total / 50), page = d.page;
     $('#cm-inc-foot').innerHTML = d.total ? `${num(d.total)} incidents${pages > 1 ? ` · page ${page} of ${pages} · ${page > 1 ? `<a href="${esc(cmHref('incidents', { ...req, page: page - 1 }))}">previous</a>` : ''} ${page < pages ? `<a href="${esc(cmHref('incidents', { ...req, page: page + 1 }))}">next</a>` : ''}` : ''}` : 'No incidents match these filters.';
+  }
+  // Bulk actions on the selected health incidents (INC-H): acknowledge or snooze them in one go
+  function wireSelect() {
+    const boxes = [...el.querySelectorAll('[data-sel]')], all = $('#cm-inc-selall');
+    all.checked = false; all.disabled = !boxes.length;
+    let bar = $('#cm-inc-selbar');
+    if (!bar) { $('#cm-inc-bulk').insertAdjacentHTML('afterend', '<div class="cm-tools" id="cm-inc-selbar" style="margin:0 0 8px" hidden></div>'); bar = $('#cm-inc-selbar'); }
+    const ids = () => boxes.filter(b => b.checked).map(b => b.dataset.sel);
+    const draw = () => {
+      const n = ids().length; bar.hidden = !n;
+      bar.innerHTML = n ? `<span class="cm-muted" style="font-size:12.5px">${num(n)} health incident${n > 1 ? 's' : ''} selected</span>
+        <button type="button" class="btn sm" data-bulk="ack">Acknowledge</button>
+        <button type="button" class="btn sm ghost" data-bulk="1">Snooze 1 day</button>
+        <button type="button" class="btn sm ghost" data-bulk="7">Snooze 7 days</button>` : '';
+      bar.querySelectorAll('[data-bulk]').forEach(b => b.onclick = () => bulk(b.dataset.bulk));
+    };
+    async function bulk(kind) {
+      const sel = ids(); bar.querySelectorAll('button').forEach(b => b.disabled = true);
+      let ok = 0, bad = 0;
+      for (const id of sel) {
+        try { await act(kind === 'ack' ? { action: 'health_ack', id } : { action: 'health_snooze', id, days: +kind }); ok++; } catch (e) { bad++; }
+      }
+      toast(`${num(ok)} ${kind === 'ack' ? 'acknowledged' : `snoozed for ${kind} day${kind === '1' ? '' : 's'}`}${bad ? ` · ${num(bad)} failed` : ''}`, bad ? { err: true } : {});
+      reload();
+    }
+    all.onchange = () => { boxes.forEach(b => b.checked = all.checked); draw(); };
+    boxes.forEach(b => b.onchange = () => { all.checked = boxes.every(x => x.checked); draw(); });
+    draw();
   }
   function wireReinv(d) {
     const rows = Object.fromEntries(d.rows.map(r => [r.ticket, r]));

@@ -95,6 +95,25 @@ function render() {
   }).join('');
 
   renderOverseer();
+  renderModelUse();
+}
+
+// Model use: every number links to the runs behind it (History, filtered to the agent and period)
+const muTok = n => n >= 1e6 ? num(n / 1e6, { maximumFractionDigits: 1 }) + 'M' : n >= 1e3 ? num(Math.round(n / 1e3)) + 'k' : num(n);
+function renderModelUse() {
+  const mu = ov.model_use || [], top = ov.top_runs || [];
+  const hist = (slug, period) => `/history.html#agent=${encodeURIComponent(slug)}&period=${period}&f=llm`;
+  $('#mkpis').innerHTML = mu.length ? mu.map(m => `<a class="kpi" href="${hist(m.slug, '30d')}">
+      <div class="label">${badge(m.slug)}</div><div class="value">${muTok(m.tokens_in + m.tokens_out)}</div>
+      <div class="note">${num(m.runs)} runs · ${muTok(Math.round((m.tokens_in + m.tokens_out) / Math.max(m.runs, 1)))}/run · ${muTok(m.tokens_7d || 0)} in 7 d</div></a>`).join('')
+    : '<div class="empty">No model calls recorded in 30 days.</div>';
+  $('#mlist').innerHTML = top.length ? top.map(r => `<div class="item" data-slug="${esc(r.slug)}" data-id="${esc(r.id)}">
+      <div class="ttl">${badge(r.slug)} <a href="${hist(r.slug, '7d')}">#${esc(r.id)}</a> ${esc(short(r.trigger || '', 100))}</div>
+      <div class="when">${ago(r.at)}</div>
+      <div class="det">${muTok(r.tokens)} tokens · ${num(r.llm_calls)} model calls · ${num(r.tool_count)} tool calls · ${dur(r.secs || 0)} · ${esc(r.status)}</div>
+      ${r.replay ? `<button class="thmini" data-th="${esc(r.id)}" title="Open Replay Theater">▶ replay</button>` : ''}</div>`).join('')
+    : '<div class="empty">No runs with model calls in 7 days.</div>';
+  $('#mlist').querySelectorAll('[data-th]').forEach(b => b.onclick = () => openTheater(b.closest('.item').dataset.slug, b.dataset.th));
 }
 
 function triggersOf(a) {

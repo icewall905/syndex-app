@@ -267,6 +267,20 @@ input{font:inherit;font-size:15px;padding:10px 12px;border-radius:9px;border:1px
 <button class="btn primary big" type="submit">Sign in</button></form></body></html>"""
 _cache, _lock = {}, threading.Lock()
 
+# labagent-view timeouts (seconds): hub.view_timeout is the default, hub.view_timeouts = {view = seconds} adds or
+# overrides per view. A view that times out is logged and answered 504; it is slow, not broken, so no Overseer case.
+VIEW_TIMEOUT = site("hub.view_timeout", 40)
+VIEW_TIMEOUTS = {"overview": 90, "cmdb_cis": 60, "cmdb_operations": 60, "inventory": 60, "topology": 60, "scout_devices": 60} | {
+    str(k): v for k, v in site("hub.view_timeouts", {}).items() if isinstance(v, (int, float)) and 0 < v <= 600}
+
+
+def view_timeout(v):
+    return VIEW_TIMEOUTS.get(v, VIEW_TIMEOUT)
+
+
+def is_timeout(e):
+    return isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+
 
 def n8n(path, method="GET", body=None, headers=None, timeout=40):
     req = urllib.request.Request(f"{N8N}/{path}", data=body, method=method,
@@ -336,6 +350,52 @@ def cached(key, fresh, fetch):
         if cache is _cache:
             cache[key] = (time.monotonic(), body)
     return body
+
+
+# POST action -> prefixes of the cached views it can change. Views with a slug (detail views, cheap) always go.
+# READ_ACTIONS change nothing; an action not listed here clears the whole cache.
+SUMMARY_VIEWS = ("overview", "header", "health_badge", "status", "agent", "overseer", "incident")
+INBOX_VIEWS = SUMMARY_VIEWS + ("kuma", "health", "cmdb_operations", "wazuh")
+ACTION_VIEWS = {   # exact action name, or a prefix ending in "_"
+    "wiki_": ("wiki",),
+    "cmdb_": SUMMARY_VIEWS + ("cmdb", "inventory", "gaps", "topology", "health"),
+    "set_host_context": ("cmdb", "inventory", "topology"),
+    "health_": INBOX_VIEWS + ("cmdb_ci", "gaps"),
+    "kuma_": INBOX_VIEWS,
+    "scout_": SUMMARY_VIEWS + ("scout", "inventory", "cmdb"),
+    **{a: INBOX_VIEWS for a in ("ack", "unack", "snooze", "add_note", "delete_note", "reanalyze", "dispatch", "investigate",
+                                "resolve", "reopen", "mark_fp", "unfp", "mark_known", "bulk", "approve_plan", "approve_saved_plan",
+                                "reject_plan", "prepare_repair", "queue_recheck", "cancel_recheck")},
+}
+
+
+def action_views(path, action):
+    """the view prefixes an action can change, () for a read, None when unknown (clear everything)"""
+    if not isinstance(action, str) or not action:
+        return None
+    if action in READ_ACTIONS.get(path, ()):
+        return ()
+    if path == "/wazuh/api/action":
+        return INBOX_VIEWS
+    if action in ACTION_VIEWS:
+        return ACTION_VIEWS[action]
+    return next((v for k, v in ACTION_VIEWS.items() if k.endswith("_") and action.startswith(k)), None)
+
+
+def invalidate(path, action):
+    global _cache
+    views = action_views(path, action)
+    if views == ():
+        return
+
+    def stale(key):
+        if not key.startswith("lab:"):
+            return key in views   # "status", "wazuh"
+        q = urllib.parse.parse_qs(key[4:])
+        return bool(q.get("slug", [""])[0]) or q.get("view", [""])[0].startswith(views)
+    with _lock:
+        # a new dict either way: cached() drops replies to reads that started before this action
+        _cache = {} if views is None else {k: v for k, v in _cache.items() if not stale(k)}
 
 
 def accepts_gzip(header):
@@ -580,7 +640,7 @@ def check_ntfy_inbox():
     if not config["enabled"]:
         return
     qs = urllib.parse.urlencode({"view": "overview", "slug": ""})
-    overview = json.loads(cached("lab:" + qs, False, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN})))
+    overview = json.loads(cached("lab:" + qs, False, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout("overview"))))
     if not isinstance(overview, dict) or not isinstance(overview.get("attention"), list):
         raise ValueError("Syndex Inbox is unavailable.")
     # A bundle is one notification item. An approval ID can overlap an agent's finding ID.
@@ -1388,7 +1448,8 @@ MCP_TOOLS = [
      "checked on the host and saw) is required and stored with it. Wazuh: resolve the group; Kuma: acknowledge the run.",
      _o(ticket=S, evidence=S) | {"required": ["ticket", "evidence"]}, True),
     ("reanalyze", "Ask the built-in agent to look again. Wazuh: re-analysis of the group; Kuma: send the Dispatcher to the run.",
-     _o(ticket=S, note=S) | {"required": ["ticket"]}, True),
+     _o(ticket=S, note=S, force=B | {"description": "Wazuh: analyse again even if the last analysis is under 30 min old"})
+     | {"required": ["ticket"]}, True),
     ("ack_run", "Acknowledge a failed agent run (removes it from agent_problems).", _o(slug=S, id=I, note=S) | {"required": ["slug", "id"]}, True),
     ("dispatch", "Send the Dispatcher agent to investigate an Inbox item (slug + ref from inbox).",
      _o(slug=S, ref=S, instructions=S) | {"required": ["slug", "ref"]}, True),
@@ -1419,7 +1480,7 @@ MCP_TOOLS = [
 
 
 def lab_view(v, s=""):
-    return json.loads(n8n("labagent-view?" + urllib.parse.urlencode({"view": v, "slug": s}), headers={"X-Lab-Token": LAB_TOKEN}))
+    return json.loads(n8n("labagent-view?" + urllib.parse.urlencode({"view": v, "slug": s}), headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v)))
 
 
 def lab_act(body):
@@ -1733,7 +1794,8 @@ def mcp_call(name, a, me):
         src, n = _ticket(a["ticket"])
         note = f"{tag} {a.get('note') or 'please look again'}"
         if src == "W":
-            return wazuh_act({"action": "reanalyze", "group_id": n, "note": note, "by": me})
+            # agents get a 30 min cooldown after a finished analysis (wazuh_action); pass force=true to override
+            return wazuh_act({"action": "reanalyze", "group_id": n, "note": note, "by": me, "cooldown": not a.get("force")})
         return lab_act({"action": "dispatch", "slug": "kuma", "ref": str(n), "instructions": note})
     if name == "ack_run":
         return lab_act({"action": "ack", "slug": a["slug"], "id": int(a["id"])})
@@ -2569,7 +2631,7 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/lab/view":
                 v, s = q.get("view", ["overview"])[0], q.get("slug", [""])[0]
                 qs = urllib.parse.urlencode({"view": v, "slug": s})
-                out = cached("lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
+                out = cached("lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v)))
                 check_reply(f"/api/lab/view?view={v}", out)
                 return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory"))
             if u.path == "/api/lab/live":
@@ -2582,6 +2644,10 @@ class Handler(SimpleHTTPRequestHandler):
             report_error("server", f"{u.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
             return self.send_json(e.code if e.code >= 400 else 502, body)
         except (urllib.error.URLError, OSError) as e:
+            if u.path == "/api/lab/view" and is_timeout(e):   # slow, not broken: log it, no Overseer case
+                t = view_timeout(q.get("view", ["overview"])[0])
+                print(f"view timeout after {t}s: {self.path}", file=sys.stderr, flush=True)
+                return self.send_json(504, json.dumps({"error": f"The view took longer than {t} s; try again in a moment."}).encode())
             message = f"n8n webhook request failed: {e}"
             report_error("server", f"{u.path}: {message}", {"path": self.path})
             return self.send_json(502, json.dumps({"error": message}).encode())
@@ -2737,7 +2803,6 @@ class Handler(SimpleHTTPRequestHandler):
         return fail(502, "Every model for role " + slug + " failed: " + "; ".join(errors))
 
     def do_POST(self):
-        global _cache
         if self.path == "/login":
             return self.do_login()
         if self.path == "/api/metrics/ingest":
@@ -2852,8 +2917,7 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, urllib.error.URLError, OSError) as e:
             report_error("server", f"{self.path}: {e}", {"path": self.path})
             return self.send_json(502, json.dumps({"ok": False, "error": str(e)}).encode())
-        with _lock:
-            _cache = {}
+        invalidate(self.path, a)
         if me.startswith("token:") and a not in READ_ACTIONS.get(self.path, ()):
             try:
                 audit(me + " (" + (self.headers.get("User-Agent") or "")[:60] + ")", "rest:" + self.path, j, json.loads(out))

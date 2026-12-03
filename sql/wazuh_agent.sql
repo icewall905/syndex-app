@@ -102,6 +102,14 @@ CREATE OR REPLACE FUNCTION wazuh_tool_tick(p_exec text) RETURNS int LANGUAGE sql
   INSERT INTO wazuh_tool_calls (exec_id, n) VALUES (coalesce(nullif(p_exec,''),'unknown'), 1)
   ON CONFLICT (exec_id) DO UPDATE SET n = wazuh_tool_calls.n + 1, last_at = now()
   RETURNING n $$;
+-- BLOCKED replies per execution: after wazuh.max_blocked_calls (default 5) the guard tells the agent to write its
+-- report instead of trying variants of a refused command (n8n/wazuh_guard.js).
+ALTER TABLE wazuh_tool_calls ADD COLUMN IF NOT EXISTS blocked int NOT NULL DEFAULT 0;
+CREATE OR REPLACE FUNCTION wazuh_tool_block(p_exec text) RETURNS int LANGUAGE sql AS $$
+  INSERT INTO wazuh_tool_calls (exec_id, n, blocked) VALUES (coalesce(nullif(p_exec,''),'unknown'), 0, 1)
+  ON CONFLICT (exec_id) DO UPDATE SET blocked = wazuh_tool_calls.blocked + 1, last_at = now()
+  RETURNING blocked $$;
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_blocked_calls', '5') ON CONFLICT DO NOTHING;
 
 INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_fix_tool_calls', '20') ON CONFLICT DO NOTHING;
 -- One row per "Take action" request. A running row whose exec_id matches the calling n8n
@@ -924,6 +932,11 @@ BEGIN
     SELECT * INTO g FROM wazuh_alert_group WHERE id = v_gid;
     IF g.status IN ('analyzing','remediating') THEN
       RETURN jsonb_build_object('ok',false,'error','group is ' || g.status || ' - wait for it to finish');
+    END IF;
+    -- MCP callers (agents) ask with cooldown=true: a finished analysis less than 30 min old is not redone
+    IF a->>'action' = 'reanalyze' AND (a->>'cooldown')::boolean IS TRUE AND g.analyzed_at > now() - interval '30 minutes' THEN
+      RETURN jsonb_build_object('ok',false,'error','analysed ' || greatest(1, extract(epoch FROM now() - g.analyzed_at)::int / 60)
+        || ' min ago; read that verdict (incident_get) or pass force=true to analyse again');
     END IF;
     IF a->>'action' = 'prepare_repair' AND NOT wazuh_can_prepare_repair(g.id) THEN
       RETURN jsonb_build_object('ok',false,'error','no supported repair can be prepared for this finding');

@@ -64,7 +64,7 @@ _pfx = [".".join(n.split("/")[0].split(".")[:3]) + "." for n in site_get("site.n
 GUARD_JS = GUARD_JS.replace("const NMAP_NETS = ['192.0.2.', '198.51.100.'];", "const NMAP_NETS = " + json.dumps(_pfx).replace('"', "'").replace("','", "', '") + ";")
 
 BLOCKED_JS = r"""
-const j = $input.first().json;
+const j = $('Guard').first().json;
 return [{ json: { result: `BLOCKED: ${j.reason}. Do not retry variants of this command; put it in your recommendations instead.` } }];
 """
 
@@ -84,7 +84,7 @@ return $input.all().map(it => {
 guard_nodes = [
     node("Start", "n8n-nodes-base.executeWorkflowTrigger", 1.1,
          {"workflowInputs": {"values": [{"name": "command"}, {"name": "host"}, {"name": "parent_exec"}]}}, [0, 300]),
-    pgq("Read Switch", "SELECT wazuh_setting('auto_remediate') AS auto_remediate, EXISTS (SELECT 1 FROM wazuh_remediation WHERE status = 'planning' AND exec_id = $1) AS planning, wazuh_tool_tick($1) AS calls, g.granted, g.allows_power, CASE WHEN g.granted THEN wazuh_setting('max_fix_tool_calls') ELSE wazuh_setting('max_tool_calls') END::int AS max_calls FROM (SELECT m.id IS NOT NULL AS granted, coalesce(m.plan->>'allows_power', 'false') = 'true' AS allows_power FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT id, plan FROM wazuh_remediation WHERE status = 'running' AND exec_id = $1 AND requested_at > now() - interval '60 minutes' ORDER BY id DESC LIMIT 1) m ON true) g;",
+    pgq("Read Switch", "SELECT wazuh_setting('auto_remediate') AS auto_remediate, EXISTS (SELECT 1 FROM wazuh_remediation WHERE status = 'planning' AND exec_id = $1) AS planning, wazuh_tool_tick($1) AS calls, (SELECT blocked FROM wazuh_tool_calls WHERE exec_id = $1) AS blocked, coalesce(nullif(wazuh_setting('max_blocked_calls'), '')::int, 5) AS max_blocked, g.granted, g.allows_power, CASE WHEN g.granted THEN wazuh_setting('max_fix_tool_calls') ELSE wazuh_setting('max_tool_calls') END::int AS max_calls FROM (SELECT m.id IS NOT NULL AS granted, coalesce(m.plan->>'allows_power', 'false') = 'true' AS allows_power FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT id, plan FROM wazuh_remediation WHERE status = 'running' AND exec_id = $1 AND requested_at > now() - interval '60 minutes' ORDER BY id DESC LIMIT 1) m ON true) g;",
         "={{ [ String($json.parent_exec || 'unknown') ] }}", [220, 300]),
     code("Guard", GUARD_JS, [440, 300]),
     if_yes("Allowed?", "={{ $json.allowed }}", [660, 300]),
@@ -95,9 +95,10 @@ guard_nodes = [
                                      "parent_exec": "={{ $('Start').first().json.parent_exec || '' }}", "service": "",
                                      "force_approval": "={{ $json.force || '' }}"}),
         "options": {"waitForSubWorkflow": True}}, [880, 200]),
-    code("Blocked", BLOCKED_JS.strip(), [880, 400]),
+    pgq("Count block", "SELECT wazuh_tool_block($1) AS blocked;", "={{ [ String($('Start').first().json.parent_exec || 'unknown') ] }}", [880, 400]),
+    code("Blocked", BLOCKED_JS.strip(), [1100, 400]),
     code("Trim output", TRIM_JS.strip(), [1100, 200]),
-    node("About", "n8n-nodes-base.stickyNote", 1, {"content": "## wazuh-ssh-guard\nCalled by every agent's ssh_check (Wazuh, Dispatcher, Overseer, Scout, Assistant) and the Wazuh fix runs. Built by n8n/wazuh_build.py; Guard code in n8n/wazuh_guard.js.\n\n- Read-only for everything except an approved fix run: a small shell parser allows pipes, ; && ||, loops, $( ), docker/pct exec, curl to lab addresses... when every command inside is on the read-only allowlist. No writes, no > except /dev/null.\n- Approved fix run (wazuh_remediation running, exec_id = this execution): anything goes to lab-ssh-guard with no per-command approval. Disk wiping blocked; reboot/shutdown only if the plan has allows_power.\n- Budget per execution: wazuh.max_tool_calls / max_fix_tool_calls (Settings > Security triage).", "height": 300, "width": 420}, [0, 0]),
+    node("About", "n8n-nodes-base.stickyNote", 1, {"content": "## wazuh-ssh-guard\nCalled by every agent's ssh_check (Wazuh, Dispatcher, Overseer, Scout, Assistant) and the Wazuh fix runs. Built by n8n/wazuh_build.py; Guard code in n8n/wazuh_guard.js.\n\n- Read-only for everything except an approved fix run: a small shell parser allows pipes, ; && ||, loops, $( ), docker/pct exec, curl to lab addresses... when every command inside is on the read-only allowlist. No writes, no > except /dev/null.\n- Approved fix run (wazuh_remediation running, exec_id = this execution): anything goes to lab-ssh-guard with no per-command approval. Disk wiping blocked; reboot/shutdown only if the plan has allows_power.\n- Budget per execution: wazuh.max_tool_calls / max_fix_tool_calls (Settings > Security triage); after wazuh.max_blocked_calls BLOCKED replies every further read-only call is refused with \"write your report\".", "height": 300, "width": 420}, [0, 0]),
 ]
 guard = {
     "name": "wazuh-ssh-guard",
@@ -107,7 +108,8 @@ guard = {
         "Read Switch": main("Guard"),
         "Guard": main("Allowed?"),
         "Allowed?": {"main": [[{"node": "Run via SSH_jumphost_tool", "type": "main", "index": 0}],
-                              [{"node": "Blocked", "type": "main", "index": 0}]]},
+                              [{"node": "Count block", "type": "main", "index": 0}]]},
+        "Count block": main("Blocked"),
         "Run via SSH_jumphost_tool": main("Trim output"),
     },
     "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner"},

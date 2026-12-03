@@ -23,6 +23,18 @@ BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('start', false, 'error', 'unauthorized'); END IF;
   t := lab_left(coalesce(nullif(trim(p->>'title'), ''), 'unknown error'), 300);
   fp := lab_overseer_fp(coalesce(p->>'source', 'browser'), t);
+  -- Browser noise that is never a Syndex fault: layout notices and a page losing its connection (the report itself
+  -- arrived through the hub, so the hub was reachable). Counted, not investigated. Extra regex: overseer.ignore_regex.
+  IF coalesce(p->>'source', 'browser') = 'browser' AND (t ~* '(ResizeObserver loop|^(TypeError: )?(Failed to fetch|Load failed|NetworkError when attempting to fetch)|AbortError|operation was aborted|^Script error\.?$)'
+     OR (nullif(lab_setting('overseer.ignore_regex'), '') IS NOT NULL AND t ~* lab_setting('overseer.ignore_regex'))) THEN
+    UPDATE lab_overseer SET hits = hits + 1, last_at = now() WHERE id = (
+      SELECT id FROM lab_overseer WHERE fingerprint = fp AND status = 'skipped' ORDER BY id DESC LIMIT 1);
+    IF NOT FOUND THEN
+      INSERT INTO lab_overseer (fingerprint, source, title, detail, status, why, finished_at)
+      VALUES (fp, 'browser', t, coalesce(p->'detail', '{}'), 'skipped', 'browser noise (ignored)', now());
+    END IF;
+    RETURN jsonb_build_object('start', false, 'why', 'browser noise (ignored)');
+  END IF;
   PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
   PERFORM lab_overseer_sweep();
   maintenance := lab_maintenance_active();
@@ -94,11 +106,15 @@ BEGIN
     RETURN jsonb_build_object('start', false, 'why', 'daily CMDB cap reached');
   END IF;
   SELECT c.subject, sum(c.w) INTO subj, w FROM (
-      SELECT subject, weight + 1 AS w FROM lab_cmdb_relation_gap WHERE status = 'open'
+      -- a stopped guest has no running NIC to match: its identity gap waits until it runs again (topology_refresh.py)
+      SELECT subject, weight + 1 AS w FROM lab_cmdb_relation_gap WHERE status = 'open' AND evidence->>'status' IS DISTINCT FROM 'stopped'
       UNION ALL
       SELECT child, CASE WHEN state = 'proposed' THEN 3 ELSE 2 END FROM lab_cmdb_relation
        WHERE state = 'proposed' OR (state = 'current' AND confidence <> 'verified')) c
    WHERE NOT EXISTS (SELECT 1 FROM lab_overseer o WHERE o.fingerprint = 'cmdb:' || c.subject AND o.first_at > now() - interval '7 days')
+     -- retired or deliberately ignored CIs are not patrolled
+     AND NOT EXISTS (SELECT 1 FROM lab_cmdb_retired x WHERE x.entity = c.subject)
+     AND NOT EXISTS (SELECT 1 FROM lab_cmdb_health_ignore x WHERE x.entity = c.subject AND (x.until IS NULL OR x.until > now()))
    GROUP BY c.subject ORDER BY 2 DESC, 1 LIMIT 1;
   IF subj IS NULL THEN RETURN jsonb_build_object('start', false, 'why', 'nothing left to check this week'); END IF;
   gaps := coalesce((SELECT jsonb_agg(jsonb_build_object('gap_id', gap_id, 'kind', kind, 'reason', reason, 'needed', needed, 'evidence', evidence, 'source', source, 'since', at))

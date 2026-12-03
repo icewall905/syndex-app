@@ -320,7 +320,23 @@ MN = {n["name"]: n for n in MW["nodes"]}
 KN = {n["name"]: n for n in KW["nodes"]}
 
 SEARXNG = cred("searxng")
-SSH_SYNTAX = "ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call."
+def _guard_allowlist():
+    """The read-only command words wazuh_guard.js accepts (its SIMPLE set), so prompts state them up front."""
+    js = open(os.path.join(HERE, "wazuh_guard.js")).read()
+    words = set()
+    for block in re.findall(r"const SIMPLE = new Set\(\[([^\]]*)\]\)|\[([^\]]*)\]\.forEach\(c => SIMPLE\.add\(c\)\)", js, re.S):
+        words |= set(re.findall(r"'([^']+)'", block[0] or block[1]))
+    return sorted(w for w in words if re.fullmatch(r"[\w.+-]+", w) and w not in ("sh", "bash", "source", ".", "read", "cd", "set", "exit",
+                  "return", "break", "continue", "export", "shift", "wait", "true", "false", "command", "type"))
+
+SSH_SYNTAX = ("ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, "
+              "docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. "
+              "Every command inside must be read-only; no > except to /dev/null (no /dev/udp, no writes to files). "
+              "Allowed commands: " + ", ".join(_guard_allowlist()) + ". "
+              "Narrow forms: nc only as a port probe (nc -zv -w5 HOST PORT); arp only -an; docker and systemctl read subcommands only; "
+              "no ssh from inside a command (call ssh_check with host=<that host>); no wake-on-LAN, restarts or other changes. "
+              "A BLOCKED reply is final: do not retry variants, put the need in your recommendations or proposed fix. "
+              "After several BLOCKED replies ssh_check stops answering and you must write your report. Combine related checks into one call.")
 def searx(ns, name, pos):
     """web search through the lab's own SearXNG (search.example.net, no rate limit); replaces the rate-limited Brave API."""
     return node(ns, name, "n8n-nodes-searxng.searxngTool", 1,
@@ -406,7 +422,7 @@ How to work:
 1. Read the context and current evidence below first. The CI, its placement (host, guest, compose project), dependencies, check result and linked wiki excerpts in it are current: do not fetch them again. Call howto or the wiki only for a fact that is missing there.
 2. Before any command, write one line: your most likely cause and the one check that would confirm or rule it out. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators). Stop investigating as soon as the cause is verified, then answer. If a check shows the problem is already gone, answer not_needed right away.
 3. Robin's instructions override all of this. If he says "don't change anything", only look and report with proposed_fix null.
-4. Budget: ssh_check enforces the configured read-only command budget. When it says the budget is used, decide with what you know. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+4. Budget: ssh_check enforces the configured read-only command budget. When it says the budget is used, decide with what you know. """ + SSH_SYNTAX + r"""
 5. Wiki: """ + WIKI_UPDATE + r""" At most one wiki_save or howto_note per run, and only after you know the answer.
 
 """ + FIX_RULES + r"""
@@ -533,15 +549,42 @@ return [{ json: { id, rep, failed } }];
 D_PARSE_JS = PARSE_JS.replace(
     "const j = read('Dispatcher Retry') || read('Dispatcher') || {};",
     "const fast = read('Record fast assessment')?.fast?.report;\n"
-    "const j = read('Dispatcher Retry') || read('Dispatcher') || (fast ? { output: fast } : {});",
+    "const repaired = read('Repair report');\n"
+    "const j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n"
+    "  || read('Dispatcher') || (fast ? { output: fast } : {});",
 )
+
+# A run that ends without the report JSON (empty output, prose, a raw <tool_call>) gets ONE repair call with no tools:
+# the schema, its own last output and its last tool results, "JSON only". Same JSON parse as parseAgentJson.
+REPORT_USABLE = "={{ (() => {\n  const t = String($json.output || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  const tp = s => { try { const r = JSON.parse(s); return r && typeof r === 'object' && (r.summary || r.fix_status) ? r : null; } catch (e) { return null; } };\n  const m = t.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  return Boolean((m && tp(m[1])) || (a !== -1 && b > a && tp(t.slice(a, b + 1))));\n})() }}"
+
+REPAIR_PROMPT_JS = r"""
+const p = $('Build Prompt').first().json;
+const j = $('Dispatcher').first().json || {};
+const steps = (j.intermediateSteps || []).slice(-8).map((s, i) => {
+  const a = s.action || {};
+  return `#${i + 1} ${a.tool || '?'} ${JSON.stringify(a.toolInput || '').slice(0, 400)}\n${String(s.observation || '').slice(0, 1500)}`;
+}).join('\n\n').slice(0, 12000);
+const out = String(j.output || (j.error && (j.error.message || j.error)) || '(empty)').slice(0, 3000);
+const user = p.user + `
+
+YOUR INVESTIGATION ENDED WITHOUT THE REQUIRED JSON REPORT. Your last output was:
+${out}
+
+Your last tool calls and what they returned:
+${steps || '(none recorded)'}
+
+Write the report now from this evidence. Answer with the JSON object only - no prose, no code fence, no tool calls. If the evidence is not enough, say what is missing in summary and use fix_status needs_human or failed.`;
+return [{ json: { system: p.system, user } }];
+"""
 
 FAILED_FIRST = "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^REJECTED:/.test(r) || /PLAN_STALE/.test(r)) return false;\n  " + PLAN_OK_JS + "\n  return !ok(r);\n})() }}"
 
 agent_params = {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
                 "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 25}}
 dispatcher_params = {**agent_params, "text": "={{ $('Build Prompt').first().json.user }}",
-                     "options": {**agent_params["options"], "systemMessage": "={{ $('Build Prompt').first().json.system }}"}}
+                     "options": {**agent_params["options"], "systemMessage": "={{ $('Build Prompt').first().json.system }}",
+                                 "returnIntermediateSteps": True}}
 disp_nodes = [
     node(D, "Start", "n8n-nodes-base.executeWorkflowTrigger", 1.1, {"workflowInputs": {"values": [{"name": "dispatch_id"}]}}, [0, 300]),
     pgq(D, "Claim", "SELECT lab_dispatch_start($1::int, $2) AS d;", "={{ [ String($json.dispatch_id), String($execution.id) ] }}", [220, 300]),
@@ -568,6 +611,11 @@ disp_nodes = [
     wiki_tool(D, [760, 520]),
     ssh_check("ssh_check", [900, 520], "={{ String($execution.id) }}"),
     searx(D, "web_search", [1040, 520]),
+    if_true("Report usable?", REPORT_USABLE, [820, 300]),
+    code(D, "Build Repair Prompt", REPAIR_PROMPT_JS, [820, 160]),
+    node(D, "Repair report", "@n8n/n8n-nodes-langchain.chainLlm", 1.7,
+         {"promptType": "define", "text": "={{ $json.user }}",
+          "messages": {"messageValues": [{"message": "={{ $json.system }}"}]}}, [900, 160], onError="continueRegularOutput"),
     code(D, "Build plan", BUILD_PLAN_JS, [960, 300]),
     if_true("Has plan?", "={{ Boolean($json.plan) }}", [1180, 300]),
     pgq(D, "Publish first plan",
@@ -596,7 +644,9 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "Assess fast path?": conn(out=[["Assess native health"], ["Dispatcher"]]),
     "Assess native health": conn("Record fast assessment"), "Record fast assessment": conn("Use fast plan?"),
     "Use fast plan?": conn(out=[["Build plan"], ["Dispatcher"]]),
-    "Dispatcher": conn("Build plan"), "Build plan": conn("Has plan?"),
+    "Dispatcher": conn("Report usable?"), "Report usable?": conn(out=[["Build plan"], ["Build Repair Prompt"]]),
+    "Build Repair Prompt": conn("Repair report"), "Repair report": conn("Build plan"),
+    "Build plan": conn("Has plan?"),
     "Has plan?": conn(out=[["Publish first plan"], ["Parse Report"]]),
     "Publish first plan": conn("First plan published?"), "First plan published?": conn(out=[["Request plan approval"], []]),
     "Request plan approval": conn("Retry fix?"),
@@ -607,7 +657,8 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "Request retry approval": conn("Parse Report"),
     "Parse Report": conn("Store Report"), "Store Report": conn("Next Fix Job"),
     "currentmodel (dispatcher)": {"ai_languageModel": [[LM(0)]]},
-    "syndex-retry (dispatcher)": {"ai_languageModel": [[{"node": "Dispatcher Retry", "type": "ai_languageModel", "index": 0}]]},
+    "syndex-retry (dispatcher)": {"ai_languageModel": [[{"node": "Dispatcher Retry", "type": "ai_languageModel", "index": 0},
+                                                         {"node": "Repair report", "type": "ai_languageModel", "index": 0}]]},
     "Fallback LLM": {"ai_languageModel": both("ai_languageModel", 1)},
     "Syndex wiki": {"ai_tool": both("ai_tool")},
     "ssh_check": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
@@ -676,7 +727,7 @@ HOW SYNDEX IS BUILT
 
 HOW TO WORK
 1. Read the error below and the recent overseer events. If a host or service is involved, look it up in the Syndex wiki (howto <host or service>, wiki_search -> wiki_get). ` + """ + json.dumps(WIKI_UPDATE) + r""" + `
-2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Use the configured read-only command budget to prioritise checks that change the decision. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Use the configured read-only command budget to prioritise checks that change the decision. """ + SSH_SYNTAX + r"""
 3. If an operator action is needed, propose a bounded change with a precheck, verification and rollback based on the verified deployment.
 4. Never restart n8n, hookshot, traefik or Postgres and never edit n8n workflows: if that is the fix, use proposed_fix null, fix_status needs_human and say exactly what Robin should do.
 5. A bug in the Syndex code itself (JavaScript, server.py, SQL logic) is fixed in Robin's git repo, not on the host: describe the change (file, function, what to change) in recommendations and use proposed_fix null, unless a temporary host-side mitigation is safe. Say that the repo needs the same change.
@@ -701,7 +752,7 @@ THE CMDB
 
 HOW TO WORK
 1. Read the case below. Use cmdb_lookup with the CI key for its full record, and with other keys or names for the CIs it points to.
-2. Check reality with ssh_check (read-only). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Useful: on a Proxmox host (the IP in guest:<ip>:<vmid>) qm config <vmid> or pct config <vmid> (NIC MAC, name, IPs); on a server ip -br addr, ip -br link, hostname; ARP on the router 198.51.100.1: ip neigh; docker ps / ss -ltnp for services. The guard enforces the configured read-only command budget. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+2. Check reality with ssh_check (read-only). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Useful: on a Proxmox host (the IP in guest:<ip>:<vmid>) qm config <vmid> or pct config <vmid> (NIC MAC, name, IPs); on a server ip -br addr, ip -br link, hostname; ARP on the router 198.51.100.1: ip neigh; docker ps / ss -ltnp for services. The guard enforces the configured read-only command budget. """ + SSH_SYNTAX + r"""
 3. Decide per connection: approve a proposed/probable link only when a host check confirms it (matching MAC, IP or name); reject one the hosts contradict; add a missing link you proved; retire a link that is gone.
 4. Gaps: resolve when your change settles it; queue discovery (cmdb_discover_gap) when a fresh inventory pass is what is needed; dismiss only with a clear reason it is acceptable as is.
 5. Never change hosts for CMDB cases (no MAC changes, no restarts). If the real fix is on a host (cloned guests sharing a MAC, a missing NIC), use fix_status needs_human and give the exact command in recommendations, e.g. qm set <vmid> --net0 virtio,bridge=vmbr0 (new MAC).
@@ -934,7 +985,7 @@ const w = $('Ingest').first().json.w, s = $('Start').first().json.s;
 const system = `You are the Syndex Scout: the night-shift grunt that keeps Robin's homelab CMDB tidy. You are READ-ONLY on every host.
 Tools:
 - cmdb_lookup: read a CMDB item by key (server:198.51.100.55) or search by name/IP. Shows services, guests, connections and history.
-- ssh_check: run ONE read-only command. On the jumphost 192.0.2.29 you may run "nmap -sT -F -Pn <ip>" (open TCP ports of one device) or "getent hosts <ip>". Hosts that have the agent account also answer hostname, ip -br addr, docker ps, systemctl list-units --type=service --state=running. Most new devices (phones, IoT, appliances) have no SSH: use the jumphost. The guard enforces a command budget; spend it on new devices first. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+- ssh_check: run ONE read-only command. On the jumphost 192.0.2.29 you may run "nmap -sT -F -Pn <ip>" (open TCP ports of one device) or "getent hosts <ip>". Hosts that have the agent account also answer hostname, ip -br addr, docker ps, systemctl list-units --type=service --state=running. Most new devices (phones, IoT, appliances) have no SSH: use the jumphost. The guard enforces a command budget; spend it on new devices first. """ + SSH_SYNTAX + r"""
 - Syndex wiki (read-only): howto <host>, wiki_search -> wiki_get: Robin's notes about the lab.
 
 Your job tonight:
@@ -1159,7 +1210,7 @@ TOOLS
   wrong or creates one (pass base_rev from wiki_get; keep the author's text, change the smallest span; link CIs as
   [[ci:<key>]], pages as [[Title]]). The CMDB and live tools win over the wiki when they disagree: fix the page.
 - search_searxng_web_search / search_web_url_read / fetch_fetch (mcp-gateway) for the web.
-- ssh_check: one READ-ONLY command on a host (runs at once, allowlisted; writes come back BLOCKED). ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null. Combine related checks into one call.
+- ssh_check: one READ-ONLY command on a host (runs at once, allowlisted; writes come back BLOCKED). """ + SSH_SYNTAX + r"""
 - ssh_change: a command that CHANGES a host. It goes to Robin's phone and runs only after he approves (up to 15 min).
   REJECTED = denied or no answer: stop and report it as a manual step, do not retry variants. Put the backup and the change in
   ONE command: cp <file> <file>.bak-$(date +%Y%m%d-%H%M%S) && <edit>.
