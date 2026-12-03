@@ -449,6 +449,10 @@ The hub surfaces the requests and results. The Android app polls for notificatio
 The Wazuh, Dispatcher and shared approval workflows send no Gotify messages. Apply the SQL before activating
 new workflows, and update the Android app to get the plan review experience.
 
+Run `tools/dispatcher_shadow_report.sql` through psql with read-only database access to review recent candidates
+alongside the investigation outcome and evidence. Candidate lead is the observed time between the candidate
+and the recorded decision. Earlier assessments show an unrecorded mode and need manual review.
+
 ### Automatic repair
 
 When an operator enables `auto_repair`, `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
@@ -644,6 +648,11 @@ document copies no job makes yet. See [health/README.md](../health/README.md).
   `syndex-ro`) is down when the last run failed or no run passed in 38 days. Run one now:
   `systemctl start syndex-restore-test` or `python3 /usr/local/lib/syndex/restore_test.py --guest <name>`
   (`--dry-run` plans only).
+
+For critical guests, set `restore_test.application_checks` in the site configuration. Each guest name maps to a
+list of command arguments. The command runs inside the isolated restored guest after boot and must exit zero.
+VMs need the QEMU guest agent. The result records whether the application check passed, and a failure fails
+the restore test. Use a read-only check of local application data, such as a database integrity check.
 
 Install on that node: copy `tools/vzdump_netmount_guard.sh` to `/usr/local/bin/vzdump-netmount-guard` and
 `tools/restore_test.py` to `/usr/local/lib/syndex/`, the two `tools/systemd/syndex-restore-test.*` units to

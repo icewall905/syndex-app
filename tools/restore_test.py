@@ -166,6 +166,25 @@ def restore_and_boot(kind, vmid, name, volid, size, memory_mb, boot_seconds):
     return wait_vm_boot(time.monotonic() + boot_seconds, agent)
 
 
+def check_restored_application(kind, command):
+    """Run an explicitly configured check inside the isolated scratch guest."""
+    if not isinstance(command, list) or not command or not all(
+        isinstance(arg, str) and arg for arg in command
+    ):
+        raise ValueError("restore application check must be a non-empty list of arguments")
+    if kind == "ct":
+        prefix = ["pct", "exec", str(SCRATCH), "--"]
+    else:
+        prefix = ["qm", "guest", "exec", str(SCRATCH), "--timeout", "60", "--"]
+    process = subprocess.run([*prefix, *command], capture_output=True, text=True, timeout=75)
+    if process.returncode:
+        raise RuntimeError(f"restore application check failed (exit {process.returncode})")
+    if kind == "vm":
+        result = json.loads(process.stdout)
+        if result.get("exited") != 1 or result.get("exitcode") != 0:
+            raise RuntimeError("restore application check failed inside the VM")
+
+
 def write_json(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1) + "\n")
@@ -207,6 +226,11 @@ def main():
             return
         result["detail"] = restore_and_boot(kind, vmid, name, snap["volid"], snap["size"],
                                             args.memory_mb, args.boot_seconds)
+        checks = get("restore_test.application_checks", {})
+        if name in checks:
+            result["application_check"] = "failed"
+            check_restored_application(kind, checks[name])
+            result["application_check"] = "passed"
         result["ok"] = True
     except Exception as e:  # noqa: BLE001 - every failure is a failed test, recorded below
         result["detail"] = str(e)

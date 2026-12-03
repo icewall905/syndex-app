@@ -462,7 +462,7 @@ const dispatch = $('Claim').first().json.d;
 const candidate = assessHealthDispatch(dispatch);
 return [{ json: {
   id: dispatch.id, mode: dispatch.fast_mode, selection: candidate,
-  audit: { reason: candidate.reason, report: candidate.report,
+  audit: { mode: dispatch.fast_mode, reason: candidate.reason, report: candidate.report,
     target: candidate.plan && { host: candidate.plan.host, template: candidate.plan.template } },
 } }];
 """

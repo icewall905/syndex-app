@@ -79,6 +79,8 @@ store = "example-backups"
 target = "example-test-storage"
 # [type, backup id, guest name]; guests with PCI passthrough cannot boot elsewhere, leave them out
 rotation = [["ct", 100, "example-web"], ["vm", 101, "example-db"]]
+# Optional argv per guest, run inside the network-isolated restore. VM checks require QEMU guest agent.
+# application_checks = { example-db = ["test", "-s", "/var/lib/example/database"] }
 
 [health]                                 # allowlists for the backup / artifact health check kinds
 pbs_stores = [["192.0.2.26", "pbs"], ["192.0.2.86", "storage"]]
