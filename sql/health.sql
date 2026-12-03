@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS lab_health_state (
 );
 
 ALTER TABLE lab_health_state ADD COLUMN IF NOT EXISTS observed_at timestamptz;
+ALTER TABLE lab_health_state ADD COLUMN IF NOT EXISTS last_observed_ok_at timestamptz;
+UPDATE lab_health_state SET last_observed_ok_at = coalesce(observed_at, checked_at)
+WHERE last_observed_ok_at IS NULL AND status IN ('up', 'degraded', 'down');
 
 -- A check muted from the Health tab: it keeps running and shows its real result, but it never counts toward
 -- its CI's status, the per-check counts or the status page, and never opens an incident. until NULL = until unmuted.
@@ -500,15 +503,16 @@ BEGIN
         SELECT * INTO previous FROM lab_health_state WHERE check_id = c.id FOR UPDATE;
       END IF;
       lat := CASE WHEN coalesce(r->>'latency_ms', '') ~ '^[0-9]{1,7}$' THEN (r->>'latency_ms')::int END;
-      INSERT INTO lab_health_state AS x (check_id, status, detail, latency_ms, checked_at, since, fails, oks, errors, observed_at)
+      INSERT INTO lab_health_state AS x (check_id, status, detail, latency_ms, checked_at, since, fails, oks, errors, observed_at, last_observed_ok_at)
       VALUES (c.id, st, lab_left(coalesce(r->>'detail', ''), 240), lat, now(), now(),
-              lab_health_failing(c.kind, st)::int, (st IN ('up','degraded','asleep') AND NOT lab_health_failing(c.kind, st))::int, (st = 'error')::int, observed)
+              lab_health_failing(c.kind, st)::int, (st IN ('up','degraded','asleep') AND NOT lab_health_failing(c.kind, st))::int, (st = 'error')::int, observed, CASE WHEN st IN ('up','degraded','down') THEN coalesce(observed, now()) END)
       ON CONFLICT (check_id) DO UPDATE SET status = EXCLUDED.status, detail = EXCLUDED.detail, latency_ms = EXCLUDED.latency_ms,
         checked_at = now(), since = CASE WHEN x.status = EXCLUDED.status THEN x.since ELSE now() END,
         fails = CASE WHEN lab_health_failing(c.kind, EXCLUDED.status) THEN x.fails + 1 ELSE 0 END,
         oks = CASE WHEN EXCLUDED.status IN ('up','degraded','asleep') AND NOT lab_health_failing(c.kind, EXCLUDED.status) THEN x.oks + 1 ELSE 0 END,
         errors = CASE WHEN EXCLUDED.status = 'error' THEN x.errors + 1 ELSE 0 END,
-        observed_at = EXCLUDED.observed_at
+        observed_at = EXCLUDED.observed_at,
+        last_observed_ok_at = coalesce(EXCLUDED.last_observed_ok_at, x.last_observed_ok_at)
       WHERE EXCLUDED.observed_at IS NULL OR EXCLUDED.observed_at > coalesce(x.observed_at, x.checked_at)
       RETURNING * INTO s;
       IF NOT FOUND THEN stale := stale + 1; CONTINUE; END IF;
@@ -740,7 +744,13 @@ BEGIN
     'muted', CASE WHEN m.check_id IS NOT NULL THEN jsonb_build_object('until', m.until, 'reason', m.reason, 'by', m.muted_by, 'at', m.at) END,
     'detail', CASE WHEN paused THEN 'Monitoring suspended' ELSE s.detail END, 'latency_ms', s.latency_ms,
     'summary', CASE WHEN NOT paused AND m.check_id IS NULL AND s.status IN ('down', 'degraded', 'error') THEN lab_health_detail_text(c.entity, s.detail) END,
-    'checked_at', s.checked_at, 'since', s.since,
+    'checked_at', s.checked_at, 'observed_at', s.observed_at, 'last_observed_ok_at', s.last_observed_ok_at,
+    'freshness', CASE
+      WHEN NOT c.enabled THEN 'disabled' WHEN paused THEN 'suspended'
+      WHEN s.checked_at IS NULL THEN 'pending'
+      WHEN s.checked_at < now() - make_interval(secs => c.interval_s * 3 + 120) THEN 'stale'
+      WHEN s.status = 'error' THEN 'probe_error' ELSE 'fresh' END,
+    'since', s.since,
     'fails', s.fails, 'errors', s.errors);
 END $$;
 

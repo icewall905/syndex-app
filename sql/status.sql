@@ -246,10 +246,9 @@ BEGIN
     RETURN jsonb_build_object('pending', '[]'::jsonb);
   END IF;
   WITH claimed AS (
-    UPDATE lab_status_incident s SET wording_lease_until = clock_timestamp() + interval '15 minutes',
+    UPDATE lab_status_incident s SET wording_lease_until = clock_timestamp() + interval '30 seconds',
       wording_revision = jsonb_array_length(s.updates), wording_claim = nextval('lab_status_wording_claim_seq')
-    WHERE s.pending IS NOT NULL AND (s.wording_lease_until IS NULL OR s.wording_lease_until <= clock_timestamp()
-      OR s.wording_revision IS DISTINCT FROM jsonb_array_length(s.updates))
+    WHERE s.pending IS NOT NULL AND (s.wording_revision IS DISTINCT FROM jsonb_array_length(s.updates))
     RETURNING s.*
   )
   SELECT jsonb_build_object('pending', coalesce((
@@ -270,7 +269,7 @@ BEGIN
   FOR it IN SELECT * FROM jsonb_array_elements(coalesce(items, '[]')) LOOP
     UPDATE lab_status_incident SET
       title = CASE WHEN pending = 'new' AND length(trim(coalesce(it->>'title', ''))) BETWEEN 4 AND 90 THEN trim(it->>'title') ELSE title END,
-      updates = CASE WHEN length(trim(coalesce(it->>'text', ''))) >= 8
+      updates = CASE WHEN length(trim(coalesce(it->>'text', ''))) >= 8 AND it->>'text' !~ '[0-9]{1,2}:[0-9]{2}'
         THEN jsonb_set(updates, ARRAY[(jsonb_array_length(updates) - 1)::text],
                        updates->(jsonb_array_length(updates) - 1) || jsonb_build_object('text', lab_left(trim(it->>'text'), 600), 'by', 'agent'))
         ELSE updates END,

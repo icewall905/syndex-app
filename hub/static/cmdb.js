@@ -1331,12 +1331,57 @@ CM.views.health = async (el, params) => {
   el.innerHTML = `<div class="cm-pad" style="max-width:none"><div class="cm-tools">
       <div class="cm-seg" id="cm-h-seg">${['', 'down', 'degraded', 'error', 'asleep', 'ignored', 'stale', 'up', 'unchecked'].map(s => `<button data-s="${s}" aria-pressed="false">${s ? CM_HEALTH_LABEL[s] : 'All'}<span class="cm-badge soft" data-n="${s}"></span></button>`).join('')}</div>
       <input class="cm-input" type="search" id="cm-h-q" placeholder="Filter checks">
+      <select class="cm-input" id="cm-h-mode" aria-label="Health view"><option value="checks">Typed checks</option><option value="items">Monitored items</option></select>
       <span style="flex:1"></span><span class="cm-muted" style="font-size:12px" id="cm-h-at"></span></div>
     <div id="cm-h-body"></div></div>`;
   const q = $('#cm-h-q');
   q.value = p.q || '';
+  let typed = null;
+  let feeds = null;
+  let drawId = 0;
+  async function drawChecks(force, drawSeq) {
+    [typed, feeds] = await Promise.all([
+      !typed || force ? view('health', '', force) : typed,
+      !feeds || force ? view('mcp_infra', '', force).catch(() => null) : feeds,
+      cmCIs().catch(() => []),
+    ]);
+    if (drawSeq !== drawId || !el.isConnected) return;
+    const checks = typed.checks || [];
+    const marks = { pending: 'Awaiting first result', disabled: 'Disabled', suspended: 'Monitoring suspended',
+      stale: 'Overdue', probe_error: 'Probe error' };
+    const state = c => ({ stale: 'stale', pending: 'unchecked', suspended: 'ignored', disabled: 'ignored' })[c.freshness] || c.status;
+    const term = (p.q || '').toLowerCase();
+    const shown = checks.filter(c => (!p.s || state(c) === p.s) &&
+      (!term || [c.entity, c.name, c.kind, c.target, cmCI(c.entity)?.name].some(v => String(v || '').toLowerCase().includes(term))));
+    const counts = { '': checks.length };
+    for (const c of checks) counts[state(c)] = (counts[state(c)] || 0) + 1;
+    for (const b of el.querySelectorAll('[data-n]')) b.textContent = counts[b.dataset.n] || 0;
+    for (const b of el.querySelectorAll('#cm-h-seg [data-s]')) b.setAttribute('aria-pressed', String(b.dataset.s === (p.s || '')));
+    const partial = Object.entries(feeds?.topology_refresh?.sources || {}).filter(([, result]) => !String(result).startsWith('ok'));
+    const feedNotes = [
+      feeds?.patches?.not_reached ? num(feeds.patches.not_reached) + ' hosts missed by the patch scan' : '',
+      ...partial.map(([name, result]) => name + ': ' + result),
+      ...Object.values(feeds?.not_collected || {}),
+      feeds ? '' : 'Infrastructure feed coverage is unavailable',
+    ].filter(Boolean);
+    $('#cm-h-body').innerHTML = `
+      ${feedNotes.length ? `<details class="card"><summary>Coverage gaps (${num(feedNotes.length)})</summary><ul>${feedNotes.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+      <div class="tablewrap"><table><thead><tr><th>Check</th><th>Result</th><th>Interval</th><th>Last attempt</th><th>Last usable result</th></tr></thead>
+      <tbody>${shown.map(c => `<tr><td><button class="cm-link" data-ci="${esc(c.entity)}" data-tab="health">${esc(cmCI(c.entity)?.name || c.entity)}</button>
+        <div class="small">${esc(c.name)} · ${esc(c.kind)}</div></td>
+        <td>${cmState(state(c), marks[c.freshness] || CM_HEALTH_LABEL[state(c)] || state(c))}
+        <div class="small">${esc(c.summary || c.detail || '')}</div></td>
+        <td>${dur(c.interval)}</td><td>${c.checked_at ? clock(c.checked_at) : '–'}</td>
+        <td>${c.last_observed_ok_at ? clock(c.last_observed_ok_at) : '–'}</td></tr>`).join('') ||
+          '<tr><td colspan="5" class="cm-empty">No checks match.</td></tr>'}</tbody></table></div>`;
+    $('#cm-h-at').textContent = 'Refreshed ' + clockTime(new Date(), { second: '2-digit' });
+  }
   async function draw(force) {
+    const drawSeq = ++drawId;
+    $('#cm-h-mode').value = p.mode || 'checks';
+    if (p.mode !== 'items') return drawChecks(force, drawSeq);
     const items = (await cmCIs(force)).filter(x => x.port || x.checks);   // same set as lab_health_cis() (summary tiles)
+    if (drawSeq !== drawId || !el.isConnected) return;
     const n = { '': items.length, down: 0, degraded: 0, error: 0, asleep: 0, ignored: 0, stale: 0, up: 0, unchecked: 0 };
     for (const x of items) n[cmHealth(x)]++;
     for (const b of el.querySelectorAll('[data-n]')) b.textContent = n[b.dataset.n];
@@ -1359,6 +1404,7 @@ CM.views.health = async (el, params) => {
     }).join('')}</div>` : `<div class="cm-empty">${items.length ? 'No checks match.' : 'No health checks configured. Typed checks live in health/checks in the agents repo (tools/deploy.sh health); a TCP port on a CI\'s Health tab is the quick fallback.'}</div>`;
     $('#cm-h-at').textContent = 'Refreshed ' + clockTime(new Date(), { second: '2-digit' }) + ' · every 30 s';
   }
+  el.querySelector('#cm-h-mode').onchange = e => cmPatch({ mode: e.target.value === 'items' ? 'items' : null });
   el.querySelector('#cm-h-seg').onclick = e => { const b = e.target.closest('[data-s]'); if (b) cmPatch({ s: b.dataset.s || null }); };
   let qt; q.addEventListener('input', () => { clearTimeout(qt); qt = setTimeout(() => cmPatch({ q: q.value.trim() || null }), 200); });
   await draw();

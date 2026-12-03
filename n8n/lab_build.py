@@ -425,7 +425,7 @@ How to work:
 1. Read the context and current evidence below first. The CI, its placement (host, guest, compose project), dependencies, check result and linked wiki excerpts in it are current: do not fetch them again. Call howto or the wiki only for a fact that is missing there.
 2. Before any command, write one line: your most likely cause and the one check that would confirm or rule it out. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators). Stop investigating as soon as the cause is verified, then answer. If a check shows the problem is already gone, answer not_needed right away.
 3. Robin's instructions override all of this. If he says "don't change anything", only look and report with proposed_fix null.
-4. Budget: ssh_check enforces the configured read-only command budget. When it says the budget is used, decide with what you know. """ + SSH_SYNTAX + r"""
+4. A hard denial, time limit or exhausted budget ends tool use. Report verified facts and what remains unknown. """ + SSH_SYNTAX + r"""
 5. Wiki: """ + WIKI_UPDATE + r""" At most one wiki_save or howto_note per run, and only after you know the answer.
 
 """ + FIX_RULES + r"""
@@ -592,7 +592,7 @@ return [{ json: { system: p.system, user } }];
 
 FAILED_FIRST = "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  " + PLAN_OK_JS + "\n  return !ok(r);\n})() }}"
 
-agent_params = {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
+agent_params = {"promptType": "define", "text": "={{ $json.user }}",
                 "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 25}}
 dispatcher_params = {**agent_params, "text": "={{ $('Build Prompt').first().json.user }}",
                      "options": {**agent_params["options"], "systemMessage": "={{ $('Build Prompt').first().json.system }}",
@@ -616,10 +616,6 @@ disp_nodes = [
     node(D, "syndex-retry (dispatcher)", "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,
          {"model": {"__rl": True, "value": "syndex-retry", "mode": "list", "cachedResultName": "syndex-retry"}, "responsesApiEnabled": False, "options": {"timeout": 600000}},
          [480, 660], credentials={"openAiApi": PRIMARY_MODEL}, retryOnFail=True),
-    {**node(D, "Fallback LLM", "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,
-         {"model": {"__rl": True, "value": "currentmodel", "mode": "list", "cachedResultName": "currentmodel"}, "responsesApiEnabled": False, "options": {}},
-         [620, 520], credentials={"openAiApi": FALLBACK_MODEL}),
-     "id": str(uuid.uuid5(uuid.NAMESPACE_URL, D + "/consolecurrentmodel (fallback)"))},
     wiki_tool(D, [760, 520]),
     ssh_check("ssh_check", [900, 520], "={{ String($execution.id) }}"),
     ssh_check("service_state", [980, 620], "={{ String($execution.id) }}", unit_state=True),
@@ -684,7 +680,6 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "currentmodel (dispatcher)": {"ai_languageModel": [[LM(0)]]},
     "syndex-retry (dispatcher)": {"ai_languageModel": [[{"node": "Dispatcher Retry", "type": "ai_languageModel", "index": 0},
                                                          {"node": "Repair report", "type": "ai_languageModel", "index": 0}]]},
-    "Fallback LLM": {"ai_languageModel": both("ai_languageModel", 1)},
     "Syndex wiki": {"ai_tool": both("ai_tool")},
     "service_state": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
     "ssh_check": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
@@ -752,6 +747,9 @@ HOW SYNDEX IS BUILT
 HOW TO WORK
 1. Read the error below and the recent overseer events. If a host or service is involved, look it up in the Syndex wiki (howto <host or service>, wiki_search -> wiki_get). ` + """ + json.dumps(WIKI_UPDATE) + r""" + `
 2. Diagnose with ssh_check (read-only; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators), and stop as soon as you know the answer. Use the configured read-only command budget to prioritise checks that change the decision. """ + SSH_SYNTAX + r"""
+For a browser report, start with the page, view and request ID in the event. Only investigate hosts if there is
+matching server-side failure evidence or a recurring fault with demonstrated service impact. A browser transport
+error with no matching failed response is an unconfirmed cause. Report the missing evidence and stop.
 3. If an operator action is needed, propose a bounded change with a precheck, verification and rollback based on the verified deployment.
 4. Never restart n8n, hookshot, traefik or Postgres and never edit n8n workflows: if that is the fix, use proposed_fix null, fix_status needs_human and say exactly what Robin should do.
 5. A bug in the Syndex code itself (JavaScript, server.py, SQL logic) is fixed in Robin's git repo, not on the host: describe the change (file, function, what to change) in recommendations and use proposed_fix null, unless a temporary host-side mitigation is safe. Say that the repo needs the same change.
@@ -1146,7 +1144,7 @@ Phases:
   "Several media services are down". Text: 1-2 sentences: what is affected, that it is being investigated.
 - identified: the cause is known (field "cause", from the investigating agent). Text: 1-2 sentences: the cause in
   everyday words, and that a fix is being worked on. No title.
-- resolved: it works again. Text: 1 sentence that it is working normally again, with how long it lasted when duration_minutes is given. No title. Never include a clock time or time zone.
+- resolved: it works again. Text: 1 sentence that it is working normally again. Omit clock times and durations. No title.
 
 Rules: no IP addresses, hostnames, ports, container or unit names, ticket numbers, commands or log text. No blame, no
 guesses beyond the cause given, no promises of times. Don't repeat earlier updates word for word.
@@ -1154,7 +1152,7 @@ Answer with JSON only: {"items": [{"id": <id>, "title": "<only for phase new>", 
 ST_PROMPT_JS = r"""
 const p = ($('Tick').first().json.t || {}).pending || [];
 const items = p.map(i => ({ id: i.id, phase: i.phase, components: i.components, impact: i.impact, current_title: i.title,
-  duration_minutes: i.resolved_at ? Math.round((Date.parse(i.resolved_at) - Date.parse(i.started_at)) / 60000) : null, what_failed: i.check_result, cause: i.cause }));
+  what_failed: i.check_result, cause: i.cause }));
 return [{ json: { claims: p.map(i => ({id: i.id, claim: i.claim})), system: RULES, user: 'Incidents to write:\n' + JSON.stringify(items, null, 1) } }];
 """.replace("RULES", json.dumps(ST_RULES), 1)
 ST_PARSE_JS = r"""
@@ -1173,20 +1171,18 @@ return [{ json: { items: claims.map(({id, claim}) => ({ id, claim, title: clean(
 """
 st_llm = lambda name, cred, pos, model="currentmodel", **kw: node(ST, name, "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,
     {"model": {"__rl": True, "value": model, "mode": "list", "cachedResultName": model}, "responsesApiEnabled": False,
-     "options": {"timeout": 300000} if cred is PRIMARY_MODEL else {}}, pos, credentials={"openAiApi": cred}, **kw)
+     "options": {"timeout": 20000, "maxRetries": 0}}, pos, credentials={"openAiApi": cred}, **kw)
 st_nodes = [
     node(ST, "Every 2 min", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"field": "minutes", "minutesInterval": 2}]}}, [0, 200]),
     pgq(ST, "Tick", "SELECT lab_status_tick() AS t;", None, [220, 200]),
     if_true("Anything to write?", "={{ (($json.t || {}).pending || []).length > 0 }}", [440, 200], ns=ST),
     code(ST, "Build Prompt", ST_PROMPT_JS, [660, 100]),
     node(ST, "Status writer", "@n8n/n8n-nodes-langchain.agent", 2.2,
-         {"promptType": "define", "text": "={{ $json.user }}", "needsFallback": True,
-          "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 3}}, [880, 100], onError="continueRegularOutput"),
+         {"promptType": "define", "text": "={{ $json.user }}",
+          "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 1}}, [880, 100], onError="continueRegularOutput"),
     code(ST, "Parse", ST_PARSE_JS, [1100, 100]),
     pgq(ST, "Write", "SELECT lab_status_write($1::jsonb) AS r;", "={{ [ JSON.stringify($json.items) ] }}", [1320, 100]),
-    st_llm("currentmodel (status)", PRIMARY_MODEL, [780, 320], model="syndex-status", retryOnFail=True),
-    st_llm("Fallback LLM", FALLBACK_MODEL, [900, 320]),
-    node(ST, "Think", "@n8n/n8n-nodes-langchain.toolThink", 1.1, {}, [1020, 320]),
+    st_llm("currentmodel (status)", PRIMARY_MODEL, [780, 320], model="syndex-status"),
     node(ST, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## syndex-status\nStatus agent for https://status.example.net (page: hub/static/status.html, data: sql/status.sql).\n\n- Every 2 min `lab_status_tick()`: open INC-H incidents that hit a status component become status incidents; Dispatcher done -> identified; INC-H resolved -> resolved.\n- New updates get template text first; the model rewrites them for the public page, `lab_status_write()` stores them (pending cleared even if the model fails).\n- No host access. Replaces the Uptime Kuma troubleshooter.", "height": 260, "width": 440}, [0, -100]),
 ]
 SS = lambda kind, i=0: [[{"node": "Status writer", "type": kind, "index": i}]]
@@ -1194,8 +1190,6 @@ status_wf = {"name": ST, "nodes": st_nodes, "connections": {
     "Every 2 min": conn("Tick"), "Tick": conn("Anything to write?"), "Anything to write?": conn(out=[["Build Prompt"], []]),
     "Build Prompt": conn("Status writer"), "Status writer": conn("Parse"), "Parse": conn("Write"),
     "currentmodel (status)": {"ai_languageModel": SS("ai_languageModel", 0)},
-    "Fallback LLM": {"ai_languageModel": SS("ai_languageModel", 1)},
-    "Think": {"ai_tool": SS("ai_tool")},
 }, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": False, "errorWorkflow": OVERSEER_ID}}
 if STATUS_ID:
     status_wf["id"] = STATUS_ID
@@ -1364,11 +1358,27 @@ Answer with JSON only: {"status": "ok|updated|flagged", "note": "...", "body": "
 W_SPLIT_JS = r"""
 const t = $('Next').first().json.t || {};
 const rules = RULES.replace('MAXSTEPS', String(t.max_steps || 15));
-return (t.pages || []).map(p => ({ json: { slug: p.slug, rev: p.rev, system: rules, max_steps: Number(t.max_steps || 15),
-  user: 'Wiki page to check (slug ' + p.slug + ', revision ' + p.rev + ', last edited by ' + (p.updated_by || '?') + ' at ' + p.updated_at + ')\n'
-    + 'Title: ' + p.title + '\nTags: ' + (p.tags || []).join(', ') + '\nLinks: ' + (p.links || []).join(', ')
-    + (p.due_change ? '\nTriggering CMDB change (evidence): ' + JSON.stringify(p.due_change) : '')
-    + (p.due_reason ? '\nWhy now: ' + p.due_reason : '') + '\n\n----- page -----\n' + p.body } }));
+return (t.pages || []).map(p => {
+  const keys = (p.changed_cis || []).map(c => '[[ci:' + c.key);
+  let heading = '';
+  const excerpts = p.body.split(/\n\s*\n/).flatMap(block => {
+    const title = block.match(/^#{1,6}\s+(.+)/m);
+    if (title) heading = title[1];
+    return block.length <= 2800 && keys.some(key => block.includes(key + '|') || block.includes(key + ']]'))
+      ? [{ heading, block }] : [];
+  });
+  const focused = excerpts.length > 0 && excerpts.length <= 10;
+  const system = rules + (focused ? '\nThis is a focused review. Only check the named changed CIs and the supplied paragraphs. '
+    + 'For an updated verdict return patches as [{index, replacement}] using zero-based excerpt indices. '
+    + 'Preserve CI links, and use at most three patches. Flag changes outside these paragraphs. Omit body.' : '');
+  const context = focused
+    ? '\nChanged CIs: ' + JSON.stringify(p.changed_cis) + '\nExcerpts: ' + JSON.stringify(excerpts)
+    : '\nLinks: ' + (p.links || []).join(', ') + '\n\n----- page -----\n' + p.body;
+  return { json: { slug: p.slug, rev: p.rev, system, focused, excerpts: focused ? excerpts : [],
+    body: p.body, max_steps: Math.min(focused ? 7 : 100, Number(t.max_steps || 15)),
+    user: 'Review ' + p.title + ' (revision ' + p.rev + ')' +
+      (p.due_reason ? '\nWhy now: ' + p.due_reason : '') + context } };
+});
 """.replace("RULES", json.dumps(W_RULES), 1)
 W_PARSE_JS = r"""
 const pages = $('Split pages').all();
@@ -1377,9 +1387,36 @@ return $input.all().map((it, i) => {
   const raw = String(it.json.output || '').trim().replace(/^```(json)?|```$/g, '');
   let j = {};
   try { j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); } catch (e) {}
-  const status = ['ok', 'updated', 'flagged'].includes(j.status) ? j.status : 'flagged';
-  const note = String(j.note || (it.json.error ? 'Agent failed: ' + it.json.error : status === 'flagged' && !j.status ? 'Agent gave no readable verdict.' : '')).slice(0, 1000);
-  return { json: { slug: pg.slug, rev: pg.rev, status, note, body: status === 'updated' ? String(j.body || '') : '' } };
+  let status = ['ok', 'updated', 'flagged'].includes(j.status) ? j.status : 'flagged';
+  let note = String(j.note || (it.json.error ? 'Agent failed: ' + it.json.error : status === 'flagged' && !j.status ? 'Agent gave no readable verdict.' : '')).slice(0, 1000);
+  let body = status === 'updated' ? String(j.body || '') : '';
+  if (pg.focused && status === 'updated') {
+    const patches = Array.isArray(j.patches) ? j.patches : [];
+    const marks = new Set();
+    const changes = [];
+    for (const patch of patches) {
+      const excerpt = Number.isInteger(patch?.index) && pg.excerpts[patch.index]?.block;
+      const replacement = typeof patch?.replacement === 'string' ? patch.replacement.trim() : '';
+      const offset = excerpt ? pg.body.indexOf(excerpt) : -1;
+      const links = excerpt ? excerpt.match(/\[\[[^\]]+\]\]/g) || [] : [];
+      if (offset < 0 || pg.body.indexOf(excerpt, offset + 1) !== -1 || marks.has(offset) ||
+          !replacement || replacement.length > 2800 || links.some(link => !replacement.includes(link))) break;
+      marks.add(offset);
+      changes.push({ offset, excerpt, replacement });
+    }
+    if (!changes.length || changes.length !== patches.length || changes.length > 3) {
+      status = 'flagged';
+      note = 'Focused review returned a patch that could not be applied. ' + note;
+      body = '';
+    } else {
+      body = pg.body;
+      for (const c of changes.sort((a, b) => b.offset - a.offset)) {
+        body = body.slice(0, c.offset) + c.replacement + body.slice(c.offset + c.excerpt.length);
+      }
+    }
+  }
+  return { json: { slug: pg.slug, rev: pg.rev, status, note, body } };
+
 });
 """
 w_llm = lambda name, pos: node(W, name, "@n8n/n8n-nodes-langchain.lmChatOpenAi", 1.3,

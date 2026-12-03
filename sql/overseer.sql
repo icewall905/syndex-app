@@ -22,7 +22,11 @@ DECLARE fp text; t text; r lab_overseer; why text; maintenance boolean;
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('start', false, 'error', 'unauthorized'); END IF;
   t := lab_left(coalesce(nullif(trim(p->>'title'), ''), 'unknown error'), 300);
-  fp := lab_overseer_fp(coalesce(p->>'source', 'browser'), t);
+  fp := lab_overseer_fp(coalesce(p->>'source', 'browser'), t ||
+    CASE WHEN coalesce(p->>'source', 'browser') = 'browser'
+         THEN ' | ' || split_part(split_part(coalesce(p #>> '{detail,page}', ''), '#', 1), '?', 1)
+                  || ' | ' || left(coalesce(p #>> '{detail,view}', ''), 60)
+         ELSE '' END);
   -- Browser noise that is never a Syndex fault: layout notices and a page losing its connection (the report itself
   -- arrived through the hub, so the hub was reachable). Counted, not investigated. Extra regex: overseer.ignore_regex.
   IF coalesce(p->>'source', 'browser') = 'browser' AND (t ~* '(ResizeObserver loop|^(TypeError: )?(Failed to fetch|Load failed|NetworkError when attempting to fetch)|AbortError|operation was aborted|^Script error\.?$)'

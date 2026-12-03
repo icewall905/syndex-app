@@ -987,24 +987,26 @@ def llm_shape(body, m, cfg, slug, force_think=False):
     """Thinking switch, output cap and temperature for one call; returns (body, enable_thinking or None if untouched).
     "first" thinks on the planning call, after a BLOCKED tool result (re-plan), every 10th tool step, and on the final
     report once the tool budget is used up (then the tools are removed and the model is told to answer)."""
-    if not m.get("thinking_switch"):
-        return body, None
-    mode, cap = llm_tuning(cfg, slug)
     tools = [llm_msg_text(x) for x in body.get("messages") or [] if isinstance(x, dict) and x.get("role") == "tool"]
-    final = any("TOOL BUDGET USED" in t for t in tools[-3:])
+    terminal = re.compile(r"(?:TOOL BUDGET USED|TIME LIMIT|already BLOCKED\. Stop calling|reading secrets is not allowed|hard-denied command)", re.I)
+    final = any("TOOL BUDGET USED" in t for t in tools[-3:]) or (
+        slug in ("dispatcher", "retry", "overseer", "wazuh", "wazuh-investigator") and any(t.lstrip().startswith("BLOCKED:") and terminal.search(t) for t in tools))
+    out = dict(body)
+    if final:
+        for k in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
+            out.pop(k, None)
+        out["messages"] = list(body.get("messages") or []) + [{"role": "user", "content":
+            "Investigation is finished. Reply with the required final JSON from confirmed evidence. "
+            "List what could not be verified and leave the fix plan empty when evidence is incomplete."}]
+    if not m.get("thinking_switch"):
+        return out, None
+    mode, cap = llm_tuning(cfg, slug)
     think = force_think or mode == "on" or (mode == "first" and (
         not tools or final or tools[-1].lstrip().startswith("BLOCKED") or len(tools) % 10 == 0))
-    out = dict(body)
     out["chat_template_kwargs"] = (body.get("chat_template_kwargs") or {}) | {"enable_thinking": think}
     effort = llm_effort(cfg, slug)
     if think and effort:
         out["chat_template_kwargs"]["reasoning_effort"] = effort
-    if final:   # tool_choice "none" alone is not enough: the model then writes the tool call as text
-        out.pop("tools", None)
-        out.pop("tool_choice", None)
-        out["messages"] = list(body.get("messages") or []) + [{"role": "user", "content":
-            "The tool budget is used up and no tools are available any more. Reply now with your final answer only, "
-            "in the exact format your instructions ask for (the final JSON report), based on what you found."}]
     if cap and not any(body.get(k) for k in ("max_tokens", "max_completion_tokens")):
         out["max_tokens"] = max(cap, LLM_THINK_MAX_TOKENS) if think else cap
     if body.get("temperature") is None:
@@ -1016,6 +1018,8 @@ def llm_acquire(cfg, slug):
     """Wait for a slot for this role; False after queue_seconds. A role also waits while a higher-priority role has a call
     in flight, and up to LLM_LEASE_WAIT s while one finished a call in the last LLM_LEASE s (its tools are running)."""
     maxc, _, wait = llm_limits(cfg, slug)
+    if slug == "status":
+        wait = 0  # an optional rewrite must never wait behind an investigation
     mine = llm_priority(cfg, slug)
     above = {s for s in LLM_ROLE_SLUGS if llm_priority(cfg, s) < mine}
     start = time.time()
@@ -2411,9 +2415,18 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=STATIC, **kw)
 
     def log_message(self, fmt, *args):
-        line = str(args[0]) if args else ""  # args[0] is an HTTPStatus on send_error()
+        line = str(args[0]) if args else ""
         if "/api/" in line and "view?" not in line:
             super().log_message(fmt, *args)
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        request_id = getattr(self, "view_request_id", None)
+        if request_id:
+            self.send_header("X-Syndex-Request-Id", request_id)
+            event = {"request_id": request_id, "view": self.view_name, "status": int(code),
+                     "ms": round((time.monotonic() - self.view_started) * 1000), "upstream": self.view_upstream}
+            print("view_request " + json.dumps(event, separators=(",", ":")), flush=True)
 
     def end_headers(self):
         if self.path.endswith((".html", ".js", ".css", "/")):
@@ -2658,6 +2671,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(503, b'{"error":"metrics receiver unavailable"}')
 
     def do_GET(self):
+        self.view_request_id = None
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/lab/view":
+            supplied = self.headers.get("X-Syndex-Request-Id", "")
+            self.view_request_id = supplied if re.fullmatch(r"[a-f0-9]{32}", supplied) else secrets.token_hex(16)
+            view_name = urllib.parse.parse_qs(parsed.query).get("view", ["overview"])[0]
+            self.view_name = view_name if re.fullmatch(r"[a-z0-9_]{1,60}", view_name) else "invalid"
+            self.view_started = time.monotonic()
+            self.view_upstream = "not_requested"
         if self.path == "/healthz":
             return self.send_json(200, b'{"ok":true}')
         if self.path == "/readyz" and not (self.headers.get("Host") or "").lower().startswith("status."):
@@ -2763,10 +2785,20 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/lab/view":
                 v, s = q.get("view", ["overview"])[0], q.get("slug", [""])[0]
                 qs = urllib.parse.urlencode({"view": v, "slug": s})
-                out = operator_overview(qs, fresh) if v == "overview" and not s else cached(
-                    "lab:" + qs, fresh, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
+                def fetch_view():
+                    self.view_upstream = "started"
+                    result = n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v))
+                    self.view_upstream = "responded"
+                    return result
+
+                if v == "overview" and not s:
+                    self.view_upstream = "operator_snapshot"
+                    out = operator_overview(qs, fresh)
+                else:
+                    self.view_upstream = "cache"
+                    out = cached("lab:" + qs, fresh, fetch_view)
                 check_reply(f"/api/lab/view?view={v}", out)
-                return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory"))
+                return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory", "health"))
             if u.path == "/api/lab/live":
                 qs = urllib.parse.urlencode({"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]})
                 return self.send_json(200, n8n("labagent-live?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
@@ -2774,15 +2806,19 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, cached("wazuh", fresh, lambda: n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN})))
         except urllib.error.HTTPError as e:
             body = http_error(e)
-            report_error("server", f"{u.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
+            self.view_upstream = "http_error"
+            report_error("server", f"{u.path}: {json.loads(body)['error']}",
+                         {"path": u.path, "view": getattr(self, "view_name", ""), "status": e.code,
+                          "request_id": self.view_request_id})
             return self.send_json(e.code if e.code >= 400 else 502, body)
         except (urllib.error.URLError, OSError) as e:
             if u.path == "/api/lab/view" and is_timeout(e):   # slow, not broken: log it, no Overseer case
                 t = view_timeout(q.get("view", ["overview"])[0])
-                print(f"view timeout after {t}s: {self.path}", file=sys.stderr, flush=True)
+                self.view_upstream = "timeout"
                 return self.send_json(504, json.dumps({"error": f"The view took longer than {t} s; try again in a moment."}).encode())
             message = f"n8n webhook request failed: {e}"
-            report_error("server", f"{u.path}: {message}", {"path": self.path})
+            self.view_upstream = "connection_error"
+            report_error("server", f"{u.path}: {message}", {"path": u.path, "request_id": self.view_request_id})
             return self.send_json(502, json.dumps({"error": message}).encode())
         if u.path in ("/wazuh", "/kuma"):
             self.send_response(301); self.send_header("Location", u.path + ("/" if u.path == "/wazuh" else ".html")); self.end_headers(); return
@@ -2856,23 +2892,6 @@ class Handler(SimpleHTTPRequestHandler):
         with _llm_lock:
             cfg = load_llm()
         slug = llm_role_for(body.get("model"))
-        messages = body.get("messages")
-        if slug in {"dispatcher", "retry", "overseer", "wazuh"} and body.get("tools") and isinstance(messages, list):
-            for message in reversed(messages):
-                if not isinstance(message, dict):
-                    continue
-                if message.get("role") in {"user", "system"}:
-                    break
-                content = message.get("content")
-                if message.get("role") == "tool" and isinstance(content, str) and re.search(
-                    r"BLOCKED:[^\n]*(?:TOOL BUDGET USED|commands in this run were already BLOCKED)", content, re.I
-                ):
-                    body = dict(body, messages=messages + [{
-                        "role": "user", "content": "The diagnostic budget is exhausted. Return the final report in the requested format using the evidence collected."
-                    }])
-                    for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
-                        body.pop(key, None)
-                    break
         chain = llm_chain(cfg, slug)
         if not chain:
             return fail(503, f"No model is set for role {slug} (Settings > AI models).")
@@ -2897,10 +2916,10 @@ class Handler(SimpleHTTPRequestHandler):
         if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session):
             session = "syndex-" + secrets.token_hex(16)
         errors = []
-        for i, m in enumerate(chain):
+        for i, m in enumerate(chain[:1] if slug == "status" else chain):
             t0 = time.monotonic()
             attempt = timing | {"model": m["id"], "attempt": i + 1}
-            if not llm_ep_acquire(cfg, m, llm_limits(cfg, slug)[2]):
+            if not llm_ep_acquire(cfg, m, (0 if slug == "status" else llm_limits(cfg, slug)[2])):
                 wait_ms = llm_elapsed_ms(t0)
                 errors.append(f"{m['id']}: endpoint busy (At once limit) for {wait_ms // 1000} s")
                 llm_stat("model:" + m["id"], wait_ms, errors[-1])
@@ -2914,7 +2933,8 @@ class Handler(SimpleHTTPRequestHandler):
                     attempt["effort"] = shaped["chat_template_kwargs"]["reasoning_effort"]
             upstream_at = time.monotonic()
             try:
-                resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(), session=session)
+                resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(),
+                                   timeout=15 if slug == "status" else None, session=session)
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 llm_ep_release(m)
                 ms = llm_elapsed_ms(t0)
@@ -2984,7 +3004,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self.close_connection = True
             return
         llm_stat("role:" + slug, 0, "; ".join(errors))
-        report_error("server", f"AI gateway: every model for role {slug} failed", {"errors": "; ".join(errors)[:2000]})
+        if slug != "status":
+            report_error("server", f"AI gateway: every model for role {slug} failed", {"errors": "; ".join(errors)[:2000]})
         return fail(502, "Every model for role " + slug + " failed: " + "; ".join(errors))
 
     def do_POST(self):

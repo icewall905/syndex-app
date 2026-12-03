@@ -86,7 +86,7 @@
         100
       ],
       "parameters": {
-        "jsCode": "const p = ($('Tick').first().json.t || {}).pending || [];\nconst items = p.map(i => ({ id: i.id, phase: i.phase, components: i.components, impact: i.impact, current_title: i.title,\n  duration_minutes: i.resolved_at ? Math.round((Date.parse(i.resolved_at) - Date.parse(i.started_at)) / 60000) : null, what_failed: i.check_result, cause: i.cause }));\nreturn [{ json: { claims: p.map(i => ({id: i.id, claim: i.claim})), system: \"You write the public status page for Robin's homelab (status.example.net), like a calm, competent ops team.\\nFor each incident item you get, write the newest update in plain English for the people who use these services.\\n\\nPhases:\\n- new: something just broke. Title (max 60 chars) naming what users notice, e.g. \\\"Jellyfin is unavailable\\\" or\\n  \\\"Several media services are down\\\". Text: 1-2 sentences: what is affected, that it is being investigated.\\n- identified: the cause is known (field \\\"cause\\\", from the investigating agent). Text: 1-2 sentences: the cause in\\n  everyday words, and that a fix is being worked on. No title.\\n- resolved: it works again. Text: 1 sentence that it is working normally again, with how long it lasted when duration_minutes is given. No title. Never include a clock time or time zone.\\n\\nRules: no IP addresses, hostnames, ports, container or unit names, ticket numbers, commands or log text. No blame, no\\nguesses beyond the cause given, no promises of times. Don't repeat earlier updates word for word.\\nAnswer with JSON only: {\\\"items\\\": [{\\\"id\\\": <id>, \\\"title\\\": \\\"<only for phase new>\\\", \\\"text\\\": \\\"<update>\\\"}]}\", user: 'Incidents to write:\\n' + JSON.stringify(items, null, 1) } }];"
+        "jsCode": "const p = ($('Tick').first().json.t || {}).pending || [];\nconst items = p.map(i => ({ id: i.id, phase: i.phase, components: i.components, impact: i.impact, current_title: i.title,\n  what_failed: i.check_result, cause: i.cause }));\nreturn [{ json: { claims: p.map(i => ({id: i.id, claim: i.claim})), system: \"You write the public status page for Robin's homelab (status.example.net), like a calm, competent ops team.\\nFor each incident item you get, write the newest update in plain English for the people who use these services.\\n\\nPhases:\\n- new: something just broke. Title (max 60 chars) naming what users notice, e.g. \\\"Jellyfin is unavailable\\\" or\\n  \\\"Several media services are down\\\". Text: 1-2 sentences: what is affected, that it is being investigated.\\n- identified: the cause is known (field \\\"cause\\\", from the investigating agent). Text: 1-2 sentences: the cause in\\n  everyday words, and that a fix is being worked on. No title.\\n- resolved: it works again. Text: 1 sentence that it is working normally again. Omit clock times and durations. No title.\\n\\nRules: no IP addresses, hostnames, ports, container or unit names, ticket numbers, commands or log text. No blame, no\\nguesses beyond the cause given, no promises of times. Don't repeat earlier updates word for word.\\nAnswer with JSON only: {\\\"items\\\": [{\\\"id\\\": <id>, \\\"title\\\": \\\"<only for phase new>\\\", \\\"text\\\": \\\"<update>\\\"}]}\", user: 'Incidents to write:\\n' + JSON.stringify(items, null, 1) } }];"
       }
     },
     {
@@ -101,10 +101,9 @@
       "parameters": {
         "promptType": "define",
         "text": "={{ $json.user }}",
-        "needsFallback": true,
         "options": {
           "systemMessage": "={{ $json.system }}",
-          "maxIterations": 3
+          "maxIterations": 1
         }
       },
       "onError": "continueRegularOutput"
@@ -163,7 +162,8 @@
         },
         "responsesApiEnabled": false,
         "options": {
-          "timeout": 300000
+          "timeout": 20000,
+          "maxRetries": 0
         }
       },
       "credentials": {
@@ -171,45 +171,7 @@
           "id": "@@cred:llm@@",
           "name": "Syndex AI gateway (/v1)"
         }
-      },
-      "retryOnFail": true
-    },
-    {
-      "id": "6496de08-5eff-50a4-a867-802a69bd4f48",
-      "name": "Fallback LLM",
-      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
-      "typeVersion": 1.3,
-      "position": [
-        900,
-        320
-      ],
-      "parameters": {
-        "model": {
-          "__rl": true,
-          "value": "currentmodel",
-          "mode": "list",
-          "cachedResultName": "currentmodel"
-        },
-        "responsesApiEnabled": false,
-        "options": {}
-      },
-      "credentials": {
-        "openAiApi": {
-          "id": "@@cred:llm-direct@@",
-          "name": "LLM direct"
-        }
       }
-    },
-    {
-      "id": "2d32a1b6-ceb0-59ac-a6c6-e69ecda17d58",
-      "name": "Think",
-      "type": "@n8n/n8n-nodes-langchain.toolThink",
-      "typeVersion": 1.1,
-      "position": [
-        1020,
-        320
-      ],
-      "parameters": {}
     },
     {
       "id": "1360360f-dd39-5f8b-88f8-9d239bb38d06",
@@ -301,28 +263,6 @@
           {
             "node": "Status writer",
             "type": "ai_languageModel",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Fallback LLM": {
-      "ai_languageModel": [
-        [
-          {
-            "node": "Status writer",
-            "type": "ai_languageModel",
-            "index": 1
-          }
-        ]
-      ]
-    },
-    "Think": {
-      "ai_tool": [
-        [
-          {
-            "node": "Status writer",
-            "type": "ai_tool",
             "index": 0
           }
         ]

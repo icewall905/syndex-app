@@ -337,7 +337,7 @@ async function openTheater(slug, id, opt = {}) {
     const b = thBuildSteps(run, TH.graph); TH.steps = b.steps; TH.t0 = b.t0; TH.vb = null;
     const a = agentBy(slug);
     $('#thttl').innerHTML = `${badge(slug)}${TH.live ? `<span class="livebadge" id="thlive"><i></i>${r.live ? 'LIVE' : 'finished'}</span>` : ''}<span class="tr">${esc((run.trigger || 'run #' + id).slice(0, 90))}</span>
-      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}<a href="${esc(n8nHref(`/workflow/${r.workflow_id || a.workflow_id || ''}/executions/${id}`))}" target="_blank" rel="noopener">n8n #${esc(id)}</a></span>`;
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}<a href="${esc(n8nHref(`/workflow/${r.workflow_id || a.workflow_id || ''}/executions/${id}`))}" target="_blank" rel="noopener">n8n #${esc(id)}</a></span>${runTimingHTML(run)}`;
     $('#thgraph').innerHTML = TH.graph.nodes.length ? thGraphSVG(TH.graph) + `<div class="thlegend">${ROLES.map(x => `<span style="--c:var(${x[2]})">${x[3]}</span>`).join('')}</div>${run.path ? '' : '<div class="thnote">Collected before step tracing existed: only tool calls replay.</div>'}`
       : '<div class="empty">Workflow graph not collected yet (the hub syncs every 2 min).</div>';
     $('#thscrub').innerHTML = TH.steps.map((s, k) => `<button class="tk k-${s.kind} ${s.ok === false ? 'bad' : ''}" data-k="${k}" title="${esc(thStepIcon(s) + ' ' + (s.kind === 'tool' ? s.node + ': ' + (toolLabel(s.tool).cmd || '').slice(0, 80) : thStepTitle(s)))}${s.t && TH.t0 ? ' · +' + dur((s.t - TH.t0) / 1000) : ''}"></button>`).join('');

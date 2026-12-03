@@ -299,17 +299,26 @@ BEGIN
   IF force THEN n := greatest(n, 1); END IF;
   IF n <= 0 THEN RETURN jsonb_build_object('start', false, 'why', 'daily cap reached'); END IF;
   WITH pick AS (
-    SELECT slug FROM lab_wiki_page
+    SELECT slug, reviewed_at AS previous_reviewed_at FROM lab_wiki_page
      WHERE deleted_at IS NULL AND NOT agent_locked AND length(body) > 0
        AND (reviewed_at IS NULL OR updated_at > reviewed_at OR due_at IS NOT NULL
             OR reviewed_at < now() - make_interval(days => coalesce(lab_setting('wiki.review_after_days')::int, 14)))
      ORDER BY due_at NULLS LAST, reviewed_at NULLS FIRST, updated_at DESC LIMIT n),
-  upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug RETURNING x.*)
+  upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug RETURNING x.*, pick.previous_reviewed_at)
   SELECT jsonb_agg(jsonb_build_object('slug', u.slug, 'title', u.title, 'rev', u.rev, 'tags', to_jsonb(u.tags), 'body', u.body,
            'updated_by', u.updated_by, 'updated_at', u.updated_at, 'due_reason', u.due_reason,
-           'due_change', (SELECT jsonb_build_object('ci', h.entity, 'kind', h.kind, 'at', h.at,
-              'relation', h.evidence->>'kind', 'operation', h.evidence->>'change', 'related_ci', h.evidence->>'parent')
-              FROM lab_cmdb_history h WHERE h.id = u.due_change_id),
+           'changed_cis', CASE WHEN u.due_at IS NOT NULL AND u.previous_reviewed_at IS NOT NULL
+                                    AND u.updated_at <= u.previous_reviewed_at AND NOT 'stub' = ANY(u.tags)
+             THEN (SELECT jsonb_agg(jsonb_build_object('key', h.entity, 'kind', h.kind, 'at', h.at,
+                          'ci', lab_cmdb_node(h.entity)) ORDER BY h.at DESC) FROM (
+                SELECT DISTINCT ON (l.target) substring(l.target FROM 4) AS entity, ch.kind, ch.at
+                FROM lab_wiki_link l JOIN lab_cmdb_history ch
+                  ON ch.entity = substring(l.target FROM 4) OR ch.evidence->>'parent' = substring(l.target FROM 4)
+                WHERE l.from_slug = u.slug AND l.target LIKE 'ci:%' AND ch.at > u.previous_reviewed_at
+                  AND ch.kind IN ('edit', 'relation', 'discovery', 'retired')
+                  AND ch.evidence->>'message' IS DISTINCT FROM 'daily sweep'
+                ORDER BY l.target, ch.at DESC LIMIT 8
+              ) h) END,
            'links', coalesce((SELECT jsonb_agg(l.target) FROM lab_wiki_link l WHERE l.from_slug = u.slug), '[]'))) INTO pages FROM upd u;
   IF pages IS NULL THEN RETURN jsonb_build_object('start', false, 'why', 'every page is checked'); END IF;
   RETURN jsonb_build_object('start', true, 'pages', pages, 'max_steps', coalesce(lab_setting('wiki.max_steps')::int, 15));

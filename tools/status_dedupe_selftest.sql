@@ -8,7 +8,7 @@ DECLARE
   ping text := host || '#ping';
   web text := guest || '#web';
   h1 bigint; h2 bigint; h3 bigint; p bigint; c bigint;
-  s1 bigint; sp bigint; sc bigint; n int;
+  s1 bigint; sp bigint; sc bigint; n int; claim1 text; claim2 text;
 BEGIN
   INSERT INTO lab_status_infra(entity, name) VALUES (host, 'Flap host'), (guest, 'Flap guest');
   INSERT INTO lab_health_check(id, entity, name, kind, spec, hash) VALUES
@@ -21,13 +21,24 @@ BEGIN
   PERFORM lab_status_tick();
   SELECT id INTO s1 FROM lab_status_incident WHERE h1 = ANY(health_incidents);
   IF s1 IS NULL THEN RAISE EXCEPTION 'outage did not open a status incident'; END IF;
-  PERFORM lab_status_write(jsonb_build_array(jsonb_build_object('id', s1, 'title', 'Flap guest is down', 'text', 'Flap guest cannot be reached.')));
+  SELECT wording_claim::text INTO claim1 FROM lab_status_incident WHERE id = s1;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(lab_status_tick()->'pending') entry WHERE entry->>'id' = s1::text)
+  THEN RAISE EXCEPTION 'a second tick claimed the same wording revision'; END IF;
+  PERFORM lab_status_write(jsonb_build_array(jsonb_build_object('id', s1, 'claim', claim1, 'title', 'Flap guest is down', 'text', 'Flap guest cannot be reached.')));
   UPDATE lab_health_incident SET resolved_at = now() WHERE id = h1;
   UPDATE lab_health_state SET status = 'up' WHERE check_id = web;
   PERFORM lab_status_tick();
   IF NOT EXISTS (SELECT 1 FROM lab_status_incident WHERE id = s1 AND state = 'resolved' AND pending = 'resolved')
   THEN RAISE EXCEPTION 'recovery did not resolve the status incident'; END IF;
-  PERFORM lab_status_write(jsonb_build_array(jsonb_build_object('id', s1, 'text', 'Flap guest works again.')));
+  SELECT wording_claim::text INTO claim2 FROM lab_status_incident WHERE id = s1;
+  IF claim2 IS NULL OR claim2 = claim1 OR (lab_status_write(jsonb_build_array(
+    jsonb_build_object('id', s1, 'claim', claim1, 'text', 'This old report is stale.')))->>'written')::int <> 0
+  THEN RAISE EXCEPTION 'an old wording claim could write a new revision'; END IF;
+  UPDATE lab_status_incident SET wording_lease_until = clock_timestamp() - interval '1 second' WHERE id = s1;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(lab_status_tick()->'pending') entry WHERE entry->>'id' = s1::text)
+     OR (lab_status_write(jsonb_build_array(jsonb_build_object('id', s1, 'claim', claim2,
+             'text', 'Flap guest works again.')))->>'written')::int <> 0
+  THEN RAISE EXCEPTION 'an expired rewrite retried or replaced its template'; END IF;
 
   UPDATE lab_health_state SET status = 'down' WHERE check_id = web;
   INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail)

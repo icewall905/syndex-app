@@ -1155,12 +1155,12 @@ CREATE OR REPLACE FUNCTION wazuh_cve_context(p_cve text, p_group bigint) RETURNS
 LANGUAGE plpgsql AS $$
 DECLARE
   g wazuh_alert_group;
-  v_pkg text; v_ver text;
+  v_pkg text; v_ver text; v_ip text;
   v_res wazuh_cve_research;
 BEGIN
   IF coalesce(p_cve, '') !~ '^CVE-[0-9]{4}-[0-9]+$' THEN RETURN '{}'::jsonb; END IF;
   SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
-  SELECT e.raw#>>'{data,vulnerability,package,name}', e.raw#>>'{data,vulnerability,package,version}' INTO v_pkg, v_ver
+  SELECT e.raw#>>'{data,vulnerability,package,name}', e.raw#>>'{data,vulnerability,package,version}', nullif(e.raw#>>'{agent,ip}', '') INTO v_pkg, v_ver, v_ip
     FROM wazuh_alert_event e WHERE e.group_id = p_group ORDER BY e.id DESC LIMIT 1;
   UPDATE wazuh_cve_research SET hits = hits + 1
    WHERE cve = upper(p_cve) AND fetched_at > now() - interval '7 days' RETURNING * INTO v_res;
@@ -1185,7 +1185,7 @@ BEGIN
                  'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'), 'summary', lab_left(o.summary, 300),
                  'recent_observations', CASE WHEN o.analyzed_at > now() - interval '15 minutes'
                    AND NOT EXISTS (SELECT 1 FROM lab_cmdb_history h WHERE h.at > o.analyzed_at
-                     AND (h.entity LIKE 'service:%:' || v_pkg OR h.entity LIKE 'server:%' AND
+                     AND (h.entity LIKE 'service:%:' || v_pkg OR h.entity = 'server:' || coalesce(v_ip, g.agent) OR h.entity LIKE 'server:%' AND
                        h.entity IN (SELECT e.entity FROM lab_cmdb_entity e WHERE e.details->>'name' = g.agent)))
                    THEN (SELECT jsonb_agg(lab_left(value, 350)) FROM
                      (SELECT value FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(o.analysis->'evidence') = 'array'
@@ -1195,6 +1195,8 @@ BEGIN
          WHERE v_pkg IS NOT NULL AND o.id <> p_group AND o.agent = g.agent AND o.rule_id LIKE '235%'
            AND o.description LIKE '% affects ' || v_pkg AND o.analyzed_at > now() - interval '30 days' AND o.summary IS NOT NULL
            AND EXISTS (SELECT 1 FROM wazuh_alert_event e WHERE e.group_id = o.id
-                        AND e.raw#>>'{data,vulnerability,package,version}' = v_ver)
+                        AND e.raw#>>'{data,vulnerability,package,name}' = v_pkg
+                        AND e.raw#>>'{data,vulnerability,package,version}' = v_ver
+                        AND nullif(e.raw#>>'{agent,ip}', '') IS NOT DISTINCT FROM v_ip)
          ORDER BY o.analyzed_at DESC LIMIT 3) s), '[]'::jsonb));
 END $$;

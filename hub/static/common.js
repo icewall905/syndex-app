@@ -190,7 +190,7 @@ function reportError(title, detail = {}) {
 }
 function oops(e, where) {  // call from catch blocks that swallow an error into the UI
   if (!e || e.serverReported || e.message === 'signed out') return;
-  reportError(`${where}: ${e.message || e}`, { stack: String(e.stack || '').slice(0, 2000) });
+  reportError(`${where}: ${e.message || e}`, { stack: String(e.stack || '').slice(0, 2000), request_id: e.requestId || '', view: e.view || '' });
 }
 // One handler for uncaught errors and rejections; one filter decides for both the toast and the report.
 // Noise: ResizeObserver loop warnings, other origins (extensions, CDN scripts, "Script error."), aborted fetches,
@@ -231,7 +231,17 @@ window.addEventListener('unhandledrejection', e => {
 // ---------------------------------------------------------------- API
 async function api(path, body) {
   await siteReady;   // pages render from api() data; SITE is filled by then
-  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
+  const viewName = path.startsWith('/api/lab/view?') ? new URLSearchParams(path.split('?')[1]).get('view') : null;
+  const requestId = viewName && globalThis.crypto?.randomUUID?.().replaceAll('-', '');
+  if (requestId) options.headers = { ...options.headers, 'X-Syndex-Request-Id': requestId };
+  let r;
+  try { r = await fetch(path, options); }
+  catch (error) {
+    error.requestId = requestId;
+    error.view = viewName;
+    throw error;
+  }
   if (r.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash); throw new Error('signed out'); }
   const j = await r.json().catch(() => ({ error: 'bad response' }));
   if (!r.ok || j.error) { const err = new Error(j.error || ('HTTP ' + r.status)); err.serverReported = true; throw err; }
@@ -679,6 +689,27 @@ function stepHTML(t, i, t0, animate) {
       <div class="term"><span class="cmdline">${prompt}<span class="cmd" data-full="${esc(l.cmd)}">${animate ? '' : esc(l.cmd)}</span></span><span class="outp" ${animate ? 'style="display:none"' : ''}>\n<span class="${t.ok ? 'dim' : 'err'}">${esc(out.length > 1400 ? out.slice(0, 1400) + '…' : out)}</span></span></div>
     </div></div>`;
 }
+const RUN_OUTCOMES = { failed: 'Failed', approval: 'Awaiting approval', verified: 'Verified fix',
+  budget: 'Tool budget exhausted', incomplete: 'Incomplete evidence', reported: 'Report delivered', no_work: 'No agent work' };
+function runTimingHTML(run) {
+  const t = run.timing || {};
+  const spans = [['Queue', t.queue_s], ['Evidence', t.evidence_s],
+    ['First decision', t.decision_s], ['After decision', t.after_decision_s]];
+  // A model interval can include gateway wait. Merge overlaps before displaying the total.
+  const calls = (run.models || []).filter(m => Number.isFinite(m.t) && m.ms > 0)
+    .map(m => [m.t, m.t + m.ms]).sort((a, b) => a[0] - b[0]);
+  if (calls.length) {
+    let end = 0, total = 0;
+    for (const [start, stop] of calls) {
+      total += Math.max(0, stop - Math.max(start, end));
+      end = Math.max(end, stop);
+    }
+    spans.push(['Model calls incl. wait', total / 1000]);
+  }
+  const known = spans.filter(([, value]) => Number.isFinite(value) && value >= 0);
+  return known.length ? '<div class="actions small">' + known.map(([name, value]) =>
+    `<span><b>${esc(name)}</b> ${dur(Math.round(value))}</span>`).join('') + '</div>' : '';
+}
 function runHTML(run, extraTop = '') {
   const tools = run.tools || [];
   const t0 = run.at ? new Date(run.at).getTime() : (tools[0] && tools[0].at);
@@ -686,6 +717,7 @@ function runHTML(run, extraTop = '') {
   return `${extraTop}
     <div class="actions">${badge(run.slug)}<span class="st" style="--c:var(${run.status === 'success' ? '--good' : '--critical'})">${esc(run.status)}</span>
       <span class="small mono">${clock(run.at)} · ${dur(run.secs)} · ${run.tool_count} tool calls · ${run.llm_calls} model calls${run.fallback ? ' · fallback model used' : ''}</span></div>
+    ${runTimingHTML(run)}
     ${run.trigger ? `<div class="card"><h2>Trigger</h2><div class="md">${md(run.trigger)}</div></div>` : ''}
     <div class="theaterbtn"><button class="btn primary big" id="play">▶ Open Replay Theater</button><span class="small">Watch the run move through its workflow: every node, model call (with tokens) and command. Step through or play at 0.5–8×.</span></div>
     ${tools.length ? `<div class="card"><h2>Tool calls</h2>

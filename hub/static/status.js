@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DISPLAY_LOCALE = 'da-DK';
-const tz = { timeZone: 'UTC' };
+const tz = { timeZone: 'Europe/Copenhagen' };
 const timeOptions = { ...tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' };
 const when = ts => ts ? new Date(ts).toLocaleString(DISPLAY_LOCALE, { ...timeOptions, day: 'numeric', month: 'short' }) : '';
 function ago(ts) {
@@ -53,10 +53,11 @@ function dur(a, b) {
   const m = Math.max(1, Math.round(((b ? new Date(b) : new Date()) - new Date(a)) / 60000));
   return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} d ${Math.floor(m % 1440 / 60)} h`;
 }
-function incidentWording(update) {
-  // Older recovery copy sometimes contained a clock time opposite the timeline's time zone.
+function incidentText(update) {
+  // Older recovery prose sometimes repeats the timeline in the wrong time zone.
   if (update.state === 'resolved' && /\b\d{1,2}:\d{2}\b/.test(update.text || '')) {
-    return 'This is working normally again.';
+    return update.text.replace(/\s+(?:The (?:service|outage|interruption)|It)\b[^.!?]*?\b\d{1,2}:\d{2}\b[^.!?]*[.!?]?$/i, '')
+      .replace(/\bfrom\s+\d{1,2}:\d{2}[^.!?]*$/i, '').trim() || 'This is working normally again.';
   }
   return update.text;
 }
@@ -70,7 +71,7 @@ function sideIncident(i, open) {
     <div class="body">
       <div class="meta" style="margin-top:12px">Affected: ${esc((i.components || []).join(', '))}</div>
       <div class="progress">${steps.map((s, k) => `<div class="${k <= at ? 'on' : ''}">${s[0].toUpperCase() + s.slice(1)}</div>`).join('')}</div>
-      <div class="tl">${(i.updates || []).map(u => `<div><b>${esc(u.state)}</b><time datetime="${esc(u.at)}">${when(u.at)}</time><p>${esc(incidentWording(u))}</p></div>`).join('')}</div>
+      <div class="tl">${(i.updates || []).map(u => `<div><b>${esc(u.state)}</b><time datetime="${esc(u.at)}">${when(u.at)}</time><p>${esc(incidentText(u))}</p></div>`).join('')}</div>
     </div></details>`;
 }
 function incident(i) {
@@ -80,7 +81,7 @@ function incident(i) {
   return `<article class="inc"><div class="inc-h"><h3>${esc(i.title)}</h3>${pill}</div>
     <div class="meta">${esc((i.components || []).join(', '))} · started ${when(i.started_at)}${i.resolved_at ? ` · resolved ${when(i.resolved_at)}` : ''}</div>
     ${i.state !== 'resolved' ? `<div class="progress">${steps.map((s, k) => `<div class="${k <= at ? 'on' : ''}">${s[0].toUpperCase() + s.slice(1)}</div>`).join('')}</div>` : ''}
-    <div class="tl">${(i.updates || []).map(u => `<div><b>${esc(u.state)}</b><time datetime="${esc(u.at)}">${when(u.at)}</time><p>${esc(incidentWording(u))}</p></div>`).join('')}</div></article>`;
+    <div class="tl">${(i.updates || []).map(u => `<div><b>${esc(u.state)}</b><time datetime="${esc(u.at)}">${when(u.at)}</time><p>${esc(incidentText(u))}</p></div>`).join('')}</div></article>`;
 }
 
 function renderServices() {

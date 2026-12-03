@@ -330,9 +330,39 @@ BEGIN
   RETURN coalesce(i, '{}');
 END $$;
 
+CREATE INDEX IF NOT EXISTS lab_dispatch_exec ON lab_dispatch (exec_id);
+
+CREATE OR REPLACE FUNCTION lab_run_outcome(a lab_activity) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE
+    WHEN a.status IN ('error', 'crashed') THEN 'failed'
+    WHEN a.slug = 'dispatcher' AND EXISTS (
+      SELECT 1 FROM kuma_command k WHERE k.exec_id = a.exec_id AND k.agent = a.slug AND k.status = 'pending'
+    ) THEN 'approval'
+    WHEN EXISTS (
+      SELECT 1 FROM lab_dispatch d WHERE a.slug = 'dispatcher' AND d.exec_id = a.exec_id
+        AND d.status = 'done' AND d.report->>'fix_status' = 'fixed'
+    ) THEN 'verified'
+    WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(a.tools) t WHERE t->>'output' ILIKE '%TOOL BUDGET USED%')
+      THEN 'budget'
+    WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(a.tools) t WHERE t->>'output' ILIKE '%BLOCKED:%')
+      OR (a.agent_ran AND nullif(trim(a.output), '') IS NULL) THEN 'incomplete'
+    WHEN a.agent_ran THEN 'reported'
+    ELSE 'no_work'
+  END;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_timing(e bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('queue_s', extract(epoch FROM d.investigation_started_at - d.created_at),
+    'evidence_s', extract(epoch FROM d.evidence_ready_at - d.investigation_started_at),
+    'decision_s', extract(epoch FROM d.decision_at - d.created_at),
+    'after_decision_s', extract(epoch FROM d.finished_at - d.decision_at))
+  FROM lab_dispatch d WHERE d.exec_id = e ORDER BY d.id DESC LIMIT 1;
+$$;
+
 CREATE OR REPLACE FUNCTION lab_run_row(a lab_activity) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('slug', a.slug, 'id', a.exec_id, 'at', a.started_at,
     'secs', round(extract(epoch FROM a.stopped_at - a.started_at)), 'status', a.status,
+    'outcome', lab_run_outcome(a), 'timing', CASE WHEN a.slug = 'dispatcher' THEN lab_dispatch_timing(a.exec_id) END,
     'trigger', lab_left(a.trigger, 240), 'output', lab_left(a.output, 240), 'tool_count', a.tool_count, 'tool_errors', a.tool_errors,
     'tools_used', (SELECT coalesce(jsonb_agg(DISTINCT t->>'tool'), '[]') FROM jsonb_array_elements(a.tools) t),
     'llm_calls', a.llm_calls, 'fallback', a.fallback, 'error', lab_left(a.error, 300), 'error_node', a.error_node,
@@ -779,6 +809,10 @@ BEGIN
               'Failed', count(*) FILTER (WHERE status IN ('error', 'crashed'))) FROM lab_activity a WHERE a.slug = g.slug)
           END
       ) ORDER BY g.sort) FROM lab_agent g WHERE g.enabled),
+    'outcomes_7d', (SELECT coalesce(jsonb_object_agg(outcome, n), '{}') FROM (
+      SELECT lab_run_outcome(a) AS outcome, count(*) AS n FROM lab_activity a
+      WHERE a.started_at > now() - interval '7 days' GROUP BY 1
+    ) counts),
     'attention', lab_attention(),
     'pending', kuma_pending_plans(),
     'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),
@@ -1170,18 +1204,20 @@ CREATE OR REPLACE FUNCTION lab_history(a jsonb) RETURNS jsonb LANGUAGE sql STABL
                     -- cursor paging ("Load more"): runs older than this run (started_at, exec_id), no cap on how far back
                     nullif(a->>'before_at', '')::timestamptz before_at, coalesce(nullif(a->>'before_id', '')::bigint, 0) before_id),
   base AS (
-    SELECT x.* FROM lab_activity x, p
+    SELECT x AS run, x.* FROM lab_activity x, p
     WHERE (p.slug IS NULL OR x.slug = p.slug)
       AND x.started_at > now() - CASE p.period WHEN '24h' THEN interval '24 hours' WHEN '7d' THEN interval '7 days' WHEN '30d' THEN interval '30 days' ELSE interval '100 years' END
       AND (p.q IS NULL OR lower(coalesce(x.trigger, '') || ' ' || coalesce(x.output, '') || ' ' || coalesce(x.error, '') || ' ' || x.tools::text) LIKE '%' || p.q || '%')),
   diagnostics AS (
-    SELECT b AS run,
+    SELECT b.run,
       EXISTS (SELECT 1 FROM jsonb_array_elements(b.tools) t WHERE t->>'output' ~* '^BLOCKED:') AS guard_denied,
       EXISTS (SELECT 1 FROM jsonb_array_elements(b.tools) t WHERE t->>'output' ~* 'TOOL BUDGET USED') AS budget_used,
       coalesce(b.output ~* 'did not pass its verification|verification failed|plan verifier failed', false) AS verification_failed
     FROM base b),
   f AS (
     SELECT (b.run).* FROM diagnostics b, p WHERE CASE p.f WHEN 'guard' THEN guard_denied
+      WHEN 'verified' THEN lab_run_outcome(b.run) = p.f WHEN 'approval' THEN lab_run_outcome(b.run) = p.f
+      WHEN 'incomplete' THEN lab_run_outcome(b.run) = p.f
       WHEN 'budget' THEN budget_used WHEN 'verification' THEN verification_failed WHEN 'failed' THEN (b.run).status IN ('error', 'crashed') WHEN 'tools' THEN (b.run).tool_count > 0
       WHEN 'ssh' THEN (b.run).tools::text ILIKE '%ssh%' WHEN 'fallback' THEN (b.run).fallback WHEN 'llm' THEN (b.run).llm_calls > 0 OR (b.run).tool_count > 0 WHEN 'open' THEN (b.run).status IN ('error', 'crashed') AND (b.run).ack_at IS NULL ELSE true END)
   SELECT jsonb_build_object('ok', true,

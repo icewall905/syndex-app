@@ -98,7 +98,7 @@ function render() {
     ['Tool calls · 30 d', num(tools30), num(ssh) + ' were shell commands', false, '/history.html#period=30d&f=tools'],
     ['Tokens on local GPU · 30 d', tk.in ? (tk.in + tk.out >= 1e6 ? decimal((tk.in + tk.out) / 1e6, 1) + 'M' : num(tk.in + tk.out)) : '–', tk.model_secs ? `${num(tk.calls)} model calls · ≈${Math.round(tk.out / tk.model_secs * 1) || '–'} tok/s written` : 'counting (backfill running)', false, '/history.html#period=30d&f=llm'],
     ['Workflow success', all ? num(ok / all, { style: 'percent' }) : '–', num(all) + ' executions, 30 d', false, '/history.html#period=30d&f=failed'],
-    ['Fallback model used', num(sum('fallback_7d')), 'runs in 7 d (primary down)', false, '/history.html#f=fallback'],
+    ['Fallback model used', num(sum('fallback_7d')), 'runs in 7 d', false, '/history.html#f=fallback'],
   ];
   const metricCards = rows => rows.map(([l, v, n, alert, href]) => `<a class="kpi ${alert ? 'alert' : ''}" href="${href}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
 
@@ -110,6 +110,11 @@ function render() {
     metrics.push(['Recovered · 7 d', num(recovery.recovered), `${num(recovery.without_approval)} without Dispatcher approval · ${median}`, false, '/service-health.html']);
   }
   if (changed('key metrics', [needs, online, runs, success])) $('#kpis').innerHTML = metricCards([needs, online, runs, success]);
+  if (changed('run outcomes', [d.outcomes_7d, pend.length])) {
+    const target = $('#run-outcomes');
+    if (target) target.innerHTML = ['verified', 'approval', 'budget', 'incomplete', 'failed'].map(key =>
+      `<a class="tag" href="${key === 'approval' ? '#approvals' : '/history.html#period=7d&f=' + key}">${esc(RUN_OUTCOMES[key])} <b>${num(key === 'approval' ? pend.length : d.outcomes_7d?.[key] || 0)}</b></a>`).join('');
+  }
   if (changed('extra metrics', [tools, tokens, fallback, recovery])) $('#more-kpis').innerHTML = metricCards([tools, tokens, fallback, ...metrics.slice(7)]);
 
   // agent cards
