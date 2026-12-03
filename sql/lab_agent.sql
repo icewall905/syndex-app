@@ -972,6 +972,40 @@ BEGIN
   RETURN out;
 END $$;
 
+-- Close an Overseer (INC-O-<n>) or stand-alone Dispatcher (INC-D-<n>) case by hand.
+-- Their status comes from the agent's fix_status (lab_case_status, sql/incidents.sql) and the incident view selects
+-- NULL for snoozed_until on both sources, so a case the agent handed back as needs_human has no exit at all: it stays
+-- needs_action forever. This records the operator's verdict beside the agent report instead of replacing it, and the
+-- incident view then shows the case as resolved.
+CREATE OR REPLACE FUNCTION lab_case_close(p_ticket text, p_verdict text, p_note text, p_who text DEFAULT 'operator')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE m text[]; k text; cid bigint; n int;
+        ev jsonb := jsonb_build_object('at', now(), 'by', p_who, 'verdict', p_verdict,
+                                       'note', left(coalesce(p_note, ''), 2000));
+BEGIN
+  m := regexp_match(btrim(upper(coalesce(p_ticket, ''))), '^INC-([OD])-([0-9]{1,18})$');
+  IF m IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'ticket must look like INC-O-123 or INC-D-123'); END IF;
+  IF p_verdict NOT IN ('fixed', 'not_needed', 'resolved') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'verdict is fixed, not_needed or resolved');
+  END IF;
+  IF length(btrim(coalesce(p_note, ''))) < 20 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'note required: say what you checked and what you saw');
+  END IF;
+  k := m[1]; cid := m[2]::bigint;
+  IF k = 'O' THEN
+    UPDATE lab_overseer SET status = 'done', finished_at = coalesce(finished_at, now()),
+           report = coalesce(report, '{}') || jsonb_build_object('fix_status', p_verdict, 'operator_close', ev)
+     WHERE id = cid AND status <> 'running';
+  ELSE
+    UPDATE lab_dispatch SET status = 'done', finished_at = coalesce(finished_at, now()),
+           report = coalesce(report, '{}') || jsonb_build_object('fix_status', p_verdict, 'operator_close', ev)
+     WHERE id = cid AND status <> 'running';
+  END IF;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  IF n = 0 THEN RETURN jsonb_build_object('ok', false, 'error', 'no such case, or it is still running'); END IF;
+  RETURN jsonb_build_object('ok', true, 'ticket', 'INC-' || k || '-' || cid);
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_action(tok text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE act text := a->>'action'; s text := a->>'slug'; e bigint := CASE WHEN a->>'id' ~ '^[0-9]{1,18}$' THEN (a->>'id')::bigint END; n int; r lab_activity;   -- health_* ids are text (<entity>#<name>)
 BEGIN
@@ -980,6 +1014,9 @@ BEGIN
   ELSIF left(act, 7) = 'health_' THEN RETURN lab_health_action(a);   -- sql/health.sql
   ELSIF left(act, 6) = 'patch_' THEN RETURN lab_patch_action(a);     -- sql/patching.sql
   ELSIF left(act, 5) = 'wiki_' THEN RETURN lab_wiki_action(a);       -- sql/wiki.sql
+  ELSIF act = 'case_close' THEN
+    RETURN lab_case_close(a->>'ticket', coalesce(a->>'verdict', 'resolved'), a->>'note',
+                          coalesce(a->>'who', a->>'by', 'operator'));
   ELSIF act = 'history' THEN
     RETURN lab_history(a);
   ELSIF act = 'run' THEN

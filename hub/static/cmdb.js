@@ -1252,6 +1252,10 @@ CM.views.incident = async (el, params) => {
       return;
     }
     const r = d.incident, rel = d.related || {}, src = cmIncSrc(r);
+    // Overseer and Dispatcher cases have no follow-up field: their status comes from the agent's fix_status, so a case
+    // handed back as needs_human can only be settled by hand (sql/lab_agent.sql lab_case_close).
+    const closable = ['overseer', 'dispatch'].includes(r.source)
+      && ['needs_action', 'agent_error', 'not_investigated', 'agent_report'].includes(r.status);
     const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
     const det = d.detail || {}, hi = det.incident, chk = det.check, st = det.state;
     const end = hi?.resolved_at || det.group?.resolved_at;
@@ -1290,7 +1294,8 @@ CM.views.incident = async (el, params) => {
         <div class="cm-btns" style="margin-top:10px">${hk ? `<a class="btn sm ghost" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')} Blast at that time</a>` : ''}
           <a class="btn sm ghost" href="${esc(cmHref('incidents', { around: r.ticket }))}">Nearby incidents (${num((rel.nearby || []).length)})</a>
           ${onlyRun ? `<a class="btn sm ghost" href="${esc(onlyRun)}">Dispatcher run #${esc(dispatches[0].exec_id)}</a>`
-            : dispatches.length ? `<button class="btn sm ghost" type="button" data-dispatch-history>Dispatcher history (${num(dispatches.length)})</button>` : ''}</div></section>
+            : dispatches.length ? `<button class="btn sm ghost" type="button" data-dispatch-history>Dispatcher history (${num(dispatches.length)})</button>` : ''}
+          ${closable ? `<button class="btn sm ghost" type="button" data-case-close>Close case</button>` : ''}</div></section>
       ${sec(`Timeline <span class="cm-muted" style="font-weight:400">${num((d.timeline || []).length)} events</span>`, (d.timeline || []).length ? `<div class="cm-timeline">${d.timeline.map(cmIncEvent).join('')}</div>` : '<p class="cm-muted" style="margin:0">No events.</p>')}
       ${sec('Dispatcher history', dispatchRows ? `<div class="cm-rel-group" data-dispatch-list tabindex="-1">${dispatchRows}</div>` : '')}
       ${sec('Parent incident', rel.parent ? `<p class="cm-muted" style="margin:0 0 6px;font-size:12.5px">This check runs on something that was already down, so it is shown under that incident.</p>` + cmIncList(rel.parent) : '')}
@@ -1308,6 +1313,17 @@ CM.views.incident = async (el, params) => {
       const list = el.querySelector('[data-dispatch-list]');
       list.focus({ preventScroll: true });
       list.scrollIntoView({ block: 'nearest' });
+    });
+    el.querySelector('[data-case-close]')?.addEventListener('click', async e => {
+      const b = e.currentTarget;
+      const note = prompt(`What did you check, and why is ${r.ticket} done?`, '') || '';
+      if (note.trim().length < 20) return toast('Write at least 20 characters of evidence', { err: true });
+      b.disabled = true;
+      try {
+        await cmAct({ action: 'case_close', ticket: r.ticket, verdict: 'resolved', note: note.trim() });
+        toast(`${r.ticket} closed`);
+        cur = ''; await load({ ...p, t: r.ticket });
+      } catch (err) { b.disabled = false; toast(err.message || String(err), { err: true }); }
     });
   }
   await load(params);

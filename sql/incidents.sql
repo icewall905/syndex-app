@@ -387,6 +387,12 @@ BEGIN
               'text', coalesce(nullif(oc.report->>'summary', ''), oc.status), 'status', oc.status, 'fix_status', oc.report->>'fix_status',
               'slug', 'overseer', 'exec_id', oc.exec_id));
     END IF;
+    IF oc.report ? 'operator_close' THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', oc.report#>>'{operator_close,at}', 'kind', 'resolved',
+              'actor', coalesce(nullif(oc.report#>>'{operator_close,by}', ''), 'operator'),
+              'text', 'Closed by hand: ' || coalesce(oc.report#>>'{operator_close,note}', '') ||
+                      ' (verdict ' || coalesce(oc.report->>'fix_status', '?') || ')'));
+    END IF;
     rel := jsonb_build_object('same_case', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.opened_at DESC) FROM (
              SELECT i.* FROM lab_overseer x JOIN lab_incidents i ON i.ticket = 'INC-O-' || x.id
              WHERE x.fingerprint = oc.fingerprint AND x.id <> oc.id ORDER BY x.first_at DESC LIMIT 10) i));
@@ -396,6 +402,12 @@ BEGIN
     detail := (SELECT jsonb_build_object('dispatch', to_jsonb(d) - 'report', 'report', d.report) FROM lab_dispatch d WHERE d.id = sid);
     ev := ev || jsonb_build_array(jsonb_build_object('at', detail #>> '{dispatch,created_at}', 'kind', 'opened', 'actor', 'Send agent',
             'text', coalesce(detail #>> '{dispatch,title}', detail #>> '{dispatch,ref}')));
+    IF detail #>> '{report,operator_close,at}' IS NOT NULL THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', detail #>> '{report,operator_close,at}', 'kind', 'resolved',
+              'actor', coalesce(nullif(detail #>> '{report,operator_close,by}', ''), 'operator'),
+              'text', 'Closed by hand: ' || coalesce(detail #>> '{report,operator_close,note}', '') ||
+                      ' (verdict ' || coalesce(detail #>> '{report,fix_status}', '?') || ')'));
+    END IF;
     rel := jsonb_build_object('same_target', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.updated_at DESC) FROM (
              SELECT i.* FROM lab_incidents i WHERE i.target = detail #>> '{dispatch,ref}' AND i.ticket <> tk
              ORDER BY i.updated_at DESC LIMIT 10) i));

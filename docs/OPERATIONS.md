@@ -559,7 +559,9 @@ guest/node, containers, restart/log commands, code location), `cmdb_summary`, `c
 `overseer`, `audit_log`, `infra_health` (feed summary with freshness; `kind=units|guests|storage|checks`),
 `containers` (derived health across hosts, default only restarting/unhealthy/exited with an error), `routes` (Traefik
 router → backend → CMDB CI → health check). Write tools: `incident_note` (tagged `[coding agent token:<name>]`),
-`incident_resolve` (only items in likely_resolved, evidence required), `reanalyze`, `ack_run`, `dispatch`,
+`incident_resolve` (only items in likely_resolved, evidence required), `incident_close` (settle an `INC-O`/`INC-D`
+case the agent handed back as `needs_human`; those sources have no follow-up field, so this is the only way to clear
+one, and the verdict is stored beside the agent report), `reanalyze`, `ack_run`, `dispatch`,
 `wazuh_close`, `howto_note`. Brief, sections, health and changes are SQL (`sql/agent_api.sql`: `lab_mcp_items()`,
 `lab_mcp_brief()`, `lab_mcp_health()`, `lab_mcp_changes()`, `lab_mcp_infra()`, `lab_mcp_containers()`,
 `lab_mcp_routes()`, reached as `lab_view('mcp_*')`; `lab_view` itself lives there too).

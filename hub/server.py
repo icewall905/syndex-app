@@ -1671,6 +1671,11 @@ MCP_TOOLS = [
     ("incident_resolve", "Close an incident you verified is fine. Only for items lab_brief lists under likely_resolved; evidence (what you "
      "checked on the host and saw) is required and stored with it. Wazuh: resolve the group; Kuma: acknowledge the run.",
      _o(ticket=S, evidence=S) | {"required": ["ticket", "evidence"]}, True),
+    ("incident_close", "Settle a case the agent handed back as needs_human: INC-O-<n> (Overseer) or INC-D-<n> (stand-alone Dispatcher). "
+     "Those sources have no follow-up field, so this is the only way an operator can clear one. verdict is resolved (default), fixed or "
+     "not_needed; note (what you checked) is required and stored beside the agent report, not instead of it. Refused while the case runs.",
+     _o(ticket=S, verdict=S | {"description": "resolved (default), fixed or not_needed"},
+        note=S | {"description": "what you checked and what you saw"}) | {"required": ["ticket", "note"]}, True),
     ("reanalyze", "Ask the built-in agent to look again. Wazuh: re-analysis of the group; Kuma: send the Dispatcher to the run.",
      _o(ticket=S, note=S, force=B | {"description": "Wazuh: analyse again even if the last analysis is under 30 min old"})
      | {"required": ["ticket"]}, True),
@@ -2004,6 +2009,10 @@ def mcp_call(name, a, me):
         if not mon:
             raise ValueError(f"no Kuma run {n}")
         return lab_act({"action": "kuma_add_note", "monitor": mon, "id": n, "body": note, "by": me})
+    if name == "incident_close":
+        _ticket(a["ticket"], "OD")   # INC-O / INC-D only: Wazuh and Kuma keep their own close paths
+        return lab_act({"action": "case_close", "ticket": a["ticket"], "verdict": a.get("verdict") or "resolved",
+                        "note": f"{tag} {a['note']}", "who": me})
     if name == "incident_resolve":
         src, n = _ticket(a["ticket"])
         ev = str(a.get("evidence") or "").strip()

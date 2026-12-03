@@ -22,4 +22,5 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_dedupe_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/readiness_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/incident_detail_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/incident_timeline_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/case_close_selftest.sql
 echo "sql_selftest: $(echo $FILES | wc -w) files apply cleanly to an empty database"
