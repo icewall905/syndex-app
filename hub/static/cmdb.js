@@ -590,7 +590,6 @@ async function cmLoadResourceAlerts(box, agent) {
   };
   box.querySelectorAll('[data-mute]').forEach(b => b.onclick = () => {
     const r = firing[b.dataset.mute];
-    if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = 'Click again to mute'; return; }
     send(b, { op: 'mute', alert: r.alert, labels: r.labels }, `Muted ${r.name}; the check clears on its next run`);
   });
   box.querySelectorAll('[data-unmute]').forEach(b => b.onclick = () => {
