@@ -238,7 +238,7 @@ DECLARE
   src text; sid bigint; slug text;
   inc jsonb; detail jsonb := '{}'; ev jsonb := '[]'; rel jsonb := '{}';
   disp jsonb; execs bigint[];
-  h lab_health_incident; g wazuh_alert_group; k kuma_agent_run; o lab_overseer;
+  h lab_health_incident; g wazuh_alert_group; k kuma_agent_run; oc lab_overseer;
 BEGIN
   IF tk !~ '^INC-[KWHOD]-[0-9]{1,18}$' THEN RETURN jsonb_build_object('ok', false, 'error', 'not a ticket'); END IF;
   src := CASE substr(tk, 5, 1) WHEN 'K' THEN 'kuma' WHEN 'W' THEN 'wazuh' WHEN 'O' THEN 'overseer'
@@ -313,30 +313,30 @@ BEGIN
                         ORDER BY o.last_seen DESC LIMIT 15) i));
 
   ELSIF src = 'overseer' THEN
-    SELECT * INTO o FROM lab_overseer WHERE id = sid;
+    SELECT * INTO oc FROM lab_overseer WHERE id = sid;
     slug := 'overseer';
-    detail := jsonb_build_object('case', to_jsonb(o));
-    ev := ev || jsonb_build_array(jsonb_build_object('at', o.first_at, 'kind', 'opened',
-            'actor', CASE o.source WHEN 'cmdb' THEN 'CMDB patrol' ELSE 'Syndex ' || o.source END, 'text', o.title));
-    IF o.hits > 1 THEN ev := ev || jsonb_build_array(jsonb_build_object('at', o.last_at, 'kind', 'update',
-            'text', 'Seen ' || o.hits || ' times, last here')); END IF;
-    IF o.status = 'skipped' THEN
-      ev := ev || jsonb_build_array(jsonb_build_object('at', coalesce(o.finished_at, o.first_at), 'kind', 'status', 'actor', 'Overseer',
-              'text', 'Not investigated: ' || coalesce(o.why, 'skipped')));
-    ELSIF o.exec_id IS NOT NULL THEN
-      ev := ev || jsonb_build_array(jsonb_build_object('at', o.first_at, 'kind', 'investigation', 'actor', 'Overseer',
-              'text', 'Investigation started', 'slug', 'overseer', 'exec_id', o.exec_id,
-              'replay', o.status = 'running' OR lab_replay_ok('overseer', o.exec_id::text)));
-      execs := coalesce(execs, '{}') || o.exec_id;
+    detail := jsonb_build_object('case', to_jsonb(oc));
+    ev := ev || jsonb_build_array(jsonb_build_object('at', oc.first_at, 'kind', 'opened',
+            'actor', CASE oc.source WHEN 'cmdb' THEN 'CMDB patrol' ELSE 'Syndex ' || oc.source END, 'text', oc.title));
+    IF oc.hits > 1 THEN ev := ev || jsonb_build_array(jsonb_build_object('at', oc.last_at, 'kind', 'update',
+            'text', 'Seen ' || oc.hits || ' times, last here')); END IF;
+    IF oc.status = 'skipped' THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', coalesce(oc.finished_at, oc.first_at), 'kind', 'status', 'actor', 'Overseer',
+              'text', 'Not investigated: ' || coalesce(oc.why, 'skipped')));
+    ELSIF oc.exec_id IS NOT NULL THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', oc.first_at, 'kind', 'investigation', 'actor', 'Overseer',
+              'text', 'Investigation started', 'slug', 'overseer', 'exec_id', oc.exec_id,
+              'replay', oc.status = 'running' OR lab_replay_ok('overseer', oc.exec_id::text)));
+      execs := coalesce(execs, '{}') || oc.exec_id;
     END IF;
-    IF o.finished_at IS NOT NULL AND o.status <> 'skipped' THEN
-      ev := ev || jsonb_build_array(jsonb_build_object('at', o.finished_at, 'kind', 'analysis', 'actor', 'Overseer',
-              'text', coalesce(nullif(o.report->>'summary', ''), o.status), 'status', o.status, 'fix_status', o.report->>'fix_status',
-              'slug', 'overseer', 'exec_id', o.exec_id));
+    IF oc.finished_at IS NOT NULL AND oc.status <> 'skipped' THEN
+      ev := ev || jsonb_build_array(jsonb_build_object('at', oc.finished_at, 'kind', 'analysis', 'actor', 'Overseer',
+              'text', coalesce(nullif(oc.report->>'summary', ''), oc.status), 'status', oc.status, 'fix_status', oc.report->>'fix_status',
+              'slug', 'overseer', 'exec_id', oc.exec_id));
     END IF;
     rel := jsonb_build_object('same_case', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.opened_at DESC) FROM (
              SELECT i.* FROM lab_overseer x JOIN lab_incidents i ON i.ticket = 'INC-O-' || x.id
-             WHERE x.fingerprint = o.fingerprint AND x.id <> o.id ORDER BY x.first_at DESC LIMIT 10) i));
+             WHERE x.fingerprint = oc.fingerprint AND x.id <> oc.id ORDER BY x.first_at DESC LIMIT 10) i));
 
   ELSIF src = 'dispatch' THEN
     slug := 'dispatcher';

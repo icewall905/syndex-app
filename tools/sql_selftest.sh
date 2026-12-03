@@ -16,4 +16,5 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_suspension_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatcher_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/readiness_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/incident_detail_selftest.sql
 echo "sql_selftest: $(echo $FILES | wc -w) files apply cleanly to an empty database"
