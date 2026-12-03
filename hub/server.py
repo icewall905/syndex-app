@@ -409,6 +409,47 @@ def operator_overview(qs, fresh):
     return json.dumps(dict(data, snapshot_age_seconds=max(0, round(time.time() - saved_at)))).encode()
 
 
+STATUS_REFRESH_SECONDS = 30
+STATUS_SNAPSHOT_FILE = os.path.join(os.path.dirname(USERS_FILE), "status-snapshot.json")
+_status_snapshot = None
+
+
+def validate_status_snapshot(body):
+    status = json.loads(body)
+    if not (isinstance(status, dict) and status.get("overall") in ("ok", "partial", "major")
+            and isinstance(status.get("generated"), str) and isinstance(status.get("components"), list)
+            and isinstance(status.get("incidents"), list)):
+        raise ValueError("invalid public status snapshot")
+    return body
+
+
+def load_status_snapshot():
+    global _status_snapshot
+    try:
+        with open(STATUS_SNAPSHOT_FILE, "rb") as f:
+            _status_snapshot = validate_status_snapshot(f.read())
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        print(f"loading status snapshot: {e}", file=sys.stderr, flush=True)
+
+
+def status_poll():
+    global _status_snapshot
+    while True:
+        try:
+            body = n8n("labagent-view?view=status", headers={"X-Lab-Token": LAB_TOKEN})
+            _status_snapshot = validate_status_snapshot(body)
+            os.makedirs(os.path.dirname(os.path.abspath(STATUS_SNAPSHOT_FILE)), exist_ok=True)
+            tmp = STATUS_SNAPSHOT_FILE + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(body)
+            os.replace(tmp, STATUS_SNAPSHOT_FILE)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            print(f"refreshing status snapshot: {e}", file=sys.stderr, flush=True)
+        time.sleep(STATUS_REFRESH_SECONDS)
+
+
 def cached(key, fresh, fetch):
     with _lock:
         cache = _cache
@@ -2705,11 +2746,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.resource_metrics_health(spath, alerts=True)
         if (self.headers.get("Host") or "").split(":")[0].lower().startswith("status.") or spath in STATUS_PUBLIC:
             if spath == "/api/status":
-                try:
-                    out = cached("status", False, lambda: n8n("labagent-view?view=status", headers={"X-Lab-Token": LAB_TOKEN}))
-                except (urllib.error.URLError, OSError):
-                    return self.send_json(502, b'{"error":"status unavailable"}')
-                return self.send_json(200, out)
+                out = _status_snapshot
+                if out is None:
+                    return self.send_json(503, b'{"error":"status unavailable"}')
+                return self.send_json(200, out, compress=True)
             if spath in ("/", "/index.html"):
                 self.path = "/status.html"
             elif spath not in STATUS_PUBLIC:
@@ -3154,5 +3194,7 @@ if __name__ == "__main__":
             print("server.py token list | create <name> read|write | revoke <name>")
         sys.exit(0)
     httpd = ThreadingHTTPServer(("0.0.0.0", int(site("hub.port", 9457))), Handler)
+    load_status_snapshot()
+    threading.Thread(target=status_poll, daemon=True, name="public-status").start()
     threading.Thread(target=ntfy_poll, daemon=True, name="ntfy-inbox").start()
     httpd.serve_forever()

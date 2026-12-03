@@ -18,31 +18,40 @@ const ICON = {
 ICON.unknown = ICON.major;
 const HERO = { ok: 'var(--ok)', partial: 'var(--warn)', major: 'var(--bad)', unknown: 'var(--muted)' };
 let DATA = null;
+let days = [];
+let loading = false;
+let refreshTimer;
 
+function recentDays() {
+  return Array.from({ length: 30 }, (_, index) => {
+    const i = 29 - index;
+    const day = new Date(Date.now() - i * 86400000);
+    return { key: day.toLocaleDateString('en-CA', tz),
+      label: day.toLocaleDateString(DISPLAY_LOCALE, { ...tz, day: 'numeric', month: 'short' }) };
+  });
+}
 function strip(up) {
   const by = Object.fromEntries((up || []).map(u => [u.d, u.pct]));
-  let cells = '';
-  for (let i = 29; i >= 0; i--) {
-    const day = new Date(Date.now() - i * 86400000);
-    const p = by[day.toLocaleDateString('en-CA', tz)];
-    cells += `<i class="${p == null ? '' : p >= 99.5 ? 'g' : p >= 95 ? 'w' : 'b'}" title="${day.toLocaleDateString(DISPLAY_LOCALE, { ...tz, day: 'numeric', month: 'short' })}: ${p == null ? 'no data' : fmtPct(Number(p))}"></i>`;
-  }
+  return days.map(({ key, label }) => {
+    const p = by[key];
+    return `<i class="${p == null ? '' : p >= 99.5 ? 'g' : p >= 95 ? 'w' : 'b'}" title="${label}: ${p == null ? 'no data' : fmtPct(Number(p))}"></i>`;
+  }).join('');
+}
+function averageUptime(up) {
   const known = (up || []).filter(u => u.pct != null);
-  return { cells, avg: known.length ? known.reduce((s, u) => s + Number(u.pct), 0) / known.length : null };
+  return known.length ? known.reduce((s, u) => s + Number(u.pct), 0) / known.length : null;
 }
 const fmtPct = a => a == null ? '—' : (a >= 99.995 ? 1 : a / 100).toLocaleString(DISPLAY_LOCALE, {
   style: 'percent', minimumFractionDigits: a >= 99.995 ? 0 : 2, maximumFractionDigits: 2
 });
 
 function row(c) {
-  const s = strip(c.uptime);
   const name = c.host ? `<a href="https://${esc(c.host)}" target="_blank" rel="noopener">${esc(c.name)}</a>` : esc(c.name);
-  const right = c.status === 'up' ? fmtPct(s.avg) : c.status === 'down' ? 'Down' : 'Slow';
-  return `<div class="row ${esc(c.status)}"><span class="dot ${esc(c.status)}"></span><span class="nm">${name}</span><span class="pct">${right}</span><div class="strip">${s.cells}</div></div>`;
+  const right = c.status === 'up' ? fmtPct(averageUptime(c.uptime)) : c.status === 'down' ? 'Down' : 'Slow';
+  return `<div class="row ${esc(c.status)}"><span class="dot ${esc(c.status)}"></span><span class="nm">${name}</span><span class="pct">${right}</span><div class="strip">${strip(c.uptime)}</div></div>`;
 }
 function chip(c) {
-  const s = strip(c.uptime);
-  return `<div class="chip ${esc(c.status)}"><span class="dot ${esc(c.status)}"></span><span class="nm">${esc(c.name)}</span><span class="st">${c.status === 'up' ? fmtPct(s.avg) : c.status === 'down' ? 'Down' : 'Slow'}</span></div>`;
+  return `<div class="chip ${esc(c.status)}"><span class="dot ${esc(c.status)}"></span><span class="nm">${esc(c.name)}</span><span class="st">${c.status === 'up' ? fmtPct(averageUptime(c.uptime)) : c.status === 'down' ? 'Down' : c.status === 'degraded' ? 'Slow' : 'Unknown'}</span></div>`;
 }
 function issue(c) {
   return `<div class="issue ${esc(c.status)}"><span class="dot ${esc(c.status)}"></span><div><div class="nm">${esc(c.name)}</div>
@@ -94,15 +103,19 @@ function renderServices() {
 
 function render(d) {
   DATA = d;
+  days = recentDays();
+  const generated = new Date(d.generated);
+  const stale = Date.now() - generated.getTime() > 120000;
   const comps = d.components || [];
   const bad = comps.filter(c => c.status === 'down' || c.status === 'degraded');
   const head = { ok: 'All systems operational', partial: bad.length === 1 ? `${bad[0].name} is having trouble` : 'Some services are having trouble', major: 'Major outage in progress' }[d.overall] || 'Status unknown';
   document.documentElement.style.setProperty('--hero', HERO[d.overall] || HERO.unknown);
   $('#heroicon').innerHTML = ICON[d.overall] || ICON.unknown;
   $('#headline').textContent = head;
-  $('#sub').textContent = d.overall === 'ok' ? 'Everything is up and answering normally.'
+  $('#sub').textContent = stale ? 'Showing the last available status. Updates are delayed.'
+    : d.overall === 'ok' ? 'Everything is up and answering normally.'
     : `${bad.length} of ${comps.length} ${bad.length === 1 ? 'is' : 'are'} affected right now. Everything else is working.`;
-  const ups = comps.map(c => strip(c.uptime).avg).filter(a => a != null);
+  const ups = comps.map(c => averageUptime(c.uptime)).filter(a => a != null);
   const avg = ups.length ? ups.reduce((a, b) => a + b, 0) / ups.length : null;
   $('#stats').innerHTML = `<div><b>${comps.length - bad.length}/${comps.length}</b><span>operational</span></div><div><b>${fmtPct(avg)}</b><span>30-day uptime</span></div>`;
   $('#issues').hidden = !bad.length; $('#issuelist').innerHTML = bad.map(issue).join('');
@@ -114,11 +127,15 @@ function render(d) {
   const inc = (d.incidents || []).slice().sort((a, b) => (a.state === 'resolved') - (b.state === 'resolved') || new Date(b.started_at) - new Date(a.started_at));
   $('#incidents').innerHTML = inc.length ? inc.map((i, k) => sideIncident(i, first ? (i.state !== 'resolved' || k === 0) : openSet.has(String(i.id)))
     .replace('<details ', `<details data-id="${i.id}" `)).join('') : '<div class="side-empty">No incidents yet. When something breaks, the Status agent posts it here.</div>';
-  $('#upd span').textContent = 'Updated ' + new Date(d.generated).toLocaleTimeString(DISPLAY_LOCALE, timeOptions);
+  $('#upd span').textContent = (stale ? 'Last updated ' + when(d.generated)
+    : 'Updated ' + generated.toLocaleTimeString(DISPLAY_LOCALE, timeOptions));
   document.title = (d.overall === 'ok' ? '' : '● ') + 'Status · example.net';
 }
 
 async function load() {
+  if (loading) return;
+  loading = true;
+  clearTimeout(refreshTimer);
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -128,9 +145,11 @@ async function load() {
     $('#heroicon').innerHTML = ICON.unknown;
     $('#headline').textContent = 'Status is unavailable right now';
     $('#sub').textContent = `The status service did not answer (${e.message}). Retrying shortly.`;
+  } finally {
+    loading = false;
+    refreshTimer = setTimeout(() => { if (!document.hidden) load(); }, DATA ? 30000 : 5000);
   }
 }
 $('#q').addEventListener('input', () => DATA && renderServices());
 load();
-setInterval(() => { if (!document.hidden) load(); }, 30000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
