@@ -2,6 +2,7 @@ package dk.tdgs.agents.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,10 +10,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.QueryStats
 import androidx.compose.material.icons.outlined.SensorsOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -48,6 +52,7 @@ import dk.tdgs.agents.data.MetricChoice
 import dk.tdgs.agents.data.MetricSeries
 import dk.tdgs.agents.data.fmtMetric
 import dk.tdgs.agents.data.niceTicks
+import dk.tdgs.agents.data.parseHostMetricCatalog
 import dk.tdgs.agents.data.parseMetricAgents
 import dk.tdgs.agents.data.parseMetricSeries
 import java.net.URLEncoder
@@ -94,12 +99,7 @@ fun MetricsScreen(vm: AppVm, modifier: Modifier = Modifier) {
                 ParChips(METRIC_CHOICES.map { Triple(it.key, it.label, null) }, metric) { metric = it; shown = 12 }
             }
         }
-        item(key = "window") {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                val w = listOf("1h" to "Last hour", "24h" to "Last day", "7d" to "Last week")
-                w.forEachIndexed { i, (k, l) -> SegmentedButton(selected = window == k, onClick = { window = k }, shape = SegmentedButtonDefaults.itemShape(i, w.size), label = { Text(l) }) }
-            }
-        }
+        item(key = "window") { MetricWindowPicker(window) { window = it } }
         if (series.loading && series.data.isNullOrEmpty()) item(key = "load") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         series.error?.let { e -> item(key = "err") { ErrorState(e) { rev++ } } }
         val s = series.data.orEmpty().filter { it.points.isNotEmpty() }
@@ -108,6 +108,72 @@ fun MetricsScreen(vm: AppVm, modifier: Modifier = Modifier) {
         }
         itemsIndexed(s.take(shown), key = { i, x -> "s$i:${x.name}" }) { i, x -> MetricCard(x, choice, window, LocalHub.current.series("--s${i % 8 + 1}")) }
         if (s.size > shown) item(key = "more") { OutlinedButton(onClick = { shown += 24 }, modifier = Modifier.fillMaxWidth()) { Text("Show ${s.size - shown} more series") } }
+    }
+}
+
+@Composable
+private fun MetricWindowPicker(window: String, onPick: (String) -> Unit) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        val windows = listOf("1h" to "Last hour", "24h" to "Last day", "7d" to "Last week")
+        windows.forEachIndexed { index, (key, label) ->
+            SegmentedButton(selected = window == key, onClick = { onPick(key) },
+                shape = SegmentedButtonDefaults.itemShape(index, windows.size), label = { Text(label) })
+        }
+    }
+}
+
+@Composable
+internal fun hostGraphItems(vm: AppVm, entity: String, revision: Int, reload: () -> Unit): LazyListScope.() -> Unit {
+    var window by rememberSaveable(entity) { mutableStateOf("1h") }
+    var selected by rememberSaveable(entity) { mutableStateOf("") }
+    val query = "entity=${URLEncoder.encode(entity, "UTF-8")}&window=$window"
+    val catalog = parLoad(query, revision) { parseHostMetricCatalog(vm.api.metrics(query)) }
+    val choices = catalog.data?.choices.orEmpty()
+    val choice = choices.firstOrNull { it.key == selected } ?: choices.firstOrNull()
+    val series = parLoad(query to choice?.key, revision) {
+        if (choice == null) emptyList() else {
+            val metric = URLEncoder.encode(choice.key, "UTF-8")
+            parseMetricSeries(vm.api.metrics("$query&metric=$metric"), choice.label).filter { it.points.isNotEmpty() }
+        }
+    }
+    var shown by remember(choice, window) { mutableIntStateOf(12) }
+    return {
+        item(key = "graph-window") { MetricWindowPicker(window) { window = it } }
+        if (choice != null) item(key = "graph-metric") {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Metric · ${choice.label}")
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    choices.forEach { option ->
+                        DropdownMenuItem(text = { Text(option.label) }, onClick = {
+                            selected = option.key
+                            expanded = false
+                        })
+                    }
+                }
+            }
+        }
+        val error = catalog.error ?: series.error
+        val rows = series.data.orEmpty()
+        if (error != null) item(key = "graph-error") { ErrorState(error, onRetry = reload) }
+        else if (catalog.loading || series.loading) item(key = "graph-load") {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        else if (rows.isEmpty()) item(key = "graph-empty") {
+            val message = if (catalog.data?.mapped == false) "No resource probe is linked to this host."
+                else "No readings in this range."
+            EmptyState(Icons.Outlined.QueryStats, message)
+        }
+        if (choice != null) {
+            itemsIndexed(rows.take(shown), key = { index, row -> "graph:${choice.key}:$index:${row.name}" }) { index, row ->
+                MetricCard(row, choice, window, LocalHub.current.series("--s${index % 8 + 1}"))
+            }
+            if (rows.size > shown) item(key = "graph-more") {
+                OutlinedButton(onClick = { shown += 24 }) { Text("Show ${rows.size - shown} more series") }
+            }
+        }
     }
 }
 

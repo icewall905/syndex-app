@@ -85,3 +85,92 @@ function cmMountResourceMetrics(body, data, agent) {
     paint.clear();
   };
 }
+
+function cmTabGraphs(body, _data, entity) {
+  body.innerHTML = `<section class="cm-resource-card">
+    <div class="cm-graph-controls">
+      <label>Metric <select class="cm-input" data-graph-metric disabled></select></label>
+      <label>Time range <select class="cm-input" data-graph-window>
+        <option value="1h">Last hour</option><option value="24h">Last day</option><option value="7d">Last week</option>
+      </select></label>
+      <label data-graph-picker hidden>Series <select class="cm-input"></select></label>
+    </div>
+    <p role="status" class="cm-muted"></p>
+    <div data-graph-plot hidden><strong data-graph-reading></strong><canvas role="img"></canvas></div>
+  </section>`;
+  const metric = body.querySelector('[data-graph-metric]');
+  const windowSelect = body.querySelector('[data-graph-window]');
+  const picker = body.querySelector('[data-graph-picker]');
+  const seriesSelect = picker.querySelector('select');
+  const status = body.querySelector('[role=status]');
+  const plot = body.querySelector('[data-graph-plot]');
+  const canvas = body.querySelector('canvas');
+  const summary = body.querySelector('[data-graph-reading]');
+  let request, choices, series, chartWindow;
+  const begin = () => {
+    request?.abort();
+    request = new AbortController();
+    picker.hidden = plot.hidden = true;
+    return request.signal;
+  };
+  const paint = () => {
+    if (plot.hidden) return;
+    const { points, label } = series[seriesSelect.selectedIndex];
+    const [time, value] = points.at(-1);
+    const unit = choices[metric.selectedIndex].unit;
+    summary.textContent = `${label} · ${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}${unit ? ' ' + unit : ''} · ${new Date(time * 1000).toLocaleString()}`;
+    canvas.setAttribute('aria-label', label + ' history');
+    drawResourceChart(canvas, points, RESOURCE_METRIC_WINDOWS[chartWindow]);
+  };
+  const observer = new ResizeObserver(paint);
+  observer.observe(plot);
+  const loadSeries = async () => {
+    const signal = begin();
+    const window = windowSelect.value;
+    status.textContent = 'Loading history…';
+    try {
+      const rows = await fetchResourceMetrics({ entity, metric: metric.value, window }, { signal });
+      if (signal.aborted) return;
+      const choice = choices[metric.selectedIndex];
+      series = rows.map(row => ({
+        points: resourcePoints(row),
+        label: RESOURCE_SERIES_LABELS.map(field => row.metric[field]).filter(Boolean).join(' · ') || choice.label,
+      })).filter(row => row.points.length);
+      status.textContent = series.length ? '' : 'No readings in this range.';
+      if (!series.length) return;
+      chartWindow = window;
+      seriesSelect.replaceChildren(...series.map(({ label }, index) => new Option(label, index)));
+      picker.hidden = series.length < 2;
+      plot.hidden = false;
+      paint();
+    } catch (error) {
+      if (!signal.aborted) status.textContent = error.message;
+    }
+  };
+  const loadCatalog = async () => {
+    const signal = begin();
+    const previous = metric.value;
+    metric.disabled = true;
+    status.textContent = 'Finding recorded metrics…';
+    try {
+      const result = await fetchResourceData({ entity, window: windowSelect.value }, { signal });
+      if (signal.aborted) return;
+      choices = result.metrics;
+      metric.replaceChildren(...choices.map(choice => new Option(choice.label, choice.key)));
+      if (!choices.length) {
+        status.textContent = result.mapped ? 'No metrics recorded in this range.' : 'No resource probe is linked to this host.';
+        return;
+      }
+      if (choices.some(choice => choice.key === previous)) metric.value = previous;
+      metric.disabled = false;
+      void loadSeries();
+    } catch (error) {
+      if (!signal.aborted) status.textContent = error.message;
+    }
+  };
+  metric.onchange = loadSeries;
+  seriesSelect.onchange = paint;
+  windowSelect.onchange = loadCatalog;
+  void loadCatalog();
+  CM.insp.metricsCleanup = () => { request?.abort(); observer.disconnect(); };
+}

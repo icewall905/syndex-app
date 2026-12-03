@@ -637,7 +637,7 @@ private fun RemovedItemsDialog(vm: AppVm, onDismiss: () -> Unit) {
 private fun ciTypes(counts: Map<String, Int>) = dk.tdgs.agents.data.CI_TYPES.keys.filter { (counts[it] ?: 0) > 0 }.map { it to counts.getValue(it) }
 
 // ---------------------------------------------------------------- CI detail
-private val CI_TABS = listOf("overview" to "Overview", "relations" to "Relationships", "health" to "Health",
+private val CI_TABS = listOf("overview" to "Overview", "graphs" to "Graphs", "relations" to "Relationships", "health" to "Health",
     "incidents" to "Incidents", "history" to "History", "discovery" to "Discovery")
 
 @Composable
@@ -656,6 +656,8 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
     val suspendedHere = monitoring?.optBoolean("monitoring_suspended_here") == true
     val type = n.text("type").ifBlank { ciType(key) }
     val reload: () -> Unit = { revision++ }
+    val isHost = type == "server" || type == "guest"
+    val graphs = if (isHost && tab == "graphs" && d != null) hostGraphItems(vm, key, revision, reload) else null
     CmList(modifier, r.loading, reload) {
         item {
             Card {
@@ -687,7 +689,7 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
             CiMonitoringActions(vm, key, retired, suspended, suspendedHere, reload)
         }
         item {
-            val tabs = CI_TABS.map { (k, l) ->
+            val tabs = CI_TABS.filter { (key, _) -> key != "graphs" || isHost }.map { (k, l) ->
                 k to when (k) {
                     "relations" -> if (d != null) "$l ${d.rows("upstream").size + d.optInt("downstream_total")}" else l
                     "incidents" -> if (d != null && d.optInt("incident_total") > 0) "$l ${d.optInt("incident_total")}" else l
@@ -699,6 +701,7 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
         loadState(r, retry = reload)
         if (d == null) return@CmList
         when (tab) {
+            "graphs" -> graphs?.invoke(this)
             "relations" -> ciRelations(vm, d, reload)
             "health" -> item { CiHealth(vm, d, key, reload) }
             "incidents" -> ciIncidents(vm, d, key)

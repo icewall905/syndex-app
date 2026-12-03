@@ -91,6 +91,67 @@ def resource_agents():
             if isinstance(agent, str) and METRIC_AGENT.fullmatch(agent)} if METRICS_PROMETHEUS else {}
 
 
+PROBE_METRIC = re.compile(r"syndex_probe_[a-z0-9_]{1,120}")
+GUEST_METRICS = re.compile(r"syndex_probe_pve_(guest_.+|backup_guests_.+)")
+# Put the most useful charts first; expose the original readings alongside them.
+HOST_GRAPH_SUMMARIES = (
+    ("cpu", "CPU usage", "%", "cpu_used_percent"),
+    ("memory", "Memory usage", "%", "memory_available_bytes"),
+    ("filesystem", "Disk space used", "%", "filesystem_used_percent"),
+    ("temperature", "Temperature", "°C", "sensor_celsius"),
+    ("network", "Network receive rate", "B/s", "network_rx_bytes_total"),
+)
+GUEST_GRAPH_SUMMARIES = (
+    ("guest-cpu", "Proxmox guest CPU usage", "%", "pve_guest_cpu"),
+    ("guest-memory", "Proxmox guest memory usage", "%", "pve_guest_mem"),
+    ("guest-disk", "Proxmox guest disk usage", "%", "pve_guest_disk"),
+)
+
+
+def graph_sources(entity, agents):
+    direct = agents.get(entity) if entity.startswith(("server:", "guest:")) else None
+    match = re.fullmatch(r"guest:(.+):([0-9]{1,10})", entity)
+    parent = agents.get("server:" + match[1]) if match else None
+    return (f'agent="{direct}"' if direct else None,
+            f'agent="{parent}",vmid="{match[2]}"' if parent else None)
+
+
+def graph_choice(metric, guest):
+    field = metric.removeprefix("syndex_probe_")
+    units = (("_bytes_per_second", "B/s"), ("_bytes_total", "B"), ("_bytes", "B"),
+             ("_percent", "%"), ("_celsius", "°C"), ("_temperature_c", "°C"),
+             ("_watts", "W"), ("_seconds", "s"), ("_ms_total", "ms"), ("_hours", "h"))
+    unit = next((unit for suffix, unit in units if field.endswith(suffix)), "")
+    if field.startswith(("pve_guest_", "pve_storage_")) and field.rsplit("_", 1)[-1] in {
+        "mem", "maxmem", "memhost", "disk", "maxdisk", "netin", "netout", "diskread",
+        "diskwrite", "swap", "maxswap", "balloon", "min", "total", "used", "avail",
+    }:
+        unit = "B"
+    label = field.replace("_", " ").capitalize()
+    for word, display in (("Pve", "Proxmox"), ("Cpu", "CPU"), ("Gpu", "GPU"), ("Nvme", "NVMe"),
+                          ("Io", "I/O"), ("Zfs", "ZFS"), ("Qemu", "QEMU"), ("Lxc", "LXC")):
+        label = re.sub(r"\b" + word + r"\b", display, label, flags=re.IGNORECASE)
+    return {"key": ("guest/" if guest else "probe/") + metric, "label": label, "unit": unit}
+
+
+def graph_expression(metric, direct, guest):
+    scope, _, name = metric.partition("/")
+    if scope in ("probe", "guest"):
+        selector = direct if scope == "probe" else guest
+        if selector and PROBE_METRIC.fullmatch(name) and (scope == "probe" or GUEST_METRICS.fullmatch(name)):
+            return f"{name}{{{selector}}}"
+    elif direct and name in {row[0] for row in HOST_GRAPH_SUMMARIES} and scope == "summary":
+        return METRIC_CHARTS[name] % direct.removeprefix('agent="').removesuffix('"')
+    elif guest and scope == "summary":
+        if name == "guest-cpu":
+            return f"100 * syndex_probe_pve_guest_cpu{{{guest}}}"
+        if name == "guest-memory":
+            return f"syndex_resource:GuestMemory{{{guest}}}"
+        if name == "guest-disk":
+            return f"100 * syndex_probe_pve_guest_disk{{{guest}}} / syndex_probe_pve_guest_maxdisk{{{guest}}}"
+    return None
+
+
 def load_n8n_ids():
     """workflow name -> n8n id (site/n8n/ids.json, copied to data/n8n_ids.json by tools/deploy.sh)."""
     for p in (os.environ.get("N8N_IDS") or "", os.path.join(os.path.dirname(USERS_FILE), "n8n_ids.json"),
@@ -1610,6 +1671,11 @@ MCP_TOOLS = [
     ("incident_resolve", "Close an incident you verified is fine. Only for items lab_brief lists under likely_resolved; evidence (what you "
      "checked on the host and saw) is required and stored with it. Wazuh: resolve the group; Kuma: acknowledge the run.",
      _o(ticket=S, evidence=S) | {"required": ["ticket", "evidence"]}, True),
+    ("incident_close", "Settle a case the agent handed back as needs_human: INC-O-<n> (Overseer) or INC-D-<n> (stand-alone Dispatcher). "
+     "Those sources have no follow-up field, so this is the only way an operator can clear one. verdict is resolved (default), fixed or "
+     "not_needed; note (what you checked) is required and stored beside the agent report, not instead of it. Refused while the case runs.",
+     _o(ticket=S, verdict=S | {"description": "resolved (default), fixed or not_needed"},
+        note=S | {"description": "what you checked and what you saw"}) | {"required": ["ticket", "note"]}, True),
     ("reanalyze", "Ask the built-in agent to look again. Wazuh: re-analysis of the group; Kuma: send the Dispatcher to the run.",
      _o(ticket=S, note=S, force=B | {"description": "Wazuh: analyse again even if the last analysis is under 30 min old"})
      | {"required": ["ticket"]}, True),
@@ -1943,6 +2009,10 @@ def mcp_call(name, a, me):
         if not mon:
             raise ValueError(f"no Kuma run {n}")
         return lab_act({"action": "kuma_add_note", "monitor": mon, "id": n, "body": note, "by": me})
+    if name == "incident_close":
+        _ticket(a["ticket"], "OD")   # INC-O / INC-D only: Wazuh and Kuma keep their own close paths
+        return lab_act({"action": "case_close", "ticket": a["ticket"], "verdict": a.get("verdict") or "resolved",
+                        "note": f"{tag} {a['note']}", "who": me})
     if name == "incident_resolve":
         src, n = _ticket(a["ticket"])
         ev = str(a.get("evidence") or "").strip()
@@ -2654,9 +2724,54 @@ class Handler(SimpleHTTPRequestHandler):
         except (OSError, ValueError, KeyError, TypeError):
             return self.send_json(503, b'{"error":"Active resource alert policies are unavailable."}')
 
+    def host_graphs(self, query):
+        entity = query["entity"][0]
+        window = query.get("window", ["1h"])[0]
+        metric = query.get("metric", ["catalog"])[0]
+        if window not in METRIC_WINDOWS:
+            return self.send_json(400, b'{"error":"Invalid time range."}')
+        direct, guest = graph_sources(entity, resource_agents())
+        seconds, step = METRIC_WINDOWS[window]
+        end = int(time.time()) // step * step
+        start = end - seconds
+        try:
+            if metric == "catalog":
+                summaries, readings = [], []
+                for selector, is_guest in ((direct, False), (guest, True)):
+                    if not selector:
+                        continue
+                    response = json.loads(self.prometheus("/api/v1/label/__name__/values", {
+                        "match[]": '{__name__=~"syndex_probe_.+",' + selector + '}',
+                        "start": start, "end": end,
+                    }))
+                    if response.get("status") != "success" or not isinstance(response.get("data"), list):
+                        raise ValueError("Invalid metric catalog")
+                    names = {name for name in response["data"] if PROBE_METRIC.fullmatch(name)
+                             and (not is_guest or GUEST_METRICS.fullmatch(name))}
+                    choices = GUEST_GRAPH_SUMMARIES if is_guest else HOST_GRAPH_SUMMARIES
+                    summaries.extend({"key": "summary/" + key, "label": label, "unit": unit}
+                                     for key, label, unit, field in choices if "syndex_probe_" + field in names)
+                    readings.extend(sorted((graph_choice(name, is_guest) for name in names),
+                                           key=lambda choice: (choice["label"].casefold(), choice["key"])))
+                return self.send_json(200, json.dumps({"mapped": bool(direct or guest),
+                                                       "metrics": summaries + readings}).encode())
+            expression = graph_expression(metric, direct, guest)
+            if not expression:
+                return self.send_json(400, b'{"error":"Invalid host metric selection."}')
+            out = self.prometheus("/api/v1/query_range", {
+                "query": expression, "start": start, "end": end, "step": step,
+            })
+            if len(out) > 4 * 1024 * 1024:
+                return self.send_json(502, b'{"error":"Metrics response exceeds the query limit."}')
+            return self.send_json(200, out)
+        except (OSError, ValueError, TypeError, KeyError):
+            return self.send_json(503, b'{"error":"Host metrics are unavailable."}')
+
     def resource_metrics(self, query):
         if not METRICS_PROMETHEUS:
             return self.send_json(503, b'{"error":"Resource metrics are not enabled."}')
+        if "entity" in query:
+            return self.host_graphs(query)
         metric = query.get("metric", ["agents"])[0]
         if metric == "policy":
             return self.resource_alert_policy(query.get("agent", [""])[0])

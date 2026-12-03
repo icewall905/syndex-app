@@ -214,8 +214,10 @@ three minutes, and raw values stop appearing until delivery resumes.
 
 Map the CMDB key to the enrolled probe ID under `[metrics.agents]` in the
 private site TOML and deploy the hub config. For example,
-`"server:192.0.2.7" = "pve-1"` shows resource graphs in the asset's **Overview** in the Index, including
-CPU, memory, disk usage, temperatures, and Proxmox storage where available.
+`"server:192.0.2.7" = "pve-1"` links the host to that probe. Open the host's **Graphs**
+tab in the web Index or the Android app to browse its recorded metrics over the last hour, day, or week.
+Proxmox guest entries use the mapped hypervisor's readings for their VM ID. Map the guest key directly
+as well if it runs its own probe and you want to see readings collected inside the guest.
 
 To flag interrupted delivery, add a typed HTTP check to that asset named
 `resource-metrics`. Target the hub's private HTTP address and

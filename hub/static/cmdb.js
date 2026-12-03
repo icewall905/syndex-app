@@ -217,10 +217,11 @@ function cmCloseInspector(fromRoute) {
   CM.cur?.inst?.select?.(null);
   if (!fromRoute) cmPatch({ ci: null, tab: null }, false);
 }
-const CM_TABS = [['overview', 'Overview'], ['relations', 'Relationships'], ['health', 'Health'], ['incidents', 'Incidents'], ['history', 'History'], ['discovery', 'Discovery']];
+const cmGraphHost = key => /^(server|guest):/.test(key);
+const CM_TABS = [['overview', 'Overview'], ['graphs', 'Graphs'], ['relations', 'Relationships'], ['health', 'Health'], ['incidents', 'Incidents'], ['history', 'History'], ['discovery', 'Discovery']];
 async function cmInspect(key, tab = 'overview') {
   const el = $('#cm-insp');
-  tab = CM_TABS.some(t => t[0] === tab) ? tab : 'overview';
+  tab = CM_TABS.some(t => t[0] === tab) && (tab !== 'graphs' || cmGraphHost(key)) ? tab : 'overview';
   CM.cur?.inst?.select?.(key);
   if (CM.insp?.key === key && CM.insp.data) { CM.insp.tab = tab; cmInspDraw(); return; }
   CM.insp?.metricsCleanup?.();
@@ -274,7 +275,7 @@ function cmInspDraw() {
 
       ${cmEditable(key) ? `<button class="btn sm" data-tabgo="discovery">${cmI('bot')} Discover</button>` : ''}
     </div>
-    <div class="cm-tabs" role="tablist">${CM_TABS.map(([id, label]) => `<button role="tab" data-tab="${id}" aria-selected="${id === tab}">${label}${counts[id] ? `<span class="cnt">${num(counts[id])}</span>` : ''}</button>`).join('')}</div>
+    <div class="cm-tabs" role="tablist">${CM_TABS.filter(([id]) => id !== 'graphs' || cmGraphHost(key)).map(([id, label]) => `<button role="tab" data-tab="${id}" aria-selected="${id === tab}">${label}${counts[id] ? `<span class="cnt">${num(counts[id])}</span>` : ''}</button>`).join('')}</div>
   </div><div class="cm-insp-body" id="cm-insp-body"></div>`;
   el.querySelector('[data-close]').onclick = () => cmCloseInspector();
   const rb = el.querySelector('[data-restore]');
@@ -317,7 +318,7 @@ function cmInspDraw() {
   el.querySelectorAll('[data-tabgo]').forEach(b => b.onclick = () => cmPatch({ tab: b.dataset.tabgo }, true));
   el.querySelectorAll('.cm-tabs [data-tab]').forEach(b => b.onclick = () => cmPatch({ tab: b.dataset.tab }, true));
   const body = $('#cm-insp-body');
-  ({ overview: cmTabOverview, relations: cmTabRelations, health: cmTabHealth, incidents: cmTabIncidents, history: cmTabHistory, discovery: cmTabDiscovery })[tab](body, d, key);
+  ({ overview: cmTabOverview, graphs: cmTabGraphs, relations: cmTabRelations, health: cmTabHealth, incidents: cmTabIncidents, history: cmTabHistory, discovery: cmTabDiscovery })[tab](body, d, key);
 }
 function cmGapRows(gaps) {
   return gaps.map(g => `<div class="cm-rel"><div><b style="font-size:13px">${esc(g.reason)}</b><div class="cm-muted" style="font-size:12px">${esc(g.needed || '')}</div></div>
@@ -657,7 +658,7 @@ function cmTabHealth(body, d, key) {
     ${hist.length ? `<section><h3>State changes</h3><div class="cm-timeline">${hist.map(x => `<div><i style="--c:var(${x.evidence?.status === 'down' ? '--critical' : ['asleep', 'ignored', 'watched again'].includes(x.evidence?.status) ? '--neutral' : '--good'})"></i><div><div class="t">${esc(clock(x.at))}</div><div class="d">${esc(x.evidence?.status || '')}</div></div></div>`).join('')}</div></section>` : ''}`;
   if (SITE.metric_agents?.[key]) {
     body.querySelector('section').insertAdjacentHTML('beforeend', '<div class="cm-btns"><button class="btn sm" type="button" data-resource-charts>View resource graphs</button></div>');
-    body.querySelector('[data-resource-charts]').onclick = () => cmPatch({ tab: 'overview' }, true);
+    body.querySelector('[data-resource-charts]').onclick = () => cmPatch({ tab: 'graphs' }, true);
   }
   const hchecks = Object.fromEntries((d.health_checks?.checks || []).map(c => [c.id, c]));
   const magent = SITE.metric_agents?.[key];
@@ -1251,6 +1252,10 @@ CM.views.incident = async (el, params) => {
       return;
     }
     const r = d.incident, rel = d.related || {}, src = cmIncSrc(r);
+    // Overseer and Dispatcher cases have no follow-up field: their status comes from the agent's fix_status, so a case
+    // handed back as needs_human can only be settled by hand (sql/lab_agent.sql lab_case_close).
+    const closable = ['overseer', 'dispatch'].includes(r.source)
+      && ['needs_action', 'agent_error', 'not_investigated', 'agent_report'].includes(r.status);
     const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
     const det = d.detail || {}, hi = det.incident, chk = det.check, st = det.state;
     const end = hi?.resolved_at || det.group?.resolved_at;
@@ -1289,7 +1294,8 @@ CM.views.incident = async (el, params) => {
         <div class="cm-btns" style="margin-top:10px">${hk ? `<a class="btn sm ghost" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')} Blast at that time</a>` : ''}
           <a class="btn sm ghost" href="${esc(cmHref('incidents', { around: r.ticket }))}">Nearby incidents (${num((rel.nearby || []).length)})</a>
           ${onlyRun ? `<a class="btn sm ghost" href="${esc(onlyRun)}">Dispatcher run #${esc(dispatches[0].exec_id)}</a>`
-            : dispatches.length ? `<button class="btn sm ghost" type="button" data-dispatch-history>Dispatcher history (${num(dispatches.length)})</button>` : ''}</div></section>
+            : dispatches.length ? `<button class="btn sm ghost" type="button" data-dispatch-history>Dispatcher history (${num(dispatches.length)})</button>` : ''}
+          ${closable ? `<button class="btn sm ghost" type="button" data-case-close>Close case</button>` : ''}</div></section>
       ${sec(`Timeline <span class="cm-muted" style="font-weight:400">${num((d.timeline || []).length)} events</span>`, (d.timeline || []).length ? `<div class="cm-timeline">${d.timeline.map(cmIncEvent).join('')}</div>` : '<p class="cm-muted" style="margin:0">No events.</p>')}
       ${sec('Dispatcher history', dispatchRows ? `<div class="cm-rel-group" data-dispatch-list tabindex="-1">${dispatchRows}</div>` : '')}
       ${sec('Parent incident', rel.parent ? `<p class="cm-muted" style="margin:0 0 6px;font-size:12.5px">This check runs on something that was already down, so it is shown under that incident.</p>` + cmIncList(rel.parent) : '')}
@@ -1307,6 +1313,17 @@ CM.views.incident = async (el, params) => {
       const list = el.querySelector('[data-dispatch-list]');
       list.focus({ preventScroll: true });
       list.scrollIntoView({ block: 'nearest' });
+    });
+    el.querySelector('[data-case-close]')?.addEventListener('click', async e => {
+      const b = e.currentTarget;
+      const note = prompt(`What did you check, and why is ${r.ticket} done?`, '') || '';
+      if (note.trim().length < 20) return toast('Write at least 20 characters of evidence', { err: true });
+      b.disabled = true;
+      try {
+        await cmAct({ action: 'case_close', ticket: r.ticket, verdict: 'resolved', note: note.trim() });
+        toast(`${r.ticket} closed`);
+        cur = ''; await load({ ...p, t: r.ticket });
+      } catch (err) { b.disabled = false; toast(err.message || String(err), { err: true }); }
     });
   }
   await load(params);

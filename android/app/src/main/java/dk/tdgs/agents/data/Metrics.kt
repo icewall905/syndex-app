@@ -48,7 +48,18 @@ data class MetricSeries(val name: String, val points: List<Pair<Long, Double>>) 
     val latest get() = points.lastOrNull()
 }
 
-private val LABEL_FIELDS = listOf("mount", "storage", "label", "device", "interface", "name", "vmid", "cluster", "resource", "state", "job", "target", "pool", "health")
+private val LABEL_FIELDS = listOf("cpu", "period", "mount", "fstype", "storage", "chip", "label", "id",
+    "device", "interface", "name", "vmid", "cluster", "resource", "state", "job", "target", "pool", "health",
+    "unit", "section", "group", "type", "driver", "vendor", "version", "kernel", "subscription")
+
+data class HostMetricCatalog(val mapped: Boolean, val choices: List<MetricChoice>)
+
+fun parseHostMetricCatalog(o: JSONObject) = HostMetricCatalog(
+    o.optBoolean("mapped"),
+    o.optJSONArray("metrics").objs().map {
+        MetricChoice(it.getString("key"), it.getString("label"), it.optString("unit"), "")
+    },
+)
 
 /** query_range matrix -> named series with finite numeric samples (seriesName + resourcePoints). */
 fun parseMetricSeries(o: JSONObject, fallback: String): List<MetricSeries> = promResult(o).map { s ->

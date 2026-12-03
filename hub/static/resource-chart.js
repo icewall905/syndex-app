@@ -7,13 +7,21 @@ function resourcePoints(series) {
     .filter(([, value]) => Number.isFinite(value));
 }
 
+const RESOURCE_SERIES_LABELS = ['cpu', 'period', 'mount', 'fstype', 'storage', 'chip', 'label', 'id',
+  'device', 'interface', 'name', 'vmid', 'cluster', 'resource', 'state', 'job', 'target',
+  'pool', 'health', 'unit', 'section', 'group', 'type', 'driver', 'vendor', 'version', 'kernel', 'subscription'];
+
 async function fetchResourceMetrics(params, options) {
+  return (await fetchResourceData(params, options)).data.result;
+}
+
+async function fetchResourceData(params, options) {
   const response = await fetch('/api/metrics?' + new URLSearchParams(params), options);
   const result = await response.json();
-  if (!response.ok || result.status !== 'success') {
+  if (!response.ok || (result.status && result.status !== 'success')) {
     throw new Error(result.error || 'Metrics are unavailable.');
   }
-  return result.data.result;
+  return result;
 }
 
 function drawResourceChart(canvas, points, [seconds, step], height = 240) {
@@ -40,8 +48,15 @@ function drawResourceChart(canvas, points, [seconds, step], height = 240) {
     ctx.lineTo(width - 17, y(value));
     ctx.stroke();
     ctx.globalAlpha = 0.75;
-    ctx.fillText(value.toLocaleString(undefined, { maximumFractionDigits: 1 }), 0, y(value) + 4, 50);
+    ctx.fillText(value.toLocaleString(undefined, { maximumFractionDigits: 1,
+      notation: Math.abs(value) >= 10000 ? 'compact' : 'standard' }), 0, y(value) + 4, 50);
   }
+  ctx.globalAlpha = 0.75;
+  const timeLabel = time => new Date(time * 1000).toLocaleString(undefined,
+    { ...(seconds > 3600 && { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit' });
+  ctx.fillText(timeLabel(start), 55, height - 7, (width - 72) / 2);
+  ctx.textAlign = 'right';
+  ctx.fillText(timeLabel(end), width - 17, height - 7, (width - 72) / 2);
   ctx.globalAlpha = 1;
   ctx.strokeStyle = ctx.fillStyle = '#527ee8';
   ctx.lineWidth = 2;
