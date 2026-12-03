@@ -196,7 +196,7 @@ function cmShell() {
   addEventListener('hashchange', cmRoute);
   LAB.redraw = () => CM.cur?.inst?.restyle?.();
   cmBadges();
-  setInterval(cmBadges, 60_000);
+  setInterval(() => { if (!document.hidden) cmBadges(); }, 60_000);
 }
 async function cmBadges() {
   try {
@@ -260,8 +260,9 @@ function cmInspDraw() {
     <div class="pills"><span class="cm-tag">${esc(cmT(type).label)}</span>${monitoring.monitoring_suspended ? cmState('ignored', 'Monitoring suspended') : h !== 'unchecked' ? cmState(h, CM_HEALTH_LABEL[h]) : ''}
       ${n.runtime_state ? cmState(n.runtime_state === 'running' ? 'running' : 'stopped', n.runtime_state) : ''}
       ${cmFresh(n.freshness)}${d.gaps?.length ? `<span class="cm-tag warn">${cmPlural(d.gaps.length, 'gap')}</span>` : ''}
-      ${pending ? `<span class="cm-tag warn">${pending} to review</span>` : ''}</div>
+      ${pending ? `<span class="cm-tag warn">${pending} to review</span>` : ''}${d.parked ? '<span class="cm-tag">Parked</span>' : ''}</div>
     ${d.retired ? `<div class="cm-retired" role="status"><span>Removed from the CMDB by ${esc(d.retired.by)} ${esc(ago(d.retired.retired_at))}${d.retired.reason ? ': ' + esc(d.retired.reason) : ''}</span><button class="btn sm" data-restore>Restore</button></div>` : ''}
+    ${d.parked ? `<div class="cm-retired" role="status"><span>Parked by ${esc(d.parked.by || 'someone')} ${esc(ago(d.parked.parked_at))}${d.parked.reason ? ': ' + esc(d.parked.reason) : ''}. Switched off on purpose: agents do not investigate it and its health incidents are snoozed.</span>${LAB.me?.role === 'admin' ? '<button class="btn sm" data-park="0">Unpark</button>' : ''}</div>` : ''}
     <div class="cm-btns">
       <button class="btn sm" data-go="map">${cmI('map')} Map</button>
       <button class="btn sm" data-go="impact">${cmI('impact')} Blast radius</button>
@@ -269,6 +270,7 @@ function cmInspDraw() {
         ${monitoring.monitoring_suspended_here ? '<button class="btn sm" data-monitoring="resume">Resume monitoring</button>'
           : monitoring.monitoring_suspended ? '' : '<button class="btn sm" data-monitoring="suspend">Suspend monitoring</button>'}
         <button class="btn sm ghost" data-archive>Remove from Index</button>` : ''}
+      ${!d.retired && !d.parked && LAB.me?.role === 'admin' && /^(server|service|guest):/.test(key) ? '<button class="btn sm ghost" data-park="1" title="Switched off on purpose: agents leave it alone, health incidents are snoozed">Park</button>' : ''}
 
       ${cmEditable(key) ? `<button class="btn sm" data-tabgo="discovery">${cmI('bot')} Discover</button>` : ''}
     </div>
@@ -279,6 +281,18 @@ function cmInspDraw() {
   if (rb) rb.onclick = async () => { rb.disabled = true; try { await cmAct({ action: 'scout_restore', entity: key, by: LAB.me?.user }); toast('Restored; its connections return with the next topology refresh'); cmInspReload(); } catch (e) { toast(e.message, { err: true }); rb.disabled = false; } };
   const monitor = el.querySelector('[data-monitoring]');
   const archive = el.querySelector('[data-archive]');
+  const park = el.querySelector('[data-park]');
+  if (park) park.onclick = async () => {
+    const on = park.dataset.park === '1';
+    const reason = on ? prompt('Why is it parked? (e.g. "kept for later, onboot off")', '') : '';
+    if (on && reason === null) return;
+    park.disabled = true;
+    try {
+      await cmAct({ action: on ? 'cmdb_park' : 'cmdb_unpark', entity: key, reason, by: LAB.me?.user });
+      toast(on ? 'Parked: agents leave it alone' : 'Active again');
+      await cmInspReload();
+    } catch (e) { toast(e.message, { err: true }); park.disabled = false; }
+  };
   if (monitor) monitor.onclick = async () => {
     const resume = monitor.dataset.monitoring === 'resume';
     if (!resume && !confirm('Suspend monitoring for this item, its hosted items and their dedicated routes?')) return;
@@ -870,7 +884,7 @@ CM.views.cis = async (el, params) => {
       <input class="cm-input" type="search" id="cm-ci-q" placeholder="Filter by name, address, node, source…" value="${esc(p.q || '')}">
       <select class="cm-input" id="cm-ci-health"><option value="">Any health</option><option value="down">Down</option><option value="up">Up</option><option value="stale">Check stale</option><option value="suspended">Monitoring suspended</option><option value="checked">Has a check</option><option value="unchecked">No check</option></select>
       <select class="cm-input" id="cm-ci-fresh"><option value="">Any evidence age</option><option value="fresh">Fresh</option><option value="ageing">Ageing</option><option value="stale">Stale</option><option value="missing">No relationships</option></select>
-      <select class="cm-input" id="cm-ci-flag"><option value="">All items</option><option value="gaps">Has discovery gaps</option><option value="unverified">Unconfirmed links</option><option value="notes">Has notes</option><option value="stopped">Stopped guests</option><option value="orphan">No relationships</option></select>
+      <select class="cm-input" id="cm-ci-flag"><option value="">All items</option><option value="gaps">Has discovery gaps</option><option value="unverified">Unconfirmed links</option><option value="notes">Has notes</option><option value="stopped">Stopped guests</option><option value="parked">Parked</option><option value="orphan">No relationships</option></select>
       <span class="spacer" style="flex:1"></span>
       <span id="cm-ci-sel" class="cm-btns"></span>
       ${LAB.me?.role === 'admin' ? '<button class="btn sm" id="cm-removed-items">Removed items</button>' : ''}
@@ -897,7 +911,7 @@ CM.views.cis = async (el, params) => {
       && (!t || [x.name, x.key, x.address, x.host_name, x.node, x.vmid, ...(x.sources || [])].some(v => String(v ?? '').toLowerCase().includes(t)))
       && (!p.health || (p.health === 'checked' ? !!(x.port || x.checks) : p.health === 'unchecked' ? !(x.port || x.checks) : cmHealth(x) === p.health))
       && (!p.fresh || (x.freshness || 'missing') === p.fresh)
-      && (!p.flag || (p.flag === 'gaps' ? x.gaps : p.flag === 'unverified' ? x.unverified : p.flag === 'notes' ? x.notes : p.flag === 'stopped' ? x.type === 'guest' && x.runtime_state !== 'running' : !(x.up + x.down))));
+      && (!p.flag || (p.flag === 'gaps' ? x.gaps : p.flag === 'unverified' ? x.unverified : p.flag === 'notes' ? x.notes : p.flag === 'stopped' ? x.type === 'guest' && x.runtime_state !== 'running' : p.flag === 'parked' ? x.parked : !(x.up + x.down))));
     const k = p.sort || 'name', dir = p.dir === 'desc' ? -1 : 1;
     rows.sort((a, b) => { const va = sortVal(a, k), vb = sortVal(b, k); return (va > vb ? 1 : va < vb ? -1 : a.name.localeCompare(b.name, DISPLAY_LOCALE)) * dir; });
   }
@@ -1261,7 +1275,8 @@ CM.views.incident = async (el, params) => {
       return `<div class="cm-rel"><div><b>Dispatch #${esc(dispatch.id)}</b>
         <span class="cm-tag">${esc(dispatch.status)}</span>
         <div class="cm-muted">${esc(clock(dispatch.started_at || dispatch.at))}</div>
-        <div>${esc(dispatch.summary || dispatch.instructions || (href ? '' : 'No execution recorded.'))}</div></div>
+        <div>${esc(dispatch.summary || dispatch.instructions || (href ? '' : 'No execution recorded.'))}</div>
+        ${(dispatch.needs_action || []).length ? `<div><b>Needs you:</b> ${dispatch.needs_action.map(esc).join(' · ')}</div>` : ''}</div>
         ${href ? `<a href="${esc(href)}">${dispatch.status === 'running' ? 'Watch live' : dispatch.replay ? 'Replay' : 'Open'} run #${esc(dispatch.exec_id)}</a>` : ''}</div>`;
     }).join('');
     const statusPage = (rel.status_page || []).map(s => `<div class="cm-rel"><div><b style="font-size:13px">${esc(s.title)}</b>

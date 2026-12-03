@@ -164,7 +164,7 @@ def push(path, ids, dry, diff, forced_id=None):
         }
         key = endpoint_keys.get(node["name"])
         if key and (override := get(key, "")):
-            node["parameters"]["endpointUrl"] = override
+            node["parameters"]["endpointUrl"] = override + (endpoint[endpoint.index("?"):] if "?" in endpoint else "")
     body.setdefault("settings", {})
     check_code(body)
     if diff and wid:

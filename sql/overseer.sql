@@ -115,6 +115,7 @@ BEGIN
      -- retired or deliberately ignored CIs are not patrolled
      AND NOT EXISTS (SELECT 1 FROM lab_cmdb_retired x WHERE x.entity = c.subject)
      AND NOT EXISTS (SELECT 1 FROM lab_cmdb_health_ignore x WHERE x.entity = c.subject AND (x.until IS NULL OR x.until > now()))
+     AND NOT lab_cmdb_is_parked(c.subject)   -- switched off on purpose (sql/lab_agent.sql)
    GROUP BY c.subject ORDER BY 2 DESC, 1 LIMIT 1;
   IF subj IS NULL THEN RETURN jsonb_build_object('start', false, 'why', 'nothing left to check this week'); END IF;
   gaps := coalesce((SELECT jsonb_agg(jsonb_build_object('gap_id', gap_id, 'kind', kind, 'reason', reason, 'needed', needed, 'evidence', evidence, 'source', source, 'since', at))

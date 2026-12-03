@@ -153,6 +153,16 @@ BEGIN
   RETURN p;
 END $$;
 
+-- CMDB lifecycle: a parked CI is switched off on purpose (a guest kept for later, a spare box). It stays in the CMDB;
+-- agents do not investigate it, the CMDB patrol skips it and its health incidents are snoozed (sql/cmdb_operations.sql).
+CREATE TABLE IF NOT EXISTS lab_cmdb_parked (
+  entity text PRIMARY KEY, parked_at timestamptz NOT NULL DEFAULT now(), by text, reason text);
+CREATE OR REPLACE FUNCTION lab_cmdb_is_parked(k text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM lab_cmdb_parked p WHERE p.entity = k OR p.entity = lab_health_host(k)
+                    OR (k LIKE 'service:%' AND p.entity LIKE 'guest:%' AND EXISTS (
+                          SELECT 1 FROM lab_cmdb_relation r WHERE r.child = k AND r.parent = p.entity AND r.state = 'current')));
+$$;
+
 CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS $$
   -- Do this before expiring waiting jobs: a closed check no longer needs automatic investigation.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
@@ -163,6 +173,12 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
   FROM lab_health_incident h
   WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
     AND h.id::text = d.ref AND h.resolved_at IS NOT NULL;
+  -- Parked CIs (switched off on purpose) are not investigated automatically.
+  UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
+    report = jsonb_build_object('summary', h.entity || ' is parked in the CMDB (switched off on purpose); not investigated.', 'parked', true)
+  FROM lab_health_incident h
+  WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
+    AND h.id::text = d.ref AND lab_cmdb_is_parked(h.entity);
   -- One investigation per root cause: an incident carried by a parent waits for the parent's investigation.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
     report = jsonb_build_object('summary', 'Carried by INC-H-' || h.suppressed_by || '; that incident is investigated instead.',
@@ -631,6 +647,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
+    'needs_action', CASE WHEN jsonb_typeof(d.report->'needs_action') = 'array' THEN d.report->'needs_action' END,
     'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
     'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
     'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
@@ -861,7 +878,9 @@ CREATE OR REPLACE FUNCTION lab_header() RETURNS jsonb LANGUAGE sql STABLE AS $$
     'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object(
         'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
                       WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE d.title END,
-        'status', d.status, 'exec_id', d.exec_id, 'at', d.created_at
+        'status', d.status, 'exec_id', d.exec_id, 'at', d.created_at,
+        'id', d.id, 'source', d.source_slug, 'ref', d.ref, 'fix_status', d.report->>'fix_status',
+        'summary', lab_left(lab_dispatch_summary(d.report), 240)
       ) ORDER BY d.id DESC), '[]')
       FROM (SELECT * FROM lab_dispatch ORDER BY id DESC LIMIT 10) d
       LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND d.ref = i.id::text
@@ -1133,7 +1152,9 @@ END $$;
 -- History: every agent run across all agents, filterable (agent, period, status, search), newest first
 CREATE OR REPLACE FUNCTION lab_history(a jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
   WITH p AS (SELECT nullif(a->>'slug', '') slug, coalesce(nullif(a->>'period', ''), '7d') period, coalesce(nullif(a->>'f', ''), 'all') f,
-                    lower(nullif(a->>'q', '')) q, least(coalesce((a->>'limit')::int, 200), 1000) lim),
+                    lower(nullif(a->>'q', '')) q, least(coalesce((a->>'limit')::int, 200), 1000) lim,
+                    -- cursor paging ("Load more"): runs older than this run (started_at, exec_id), no cap on how far back
+                    nullif(a->>'before_at', '')::timestamptz before_at, coalesce(nullif(a->>'before_id', '')::bigint, 0) before_id),
   base AS (
     SELECT x.* FROM lab_activity x, p
     WHERE (p.slug IS NULL OR x.slug = p.slug)
@@ -1152,5 +1173,7 @@ CREATE OR REPLACE FUNCTION lab_history(a jsonb) RETURNS jsonb LANGUAGE sql STABL
     'tool_calls', (SELECT coalesce(sum(tool_count), 0) FROM f),
     'daily', (SELECT coalesce(jsonb_agg(jsonb_build_object('day', d, 'agents', ag) ORDER BY d), '[]') FROM (
         SELECT started_at::date::text d, jsonb_object_agg(slug, n) ag FROM (SELECT started_at::date AS started_at, slug, count(*) n FROM f GROUP BY 1, 2) z GROUP BY 1) y),
-    'runs', (SELECT coalesce(jsonb_agg(lab_run_row(r) ORDER BY r.started_at DESC), '[]') FROM (SELECT * FROM f ORDER BY started_at DESC LIMIT (SELECT lim FROM p)) r))
+    'runs', (SELECT coalesce(jsonb_agg(lab_run_row(r) ORDER BY r.started_at DESC, r.exec_id DESC), '[]') FROM (
+        SELECT f.* FROM f, p WHERE p.before_at IS NULL OR (f.started_at, f.exec_id) < (p.before_at, p.before_id)
+        ORDER BY f.started_at DESC, f.exec_id DESC LIMIT (SELECT lim FROM p)) r))
 $$;

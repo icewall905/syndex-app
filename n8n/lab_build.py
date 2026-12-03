@@ -437,7 +437,9 @@ Your FINAL answer must be ONLY a JSON object, no prose around it:
  "root_cause": "one sentence, or unknown",
  "checks": ["key read-only checks and what they showed"],
  "recommendations": ["what Robin should do next if there is no fix plan"],
+ "needs_action": ["a change Robin must make by hand because no shell command on a host does it (power a machine on, a router or provider setting, a hardware swap) - empty list if none"],
  """ + FIX_SCHEMA + r"""}
+A write you were BLOCKED from is never retried: a shell command that fixes it goes in proposed_fix, anything else in needs_action.
 fix_status: not_needed = it already works / nothing to fix; needs_fix = proposed_fix fixes it; needs_human = needs a decision or access you lack; failed = could not diagnose.`;
 const user = `PROBLEM: ${d.title || '(untitled)'}
 Raised by: ${d.source} (item ${d.ref})
@@ -543,6 +545,9 @@ if (attempts.length) {
   rep.fix_status = 'needs_human';
 }
 delete rep.proposed_fix;
+rep.needs_action = (Array.isArray(rep.needs_action) ? rep.needs_action : rep.needs_action ? [rep.needs_action] : [])
+  .map(x => String(typeof x === 'object' ? JSON.stringify(x) : x).trim().slice(0, 300)).filter(Boolean).slice(0, 5);
+if (rep.needs_action.length && rep.fix_status === 'not_needed') rep.fix_status = 'needs_human';
 return [{ json: { id, rep, failed } }];
 """
 
@@ -1334,7 +1339,7 @@ Answer with JSON only: {"status": "ok|updated|flagged", "note": "...", "body": "
 W_SPLIT_JS = r"""
 const t = $('Next').first().json.t || {};
 const rules = RULES.replace('MAXSTEPS', String(t.max_steps || 15));
-return (t.pages || []).map(p => ({ json: { slug: p.slug, rev: p.rev, system: rules,
+return (t.pages || []).map(p => ({ json: { slug: p.slug, rev: p.rev, system: rules, max_steps: Number(t.max_steps || 15),
   user: 'Wiki page to check (slug ' + p.slug + ', revision ' + p.rev + ', last edited by ' + (p.updated_by || '?') + ' at ' + p.updated_at + ')\n'
     + 'Title: ' + p.title + '\nTags: ' + (p.tags || []).join(', ') + '\nLinks: ' + (p.links || []).join(', ')
     + (p.due_reason ? '\nWhy now: ' + p.due_reason : '') + '\n\n----- page -----\n' + p.body } }));
@@ -1356,7 +1361,7 @@ w_llm = lambda name, pos: node(W, name, "@n8n/n8n-nodes-langchain.lmChatOpenAi",
      "options": {"timeout": 900000}}, pos, credentials={"openAiApi": PRIMARY_MODEL}, retryOnFail=True, waitBetweenTries=5000)
 WIKI_TOOLS = ["cmdb_search", "cmdb_ci", "cmdb_depends", "howto", "routes", "containers", "infra_health", "health_checks", "wiki_search", "wiki_get"]
 w_mcp = node(W, "Syndex MCP (read)", "@n8n/n8n-nodes-langchain.mcpClientTool", 1.2,
-             {"endpointUrl": HUB + "/mcp", "serverTransport": "httpStreamable", "authentication": "bearerAuth", "include": "selected",
+             {"endpointUrl": HUB + "/mcp?max=12000", "serverTransport": "httpStreamable", "authentication": "bearerAuth", "include": "selected",
               "includeTools": WIKI_TOOLS, "options": {"timeout": 120000}}, [1000, 360], credentials=MCP_SYNDEX_CRED)
 w_nodes = [
     node(W, "Every 15 min", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"field": "minutes", "minutesInterval": 15}]}}, [0, 200]),
@@ -1365,7 +1370,7 @@ w_nodes = [
     code(W, "Split pages", W_SPLIT_JS, [660, 100]),
     node(W, "Wiki agent", "@n8n/n8n-nodes-langchain.agent", 2.2,
          {"promptType": "define", "text": "={{ $json.user }}",
-          "options": {"systemMessage": "={{ $json.system }}", "maxIterations": 40}}, [880, 100], onError="continueRegularOutput"),
+          "options": {"systemMessage": "={{ $json.system }}", "maxIterations": "={{ $json.max_steps + 2 }}"}}, [880, 100], onError="continueRegularOutput"),
     code(W, "Parse verdicts", W_PARSE_JS, [1100, 100]),
     pgq(W, "Review", "SELECT lab_wiki_review($1, $2, $3, $4, $5::int, $6) AS r;",
         "={{ [ $json.slug, $json.status, $json.note, $json.body, String($json.rev), String($execution.id) ] }}", [1320, 100]),

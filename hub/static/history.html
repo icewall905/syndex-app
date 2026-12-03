@@ -93,8 +93,16 @@ function render() {
     <td class="num mono">${dur(r.secs)}</td>
     <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : '--critical'})">${esc(r.status)}</span>${r.fallback ? ' <span class="tag">fallback</span>' : ''}${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" data-th="1" title="Replay on the workflow graph">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No runs match this filter.</td></tr>';
   $('#runs').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => e.target.closest('[data-th]') ? openTheater(tr.dataset.slug, tr.dataset.id) : openRun(tr.dataset.slug, tr.dataset.id));
-  $('#more').innerHTML = d.total > d.runs.length ? `<button class="btn" id="morebtn">Show ${num(Math.min(d.total - d.runs.length, F.limit))} more</button>` : '';
-  if ($('#morebtn')) $('#morebtn').onclick = () => { F.limit = Math.min(F.limit * 2, 1000); load(); };
+  $('#more').innerHTML = d.total > d.runs.length ? `<button class="btn" id="morebtn">Show ${num(Math.min(d.total - d.runs.length, 200))} more</button>` : '';
+  if ($('#morebtn')) $('#morebtn').onclick = async () => {   // cursor paging: the next 200 runs older than the last one shown
+    const b = $('#morebtn'), last = d.runs[d.runs.length - 1], my = seq;
+    b.disabled = true; b.textContent = 'Loading…';
+    try {
+      const n = await act({ action: 'history', slug: F.agent, period: F.period, f: F.f, q: F.q, limit: 200, before_at: last.at, before_id: last.id });
+      if (my !== seq) return;
+      data.runs = d.runs.concat(n.runs || []); render();
+    } catch (e) { toast(e.message, { err: true }); b.disabled = false; b.textContent = 'Show more'; }
+  };
 }
 let qt; $('#q').oninput = () => { clearTimeout(qt); qt = setTimeout(() => { F.q = $('#q').value.trim(); writeHash(); load(); }, 350); };
 LAB.redraw = () => data && render();

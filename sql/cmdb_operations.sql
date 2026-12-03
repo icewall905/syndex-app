@@ -240,6 +240,19 @@ BEGIN
       updated_at = now(), ack_note = coalesce(ack_note, 'health ignored: ' || coalesce(nullif(lab_left(a->>'reason',200),''), 'no reason given'))
       WHERE entity=k AND resolved_at IS NULL;
     INSERT INTO lab_cmdb_history(entity,kind,evidence) VALUES(k,'health',jsonb_build_object('status','ignored','reason',a->>'reason'));
+  ELSIF op = 'cmdb_park' THEN
+    INSERT INTO lab_cmdb_parked(entity, by, reason) VALUES(k, nullif(lab_left(a->>'by',60),''), nullif(lab_left(a->>'reason',300),''))
+      ON CONFLICT(entity) DO UPDATE SET by=EXCLUDED.by, reason=EXCLUDED.reason, parked_at=now();
+    UPDATE lab_health_incident SET snoozed_until = 'infinity', updated_at = now(),
+      ack_note = coalesce(ack_note, 'parked: ' || coalesce(nullif(lab_left(a->>'reason',200),''), 'switched off on purpose'))
+      WHERE resolved_at IS NULL AND (snoozed_until IS NULL OR snoozed_until < 'infinity') AND lab_cmdb_is_parked(entity);
+    INSERT INTO lab_cmdb_history(entity,kind,evidence) VALUES(k,'lifecycle',jsonb_build_object('state','parked','by',a->>'by','reason',a->>'reason'));
+  ELSIF op = 'cmdb_unpark' THEN
+    DELETE FROM lab_cmdb_parked WHERE entity=k;
+    IF NOT FOUND THEN RETURN jsonb_build_object('error','Not parked'); END IF;
+    UPDATE lab_health_incident SET snoozed_until = NULL, updated_at = now()
+      WHERE resolved_at IS NULL AND snoozed_until = 'infinity' AND ack_note LIKE 'parked:%' AND NOT lab_cmdb_is_parked(entity);
+    INSERT INTO lab_cmdb_history(entity,kind,evidence) VALUES(k,'lifecycle',jsonb_build_object('state','active','by',a->>'by'));
   ELSIF op = 'cmdb_health_unignore' THEN
     DELETE FROM lab_cmdb_health_ignore WHERE entity=k;
     DELETE FROM lab_cmdb_health WHERE entity=k AND status='ignored';

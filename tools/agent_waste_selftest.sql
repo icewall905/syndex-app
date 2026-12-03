@@ -30,13 +30,15 @@ BEGIN
     ('guest:192.0.2.7:239', 'resolves_to', 'test', 'test', '{"status":"stopped"}', 50),
     ('guest:192.0.2.7:240', 'resolves_to', 'test', 'test', '{"status":"running"}', 40),
     ('guest:192.0.2.7:241', 'resolves_to', 'test', 'test', '{"status":"running"}', 30),
-    ('guest:192.0.2.7:242', 'resolves_to', 'test', 'test', '{"status":"running"}', 20);
+    ('guest:192.0.2.7:242', 'resolves_to', 'test', 'test', '{"status":"running"}', 20),
+    ('guest:192.0.2.7:243', 'resolves_to', 'test', 'test', '{"status":"running"}', 25);
+  INSERT INTO lab_cmdb_parked (entity, by, reason) VALUES ('guest:192.0.2.7:243', 'test', 'test');
   INSERT INTO lab_cmdb_retired (entity, by, reason) VALUES ('guest:192.0.2.7:240', 'test', 'test') ON CONFLICT DO NOTHING;
   INSERT INTO lab_cmdb_health_ignore (entity, reason, by) VALUES ('guest:192.0.2.7:241', 'test', 'test') ON CONFLICT DO NOTHING;
   r := lab_overseer_cmdb_next('5');
   IF r->'event'->>'fingerprint' IS DISTINCT FROM 'cmdb:guest:192.0.2.7:242'
      AND (SELECT fingerprint FROM lab_overseer WHERE source = 'cmdb' ORDER BY id DESC LIMIT 1) IS DISTINCT FROM 'cmdb:guest:192.0.2.7:242' THEN
-    RAISE EXCEPTION 'patrol picked a stopped, retired or ignored guest: %', r;
+    RAISE EXCEPTION 'patrol picked a stopped, retired, ignored or parked guest: %', r;
   END IF;
 
   -- Wazuh re-analysis cooldown for agents
@@ -50,6 +52,16 @@ BEGIN
     r := wazuh_action(tok, jsonb_build_object('action', 'reanalyze', 'group_id', gid, 'note', 't'), '7');
     IF r->>'error' LIKE 'analysed % min ago%' THEN RAISE EXCEPTION 'cooldown applied to a person: %', r; END IF;
   END IF;
+
+  -- History cursor paging: the page after a run starts strictly below it
+  DELETE FROM lab_activity WHERE slug = (SELECT slug FROM lab_agent ORDER BY slug LIMIT 1);
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, agent_ran)
+    SELECT (SELECT slug FROM lab_agent ORDER BY slug LIMIT 1), 900000 + g, now() - make_interval(mins => g), 'success', true FROM generate_series(1, 5) g;
+  r := lab_history(jsonb_build_object('slug', (SELECT slug FROM lab_agent ORDER BY slug LIMIT 1), 'limit', 2));
+  IF jsonb_array_length(r->'runs') <> 2 OR (r->>'total')::int <> 5 THEN RAISE EXCEPTION 'history first page: %', r; END IF;
+  r := lab_history(jsonb_build_object('slug', (SELECT slug FROM lab_agent ORDER BY slug LIMIT 1), 'limit', 10,
+                                      'before_at', r->'runs'->1->>'at', 'before_id', r->'runs'->1->>'id'));
+  IF jsonb_array_length(r->'runs') <> 3 OR (r->'runs'->0->>'id')::bigint <> 900003 THEN RAISE EXCEPTION 'history next page: %', r->'runs'; END IF;
 END $$;
 
 ROLLBACK;

@@ -306,6 +306,8 @@ function shell(current, pickCI) {
     return m;
   });
   if (current !== 'overview') setInterval(pollNow, 15000);
+  labEvents();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollNow(); });
   setInterval(() => {
     document.querySelectorAll('[data-run-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.runSince)) / 1000));
     const s = (Date.now() - LAB.last) / 1000, el = $('#live');
@@ -477,7 +479,7 @@ function healthBadgeShow(h) {
     document.getElementById('nav-health').href = '/cmdb.html#/health' + (s ? '?s=' + s : '');
   }
 }
-setInterval(() => healthBadge(), 60000);
+setInterval(() => { if (!document.hidden) healthBadge(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) healthBadge(); });
 /* the CMDB page hosts Incidents too: its hash decides which Index tab is lit */
 const NAV_KEYS = ['overview', 'agents', 'assistant', 'cmdb', 'health', 'incidents', 'history', 'wiki'];
@@ -499,7 +501,31 @@ async function bootAgents() {  // for pages that do not load the overview
   catch (e) { return null; }
 }
 // ---------------------------------------------------------------- "now running" header chip (every page)
-async function pollNow() { if (document.hidden) return; try { nowRunning(await view('header')); } catch (e) {} }
+async function pollNow() { if (document.hidden || Date.now() - (LAB.sse || 0) < 30000) return; try { nowRunning(await view('header')); } catch (e) {} }
+// Live events (server-sent, /api/events): the header snapshot every few seconds for all open pages, plus a notice when
+// a dispatch finishes or a plan starts waiting for approval. Polling (pollNow) only runs while the stream is down.
+const DISPATCH_TICKET = { health: 'INC-H-', kuma: 'INC-K-', wazuh: 'INC-W-', overseer: 'INC-O-' };
+function labEvents() {
+  if (!window.EventSource || LAB.es) return;
+  const es = LAB.es = new EventSource('/api/events');
+  es.onmessage = e => {
+    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+    LAB.sse = Date.now();
+    if (m.type === 'header') nowRunning(m.data);
+    else if (m.type === 'dispatch' && m.status !== 'skipped') {
+      const t = DISPATCH_TICKET[m.source] ? DISPATCH_TICKET[m.source] + m.ref : 'INC-D-' + m.id;
+      toast((m.status === 'failed' ? 'Dispatcher failed: ' : m.fix_status === 'fixed' ? 'Dispatcher fixed it: ' : 'Dispatcher reported: ') + short(m.title || m.summary || t, 90),
+        { link: { href: '/cmdb.html#/incident?t=' + encodeURIComponent(t), label: 'Open' }, err: m.status === 'failed' });
+      if (LAB.refresh) LAB.refresh(true);
+    } else if (m.type === 'approval') {
+      toast('A plan waits for your approval: ' + short(m.command, 70), { link: { href: '/#approvals', label: 'Review' } });
+      if (LAB.refresh) LAB.refresh(true);
+    }
+    if (LAB.onEvent) LAB.onEvent(m);
+  };
+  es.onerror = () => { LAB.sse = 0; };
+  addEventListener('pagehide', () => es.close());
+}
 function nowRunning(o) {
   if (!o || !$('#nrbtn')) return;
   LAB.agents = o.agents || LAB.agents;
@@ -525,10 +551,10 @@ function nowRunning(o) {
 
 function toast(msg, opt = {}) {
   const t = $('#toast'); if (!t) return;
-  t.innerHTML = `<span>${esc(msg)}</span>${opt.undo ? '<button class="undo">Undo</button>' : ''}`;
+  t.innerHTML = `<span>${esc(msg)}</span>${opt.undo ? '<button class="undo">Undo</button>' : ''}${opt.link ? `<a class="undo" href="${esc(opt.link.href)}">${esc(opt.link.label)}</a>` : ''}`;
   t.className = 'show' + (opt.err ? ' err' : '');
   if (opt.undo) t.querySelector('.undo').onclick = async () => { t.classList.remove('show'); try { await opt.undo(); toast('Undone'); if (LAB.refresh) LAB.refresh(true); } catch (e) { toast('Undo failed: ' + e.message, { err: true }); } };
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), opt.undo || opt.err ? 7000 : 3200);
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), opt.undo || opt.err || opt.link ? 7000 : 3200);
 }
 // run an action, toast the outcome (with Undo when given), refresh; never fails silently
 async function doAct(body, okMsg, undoBody) {
@@ -848,7 +874,7 @@ function describeAttention(x) {
 function dispatchLine(x) {
   const d = x.dispatch; if (!d) return '';
   const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''} - starts when the running fix agent finishes`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span></div>`;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}</div>`;
 }
 function inboxHTML(items) {
   if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';

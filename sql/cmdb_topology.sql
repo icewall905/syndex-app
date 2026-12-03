@@ -818,6 +818,7 @@ SET jit = off AS $$
       'port', e.details->'port', 'target', e.details->>'target',
       'health', h.status, 'checked_at', h.checked_at, 'checks', tc.n, 'stale_min', tc.stale_min,
       'monitoring_suspended', CASE WHEN paused.entity IS NOT NULL THEN true END,
+      'parked', CASE WHEN pk.entity IS NOT NULL THEN true END,
       'guest_kind', g.kind, 'runtime_state', g.status, 'node', g.node, 'vmid', g.vmid,
       'up', coalesce(u.n, 0), 'down', coalesce(d.n, 0),
       'last_seen', greatest(u.ls, d.ls), 'freshness', lab_cmdb_rel_freshness(greatest(u.ls, d.ls)),
@@ -826,6 +827,7 @@ SET jit = off AS $$
   LEFT JOIN lab_cmdb_entity e ON e.entity = r.k
   LEFT JOIN lab_cmdb_health h ON h.entity = r.k
   LEFT JOIN lab_health_suspended paused ON paused.entity = r.k
+  LEFT JOIN lab_cmdb_parked pk ON pk.entity = r.k
   LEFT JOIN (SELECT entity, count(*) n, greatest(15, max(interval_s) * 2 / 60 + 5) stale_min
                FROM lab_health_check WHERE enabled GROUP BY entity) tc ON tc.entity = r.k   -- sql/health.sql
   LEFT JOIN lab_cmdb_guest g ON r.t = 'guest' AND g.host = split_part(r.k, ':', 2) AND g.vmid::text = split_part(r.k, ':', 3)
@@ -842,6 +844,7 @@ BEGIN
   svc := CASE WHEN t = 'service' THEN regexp_replace(k, '^service:[^:]+:', '') END;
   RETURN jsonb_build_object('ok', true, 'key', k, 'node', lab_cmdb_node(k),
     'retired', (SELECT to_jsonb(r) FROM lab_cmdb_retired r WHERE r.entity = k),
+    'parked', (SELECT to_jsonb(p) FROM lab_cmdb_parked p WHERE p.entity = k),
     'health_ignore', (SELECT to_jsonb(i) FROM lab_cmdb_health_ignore i WHERE i.entity = k AND (i.until IS NULL OR i.until > now())),
     'details', coalesce((SELECT details FROM lab_cmdb_entity WHERE entity = k), '{}'::jsonb),
     'health', (SELECT to_jsonb(h) FROM lab_cmdb_health h WHERE h.entity = k),

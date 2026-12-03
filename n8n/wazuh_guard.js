@@ -14,6 +14,10 @@ if (!host) return block('missing host: call ssh_check again with host=<IP or hos
 if (!/^[A-Za-z0-9._:-]{1,253}$/.test(host)) return block(`invalid host "${host}" - pass a bare IP or hostname`);
 if (!command) return block('missing command: call ssh_check again with host=<IP or hostname> and command=<the command>');
 if (calls > maxCalls) return block(`TOOL BUDGET USED (${maxCalls} commands). Stop investigating and output the final JSON now`);
+// Wall time: the first ssh_check of this execution starts the clock (wazuh.max_run_minutes, default 20).
+const elapsed = Number($input.first().json.elapsed_s || 0), maxMinutes = Number($input.first().json.max_minutes || 20);
+if (!granted && maxMinutes > 0 && elapsed > maxMinutes * 60)
+  return block(`TIME LIMIT (${maxMinutes} min since your first command). Stop calling ssh_check and output the final JSON now from what you have; list what you could not check in your recommendations`);
 const blocked = Number($input.first().json.blocked || 0), maxBlocked = Number($input.first().json.max_blocked || 5);
 if (!granted && blocked >= maxBlocked)
   return block(`${blocked} commands in this run were already BLOCKED. Stop calling ssh_check and output the final JSON now; list what you could not check, and any change that is needed, in your recommendations`);

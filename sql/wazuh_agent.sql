@@ -110,6 +110,10 @@ CREATE OR REPLACE FUNCTION wazuh_tool_block(p_exec text) RETURNS int LANGUAGE sq
   ON CONFLICT (exec_id) DO UPDATE SET blocked = wazuh_tool_calls.blocked + 1, last_at = now()
   RETURNING blocked $$;
 INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_blocked_calls', '5') ON CONFLICT DO NOTHING;
+-- Wall time per execution, from its first command: after wazuh.max_run_minutes (default 20; 0 = off) every further
+-- read-only call tells the agent to write its report (n8n/wazuh_guard.js). Approved fix runs are not limited.
+ALTER TABLE wazuh_tool_calls ADD COLUMN IF NOT EXISTS first_at timestamptz NOT NULL DEFAULT now();
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_run_minutes', '20') ON CONFLICT DO NOTHING;
 
 INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_fix_tool_calls', '20') ON CONFLICT DO NOTHING;
 -- One row per "Take action" request. A running row whose exec_id matches the calling n8n

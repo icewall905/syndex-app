@@ -4,7 +4,7 @@ Tokens stay server-side (.env); the browser only sees a session cookie or HTTP b
 Accounts: the owner (DASHBOARD_USER/PASSWORD in .env, always admin) plus accounts made on the Settings page,
 kept in data/users.json (scrypt hashes). Roles: admin (everything) or viewer (reads only; every POST but
 /api/error and their own password change is refused with 403)."""
-import base64, gzip, hashlib, hmac, html, http.client, io, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
+import base64, gzip, queue, hashlib, hmac, html, http.client, io, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
@@ -692,6 +692,53 @@ def check_ntfy_resource_recoveries():
                 publish_ntfy(config, "Syndex resource warning recovered", tickets + suffix, inbox_url())
         config["resource_recovery_cursor"] = checked_at
         save_ntfy(config)
+
+
+# ---- live events (/api/events, server-sent events): one header poll for every open page instead of one per tab.
+# Each tick sends the header snapshot (running agents, queue, approvals, recent dispatches) and, on a change, a notice:
+# a dispatch that finished, a new plan waiting for approval.
+EVENT_SUBS, _ev_lock, _ev_last = [], threading.Lock(), {}
+EVENT_MAX_SUBS = 60
+
+
+def events_notices(prev, cur):
+    out = []
+    old = {d["id"]: d for d in (prev.get("dispatches") or []) if d.get("id") is not None}
+    for d in cur.get("dispatches") or []:
+        o = old.get(d.get("id")) if d.get("id") is not None else None
+        if o and o.get("status") != d.get("status") and d.get("status") in ("done", "failed", "skipped"):
+            out.append({"type": "dispatch", **{k: d.get(k) for k in ("id", "status", "source", "ref", "title", "summary", "fix_status", "exec_id")}})
+    seen = {(c.get("agent"), c.get("requested_at")) for c in (prev.get("pending") or [])}
+    for c in cur.get("pending") or []:
+        if (c.get("agent"), c.get("requested_at")) not in seen:
+            out.append({"type": "approval", "agent": c.get("agent"), "command": str(c.get("command") or "")[:160]})
+    return out
+
+
+def events_loop():
+    prev = None
+    while True:
+        time.sleep(5)
+        with _ev_lock:
+            subs = list(EVENT_SUBS)
+        if not subs:
+            prev = None
+            continue
+        try:
+            cur = lab_view("header")
+        except (OSError, ValueError, http.client.HTTPException):
+            continue
+        if not isinstance(cur, dict) or cur.get("error"):
+            continue
+        msgs = [{"type": "header", "data": cur}] + (events_notices(prev, cur) if prev else [])
+        prev = cur
+        _ev_last["header"] = cur
+        for q in subs:
+            for m in msgs:
+                try:
+                    q.put_nowait(m)
+                except queue.Full:
+                    pass
 
 
 def ntfy_poll():
@@ -1459,8 +1506,10 @@ MCP_TOOLS = [
      _o(target=S | {"description": "CMDB key"}, field={"type": "string", "enum": ["code", "deploy", "compose_dir", "notes"]}, text=S)
      | {"required": ["target", "field", "text"]}, True),
     ("cmdb_note", "Update a CI's CMDB notes after you changed or learned something: name, description (what it is, what it runs, "
-     "where its config lives) and troubleshooting. Fields you leave out keep their value. Keys: server:/service:/guest: from cmdb_search.",
-     _o(key=S, name=S, description=S | {"description": "max 1500 chars"}, troubleshooting=S | {"description": "max 1500 chars"})
+     "where its config lives) and troubleshooting. Fields you leave out keep their value. Keys: server:/service:/guest: from cmdb_search. "
+     "lifecycle=parked marks a CI switched off on purpose (agents leave it alone, its health incidents are snoozed); active undoes it.",
+     _o(key=S, name=S, description=S | {"description": "max 1500 chars"}, troubleshooting=S | {"description": "max 1500 chars"},
+        lifecycle=S | {"enum": ["active", "parked"]}, reason=S | {"description": "why it is parked"})
      | {"required": ["key"]}, True),
     ("cmdb_relate", "Record or retire a CMDB relationship you changed or verified (child --kind--> parent), e.g. after moving a service "
      "to another host (retire the old runs_on, add the new one) or adding a dependency. Added links are marked probable and "
@@ -1827,9 +1876,19 @@ def mcp_call(name, a, me):
         return {"ok": True, "target": a["target"], a["field"]: e[a["field"]]}
     if name == "cmdb_note":
         d = {k: str(a[k]) for k in ("name", "description", "troubleshooting") if a.get(k) is not None}
-        if not d:
-            raise ValueError("send name, description and/or troubleshooting")
-        return lab_act({"action": "cmdb_edit", "entity": a["key"], "details": d, "actor": f"mcp:{me}"})
+        life = a.get("lifecycle")
+        if not d and not life:
+            raise ValueError("send name, description, troubleshooting and/or lifecycle")
+        if life not in (None, "", "active", "parked"):
+            raise ValueError("lifecycle is active or parked")
+        out = lab_act({"action": "cmdb_edit", "entity": a["key"], "details": d, "actor": f"mcp:{me}"}) if d else {"ok": True}
+        if life and out.get("ok") is not False and not out.get("error"):
+            r = lab_act({"action": "cmdb_park" if life == "parked" else "cmdb_unpark", "entity": a["key"], "by": f"mcp:{me}",
+                         "reason": str(a.get("reason") or ""), "actor": f"mcp:{me}"})
+            if life == "active" and r.get("error") == "Not parked":
+                r = {"ok": True}
+            out = r
+        return out
     if name == "cmdb_relate":
         note = f"{tag} {a.get('notes') or ''}".strip()
         if a["op"] == "add":
@@ -1850,7 +1909,7 @@ def wiki_slug(t):
     return re.sub(r"[^a-z0-9]+", "-", str(t or "").lower()).strip("-")[:80]
 
 
-def mcp_handle(msg, me, role, client=""):
+def mcp_handle(msg, me, role, client="", mcp_max=MCP_MAX):
     """one JSON-RPC message -> reply dict, or None for a notification"""
     mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if mid is None:
@@ -1882,8 +1941,8 @@ def mcp_handle(msg, me, role, client=""):
         try:
             res = mcp_call(name, p.get("arguments"), me)
             out, err = json.dumps(res, ensure_ascii=False, default=str), isinstance(res, dict) and res.get("ok") is False
-            if len(out) > MCP_MAX:
-                out = out[:MCP_MAX] + f"\n... [cut: {len(out) - MCP_MAX} more chars - narrow the query (filters, limit, focus)]"
+            if len(out) > mcp_max:
+                out = out[:mcp_max] + f"\n... [cut: {len(out) - mcp_max} more chars - narrow the query (filters, limit, focus)]"
         except urllib.error.HTTPError as e:
             out, err = json.loads(http_error(e))["error"], True
         except (KeyError, ValueError, TypeError) as e:
@@ -2580,6 +2639,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.resource_metrics(q)
         if u.path == "/api/site":   # the site values the pages need (common.js loads it once)
             return self.send_json(200, json.dumps(site_public()).encode())
+        if u.path == "/api/events":
+            return self.events_stream()
         if u.path == "/api/me":
             return self.send_json(200, json.dumps({"user": me, "role": role, "owner": me == OWNER}).encode())
         if u.path == "/api/llm":
@@ -2655,14 +2716,49 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_response(301); self.send_header("Location", u.path + ("/" if u.path == "/wazuh" else ".html")); self.end_headers(); return
         return super().do_GET()
 
-    def do_mcp(self, raw, me, role):
+    def events_stream(self):
+        q = queue.Queue(maxsize=50)
+        with _ev_lock:
+            if len(EVENT_SUBS) >= EVENT_MAX_SUBS:
+                return self.send_json(503, b'{"error":"too many live connections"}')
+            EVENT_SUBS.append(q)
+            if not _ev_last.get("thread"):   # started on first use (also under tools/preview.py)
+                _ev_last["thread"] = threading.Thread(target=events_loop, daemon=True, name="events")
+                _ev_last["thread"].start()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(b"retry: 10000\n\n")
+            if _ev_last.get("header"):
+                self.wfile.write(b"data: " + json.dumps({"type": "header", "data": _ev_last["header"]}, default=str).encode() + b"\n\n")
+            self.wfile.flush()
+            deadline = time.monotonic() + 3600   # the browser reconnects; keeps a stuck connection from living forever
+            while time.monotonic() < deadline:
+                try:
+                    m = q.get(timeout=20)
+                    self.wfile.write(b"data: " + json.dumps(m, default=str).encode() + b"\n\n")
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _ev_lock:
+                if q in EVENT_SUBS:
+                    EVENT_SUBS.remove(q)
+            self.close_connection = True
+
+    def do_mcp(self, raw, me, role, mcp_max=MCP_MAX):
         try:
             msg = json.loads(raw)
         except ValueError:
             return self.send_json(400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}')
         batch = isinstance(msg, list)
         ua = (self.headers.get("User-Agent") or "")[:60]
-        out = [r for r in (mcp_handle(m, me, role, ua) if isinstance(m, dict) else None for m in (msg if batch else [msg])) if r]
+        out = [r for r in (mcp_handle(m, me, role, ua, mcp_max) if isinstance(m, dict) else None for m in (msg if batch else [msg])) if r]
         if not out:   # notifications only
             self.send_response(202)
             self.send_header("Content-Length", "0")
@@ -2820,6 +2916,13 @@ class Handler(SimpleHTTPRequestHandler):
                 pass
             return self.send_json(202, b'{"ok":true}')
         me, role = getattr(self, "who", None) or (OWNER, "admin")
+        mcp_max = MCP_MAX
+        if self.path.startswith("/mcp?"):   # /mcp?max=N: a smaller result cap for agents that resend every result per step
+            try:
+                mcp_max = max(2000, min(MCP_MAX, int(urllib.parse.parse_qs(self.path[5:]).get("max", [MCP_MAX])[0])))
+            except ValueError:
+                pass
+            self.path = "/mcp"
         if self.path == "/v1/chat/completions":
             return self.do_llm(role)
         if self.path not in routes and self.path not in ("/api/users", "/api/tokens", "/mcp", "/api/assistant", "/api/ntfy", "/api/llm", "/api/metrics/mute"):
@@ -2829,7 +2932,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(400, b'{"error":"bad body"}')
         raw = self.rfile.read(n)
         if self.path == "/mcp":
-            return self.do_mcp(raw, me, role)
+            return self.do_mcp(raw, me, role, mcp_max)
         if self.path == "/api/llm":
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"Admins only"}')

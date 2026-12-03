@@ -24,4 +24,4 @@ async function loadHealth() {
   }
 }
 loadHealth();
-setInterval(loadHealth, 30_000);
+setInterval(() => { if (!document.hidden) loadHealth(); }, 30_000);
