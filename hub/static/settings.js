@@ -192,7 +192,7 @@ function llmForm() {
       <label>Name<input id="lm-name" name="name" value="${esc(m.name || '')}" placeholder="e.g. Claude for hard tasks" required maxlength="80"></label>
       <label>Id<input name="id" value="${esc(m.id || '')}" ${isNew ? '' : 'readonly'} placeholder="e.g. big" pattern="[a-z0-9][a-z0-9-]{0,31}" required title="1-32 lowercase letters, digits or dashes"></label>
       <label class="wide">Base URL<input name="base_url" type="url" value="${esc(m.base_url || '')}" placeholder="https://openrouter.ai/api/v1" aria-describedby="lm-go" required><small id="lm-go">For OpenCode Go, use <code>https://opencode.ai/inference/go/openai/v1</code>.</small></label>
-      <label class="wide">API key <span class="tag">${m.has_key ? 'saved' : 'optional'}</span><input name="api_key" type="password" autocomplete="new-password" placeholder="${m.has_key ? 'Unchanged unless entered' : 'Leave empty for local servers'}"></label>
+      <label class="wide"><span class="key-label">API key <span class="tag">${m.has_key ? 'saved' : 'optional'}</span></span><input name="api_key" type="password" autocomplete="new-password" placeholder="${m.has_key ? 'Unchanged unless entered' : 'Leave empty for local servers'}"></label>
       ${m.has_key ? '<label class="chk wide"><input type="checkbox" name="remove_key"> Remove the saved key</label>' : ''}
       <label class="wide">Model name<span class="pwrow"><input name="model" list="lm-models" value="${esc(m.model || '')}" placeholder="e.g. anthropic/claude-sonnet-4.5" required><button class="btn sm" type="button" id="lm-fetch">List models</button></span><datalist id="lm-models"></datalist></label>
       <label>Timeout (s)<input name="timeout" type="number" min="10" max="3600" value="${esc(m.timeout || 300)}"></label>

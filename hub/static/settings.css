@@ -143,12 +143,18 @@ main.settings { max-width: 1120px; }
 .llmpick select, .llmgrid input:not([type=checkbox]) { font: inherit; font-size: 14px; padding: 7px 9px; border-radius: 9px; border: 1px solid var(--border); background: var(--page); color: var(--ink); min-width: 0; }
 .llmpick select { max-width: 190px; }
 .setrow.llmform { grid-template-columns: minmax(0, 1fr) minmax(280px, 420px); }
-.llmgrid { display: grid !important; grid-template-columns: 1fr 1fr; gap: 10px; justify-items: stretch !important; }
+.llmgrid { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; justify-items: stretch !important; }
 .llmgrid .wide { grid-column: 1 / -1; }
-.llmgrid .chk { display: flex; gap: 6px; align-items: center; color: var(--ink-2); font-weight: 500; font-size: 13px; }
+.llmgrid label { align-content: start; overflow-wrap: anywhere; }
+.llmgrid input[type=number] { width: 100%; }
+.llmgrid .key-label .tag { margin-left: 4px; }
+.llmgrid .pwrow { flex-wrap: wrap; }
+.llmgrid .pwrow input { flex-basis: 12rem; }
+.llmgrid .chk { position: relative; display: block; grid-column: 1 / -1; padding-inline-start: 24px; color: var(--ink-2); font-weight: 500; font-size: 13px; }
+.llmgrid .chk input { position: absolute; inset-inline-start: 4px; top: .25em; margin: 0; }
 .llmgrid input[readonly] { opacity: .65; }
 .llmmodel .lbl p.mono { font-size: 12px; overflow-wrap: anywhere; }
-@media (max-width: 1000px) { .setrow.llmrole, .setrow.llmform { grid-template-columns: minmax(0, 1fr); } .llmpick { justify-content: flex-start; } .llmgrid { grid-template-columns: 1fr; } }
+@media (max-width: 1000px) { .setrow.llmrole, .setrow.llmform { grid-template-columns: minmax(0, 1fr); } .llmpick { justify-content: flex-start; } .llmgrid { grid-template-columns: minmax(0, 1fr); } }
 .llmpick .llmlim { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; align-items: end; justify-content: flex-end; }
 .llmpick .llmlim input[type=number] { width: 72px; font: inherit; font-size: 13px; padding: 5px 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--page); color: var(--ink); }
 .llmpick .llmlim label { display: flex; align-items: center; gap: 6px; }
