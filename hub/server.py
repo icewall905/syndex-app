@@ -2944,7 +2944,7 @@ class Handler(SimpleHTTPRequestHandler):
                                status=getattr(e, "code", None))
                 continue
             attempt["provider_headers_ms"] = llm_elapsed_ms(upstream_at)
-            if think is False and not body.get("stream") and resp.status == 200:
+            if slug != "status" and think is False and not body.get("stream") and resp.status == 200:
                 # a step without thinking that ran out of tokens with nothing to show (the model reasoned anyway):
                 # ask once more with thinking on and the larger cap, so the agent gets an answer instead of ""
                 data, empty = b"", False

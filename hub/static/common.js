@@ -694,7 +694,7 @@ const RUN_OUTCOMES = { failed: 'Failed', approval: 'Awaiting approval', verified
 function runTimingHTML(run) {
   const t = run.timing || {};
   const spans = [['Queue', t.queue_s], ['Evidence', t.evidence_s],
-    ['First decision', t.decision_s], ['After decision', t.after_decision_s]];
+    ['First decision', t.decision_s], ['After decision', t.after_decision_s], ['Approval wait', t.approval_s]];
   // A model interval can include gateway wait. Merge overlaps before displaying the total.
   const calls = (run.models || []).filter(m => Number.isFinite(m.t) && m.ms > 0)
     .map(m => [m.t, m.t + m.ms]).sort((a, b) => a[0] - b[0]);

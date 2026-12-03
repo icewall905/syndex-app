@@ -245,6 +245,9 @@ BEGIN
     UPDATE lab_status_incident SET pending = NULL WHERE pending IS NOT NULL;
     RETURN jsonb_build_object('pending', '[]'::jsonb);
   END IF;
+  UPDATE lab_status_incident s SET pending = NULL
+  WHERE s.pending IS NOT NULL AND s.wording_revision = jsonb_array_length(s.updates)
+    AND s.wording_lease_until <= clock_timestamp();
   WITH claimed AS (
     UPDATE lab_status_incident s SET wording_lease_until = clock_timestamp() + interval '30 seconds',
       wording_revision = jsonb_array_length(s.updates), wording_claim = nextval('lab_status_wording_claim_seq')

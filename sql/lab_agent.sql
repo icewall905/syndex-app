@@ -355,6 +355,9 @@ CREATE OR REPLACE FUNCTION lab_dispatch_timing(e bigint) RETURNS jsonb LANGUAGE 
   SELECT jsonb_build_object('queue_s', extract(epoch FROM d.investigation_started_at - d.created_at),
     'evidence_s', extract(epoch FROM d.evidence_ready_at - d.investigation_started_at),
     'decision_s', extract(epoch FROM d.decision_at - d.created_at),
+    'approval_s', (SELECT sum(extract(epoch FROM k.decided_at - k.requested_at))
+      FROM kuma_command k WHERE k.exec_id = d.exec_id AND k.agent = 'dispatcher' AND k.class = 'repair_plan'
+        AND k.requested_at >= d.decision_at AND k.decided_at >= k.requested_at),
     'after_decision_s', extract(epoch FROM d.finished_at - d.decision_at))
   FROM lab_dispatch d WHERE d.exec_id = e ORDER BY d.id DESC LIMIT 1;
 $$;
