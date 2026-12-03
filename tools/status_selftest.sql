@@ -50,4 +50,50 @@ BEGIN
      OR (lab_status_write(jsonb_build_array(recovered || '{"text":"Working normally again."}'))->>'written')::int <> 1
   THEN RAISE EXCEPTION 'Wording write did not enforce the active claim'; END IF;
 END $$;
+
+DO $$
+DECLARE
+  backend text := 'server:192.0.2.8';
+  route text := 'group:route:192.0.2.9:example';
+  probe text := route || '#route';
+  outage bigint;
+BEGIN
+  INSERT INTO lab_settings(key, value) VALUES
+    ('site.site.domains', '["example.net"]'), ('site.internal_traefik', '"192.0.2.9"')
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  INSERT INTO lab_cmdb_relation(child, parent, kind, source, evidence)
+    VALUES (route, backend, 'exposed_by', 'test', '{"rule":"Host(`sample.example.net`)"}');
+  INSERT INTO lab_health_check(id, entity, name, kind, spec, hash)
+    VALUES (probe, route, 'route', 'http', '{}', 'test');
+  INSERT INTO lab_health_state(check_id, status) VALUES (probe, 'down');
+  INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail)
+    VALUES (route, probe, 'route', 'http', 'timeout', 'timeout') RETURNING id INTO outage;
+  PERFORM lab_status_tick();
+  IF NOT EXISTS (SELECT 1 FROM lab_status_components() WHERE ckey = 'sample' AND status = 'down')
+     OR NOT EXISTS (SELECT 1 FROM lab_status_incident WHERE health_incident = outage)
+  THEN RAISE EXCEPTION 'Missing route outage fixture'; END IF;
+
+  INSERT INTO lab_cmdb_health_ignore(entity) VALUES (backend);
+  IF EXISTS (SELECT 1 FROM lab_status_components() WHERE ckey = 'sample')
+     OR lab_status_view()->'incidents' @> '[{"title":"Sample is unavailable"}]'
+     OR EXISTS (SELECT 1 FROM lab_status_open_incidents WHERE id = outage)
+  THEN RAISE EXCEPTION 'Ignored backend leaked through its route probe'; END IF;
+  PERFORM lab_status_tick();
+
+  UPDATE lab_cmdb_health_ignore SET until = now() - interval '1 minute' WHERE entity = backend;
+  IF NOT EXISTS (SELECT 1 FROM lab_status_components() WHERE ckey = 'sample' AND status = 'down')
+     OR NOT (lab_status_view()->'incidents' @> '[{"title":"Sample is unavailable","state":"investigating"}]')
+  THEN RAISE EXCEPTION 'Route outage did not return after the ignore expired'; END IF;
+
+  UPDATE lab_health_incident SET snoozed_until = 'infinity' WHERE id = outage;
+  IF EXISTS (SELECT 1 FROM lab_status_components() WHERE ckey = 'sample')
+     OR lab_status_view()->'incidents' @> '[{"title":"Sample is unavailable"}]'
+  THEN RAISE EXCEPTION 'Ignored incident leaked into public status'; END IF;
+  UPDATE lab_health_incident SET resolved_at = now(), resolution = 'recovered' WHERE id = outage;
+  UPDATE lab_health_state SET status = 'up' WHERE check_id = probe;
+  PERFORM lab_status_tick();
+  IF NOT EXISTS (SELECT 1 FROM lab_status_components() WHERE ckey = 'sample' AND status = 'up')
+     OR lab_status_view()->'incidents' @> '[{"title":"Sample is unavailable"}]'
+  THEN RAISE EXCEPTION 'Ignored incident leaked into history after recovery'; END IF;
+END $$;
 ROLLBACK;

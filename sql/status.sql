@@ -3,7 +3,7 @@
 --
 -- Components: one per published service (a example.net / example.edu name on the internal Traefik, from the route CIs and
 -- their route checks; Sablier routes fall back to backend availability) plus a short Infrastructure list (lab_status_infra).
--- Their state is live: the page always shows what is down right now.
+-- The hub refreshes the public snapshot from current monitoring state.
 -- Incidents: open, top-level availability INC-H records that hit a component become status incidents (investigating -> identified when
 -- its Dispatcher run finishes -> resolved when the INC-H resolves). lab_status_tick() moves them on and returns the ones
 -- whose newest update still has template text; the agent writes the human wording back with lab_status_write().
@@ -51,24 +51,46 @@ CREATE OR REPLACE FUNCTION lab_status_availability(kind text, check_name text) R
      AND check_name NOT IN ('resource-metrics', 'resource-thresholds')
 $$;
 
+-- A route's probe can keep failing while its backend is deliberately offline.
+CREATE OR REPLACE VIEW lab_status_hidden_entities AS
+  WITH hidden AS (
+    SELECT entity FROM lab_health_suspended
+    UNION
+    SELECT entity FROM lab_cmdb_health_ignore WHERE until IS NULL OR until > now()
+  )
+  SELECT entity FROM hidden
+  UNION
+  SELECT r.child FROM lab_cmdb_relation r LEFT JOIN hidden h ON h.entity = r.parent
+  WHERE r.kind = 'exposed_by' AND r.state = 'current' AND r.child LIKE 'group:route:%'
+  GROUP BY r.child HAVING bool_and(h.entity IS NOT NULL);
+
+CREATE OR REPLACE VIEW lab_status_visible_incidents AS
+  SELECT i.* FROM lab_health_incident i
+  WHERE lab_status_availability(i.kind, i.check_name)
+    AND coalesce(i.resolution, '') NOT IN ('ignored', 'monitoring suspended')
+    AND (i.snoozed_until IS NULL OR i.snoozed_until <= coalesce(i.resolved_at, now()))
+    AND NOT EXISTS (SELECT 1 FROM lab_status_hidden_entities p WHERE p.entity = i.entity);
+
 CREATE OR REPLACE VIEW lab_status_open_incidents AS
   SELECT i.*
-  FROM lab_health_incident i LEFT JOIN lab_health_incident parent ON parent.id = i.suppressed_by
-  WHERE i.resolved_at IS NULL AND lab_status_availability(i.kind, i.check_name)
-    AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=i.entity)
-    AND (parent.id IS NULL OR parent.resolved_at IS NOT NULL
-         OR NOT lab_status_availability(parent.kind, parent.check_name));
+  FROM lab_status_visible_incidents i
+  WHERE i.resolved_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM lab_status_visible_incidents p WHERE p.id = i.suppressed_by);
 
 CREATE OR REPLACE FUNCTION lab_status_components()
 RETURNS TABLE (grp text, ckey text, name text, host text, status text, since timestamptz, checks text[], entities text[], sort int)
 LANGUAGE sql STABLE AS $$
-  WITH availability AS (
+  WITH hidden AS (SELECT entity FROM lab_status_hidden_entities),
+  muted_checks AS (
+    SELECT check_id FROM lab_health_incident WHERE resolved_at IS NULL AND snoozed_until > now()
+  ), availability AS (
     SELECT c.entity, array_agg(c.id) AS checks,
-           max(lab_status_rank(lab_health_effective(c.id, s.status))) AS rank,
-           min(s.since) FILTER (WHERE lab_health_effective(c.id, s.status) IN ('down', 'degraded')) AS since
+           max(lab_status_rank(s.status)) AS rank,
+           min(s.since) FILTER (WHERE s.status IN ('down', 'degraded')) AS since
     FROM lab_health_check c LEFT JOIN lab_health_state s ON s.check_id = c.id
     WHERE c.enabled AND lab_status_availability(c.kind, c.name)
-      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity)
+      AND NOT EXISTS (SELECT 1 FROM hidden p WHERE p.entity = c.entity)
+      AND NOT EXISTS (SELECT 1 FROM muted_checks m WHERE m.check_id = c.id)
     GROUP BY c.entity
   ), r AS (
     SELECT x.child AS route, x.parent AS backend, lab_status_label(x.evidence->>'rule') AS label,
@@ -79,7 +101,7 @@ LANGUAGE sql STABLE AS $$
   rs AS (   -- a switched-off route check leaves the page; no route check (Sablier) -> backend availability
     SELECT r.label, r.host, r.route, r.backend,
            CASE WHEN c.id IS NOT NULL THEN ARRAY[c.id] ELSE coalesce(a.checks, '{}') END AS checks,
-           CASE WHEN c.id IS NOT NULL THEN lab_health_effective(c.id, s.status)
+           CASE WHEN c.id IS NOT NULL THEN s.status
                 ELSE (ARRAY['unknown', 'up', 'degraded', 'down'])[a.rank + 1] END AS st,
            CASE WHEN c.id IS NOT NULL THEN s.since ELSE a.since END AS st_since
     FROM r
@@ -87,7 +109,8 @@ LANGUAGE sql STABLE AS $$
     LEFT JOIN lab_health_state s ON s.check_id = c.id
     LEFT JOIN availability a ON a.entity = r.backend
     WHERE r.label IS NOT NULL AND coalesce(c.enabled, true)
-      AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=r.route)),
+      AND NOT EXISTS (SELECT 1 FROM hidden p WHERE p.entity IN (r.route, r.backend))
+      AND NOT EXISTS (SELECT 1 FROM muted_checks m WHERE m.check_id = c.id)),
   svc AS (
     SELECT 'Services'::text AS grp, label AS ckey, initcap(replace(label, '-', ' ')) AS name, min(host) AS host,
            (ARRAY['unknown', 'up', 'degraded', 'down'])[max(lab_status_rank(st)) + 1] AS status,
@@ -100,7 +123,11 @@ LANGUAGE sql STABLE AS $$
            (ARRAY['unknown', 'up', 'degraded', 'down'])[coalesce(a.rank, 0) + 1],
            a.since, coalesce(a.checks, '{}'),
            ARRAY[i.entity], i.sort
-    FROM lab_status_infra i LEFT JOIN availability a ON a.entity = i.entity)
+    FROM lab_status_infra i LEFT JOIN availability a ON a.entity = i.entity
+    WHERE NOT EXISTS (SELECT 1 FROM hidden p WHERE p.entity = i.entity)
+      AND (a.entity IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM lab_health_check c JOIN muted_checks m ON m.check_id = c.id
+        WHERE c.entity = i.entity AND c.enabled AND lab_status_availability(c.kind, c.name))))
   SELECT * FROM svc WHERE status <> 'unknown'
   UNION ALL SELECT * FROM inf
 $$;
@@ -108,7 +135,7 @@ $$;
 -- daily availability (%) of a component's checks, last 30 days (asleep counts as available)
 CREATE OR REPLACE FUNCTION lab_status_uptime(ids text[]) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT coalesce(jsonb_agg(jsonb_build_object('d', d, 'pct', pct) ORDER BY d), '[]') FROM (
-    SELECT (date_trunc('day', hour AT TIME ZONE 'UTC'))::date AS d,
+    SELECT (date_trunc('day', hour AT TIME ZONE 'Europe/Copenhagen'))::date AS d,
            round(100.0 * sum(up + degraded + asleep) / nullif(sum(n - error), 0), 2) AS pct
     FROM lab_health_hourly WHERE check_id = ANY(ids) AND hour > now() - interval '30 days' GROUP BY 1) x
 $$;
@@ -117,7 +144,7 @@ $$;
 -- that is itself down right now (one failing check on a host must not paint every service on it red)
 CREATE OR REPLACE FUNCTION lab_status_affected(iid bigint) RETURNS text[] LANGUAGE sql STABLE AS $$
   WITH e1 AS (
-    SELECT entity FROM lab_health_incident
+    SELECT entity FROM lab_status_visible_incidents
     WHERE (id = iid OR (suppressed_by = iid AND resolved_at IS NULL))
       AND lab_status_availability(kind, check_name)
   ),
@@ -137,7 +164,7 @@ CREATE OR REPLACE FUNCTION lab_status_affected_open() RETURNS TABLE (iid bigint,
   WITH c AS MATERIALIZED (SELECT name, status, entities FROM lab_status_components()),
   o AS (SELECT id FROM lab_status_open_incidents),
   e1 AS (
-    SELECT o.id AS iid, h.entity FROM o JOIN lab_health_incident h
+    SELECT o.id AS iid, h.entity FROM o JOIN lab_status_visible_incidents h
       ON (h.id = o.id OR (h.suppressed_by = o.id AND h.resolved_at IS NULL))
     WHERE lab_status_availability(h.kind, h.check_name)
   ),
@@ -186,8 +213,7 @@ BEGIN
   END IF;
   -- every open public INC-H, suppressed children included: what keeps a status incident open
   live := ARRAY(SELECT h.id FROM lab_health_incident h
-                WHERE h.resolved_at IS NULL AND lab_status_availability(h.kind, h.check_name)
-                  AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity = h.entity));
+                WHERE h.resolved_at IS NULL AND lab_status_availability(h.kind, h.check_name));
   -- top-level ones (lab_status_open_incidents) with the components they hit, computed once
   SELECT coalesce(jsonb_object_agg(a.iid::text, to_jsonb(a.comps)), '{}') INTO aff
     FROM lab_status_affected_open() a WHERE cardinality(a.comps) > 0;
@@ -252,6 +278,7 @@ BEGIN
     UPDATE lab_status_incident s SET wording_lease_until = clock_timestamp() + interval '30 seconds',
       wording_revision = jsonb_array_length(s.updates), wording_claim = nextval('lab_status_wording_claim_seq')
     WHERE s.pending IS NOT NULL AND (s.wording_revision IS DISTINCT FROM jsonb_array_length(s.updates))
+      AND EXISTS (SELECT 1 FROM lab_status_visible_incidents v WHERE v.id = ANY(s.health_incidents))
     RETURNING s.*
   )
   SELECT jsonb_build_object('pending', coalesce((
@@ -272,7 +299,7 @@ BEGIN
   FOR it IN SELECT * FROM jsonb_array_elements(coalesce(items, '[]')) LOOP
     UPDATE lab_status_incident SET
       title = CASE WHEN pending = 'new' AND length(trim(coalesce(it->>'title', ''))) BETWEEN 4 AND 90 THEN trim(it->>'title') ELSE title END,
-      updates = CASE WHEN length(trim(coalesce(it->>'text', ''))) >= 8 AND it->>'text' !~ '[0-9]{1,2}:[0-9]{2}'
+      updates = CASE WHEN length(trim(coalesce(it->>'text', ''))) >= 8
         THEN jsonb_set(updates, ARRAY[(jsonb_array_length(updates) - 1)::text],
                        updates->(jsonb_array_length(updates) - 1) || jsonb_build_object('text', lab_left(trim(it->>'text'), 600), 'by', 'agent'))
         ELSE updates END,
@@ -290,8 +317,12 @@ CREATE OR REPLACE FUNCTION lab_status_view() RETURNS jsonb LANGUAGE sql STABLE A
   WITH c AS (SELECT * FROM lab_status_components()),
   public_inc AS (
     SELECT s.* FROM lab_status_incident s
-    WHERE EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(s.health_incidents)
-                  AND lab_status_availability(h.kind, h.check_name))
+    WHERE EXISTS (SELECT 1 FROM lab_status_visible_incidents h WHERE h.id = ANY(s.health_incidents))
+      -- A grouped incident's title and updates may name any of its sources.
+      AND NOT EXISTS (
+        SELECT 1 FROM lab_health_incident h
+        WHERE h.id = ANY(s.health_incidents) AND lab_status_availability(h.kind, h.check_name)
+          AND NOT EXISTS (SELECT 1 FROM lab_status_visible_incidents v WHERE v.id = h.id))
   ),
   inc AS (SELECT * FROM public_inc WHERE state <> 'resolved'
            UNION ALL (SELECT * FROM public_inc WHERE state = 'resolved' ORDER BY resolved_at DESC LIMIT 8))
