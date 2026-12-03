@@ -992,16 +992,18 @@ CM.views.incidents = async (el, params) => {
       <div class="cm-empty" id="cm-inc-foot"></div></div></div>`;
   const f = $('#cm-inc-f');
   f.onsubmit = e => { e.preventDefault(); const v = Object.fromEntries([...new FormData(f)].filter(([, x]) => String(x).trim())); if (cmParse().params.around) v.around = cmParse().params.around; cmGo('incidents', v); };
-  let last = '', req = {};
+  let last = '', req = {}, incDraw = 0;
   const reload = () => { last = ''; return load(cmParse().params); };
   async function load(p) {
     req = {}; for (const k of CM_INC_KEYS) if (p[k]) req[k] = p[k];
     const sig = JSON.stringify(req); if (sig === last) return; last = sig;
+    const drawSeq = ++incDraw;
     for (const k of CM_INC_KEYS) if (f.elements[k]) f.elements[k].value = p[k] || '';
     $('#cm-inc-around').innerHTML = p.around ? `<p class="cm-muted" style="margin:0">Incidents on the same server within 30 minutes of <b class="cm-mono">${esc(p.around)}</b></p>` : '';
     $('#cm-inc-tl').href = cmHref('timeline', { q: req.q, service: req.service, server: req.server, severity: req.severity, source: req.source, status: req.status, period: req.period === '24h' ? null : req.period });
     $('#cm-inc-rows').innerHTML = ''; $('#cm-inc-foot').innerHTML = cmLoading('Searching…');
     const d = await cmData('incidents', JSON.stringify(req));
+    if (drawSeq !== incDraw || !el.isConnected) return;   // the view was replaced or drawn again while we waited
     $('#cm-inc-rows').innerHTML = d.rows.map(r => {
       const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
       return `<tr data-row>
