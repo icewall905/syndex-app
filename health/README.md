@@ -298,8 +298,11 @@ generated into the end of `192.0.2.60.toml` by `tools/route_checks.py` from the 
 the router's Host header, up = any answer below 500 that is not Traefik's own `404 page not found`. Do not edit that block;
 re-run the tool after adding or removing routers, then `tools/deploy.sh health`. Per-router probe path, Host, expected codes
 or "switched off, because ..." go in `site/health/route_overrides.toml`. Routers behind a Sablier middleware are skipped (a probe
-would wake the service); their backends' container checks cover them. A route incident is carried by an open incident on
-its backend (`exposed_by`) or on a sibling route to the same backend.
+would wake the service); their backends' container checks cover them. Availability checks for a service and its routes
+share an Inbox incident when they fail together. Syndex uses required `exposed_by` links, the same backend URL for sibling
+routes, and a matching probe hostname or endpoint to identify a unique service when the route links to a host. When a
+route fails first, a later backend check can join that incident. After the lead check recovers, each child keeps its
+grouping until it either recovers or confirms it is still failing. Each check keeps its own readings and incident history.
 
 New INC-H incidents that nothing carries go to the Dispatcher on their own (`lab_health_auto_dispatch`; `lab_settings`
 `health_auto_dispatch` = true, at most `health_auto_dispatch_per_hour` = 4), queued behind any running fix agent.
