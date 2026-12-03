@@ -233,7 +233,7 @@ server; it only anchors the one incident and does not count toward that server's
 | `crit_days` | 3 | lower remaining days reports down |
 | `stale_hours` | 50 | maximum age of certificate data in hours |
 
-The resource-thresholds HTTP check reads active resource alerts. Its Health editor shows the deployed trigger, clear and sustain values. Set per-probe limits in `site/health/resource-policy.toml`, then deploy the metrics rules.
+The resource-thresholds HTTP check reads active resource alerts. Its Health editor shows the deployed trigger, clear and sustain values. Set per-probe limits in `site/health/resource-policy.toml`, then deploy the metrics rules. To silence one firing series (one guest, mount or sensor) without a deploy, press Mute next to it in the check row: the hub keeps it in `data/resource_mutes.json` and leaves it out of the check's `alerts` (listed under `muted`). Unmute is next to it. Admins only.
 
 ## Statuses
 

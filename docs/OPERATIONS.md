@@ -242,7 +242,7 @@ directly through its own probe. The `nct6799` AUXTIN5 reading remains in charts 
 excluded from alerts. SMART failures and NVMe critical warnings fire after
 two minutes.
 
-Set overrides in the private `site/health/resource-policy.toml` file.
+Set overrides in the private `site/health/resource-policy.toml` file. A single firing series can also be muted from the Health tab (Mute next to the alert in the resource-thresholds row): `POST /api/metrics/mute {op, agent, alert, labels}` stores it in the hub's `data/resource_mutes.json`, and `/api/metrics/alerts/<agent>` drops matching alerts. Prometheus still evaluates them; `GET /api/metrics?metric=alerts&agent=` lists firing alerts and mutes.
 Each `[[override]]` chooses an alert and matches its probe `agent` plus optional
 metric labels such as the guest `vmid`, drive `device`, or datastore `storage`.
 Set `trigger` and `clear` together, or use `mute = true`. More specific label

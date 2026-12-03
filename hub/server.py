@@ -428,6 +428,65 @@ def public_ntfy(config):
     return {k: config[k] for k in ("server", "topic", "enabled")} | {"has_token": bool(config["token"])}
 
 
+# ---- resource alert mutes set from the UI (one alert series on one probe, e.g. a guest Proxmox misreads)
+MUTES_FILE = os.path.join(os.path.dirname(USERS_FILE), "resource_mutes.json")
+_mutes_lock = threading.Lock()
+ALERT_META_LABELS = {"__name__", "alertname", "alertstate", "syndex_resource", "instance", "job", "agent"}
+ALERT_NAME_LABELS = ("vmid", "mount", "storage", "label", "device")
+
+
+def load_mutes():
+    try:
+        with open(MUTES_FILE) as f:
+            mutes = json.load(f)
+        return [m for m in mutes if isinstance(m, dict) and isinstance(m.get("labels"), dict)]
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def save_mutes(mutes):
+    os.makedirs(os.path.dirname(MUTES_FILE), exist_ok=True)
+    tmp = MUTES_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(mutes, f, indent=1)
+    os.replace(tmp, MUTES_FILE)
+
+
+def alert_series(metric):
+    """The labels that identify one alert series on a probe (vmid, mount, ...)."""
+    return {k: v for k, v in metric.items() if k not in ALERT_META_LABELS}
+
+
+def alert_label(alert, labels):
+    return " ".join(filter(None, (alert, *(labels.get(key) for key in ALERT_NAME_LABELS))))
+
+
+def mute_for(mutes, agent, metric):
+    series = alert_series(metric)
+    return next((m for m in mutes if m.get("agent") == agent and m.get("alert") == metric.get("alertname")
+                 and m["labels"] and m["labels"].items() <= series.items()), None)
+
+
+def mute_op(me, j):
+    """POST /api/metrics/mute {op: mute|unmute, agent, alert, labels, note}."""
+    agent, alert, labels = j.get("agent"), j.get("alert"), j.get("labels")
+    if (j.get("op") not in ("mute", "unmute") or agent not in resource_agents().values()
+            or not isinstance(alert, str) or not re.fullmatch(r"[A-Za-z]{1,64}", alert)
+            or not isinstance(labels, dict) or not labels or len(labels) > 8
+            or any(not isinstance(k, str) or not re.fullmatch(r"[a-z_]{1,32}", k) or k in ALERT_META_LABELS
+                   or not isinstance(v, str) or not 0 < len(v) <= 200 for k, v in labels.items())):
+        return 400, {"error": "Pick one firing alert to mute or unmute."}
+    with _mutes_lock:
+        mutes = [m for m in load_mutes() if not (m.get("agent") == agent and m.get("alert") == alert
+                                                 and m["labels"] == labels)]
+        if j["op"] == "mute":
+            mutes.append({"agent": agent, "alert": alert, "labels": labels, "by": me,
+                          "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "note": str(j.get("note") or "")[:300]})
+        save_mutes(mutes)
+    return 200, {"ok": True, "mutes": [m for m in mutes if m["agent"] == agent]}
+
+
 def validate_ntfy(j):
     server, topic, enabled = j.get("server"), j.get("topic"), j.get("enabled")
     if not isinstance(server, str) or not isinstance(topic, str) or not isinstance(enabled, bool):
@@ -2256,34 +2315,53 @@ class Handler(SimpleHTTPRequestHandler):
             if result["status"] == "success" and result["data"]["result"]:
                 if not alerts:
                     return self.send_json(200, b'{"ok":true}')
-                alert_query = 'ALERTS{syndex_resource="true",alertstate="firing",agent="' + agent + '"}'
-                active = json.loads(self.prometheus("/api/v1/query", {"query": alert_query}))
-                if active["status"] != "success":
-                    raise ValueError("could not evaluate resource alerts")
-                labels = ("vmid", "mount", "storage", "label", "device")
-                rows = [row["metric"] for row in active["data"]["result"]]
-                name = lambda m: " ".join(filter(None, (m["alertname"], *(m.get(key) for key in labels))))
-                details = sorted({name(m) for m in rows})
-                # Current value of each firing alert, from the recorded syndex_resource:<alert> series
-                # (same labels as the alert). Informational only: the health check compares `alerts`.
-                readings = {}
-                try:
-                    rec = json.loads(self.prometheus("/api/v1/query", {
-                        "query": '{__name__=~"syndex_resource:.+",agent="' + agent + '"}'}))
-                    values = {(r["metric"]["__name__"].split(":", 1)[1],
-                               frozenset((k, v) for k, v in r["metric"].items() if k != "__name__")): r["value"][1]
-                              for r in rec["data"]["result"]}
-                    skip = {"__name__", "alertname", "alertstate", "syndex_resource"}
-                    for m in rows:
-                        v = values.get((m["alertname"], frozenset((k, x) for k, x in m.items() if k not in skip)))
-                        if v is not None:
-                            readings[name(m)] = round(float(v), 1)
-                except (OSError, ValueError, KeyError, TypeError):
-                    readings = {}
-                return self.send_json(200, json.dumps({"alerts": details, "readings": readings}).encode())
+                rows, _ = self.resource_alert_rows(agent)
+                active = [r for r in rows if not r["mute"]]
+                return self.send_json(200, json.dumps({
+                    "alerts": sorted({r["name"] for r in active}),
+                    "readings": {r["name"]: r["value"] for r in active if r["value"] is not None},
+                    "muted": sorted({r["name"] for r in rows if r["mute"]})}).encode())
         except (OSError, ValueError, KeyError, TypeError):
             return self.send_json(503, b'{"ok":false,"error":"metrics history unavailable"}')
         return self.send_json(503, b'{"ok":false,"error":"no recent usable resource sample"}')
+
+    def resource_alert_rows(self, agent):
+        """Firing resource alerts on one probe: name, series labels, current value, matching UI mute."""
+        alert_query = 'ALERTS{syndex_resource="true",alertstate="firing",agent="' + agent + '"}'
+        active = json.loads(self.prometheus("/api/v1/query", {"query": alert_query}))
+        if active["status"] != "success":
+            raise ValueError("could not evaluate resource alerts")
+        metrics = [row["metric"] for row in active["data"]["result"]]
+        # Current value of each firing alert, from the recorded syndex_resource:<alert> series (same labels).
+        values = {}
+        try:
+            rec = json.loads(self.prometheus("/api/v1/query", {
+                "query": '{__name__=~"syndex_resource:.+",agent="' + agent + '"}'}))
+            values = {(r["metric"]["__name__"].split(":", 1)[1], frozenset(alert_series(r["metric"]).items())):
+                      round(float(r["value"][1]), 1) for r in rec["data"]["result"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        mutes = load_mutes()
+        rows = []
+        for m in metrics:
+            labels = alert_series(m)
+            rows.append({"alert": m["alertname"], "labels": labels, "name": alert_label(m["alertname"], labels),
+                         "value": values.get((m["alertname"], frozenset(labels.items()))),
+                         "mute": mute_for(mutes, agent, m)})
+        return sorted(rows, key=lambda r: r["name"]), values
+
+    def resource_alerts_view(self, agent):
+        """GET /api/metrics?metric=alerts&agent=: firing alerts plus the UI mutes, for the Health tab."""
+        if agent not in resource_agents().values():
+            return self.send_json(404, b'{"error":"Unknown resource probe."}')
+        try:
+            rows, _ = self.resource_alert_rows(agent)
+        except (OSError, ValueError, KeyError, TypeError):
+            return self.send_json(503, b'{"error":"Resource alerts are unavailable."}')
+        mutes = [m for m in load_mutes() if m.get("agent") == agent]
+        for m in mutes:
+            m["name"] = alert_label(m["alert"], m["labels"])
+        return self.send_json(200, json.dumps({"alerts": rows, "mutes": mutes}).encode())
 
     def resource_alert_policy(self, agent):
         if agent not in resource_agents().values():
@@ -2312,6 +2390,8 @@ class Handler(SimpleHTTPRequestHandler):
         metric = query.get("metric", ["agents"])[0]
         if metric == "policy":
             return self.resource_alert_policy(query.get("agent", [""])[0])
+        if metric == "alerts":
+            return self.resource_alerts_view(query.get("agent", [""])[0])
         if metric == "agents":
             route = "/api/v1/query"
             args = {"query": "syndex_probe_up"}
@@ -2651,7 +2731,7 @@ class Handler(SimpleHTTPRequestHandler):
         me, role = getattr(self, "who", None) or (OWNER, "admin")
         if self.path == "/v1/chat/completions":
             return self.do_llm(role)
-        if self.path not in routes and self.path not in ("/api/users", "/api/tokens", "/mcp", "/api/assistant", "/api/ntfy", "/api/llm"):
+        if self.path not in routes and self.path not in ("/api/users", "/api/tokens", "/mcp", "/api/assistant", "/api/ntfy", "/api/llm", "/api/metrics/mute"):
             return self.send_json(404, b'{"error":"not found"}')
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > (65536 if self.path in ("/mcp", "/api/assistant") else 8192):
@@ -2666,6 +2746,16 @@ class Handler(SimpleHTTPRequestHandler):
                 code, out = llm_op(json.loads(raw))
             except (ValueError, AttributeError, TypeError):
                 code, out = 400, {"error": "bad body"}
+            return self.send_json(code, json.dumps(out).encode())
+        if self.path == "/api/metrics/mute":
+            if role != "admin":
+                return self.send_json(403, b'{"error":"View-only account: ask an admin to do this"}')
+            try:
+                code, out = mute_op(me, json.loads(raw))
+            except (ValueError, AttributeError, TypeError):
+                code, out = 400, {"error": "bad body"}
+            except OSError:
+                code, out = 500, {"error": "Could not save the mute."}
             return self.send_json(code, json.dumps(out).encode())
         if self.path == "/api/ntfy":
             if role != "admin" or me.startswith("token:"):

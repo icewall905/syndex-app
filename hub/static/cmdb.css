@@ -280,6 +280,8 @@ body.cm-app main { max-width: none; padding: 0; display: block; height: calc(100
 .cm-side-head .cm-field select { width: 72px; }
 .cm-retired { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px; padding: 8px 10px; border-radius: 9px; font-size: 12.5px; background: color-mix(in srgb, var(--warning) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent); }
 .cm-state[data-s="asleep"], .cm-check[data-s="asleep"], .cm-state[data-s="ignored"], .cm-check[data-s="ignored"] { --c: var(--neutral); color: var(--muted); }
+.cm-rmute { display: grid; gap: 4px; margin-top: 8px; font-size: 12px; }
+.cm-rmute > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .cm-ign { display: grid; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); }
 .cm-ign p { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.45; }
 .cm-ign .row { display: grid; grid-template-columns: minmax(0, 200px) minmax(0, 1fr); gap: 10px; }

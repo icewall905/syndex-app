@@ -549,7 +549,7 @@ function cmCheckForm(c, F) {
   const fields = keys => keys.map(k => cmFieldRow(k, types[k] || 'raw', spec[k], c, F)).join('');
   return `<form class="cm-form cm-hform"><p class="cm-muted" style="margin:0 0 6px;font-size:12px"><b>${esc(c.kind)}</b> check <b>${esc(c.name)}</b> on ${esc(c.entity)}.
       Changes take effect when saved. Blank optional fields use their defaults.</p>
-    ${c.name === 'resource-thresholds' ? '<section><h4>Resource alert limits</h4><div data-resource-policy>Loading active rules…</div><p>Edit trigger, clear or mute values in <code>site/health/resource-policy.toml</code> and run <code>tools/deploy.sh metrics</code>. This form controls how often Syndex checks the resulting alerts.</p></section>' : ''}
+    ${c.name === 'resource-thresholds' ? '<section><h4>Resource alert limits</h4><div data-resource-policy>Loading active rules…</div><p>Mute one firing alert with its Mute button in the check row. Edit trigger, clear or probe-wide mute values in <code>site/health/resource-policy.toml</code> and run <code>tools/deploy.sh metrics</code>. This form controls how often Syndex checks the resulting alerts.</p></section>' : ''}
     <div class="cm-hfields">${fields(shown)}</div>
     ${optional.length ? `<details><summary>More check settings</summary><div class="cm-hfields">${fields(optional)}</div></details>` : ''}
     <div class="cm-btns"><span style="flex:1"></span><button class="btn primary sm" type="submit">Save check</button><button class="btn sm ghost" type="button" data-cancel>Cancel</button></div></form>`;
@@ -570,6 +570,33 @@ async function cmLoadResourcePolicy(box, agent) {
   } catch {
     box.textContent = 'Could not load active resource limits.';
   }
+}
+/* Firing resource alerts with a Mute button per series (hub data/resource_mutes.json), and the muted ones */
+async function cmLoadResourceAlerts(box, agent) {
+  const val = r => r.value != null ? ` (${r.value}${r.alert.endsWith('Temperature') ? ' °C' : '%'})` : '';
+  let data;
+  try { data = await api('/api/metrics?metric=alerts&agent=' + encodeURIComponent(agent)); }
+  catch { box.innerHTML = '<span class="cm-muted">Could not load the firing alerts.</span>'; return; }
+  const firing = data.alerts.filter(r => !r.mute), mutes = data.mutes || [];
+  if (!firing.length && !mutes.length) { box.remove(); return; }
+  box.innerHTML = `${firing.map((r, i) => `<div><span>${esc(r.name)}${esc(val(r))}</span>
+      <button class="btn sm ghost" type="button" data-mute="${i}" title="Stop alerting on this one series only. Other ${esc(r.alert)} alerts on ${esc(agent)} keep working.">Mute</button></div>`).join('')}
+    ${mutes.length ? `<div class="cm-muted">Muted here:</div>${mutes.map((m, i) => `<div><span class="cm-muted" title="${esc([m.by && 'by ' + m.by, m.at && ago(m.at), m.note].filter(Boolean).join(' · '))}">${esc(m.name)}${m.note ? ' · ' + esc(m.note) : ''}</span>
+      <button class="btn sm ghost" type="button" data-unmute="${i}">Unmute</button></div>`).join('')}` : ''}`;
+  const send = async (b, body, msg) => {
+    b.disabled = true;
+    try { await api('/api/metrics/mute', { agent, ...body }); toast(msg); await cmLoadResourceAlerts(box, agent); }
+    catch (err) { toast(err.message, { err: true }); b.disabled = false; }
+  };
+  box.querySelectorAll('[data-mute]').forEach(b => b.onclick = () => {
+    const r = firing[b.dataset.mute];
+    if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = 'Click again to mute'; return; }
+    send(b, { op: 'mute', alert: r.alert, labels: r.labels }, `Muted ${r.name}; the check clears on its next run`);
+  });
+  box.querySelectorAll('[data-unmute]').forEach(b => b.onclick = () => {
+    const m = mutes[b.dataset.unmute];
+    send(b, { op: 'unmute', alert: m.alert, labels: m.labels }, `Unmuted ${m.name}`);
+  });
 }
 function cmCheckFormRead(f, c, F) {
   const spec = {}, req = [...F.required._common, ...(F.required[c.kind] || [])];
@@ -618,6 +645,13 @@ function cmTabHealth(body, d, key) {
     body.querySelector('[data-resource-charts]').onclick = () => cmPatch({ tab: 'overview' }, true);
   }
   const hchecks = Object.fromEntries((d.health_checks?.checks || []).map(c => [c.id, c]));
+  const magent = SITE.metric_agents?.[key];
+  if (magent) (d.health_checks?.checks || []).filter(c => c.name === 'resource-thresholds').forEach(c => {
+    const td = body.querySelector(`[data-hed="${CSS.escape(c.id)}"]`)?.closest('td');
+    if (!td) return;
+    td.insertAdjacentHTML('beforeend', '<div class="cm-rmute" data-resource-alerts></div>');
+    void cmLoadResourceAlerts(td.lastElementChild, magent);
+  });
   body.querySelectorAll('[data-hed]').forEach(b => b.onclick = async () => {
     const c = hchecks[b.dataset.hed], row = b.closest('tr');
     if (!c || row.nextElementSibling?.classList.contains('cm-hedit')) return;
