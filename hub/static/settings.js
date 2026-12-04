@@ -11,7 +11,7 @@ const SECTIONS = {
   kuma: { group: 'Agents', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
   wazuh: { group: 'Agents', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
   wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
-  maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Enter times in 24-hour format (HH:MM), using Copenhagen local time. The window can cross midnight.' },
+  maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Use 24-hour time (HH:MM). The window can cross midnight.' },
   ntfy: { group: 'Operations', title: 'ntfy notifications', lede: 'Get a summary when new approvals or Inbox items need your attention.', admin: true },
   accounts: { group: 'People', title: 'Accounts', lede: 'Who can sign in to Syndex and the Android app. Admins can do everything; view-only accounts can look but not approve, change or run anything.', admin: true },
   me: { group: 'You', title: 'My account', lede: '' },
@@ -52,6 +52,9 @@ function control(s, ro) {
   if (s.kind === 'bool') return `<label class="switch"><input type="checkbox" role="switch" id="${id}" ${v ? 'checked' : ''} ${dis}><span aria-hidden="true"></span><b>${v ? 'On' : 'Off'}</b></label>`;
   if (s.kind === 'int') return `<input type="number" id="${id}" inputmode="numeric" min="${s.opts.min}" max="${s.opts.max}" step="1" value="${esc(v)}" ${dis}>`;
   if (s.kind === 'time') return `<input type="text" id="${id}" value="${esc(v)}" placeholder="HH:MM" pattern="${TIME_24_HOUR_PATTERN}" required autocomplete="off" spellcheck="false" ${dis}>`;
+  if (s.kind === 'enum' && s.opts.select) return `<select id="${id}" ${dis}>${s.opts.choices.map(([choice, label]) =>
+    `<option value="${esc(choice)}" ${choice === v ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+    ${s.key === 'maintenance.timezone' ? '<small class="maintenance-clock">Current time <time></time></small>' : ''}`;
   if (s.kind === 'enum') return `<div class="seg" role="radiogroup" id="${id}" aria-label="${esc(s.label)}">${s.opts.choices.map(([c, l]) =>
     `<label><input type="radio" name="${id}" value="${esc(c)}" ${c === v ? 'checked' : ''} ${dis}><span>${esc(l)}</span></label>`).join('')}</div>`;
   return `<textarea id="${id}" rows="${Math.min(8, Math.max(2, (v || []).length + 1))}" spellcheck="false" placeholder="${s.kind === 'cidrs' ? '198.51.100.0/24' : 'one per line'}" ${dis}>${esc((v || []).join('\n'))}</textarea>
@@ -413,14 +416,40 @@ function render(o) {
         <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}</section>`;
     }).join('') + '<p class="setempty" id="noresult" hidden></p>';
   wire(); wireNtfy();
+  updateMaintenanceClock();
   filter();
   focusSection(true);
+}
+
+let maintenanceClockTimer;
+function updateMaintenanceClock() {
+  clearInterval(maintenanceClockTimer);
+  const clock = $('.maintenance-clock time');
+  if (!clock) return;
+  const timeZone = data.settings.find(s => s.key === 'maintenance.timezone').value;
+  let format;
+  try {
+    format = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23', timeZoneName: 'shortOffset' });
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    clock.textContent = 'unavailable for this time zone in this browser';
+    return;
+  }
+  const tick = () => {
+    const now = new Date();
+    clock.dateTime = now.toISOString();
+    clock.textContent = format.format(now);
+  };
+  tick();
+  maintenanceClockTimer = setInterval(tick, 1000);
 }
 
 function readValue(s, rowEl) {
   if (s.kind === 'bool') return rowEl.querySelector('input').checked;
   if (s.kind === 'int') { const v = rowEl.querySelector('input').value.trim(); return /^-?\d+$/.test(v) ? Number(v) : v; }
   if (s.kind === 'time') return rowEl.querySelector('input').value;
+  if (s.kind === 'enum' && s.opts.select) return rowEl.querySelector('select').value;
   if (s.kind === 'enum') return (rowEl.querySelector('input:checked') || {}).value;
   return rowEl.querySelector('textarea').value.split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
 }
@@ -437,6 +466,8 @@ async function save(s, rowEl) {
     }
     time.removeAttribute('aria-invalid');
   }
+  const select = rowEl.querySelector('select');
+  if (select) select.disabled = true;
   status(st, '', 'Saving…');
   try {
     const r = await act({ action: 'settings_set', key: s.key, value, by: me.user });
@@ -444,10 +475,11 @@ async function save(s, rowEl) {
     status(st, 'ok', 'Saved');
     if (s.kind === 'bool') rowEl.querySelector('.switch b').textContent = r.value ? 'On' : 'Off';
     if (s.kind === 'list' || s.kind === 'cidrs') rowEl.querySelector('textarea').value = (r.value || []).join('\n');
+    if (s.key === 'maintenance.timezone') updateMaintenanceClock();
     if (s.key.startsWith('scout.enabled') || s.key === 'scout.run_at') { data = await view('settings', null, true); const sec = $('#sec-scout .runbar'); if (sec) sec.outerHTML = scoutHead(false); wireRun(); }
   } catch (e) {
     if (s.section === 'maintenance' || s.key === 'kuma.auto_restart') {
-      const input = rowEl.querySelector('input');
+      const input = rowEl.querySelector('input, select');
       if (s.kind === 'bool') {
         input.checked = s.value;
         rowEl.querySelector('.switch b').textContent = s.value ? 'On' : 'Off';
@@ -456,6 +488,8 @@ async function save(s, rowEl) {
       }
     }
     status(st, 'bad', e.message);
+  } finally {
+    if (select) select.disabled = false;
   }
 }
 
@@ -511,7 +545,7 @@ function wire() {
       el.querySelector('[data-save]')?.addEventListener('click', () => save(s, el));
       el.querySelector('textarea').addEventListener('input', () => status(el.querySelector('.sv'), '', 'Not saved yet'));
     } else {
-      el.querySelectorAll('input').forEach(i => i.addEventListener('change', () => save(s, el)));
+      el.querySelectorAll('input, select').forEach(i => i.addEventListener('change', () => save(s, el)));
       if (s.kind === 'time') el.querySelector('input').addEventListener('keydown', e => {
         if (e.key === 'Enter') e.currentTarget.blur();
       });

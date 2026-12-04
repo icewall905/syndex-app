@@ -57,8 +57,10 @@ main.settings { max-width: 1120px; }
 .setrow .sv.ok { color: var(--good); font-weight: 600; }
 .setrow .sv.bad { color: var(--critical); font-weight: 600; }
 .setrow .ctl { justify-self: end; width: 100%; display: grid; justify-items: end; gap: 6px; }
-.setrow input[type=number], .setrow.k-time input { font: inherit; font-size: 15px; width: 140px; padding: 7px 10px; border-radius: 9px;
+.setrow input[type=number], .setrow.k-time input, .setrow .ctl > select { font: inherit; font-size: 15px; width: 140px; padding: 7px 10px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--page); color: var(--ink); font-variant-numeric: tabular-nums; }
+.setrow .ctl > select { width: min(100%, 250px); }
+.maintenance-clock { color: var(--muted); font-variant-numeric: tabular-nums; }
 .setrow textarea { font: 13px/1.5 var(--mono); width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--page); color: var(--ink); resize: vertical; }
 .setrow.k-list, .setrow.k-cidrs { grid-template-columns: minmax(0, 1fr) minmax(220px, 340px); }

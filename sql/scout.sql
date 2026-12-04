@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS lab_syndex_setting (
 
 INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, sort, store) VALUES
   ('maintenance.enabled', 'false', 'maintenance', 'Daily maintenance window', 'Pause automatic agent runs during this window. Monitoring and manual actions stay available.', 'bool', '{}', 10, NULL),
+  ('maintenance.timezone', '"UTC"', 'maintenance', 'Time zone', 'The start and end times use this zone and follow its daylight saving rules.', 'enum',
+    (SELECT jsonb_build_object('select', true, 'choices', jsonb_agg(jsonb_build_array(name, replace(name, '_', ' ')) ORDER BY name <> 'UTC', name))
+       FROM pg_timezone_names
+      WHERE name = 'UTC' OR name ~ '^(Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/'),
+    15, NULL),
   ('maintenance.start', '"23:00"', 'maintenance', 'Starts at', 'Automatic runs pause at this time.', 'time', '{}', 20, NULL),
   ('maintenance.end', '"05:00"', 'maintenance', 'Ends at', 'Automatic runs can resume at this time.', 'time', '{}', 30, NULL),
   ('scout.enabled', 'true', 'scout', 'Nightly run', 'Run the Scout every night. "Run now" works even when this is off.', 'bool', '{}', 10, NULL),
@@ -79,10 +84,10 @@ CREATE OR REPLACE FUNCTION lab_setting(k text) RETURNS text LANGUAGE sql STABLE 
 
 CREATE OR REPLACE FUNCTION lab_maintenance_active(at_time timestamptz DEFAULT statement_timestamp())
 RETURNS boolean LANGUAGE plpgsql STABLE AS $$
-DECLARE local_time time := (at_time AT TIME ZONE 'UTC')::time;
-  starts time; ends time;
+DECLARE local_time time; starts time; ends time;
 BEGIN
   IF lab_setting('maintenance.enabled') IS DISTINCT FROM 'true' THEN RETURN false; END IF;
+  local_time := (at_time AT TIME ZONE coalesce(lab_setting('maintenance.timezone'), 'UTC'))::time;
   starts := lab_setting('maintenance.start')::time;
   ends := lab_setting('maintenance.end')::time;
   RETURN CASE WHEN starts <= ends THEN local_time >= starts AND local_time < ends

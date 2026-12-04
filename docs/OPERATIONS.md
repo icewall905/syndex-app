@@ -331,8 +331,11 @@ Previews hit the **live** webhooks: buttons do real things. `.secrets/` (gitigno
 
 ## Maintenance window
 
-An admin can enable the daily window in **Settings → Operations → Maintenance window**. It starts disabled with
-suggested hours of 23:00–05:00 local time. The window includes the start time and ends at the selected end time.
+An admin can enable the daily window in **Settings → Operations → Maintenance window**. The **Time zone** selector
+controls how the scheduler interprets **Starts at** and **Ends at**, and the clock shows the current time in that
+zone. Regional zones follow daylight saving time. Existing schedules use UTC until an admin selects another zone.
+New installs start with the window disabled and suggested hours of 23:00–05:00 UTC. The window includes the start
+time and ends at the selected end time.
 
 Health checks and Wazuh event collection continue. Automatic health dispatches wait in the fix queue, which drops
 jobs for incidents that recover while waiting. Deferred Wazuh investigations resume within the existing analysis
