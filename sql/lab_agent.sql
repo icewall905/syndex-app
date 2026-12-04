@@ -1091,7 +1091,7 @@ END $$;
 
 -- Build the context the Dispatcher gets for one attention item
 CREATE OR REPLACE FUNCTION lab_dispatch_create(src text, ref text, instr text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE ctx jsonb; ttl text; k kuma_agent_run; a lab_activity; i int; sf lab_scout_finding; hi lab_health_incident; queued int;
+DECLARE ctx jsonb; ttl text; k kuma_agent_run; a lab_activity; i int; sf lab_scout_finding; hi lab_health_incident;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
   PERFORM lab_fix_sweep();
@@ -1119,29 +1119,9 @@ BEGIN
                                     AND d.status IN ('queued', 'running')) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'The remaining repairs are already queued.');
     END IF;
-    IF hi.kind = 'storm' AND (instr = 'Repair remaining checks.' OR (
-      nullif(btrim(instr), '') IS NULL AND EXISTS (SELECT 1 FROM lab_dispatch d
-        WHERE d.source_slug = 'health' AND d.ref = hi.id::text AND d.status = 'done' AND d.report IS NOT NULL)
-    )) THEN
-      INSERT INTO lab_dispatch (source_slug, ref, title, context, instructions)
-      SELECT 'health', c.id::text, 'Repair ' || c.target || ' (INC-H-' || hi.id || ')',
-        jsonb_build_object('repair_storm', hi.id, 'repair_target', c.target),
-        'Investigate and repair this workload and verify its current failing checks.'
-      FROM (
-        SELECT DISTINCT ON (w.target) w.* FROM lab_storm_repair_checks(hi.id) w
-        ORDER BY w.target, (w.entity = w.target) DESC, (w.kind IN ('container', 'systemd')) DESC, w.id
-      ) c
-      WHERE NOT EXISTS (
-        SELECT 1 FROM lab_dispatch d
-        WHERE d.source_slug = 'health' AND (d.ref IN (hi.id::text, c.id::text)
-          OR (d.context->>'repair_storm' = hi.id::text AND d.context->>'repair_target' = c.target))
-          AND (d.status IN ('queued', 'running') OR EXISTS (
-            SELECT 1 FROM kuma_command p WHERE p.exec_id = d.exec_id AND p.agent = 'dispatcher'
-              AND (p.status = 'pending' OR (kuma_saved_plan_current(p) AND (p.late_status IS NULL OR p.late_status = 'running')))))
-      )
-      ORDER BY (c.kind IN ('container', 'systemd')) DESC, c.id;
-      GET DIAGNOSTICS queued = ROW_COUNT;
-      RETURN jsonb_build_object('ok', true, 'run', 'storm_repairs', 'queued', queued);
+    -- Older Inbox clients used this instruction as a batch action. Treat it as a normal parent dispatch.
+    IF hi.kind = 'storm' AND btrim(instr) = 'Repair remaining checks.' THEN
+      instr := NULL;
     END IF;
     ttl := lab_health_alert_title(hi);
     ctx := jsonb_build_object('source', 'Syndex native health check (health/checks in the agents repo)', 'ticket', 'INC-H-' || hi.id,
@@ -1155,7 +1135,7 @@ BEGIN
         'correlated', 'These checks all failed on ' || hi.entity || ' within a short window. Treat them as ONE problem: '
           || 'find the single common cause on that host (Docker daemon or its logs, a shared mount or compose root, '
           || 'an update/auto-update tool, GPU driver/runtime, disk, a reboot) before looking at any one service, '
-          || 'and propose one plan that fixes the cause if it is still active. If it has recovered, account for the remaining failures separately.',
+          || 'and propose one plan that fixes the cause if it is still active. Account for all still-failing checks in this run, group them by verified cause, and report any independent work separately.',
         'signature', lab_health_storm_signature(hi.id));
     END IF;
     IF hi.kind = 'inventory' THEN   -- fleet-wide sweep: the CI is only where the sweep runs, the problems are elsewhere

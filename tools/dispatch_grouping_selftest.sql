@@ -96,12 +96,29 @@ BEGIN
     RAISE EXCEPTION 'A partial host repair hid the open storm';
   END IF;
   r := lab_dispatch_create('health', storm::text, '');
-  IF r->>'run' IS DISTINCT FROM 'storm_repairs' OR r->>'queued' IS DISTINCT FROM '2' THEN
-    RAISE EXCEPTION 'Expected two workload jobs, with the route folded into its backend: %', r;
+  did := (r->>'dispatch_id')::int;
+  IF NOT EXISTS (SELECT 1 FROM lab_dispatch WHERE id = did AND ref = storm::text
+      AND status IN ('queued', 'running') AND jsonb_array_length(context->'carried_incidents') = 3)
+    OR EXISTS (SELECT 1 FROM lab_dispatch WHERE context->>'repair_storm' = storm::text) THEN
+    RAISE EXCEPTION 'Expected one parent job with every carried alert: %', r;
   END IF;
   IF (lab_dispatch_create('health', storm::text, 'Repair remaining checks.')->>'ok')::boolean THEN
     RAISE EXCEPTION 'Repeated dispatch duplicated the repair queue';
   END IF;
+  PERFORM lab_dispatch_done(did, '{"summary":"Still failing","fix_status":"needs_human"}', false);
+  r := lab_dispatch_create('health', storm::text, 'Repair remaining checks.');
+  did := (r->>'dispatch_id')::int;
+  IF NOT EXISTS (SELECT 1 FROM lab_dispatch WHERE id = did AND ref = storm::text
+      AND status IN ('queued', 'running'))
+    OR EXISTS (SELECT 1 FROM lab_dispatch WHERE context->>'repair_storm' = storm::text) THEN
+    RAISE EXCEPTION 'An older client must also create only one parent job: %', r;
+  END IF;
+  PERFORM lab_dispatch_done(did, '{"summary":"Still failing","fix_status":"needs_human"}', false);
+
+  -- Existing per-workload rows still skip recovered checks and verify repairs.
+  INSERT INTO lab_dispatch (source_slug, ref, status, context)
+    VALUES ('health', app_inc::text, 'queued', jsonb_build_object('repair_storm', storm, 'repair_target', app)),
+           ('health', api_inc::text, 'queued', jsonb_build_object('repair_storm', storm, 'repair_target', api));
 
   UPDATE lab_health_incident SET resolved_at = now() WHERE id IN (app_inc, api_inc);
   PERFORM lab_fix_skip_recovered();
