@@ -664,7 +664,7 @@ disp_nodes = [
     if_true("First plan published?", "={{ $json.published === true }}", [1490, -20]),
     approval("Request plan approval", [1400, 200]),
     if_true("Needs independent check?", FAILED_FIRST.replace("return !ok(r);",
-        "const d = $('Claim').first().json.d; return d.source === 'health' && (d.context?.repair_storm || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));"), [1430, 390]),
+        "const d = $('Claim').first().json.d; return d.source === 'health' && (Boolean(d.context?.repair_storm) || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));"), [1430, 390]),
     code(D, "First repair returned", "return [{json: {at: new Date().toISOString()}}];", [1460, 390]),
     node(D, "Wait for scheduled probe", "n8n-nodes-base.wait", 1.1,
          {"resume": "timeInterval", "amount": 125, "unit": "seconds"}, [1510, 460]),

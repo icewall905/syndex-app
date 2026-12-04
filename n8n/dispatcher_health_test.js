@@ -97,6 +97,9 @@ const groupedPlan = {
   ...grouped, 'Build plan': planned, 'Request plan approval': { result: 'PLAN_OK' },
   Dispatcher: { output: '{"summary":"Started the service","fix_status":"needs_fix"}' },
 };
+const independentCheck = nodes['Needs independent check?'].parameters.conditions.conditions[0].leftValue;
+const requiresIndependentCheck = new Function('$', `return ${independentCheck.slice(3, -2)};`);
+assert.equal(requiresIndependentCheck(name => ({ first: () => ({ json: groupedPlan[name] }) })), true);
 assert.equal(run('Parse Report', groupedPlan).rep.fix_status, 'needs_human');
 assert.equal(run('Parse Report', { ...groupedPlan, 'Check independent recovery': { probe: { status: 'up' } } }).rep.fix_status, 'fixed');
 const proposed = run('Parse Report', {

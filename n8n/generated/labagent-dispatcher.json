@@ -743,7 +743,7 @@
           "conditions": [
             {
               "id": "1ab0f74e-f2fa-592c-a227-c2813e8f88ed",
-              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  const d = $('Claim').first().json.d; return d.source === 'health' && (d.context?.repair_storm || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));\n})() }}",
+              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  const d = $('Claim').first().json.d; return d.source === 'health' && (Boolean(d.context?.repair_storm) || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));\n})() }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
