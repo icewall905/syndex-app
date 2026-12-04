@@ -160,7 +160,7 @@ def run_case(args, case):
         if tools:
             body["tools"] = tools
         if args.thinking_switch:
-            body, _ = shape(body, role, args.thinking, None if args.effort is None else ("" if args.effort == "default" else args.effort))
+            body, _ = shape(body, role, args.thinking, None if args.effort is None else ("" if args.effort == "default" else {"high": "xhigh"}.get(args.effort, args.effort)))
         elif args.temperature is not None:
             body["temperature"] = args.temperature
         t0 = time.monotonic()
@@ -407,7 +407,7 @@ def main():
     ap.add_argument("--repeat", type=int, default=1, help="runs per case (scores are averaged)")
     ap.add_argument("--thinking-switch", action="store_true", help="apply the gateway's per-role thinking / max_tokens / temperature (direct endpoint)")
     ap.add_argument("--thinking", choices=["first", "on", "off"], help="force one thinking mode for every role (with --thinking-switch)")
-    ap.add_argument("--effort", choices=["low", "medium", "xhigh", "default"], help="force one reasoning effort for every role (with --thinking-switch; default = model's own)")
+    ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "default"], help="force one reasoning effort for every role (with --thinking-switch; default = model's own)")
     ap.add_argument("--temperature", type=float, help="temperature when --thinking-switch is off")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per LLM call")
     ap.add_argument("--ctx-limit", type=int, default=0, help="flag runs whose prompt exceeds this many tokens (e.g. 176000)")

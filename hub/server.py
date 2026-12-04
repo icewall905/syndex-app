@@ -1127,10 +1127,11 @@ LLM_LEASE, LLM_LEASE_WAIT = 90, 30   # 120 s starved background roles behind a d
 LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "overseer": "first", "default": "first",
                          "assistant": "first", "matrix": "off", "status": "off", "judge": "on", "scout": "off", "wiki": "off", "retry": "on"}
 # Effort (per role): how hard the model thinks when it does, sent as chat_template_kwargs.reasoning_effort (Qwen3.8-style
-# templates: low / medium / xhigh). "" = the model's own default. Low roughly halves the hidden tokens of a thinking call;
-# roles that write text or name things don't need more.
+# templates: low / medium / xhigh). "" = the model's own default (xhigh on our endpoints), so no role overrides it unless
+# set in Settings. Qwen templates have no "high": it is stored and sent as xhigh.
 LLM_EFFORTS = ("low", "medium", "xhigh")
-LLM_EFFORT_DEFAULTS = {"judge": "low", "status": "low", "scout": "low", "matrix": "low", "wiki": "low"}
+LLM_EFFORT_ALIASES = {"high": "xhigh"}
+LLM_EFFORT_DEFAULTS = {}
 LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
 _llm_last_done = {}               # role -> time.time() its last call finished (run lease)
@@ -1229,7 +1230,7 @@ def llm_tuning(cfg, slug):
 def llm_effort(cfg, slug):
     """Reasoning effort for a role: Settings value ("" = model default), else the default."""
     r = cfg["roles"].get(slug) or {}
-    e = r.get("effort")
+    e = LLM_EFFORT_ALIASES.get(r.get("effort"), r.get("effort"))
     if e == "" or e in LLM_EFFORTS:
         return e
     return LLM_EFFORT_DEFAULTS.get(slug, "")
@@ -1564,8 +1565,10 @@ def llm_op(j):
             return 400, {"error": "Priority 0-4; step cap 0 (none) or 256-65536 tokens."}
         if j.get("thinking") is not None and j["thinking"] not in ("first", "off", "on"):
             return 400, {"error": "Thinking: first, off or on."}
-        if j.get("effort") is not None and j["effort"] not in ("",) + LLM_EFFORTS:
-            return 400, {"error": "Effort: low, medium, xhigh or empty (model default)."}
+        if j.get("effort") is not None:
+            j["effort"] = LLM_EFFORT_ALIASES.get(j["effort"], j["effort"])
+            if j["effort"] not in ("",) + LLM_EFFORTS:
+                return 400, {"error": "Effort: low, medium, high (sent as xhigh) or empty (model default)."}
         upd = {"max_concurrent": maxc, "queue_seconds": wait}
         if prio is not None:
             upd |= {"priority": prio, "low_priority": prio == 4}
