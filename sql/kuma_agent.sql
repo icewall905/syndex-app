@@ -776,14 +776,47 @@ BEGIN
 END $$;
 
 -- Inbox "Handled automatically": what the agents ran without asking (templates, rules, judge), newest first.
+-- A repair plan row also carries wrong / did / result: the run's root cause (else the plan's Issue line), the plan's
+-- Change line, and the outcome from the run's final report (lab_dispatch / lab_overseer / wazuh_remediation by exec_id).
+-- result_state: ok | warn | bad | running | unknown.
 CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('unseen', (SELECT count(*) FROM kuma_command WHERE seen_at IS NULL AND requested_at > now() - interval '7 days'
                                          AND (note LIKE 'auto:%' OR note LIKE 'judge:%')),
     'rows', coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.id DESC), '[]'::jsonb))
-  FROM (SELECT id, agent, host, service, exec_id, class, status, lab_left(command, 2000) AS command, lab_left(reason, 600) AS reason,
-          note, piece, requested_at, late_status, seen_at IS NOT NULL AS seen
-        FROM kuma_command WHERE (note LIKE 'auto:%' OR note LIKE 'judge:%') AND requested_at > now() - interval '7 days'
-        ORDER BY id DESC LIMIT 30) r;
+  FROM (SELECT c.id, c.agent, c.host, c.service, c.exec_id, c.class, c.status, lab_left(c.command, 2000) AS command,
+          lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.seen_at IS NOT NULL AS seen,
+          o.ticket, o.title,
+          lab_left(coalesce(nullif(o.rep->>'root_cause', ''), substring(c.reason FROM E'\nIssue: ([^\n]+)'), o.title), 600) AS wrong,
+          lab_left(coalesce(substring(c.reason FROM E'\nChange: ([^\n]+)'), split_part(c.command, E'\n', 1)), 400) AS did,
+          CASE WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL THEN 'unknown' ELSE 'running' END
+               WHEN o.rep->>'fix_status' = 'fixed' OR o.rep->>'repair_verification' = 'passed'
+                 OR o.st IN ('fixed', 'not_needed') THEN 'ok'
+               WHEN o.rep->>'fix_status' = 'not_needed' THEN 'ok'
+               WHEN o.rep->>'repair_verification' = 'not_run' OR o.st = 'partially_fixed' THEN 'warn'
+               ELSE 'bad' END AS result_state,
+          lab_left(CASE WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL
+                                                     THEN 'No outcome recorded. Open the run to see what it printed.'
+                                                     ELSE 'The run is still going.' END
+                        ELSE coalesce(nullif(replace(split_part(o.rep->>'summary', '. ', 1), 'the approved plan', 'the plan'), '') || '.', o.st) END
+                   || CASE WHEN o.closed THEN ' ' || o.ticket || ' is closed.' ELSE '' END, 400) AS result
+        FROM kuma_command c
+        LEFT JOIN LATERAL (
+          SELECT CASE d.source_slug WHEN 'health' THEN 'INC-H-' WHEN 'wazuh' THEN 'INC-W-' WHEN 'kuma' THEN 'INC-K-'
+                   WHEN 'overseer' THEN 'INC-O-' END || d.ref AS ticket0, 'INC-D-' || d.id AS ticketd, d.title, d.status AS st,
+                 d.report AS rep, d.source_slug = 'health' AND EXISTS (SELECT 1 FROM lab_health_incident h
+                   WHERE h.id::text = d.ref AND h.resolved_at IS NOT NULL) AS closed
+            FROM lab_dispatch d WHERE d.exec_id = c.exec_id AND c.class = 'repair_plan'
+          UNION ALL
+          SELECT 'INC-O-' || ov.id, NULL, ov.title, ov.status, ov.report, false
+            FROM lab_overseer ov WHERE ov.exec_id = c.exec_id AND c.class = 'repair_plan'
+          UNION ALL
+          SELECT 'INC-W-' || w.group_id, NULL, NULL, w.status,
+                 jsonb_build_object('summary', coalesce(nullif(w.summary::text, ''), 'Remediation ' || replace(w.status, '_', ' '))), false
+            FROM wazuh_remediation w WHERE w.exec_id = c.exec_id::text AND c.class = 'repair_plan'
+          LIMIT 1) o0 ON true
+        LEFT JOIN LATERAL (SELECT coalesce(o0.ticket0, o0.ticketd) AS ticket, o0.title, o0.st, o0.rep, coalesce(o0.closed, false) AS closed) o ON true
+        WHERE (c.note LIKE 'auto:%' OR c.note LIKE 'judge:%') AND c.requested_at > now() - interval '7 days'
+        ORDER BY c.id DESC LIMIT 30) r;
 $$;
 
 

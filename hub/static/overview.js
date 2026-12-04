@@ -235,6 +235,29 @@ function autoKind(c) {
     : n.startsWith('auto: allowlist') ? ['Your rule', 'exact command allowed in Settings']
     : ['Standard plan', n.replace(/^auto:\s*/, '')];
 }
+// A repair the agents ran on their own, as three plain answers: what was wrong, what was done, how it ended.
+const AUTO_RESULT = { ok: 'Solved', warn: 'Not run', bad: 'Not solved', running: 'Running', unknown: 'Unknown' };
+function autoIncident(c, kind, why, judged, plan) {
+  const st = AUTO_RESULT[c.result_state] ? c.result_state : 'unknown';
+  const cap = s => { s = String(s || '').trim(); return s ? s[0].toUpperCase() + s.slice(1) : '—'; };
+  return `<div class="autorow autoinc ${st}${c.seen ? '' : ' new'}" data-id="${c.id}">
+    <div class="autohead">${badge(c.agent || 'kuma')}<span class="autores ${st}">${AUTO_RESULT[st]}</span>
+      ${c.ticket ? incLink(c.ticket) : ''}<b class="autotitle">${esc(c.title || c.service || 'Repair')}</b>
+      <span class="small">${ago(c.requested_at)} · <span class="mono">${esc(c.host || '?')}</span></span></div>
+    <dl class="autosum">
+      <dt>What was wrong</dt><dd>${esc(cap(c.wrong))}</dd>
+      <dt>What I did</dt><dd>${esc(cap(c.did))}</dd>
+      <dt>The result</dt><dd class="res">${esc(cap(c.result))}${c.late_status ? ' · ' + esc(c.late_status) : ''}</dd>
+    </dl>
+    <details><summary class="small">${esc(kind)}${judged ? ' · judge: ' + esc(why) : ''} · command and plan</summary>
+      ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
+      <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div></details>
+    <div class="btns">
+      ${c.exec_id ? `<button class="btn ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : ''}
+      ${judged ? `<button class="btn" data-a="allow">Always allow</button><button class="btn" data-a="never">Never automatic</button>` : ''}
+      ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
+    </div></div>`;
+}
 function renderAuto(a) {
   const rows = a.rows || [], unseen = Number(a.unseen || 0);
   $('#autosect').hidden = !rows.length;
@@ -243,6 +266,7 @@ function renderAuto(a) {
   $('#auto').innerHTML = rows.map(c => {
     const [kind, why] = autoKind(c), judged = kind === 'Safety judge';
     const plan = String(c.reason || '').startsWith('Repair plan\n');
+    if (c.class === 'repair_plan') return autoIncident(c, kind, why, judged, plan);
     const what = c.class === 'investigation_judged' ? 'read-only check' : plan ? 'repair plan' : 'command';
     return `<details class="autorow${c.seen ? '' : ' new'}" data-id="${c.id}">
       <summary>${badge(c.agent || 'kuma')}<b>${esc(kind)}</b> ran a ${what} on <span class="mono">${esc(c.host || '?')}</span>

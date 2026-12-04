@@ -63,3 +63,22 @@
 .autorow[open] { display: grid; gap: 8px; }
 .autorow .why { font-size: 13px; color: var(--ink-2); white-space: pre-wrap; }
 .autorow .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Handled automatically: repairs as What was wrong / What I did / The result */
+.autoinc { display: grid; gap: 8px; border-left-width: 4px; }
+.autoinc.ok { border-left-color: var(--good); }
+.autoinc.warn, .autoinc.running { border-left-color: var(--warning); }
+.autoinc.bad { border-left-color: var(--critical); }
+.autoinc .autohead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.autoinc .autotitle { overflow-wrap: anywhere; }
+.autores { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); }
+.autores.ok { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
+.autores.warn, .autores.running { background: color-mix(in srgb, var(--warning) 22%, transparent); }
+.autores.bad { background: color-mix(in srgb, var(--critical) 18%, transparent); color: var(--critical); }
+.autosum { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
+.autosum dt { font-weight: 600; color: var(--ink-2); }
+.autosum dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .autosum { grid-template-columns: 1fr; } .autosum dd { margin-bottom: 6px; } }
+.autoinc details { display: grid; gap: 8px; }
+.autoinc details summary { cursor: pointer; color: var(--ink-2); }
+.autoinc details[open] > :not(summary) { margin-top: 8px; }
