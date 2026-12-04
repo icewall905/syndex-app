@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Statistics · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/statistics.css">
+</head>
+<body>
+<main class="statistics">
+  <a class="stats-back" href="/settings.html">← Settings</a>
+  <div class="stats-head">
+    <h1>Statistics</h1>
+    <div class="stats-controls">
+      <label for="stats-period">Period</label>
+      <select id="stats-period">
+        <option value="7">Last 7 days</option>
+        <option value="30" selected>Last 30 days</option>
+        <option value="90">Last 90 days</option>
+      </select>
+      <button class="btn" type="button" id="stats-refresh">Refresh</button>
+    </div>
+  </div>
+  <p class="stats-status" id="stats-status" role="status">Loading statistics…</p>
+  <div id="stats-content" hidden></div>
+</main>
+<script src="/common.js"></script>
+<script src="/statistics.js"></script>
+</body>
+</html>

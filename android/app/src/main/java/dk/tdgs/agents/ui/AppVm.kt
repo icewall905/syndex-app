@@ -37,6 +37,7 @@ sealed interface Screen {
     data class WikiPage(val slug: String, val title: String = "", val rev: Int? = null) : Screen
     data class WikiEdit(val slug: String, val title: String = "", val link: String = "", val parent: String = "") : Screen
     data object Settings : Screen
+    data object Statistics : Screen
     /** One section of the hub's Settings page (scout, overseer, kuma, wazuh, maintenance, accounts, tokens, me). */
     data class HubSettings(val section: String) : Screen
 }

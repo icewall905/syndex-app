@@ -130,6 +130,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
                             is Screen.Incident -> screen.ticket
                             Screen.Health -> "Service health"
                             is Screen.WikiPage -> screen.title.ifBlank { "Wiki" }
+                            Screen.Statistics -> "Statistics"
                             else -> vm.tab.value.label
                         }, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     },
@@ -181,6 +182,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
                 is Screen.Incident -> IncidentScreen(vm, screen, m)
                 Screen.Health -> HealthScreen(vm, m)
                 is Screen.WikiPage -> WikiPageScreen(vm, screen, m)
+                Screen.Statistics -> StatisticsScreen(vm, m)
                 else -> when (vm.tab.value) {
                     Tab.Needs -> NeedsScreen(vm, m)
                     Tab.Activity -> ActivityScreen(vm, m)

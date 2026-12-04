@@ -2,6 +2,105 @@
 -- Reached through lab_view(tok, 'mcp_*', arg). Apply after the other schemas (tools/deploy.sh sql).
 -- lab_view lives here now (it used to be duplicated in lab_agent.sql and incidents.sql).
 
+-- Settings statistics. Count the latest recorded resolution of each incident, using the
+-- source's resolution timestamp instead of the incident view's last activity timestamp.
+CREATE OR REPLACE FUNCTION lab_statistics(period text) RETURNS jsonb
+LANGUAGE sql STABLE SET jit = off AS $$
+  WITH bounds AS (
+    SELECT now() AS generated_at,
+      (now() AT TIME ZONE 'UTC')::date - CASE period WHEN '7' THEN 6 WHEN '90' THEN 89 ELSE 29 END AS first_day,
+      (now() AT TIME ZONE 'UTC')::date AS last_day
+  ), date_range AS (
+    SELECT *, first_day::timestamp AT TIME ZONE 'UTC' AS since FROM bounds
+  ), incidents(source, opened_at, resolved_at) AS (
+    SELECT 'health', opened_at, resolved_at FROM lab_health_incident
+    UNION ALL
+    SELECT 'wazuh', first_seen, CASE WHEN status = 'resolved' THEN resolved_at END FROM wazuh_alert_group
+    UNION ALL
+    SELECT 'kuma', received_at, CASE WHEN verified = 'up' OR outcome = 'recovered' THEN updated_at END
+      FROM kuma_agent_run WHERE alert_status = 0
+    UNION ALL
+    SELECT 'overseer', first_at, CASE WHEN lab_case_status(status, report->>'fix_status') = 'resolved'
+      THEN coalesce((report #>> '{operator_close,at}')::timestamptz, finished_at) END FROM lab_overseer
+    UNION ALL
+    SELECT 'dispatch', created_at, CASE WHEN lab_case_status(status, report->>'fix_status') = 'resolved'
+      THEN coalesce((report #>> '{operator_close,at}')::timestamptz, finished_at) END
+      FROM lab_dispatch WHERE source_slug NOT IN ('health', 'wazuh', 'kuma')
+  ), incident_events AS (
+    SELECT source, opened_at, resolved_at
+    FROM incidents CROSS JOIN date_range w
+    WHERE opened_at BETWEEN w.since AND w.generated_at OR resolved_at BETWEEN w.since AND w.generated_at
+  ), incident_days AS (
+    SELECT source, day, count(*) FILTER (WHERE event = 'opened') AS opened,
+      count(*) FILTER (WHERE event = 'resolved') AS resolved
+    FROM incident_events CROSS JOIN date_range w
+    CROSS JOIN LATERAL (VALUES ('opened', opened_at), ('resolved', resolved_at)) dates(event, at)
+    CROSS JOIN LATERAL (SELECT (dates.at AT TIME ZONE 'UTC')::date AS day) d
+    WHERE dates.at BETWEEN w.since AND w.generated_at
+    GROUP BY source, day
+  ), runs AS MATERIALIZED (
+    SELECT a.slug, (a.started_at AT TIME ZONE 'UTC')::date AS day, a.status, a.tool_count, a.tool_errors,
+      a.llm_calls, a.tokens_in, a.tokens_out, a.fallback, a.tools
+    FROM lab_activity a CROSS JOIN date_range w WHERE a.started_at BETWEEN w.since AND w.generated_at
+  ), run_days AS (
+    SELECT day, slug, count(*) AS runs, count(*) FILTER (WHERE status IN ('error', 'crashed')) AS failures,
+      sum(tool_count) AS tool_calls, sum(tool_errors) AS tool_errors, sum(llm_calls) AS model_calls,
+      sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, count(*) FILTER (WHERE fallback) AS fallbacks
+    FROM runs GROUP BY day, slug
+  ), by_agent AS (
+    SELECT r.slug, g.name, sum(r.runs) AS runs, sum(r.failures) AS failures, sum(r.tool_calls) AS tool_calls,
+      sum(r.tool_errors) AS tool_errors, sum(r.tokens_in) + sum(r.tokens_out) AS tokens
+    FROM run_days r JOIN lab_agent g USING (slug) GROUP BY r.slug, g.name
+  ), by_tool AS (
+    SELECT t->>'tool' AS name, count(*) AS calls, count(*) FILTER (WHERE t->>'ok' = 'false') AS errors
+    FROM runs CROSS JOIN LATERAL jsonb_array_elements(tools) t
+    WHERE nullif(t->>'tool', '') IS NOT NULL GROUP BY 1 ORDER BY calls DESC, name LIMIT 10
+  ), by_source AS (
+    SELECT source, sum(opened) AS opened, sum(resolved) AS resolved FROM incident_days GROUP BY source
+  ), daily AS (
+    SELECT first_day + n AS day, coalesce(i.opened, 0) AS opened, coalesce(i.resolved, 0) AS resolved,
+      coalesce(r.runs, 0) AS runs, coalesce(r.failures, 0) AS failures, coalesce(r.tool_calls, 0) AS tool_calls
+    FROM date_range w CROSS JOIN LATERAL generate_series(0, last_day - first_day) n
+    LEFT JOIN (SELECT day, sum(opened) AS opened, sum(resolved) AS resolved FROM incident_days GROUP BY day) i
+      ON i.day = first_day + n
+    LEFT JOIN (SELECT day, sum(runs) AS runs, sum(failures) AS failures, sum(tool_calls) AS tool_calls FROM run_days GROUP BY day) r
+      ON r.day = first_day + n
+  ), check_status AS (
+    SELECT CASE
+      WHEN s.checked_at IS NULL THEN 'pending'
+      WHEN s.checked_at < now() - make_interval(secs => c.interval_s * 3 + 120) THEN 'stale'
+      ELSE s.status END AS status
+    FROM lab_health_check c LEFT JOIN lab_health_state s ON s.check_id = c.id
+    LEFT JOIN lab_health_suspended p ON p.entity = c.entity
+    WHERE c.enabled AND p.entity IS NULL AND NOT lab_health_muted(c.id)
+  )
+  SELECT jsonb_build_object(
+    'generated_at', w.generated_at, 'first_day', w.first_day, 'last_day', w.last_day,
+    'incidents', (SELECT jsonb_build_object(
+      'opened', coalesce(sum(opened), 0), 'resolved', coalesce(sum(resolved), 0),
+      'median_resolution_secs', (SELECT percentile_cont(0.5) WITHIN GROUP
+        (ORDER BY extract(epoch FROM resolved_at - opened_at))
+        FROM incident_events WHERE resolved_at BETWEEN w.since AND w.generated_at AND resolved_at >= opened_at))
+      FROM by_source),
+    'activity', (SELECT jsonb_build_object(
+      'runs', coalesce(sum(runs), 0), 'failures', coalesce(sum(failures), 0),
+      'tool_calls', coalesce(sum(tool_calls), 0), 'tool_errors', coalesce(sum(tool_errors), 0),
+      'model_calls', coalesce(sum(model_calls), 0), 'fallbacks', coalesce(sum(fallbacks), 0),
+      'tokens_in', coalesce(sum(tokens_in), 0), 'tokens_out', coalesce(sum(tokens_out), 0),
+      'first_run', (SELECT min(started_at) FROM lab_activity)) FROM run_days),
+    'by_source', (SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY opened DESC, resolved DESC, source), '[]') FROM by_source s),
+    'by_agent', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY runs DESC, slug), '[]') FROM by_agent a),
+    'top_tools', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY calls DESC, name), '[]') FROM by_tool t),
+    'daily', (SELECT jsonb_agg(to_jsonb(d) ORDER BY day) FROM daily d),
+    'current', jsonb_build_object(
+      'checks', (SELECT coalesce(jsonb_object_agg(status, n), '{}')
+                 FROM (SELECT status, count(*) AS n FROM check_status GROUP BY status) c),
+      'approvals', (SELECT count(*) FROM kuma_command WHERE status = 'pending'),
+      'queued', jsonb_array_length(lab_fix_queue())
+    )
+  ) FROM date_range w;
+$$;
+
 CREATE OR REPLACE FUNCTION lab_view(tok text, v text, s text) RETURNS jsonb LANGUAGE plpgsql AS $$
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
@@ -35,6 +134,7 @@ BEGIN
   ELSIF v = 'scout' THEN RETURN lab_scout_view();        -- sql/scout.sql
   ELSIF v = 'scout_devices' THEN RETURN lab_scout_devices(s);   -- sql/scout_inventory.sql
   ELSIF v = 'settings' THEN RETURN lab_settings_view();
+  ELSIF v = 'statistics' THEN RETURN lab_statistics(s);
   ELSIF v = 'status' THEN RETURN lab_status_view();      -- sql/status.sql (status.example.net)
   ELSIF v = 'mcp_brief' THEN RETURN lab_mcp_brief();
   ELSIF v = 'mcp_items' THEN RETURN lab_mcp_cap((SELECT jsonb_agg(i.j || jsonb_build_object('class', i.cls) ORDER BY i.ord DESC NULLS LAST)

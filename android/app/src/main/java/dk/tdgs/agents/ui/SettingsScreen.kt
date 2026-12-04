@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Link
@@ -153,8 +154,11 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
 
                 SectionHeader("Hub settings", "The same settings as the Syndex web page. Agent settings apply from the next run.")
                 SyndexCard(padding = 0.dp) {
-                    HUB_SECTIONS.filter { !it.admin || vm.isAdmin }.forEachIndexed { i, sec ->
-                        if (i > 0) HorizontalDivider(Modifier.padding(start = 64.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    NavRow(Icons.Outlined.Insights, MaterialTheme.colorScheme.primary, "Statistics", "Incidents, agent activity and health checks") {
+                        saveToggles(); vm.go(Screen.Statistics)
+                    }
+                    HUB_SECTIONS.filter { !it.admin || vm.isAdmin }.forEach { sec ->
+                        HorizontalDivider(Modifier.padding(start = 64.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                         NavRow(hubSectionIcon(sec.key), hubSectionTint(sec.key), sec.title, sec.short) { saveToggles(); vm.go(Screen.HubSettings(sec.key)) }
                     }
                 }
