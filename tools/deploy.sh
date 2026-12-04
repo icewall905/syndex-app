@@ -4,6 +4,8 @@
 #   tools/deploy.sh static            static/ + site config -> hub host (no restart)
 #   tools/deploy.sh server            server.py + site config -> hub host + restart the hub's own container
 #   tools/deploy.sh metrics           install the metrics receiver and Prometheus alongside the hub
+#   tools/deploy.sh preview static|server|metrics  compare proposed hub files to the live hub
+#   tools/deploy.sh verify static|server|metrics   print live hashes and check liveness and readiness
 #   tools/deploy.sh metrics-enroll AGENT HTTPS_ORIGIN   register an agent; redirect stdout to a mode-600 file
 #   tools/deploy.sh sql [file ...]    apply SQL to the database host (default: all schemas + site/sql/*.sql), copy to hub src/
 #   tools/deploy.sh settings          load the site settings the SQL functions read (syndex.toml -> lab_settings 'site.*')
@@ -51,7 +53,82 @@ bootstrap_sql() {
     ssh $DB "su - postgres -c \"PGOPTIONS='-c check_function_bodies=off' psql -d $DB_NAME -q -f /tmp/$b\" >/dev/null 2>&1" || true
   done; echo "bootstrap pass done (errors expected), strict pass follows"
 }
+generate_rules() {
+    local policy_args=()
+    if [[ -f site/health/resource-policy.toml ]]; then
+        policy_args=(--site-policy site/health/resource-policy.toml)
+    fi
+    cat hub/metrics/resource-alerts.yml
+    python3 hub/metrics/resource_policy.py "${policy_args[@]}"
+}
+
+preview_file() {
+    local source="$1" destination="$2" remote_hash local_hash command
+    printf -v command 'if test -f %q; then sha256sum -- %q; else echo missing; fi' "$DIR/$destination" "$DIR/$destination"
+    remote_hash=$(ssh "${preview_ssh[@]}" $HUB "$command")
+    remote_hash=${remote_hash%% *}
+    local_hash=$(sha256sum -- "$source")
+    local_hash=${local_hash%% *}
+    if [[ "$remote_hash" != "$local_hash" ]]; then
+        printf '%s  %s -> %s\n' "$destination" "$remote_hash" "$local_hash"
+        drift=1
+    elif [[ "$mode" = verify ]]; then
+        printf '%s  %s\n' "$destination" "$remote_hash"
+    fi
+}
+
+preview() (
+    local component="$1" mode="$2" file generated drift=0 socket_dir
+    local -a preview_ssh
+    case "$component" in static|server|metrics) ;; *) echo 'Usage: tools/deploy.sh preview static|server|metrics' >&2; return 2 ;; esac
+    socket_dir=$(mktemp -d)
+    preview_ssh=(-o ControlMaster=auto -o ControlPersist=15 -o "ControlPath=$socket_dir/ssh")
+    trap 'ssh "${preview_ssh[@]}" -O exit $HUB >/dev/null 2>&1 || true; rm -rf "$socket_dir"' EXIT
+    printf 'Target %s:%s\n' "$HUB" "$DIR"
+    local repo="${SYNDEX_ROOT:-.}" rev
+    if rev=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null); then
+        printf 'Source commit %s\n' "$rev"
+        if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no) ]]; then
+            echo 'Source has uncommitted changes. This comparison uses the working files.'
+        fi
+    fi
+    if [[ -e "$repo/site/.git" ]] && rev=$(git -C "$repo/site" rev-parse --short HEAD 2>/dev/null); then
+        printf 'Site commit %s\n' "$rev"
+    fi
+    if [[ "$component" != server ]]; then
+        while IFS= read -r -d '' file; do
+            preview_file "$file" "${file#hub/}"
+        done < <(find hub/static -type f -print0 | sort -z)
+    fi
+    if [[ "$component" != static ]]; then
+        preview_file hub/server.py server.py
+    fi
+    preview_file "$CONF" data/site.toml
+    if [[ -f site/n8n/ids.json ]]; then
+        preview_file site/n8n/ids.json data/n8n_ids.json
+    fi
+    case "$component" in
+      static) echo 'Deploy copies static and site config without a restart. Static backup is in backup-YYYYMMDD.' ;;
+      server) echo 'Deploy restarts the hub container. Server backup is in backup-YYYYMMDD.' ;;
+      metrics)
+        generated="$socket_dir/resource-alerts.yml"
+        generate_rules > "$generated"
+        preview_file "$generated" metrics/resource-alerts.yml
+        preview_file hub/metrics.compose.yml metrics.compose.yml
+        preview_file hub/metrics/receiver.py metrics/receiver.py
+        preview_file hub/metrics/prometheus.yml metrics/prometheus.yml
+        echo 'Deploy recreates the hub and metrics sidecars. Restore backed-up rules and Compose files from metrics-backup.*.'
+        ;;
+    esac
+    if [[ "$mode" = verify ]]; then
+        local health_code
+        health_code='from urllib.request import urlopen; from sys import argv; [print(urlopen("http://127.0.0.1:" + argv[1] + path, timeout=10).read().decode()) for path in ("/healthz", "/readyz")]'
+        ssh "${preview_ssh[@]}" $HUB "docker exec $HUB_CONTAINER python -c '$health_code' $HUB_PORT"
+        return "$drift"
+    fi
+)
 case "${1:-}" in
+  preview|verify) preview "${2:-}" "$1";;
   init) ssh $HUB "mkdir -p $DIR/src $DIR/data $DIR/static"
         ssh $HUB "test -f $DIR/docker-compose.yml" || scp -q hub/docker-compose.yml $HUB:$DIR/docker-compose.yml
         ssh $HUB "test -f $DIR/.env" || scp -q hub/.env.example $HUB:$DIR/.env
@@ -74,12 +151,7 @@ case "${1:-}" in
           scp -q hub/metrics.compose.yml $HUB:$DIR/metrics.compose.yml
           rules=$(mktemp)
           trap 'rm -f "$rules"' EXIT
-          cat hub/metrics/resource-alerts.yml > "$rules"
-          policy_args=()
-          if [[ -f site/health/resource-policy.toml ]]; then
-            policy_args=(--site-policy site/health/resource-policy.toml)
-          fi
-          python3 hub/metrics/resource_policy.py "${policy_args[@]}" >> "$rules"
+          generate_rules > "$rules"
           scp -q hub/metrics/{receiver.py,prometheus.yml} $HUB:$DIR/metrics/
           scp -q "$rules" $HUB:$DIR/metrics/resource-alerts.yml
           scp -rq hub/static/. $HUB:$DIR/static/

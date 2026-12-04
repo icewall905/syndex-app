@@ -660,6 +660,20 @@ function cmTabHealth(body, d, key) {
     body.querySelector('section').insertAdjacentHTML('beforeend', '<div class="cm-btns"><button class="btn sm" type="button" data-resource-charts>View resource graphs</button></div>');
     body.querySelector('[data-resource-charts]').onclick = () => cmPatch({ tab: 'graphs' }, true);
   }
+  const host = d.node?.guest_kind === 'lxc'
+    ? (d.upstream || []).find(r => r.kind === 'hosted_on' && r.state === 'current')
+    : null;
+  if (host) {
+    const agent = SITE.metric_agents?.[host.parent];
+    const section = body.querySelector('section');
+    section.insertAdjacentHTML('beforeend', `<p>Hardware host ${cmCiLink(host.parent, host.other?.name || host.parent)}. <span data-hardware-coverage></span></p>`);
+    const status = section.querySelector('[data-hardware-coverage]');
+    if (!agent) status.textContent = 'Host resource probe is missing.';
+    else api('/api/metrics?metric=hardware-coverage&agent=' + encodeURIComponent(agent)).then(coverage => {
+      const missing = [['temperature', 'temperature'], ['smart', 'SMART']].filter(([key]) => !coverage[key]).map(([, label]) => label);
+      status.textContent = missing.length ? 'Missing hardware samples for ' + missing.join(' and ') + '.' : 'Temperature and SMART samples available.';
+    }).catch(() => { status.textContent = 'Hardware coverage could not be verified.'; });
+  }
   const hchecks = Object.fromEntries((d.health_checks?.checks || []).map(c => [c.id, c]));
   const magent = SITE.metric_agents?.[key];
   if (magent) (d.health_checks?.checks || []).filter(c => c.name === 'resource-thresholds').forEach(c => {

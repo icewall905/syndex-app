@@ -36,6 +36,12 @@ SQL functions read a fixed set of syndex.toml keys from `lab_settings` rows `sit
 
 ## Deploying and recovering the hub
 
+Run `tools/deploy.sh preview static`, `preview server`, or `preview metrics`
+to compare local files with the live hub by SHA-256 and see restart and backup
+details. After deploying, use the same component with `tools/deploy.sh verify`
+to print deployed hashes and check liveness and readiness. Save that output
+with the deployment record. Verification exits nonzero when file hashes differ.
+
 From a checkout, `tools/deploy.sh static` copies `hub/static/` and the site config to the hub host (no restart);
 `tools/deploy.sh server` copies `hub/server.py` and the site config and restarts the hub container. Both keep a dated
 backup of what they replace under `hub.compose_dir`. The site config lands in `data/site.toml`, `site/n8n/ids.json`
@@ -215,9 +221,16 @@ three minutes, and raw values stop appearing until delivery resumes.
 Map the CMDB key to the enrolled probe ID under `[metrics.agents]` in the
 private site TOML and deploy the hub config. For example,
 `"server:192.0.2.7" = "pve-1"` links the host to that probe. Open the host's **Graphs**
-tab in the web Index or the Android app to browse its recorded metrics over the last hour, day, or week.
-Proxmox guest entries use the mapped hypervisor's readings for their VM ID. Map the guest key directly
-as well if it runs its own probe and you want to see readings collected inside the guest.
+tab in the web Index or the Android app to browse up to 30 days of recorded metrics. The overview
+shows several charts on a shared range and remembers pinned series in that browser or app. Longer
+ranges show bucket averages with minimum and maximum readings. Choose a custom range or zoom into an
+event. Probe timestamps and gaps in the plots help distinguish a stale probe from zero usage.
+
+Proxmox guests use readings for their VM ID and type from mapped hypervisors in the current CMDB
+cluster. The history identifies each source node and marks observed changes in placement. A guest
+outside a known cluster uses its mapped parent. Map the guest key directly as well if it runs its own
+probe and you want to see readings collected inside the guest. The timeline shows recorded CMDB
+incidents, health changes, and available operational events such as reboots and backups.
 
 To flag interrupted delivery, add a typed HTTP check to that asset named
 `resource-metrics`. Target the hub's private HTTP address and
@@ -788,9 +801,10 @@ Agents page → hub action `scout_run` → webhook) skips that check.
    sweep with < 5 answers skips all of this.
 3. AI polish (`scout.polish`): read-only tools (`cmdb_lookup`, `ssh_check`, knowledge). Returns JSON;
    `lab_scout_apply` writes names/descriptions as actor `scout`, never over text a person wrote.
-4. Inbox: open `new`/`missing`/`removal` findings are attention items (slug `scout`) → phone notification. Buttons →
+4. Inbox: open `new`/`missing`/`removal`/`changed` findings are attention items (slug `scout`) → phone notification. Buttons →
    `scout_decide` (approve/dismiss). Removal is soft: `lab_cmdb_retired` hides the CI from `lab_cmdb_keys()` and
    retires its relations; the CI inspector has Restore; an answering device is restored.
+   Scout reports a MAC pair only once per address, in either direction. **Expected** closes the current finding.
 
 ## Wiki and the wiki agent
 
@@ -856,3 +870,24 @@ ARTIFACT_PATTERNS[example-web-db]='web-*.sql.gz'
 Use the same names in your private health check definitions. List the backup stores, namespaces and artifact
 datasets in `site/syndex.toml` as well. A probe without policy declines site-specific disk, backup and artifact
 requests. The built-in `restore-test` dataset uses the installed restore-test service.
+
+### Verify alert delivery from another host
+
+Run `python3 tools/alert_canary.py serve` on an independent machine and expose
+`/canary` privately to the Syndex health worker. On a dedicated canary CMDB asset,
+configure a `resource-thresholds` HTTP check with a 120-second interval, two
+failures to alert and the JSON expectation `{path = "alerts", equals = []}`.
+The endpoint emits a synthetic alert from 00:00 through 00:09 UTC each day.
+Use a dedicated asset so its recovery can be routed separately.
+
+With ntfy enabled on the hub, set `SYNDEX_CANARY_ENTITY` to that asset key in the
+hub environment and configure `SYNDEX_CANARY_NTFY_TOPIC` and
+`SYNDEX_CANARY_NTFY_TOKEN` for a dedicated private topic on the same ntfy server.
+The topic needs message caching for at least 48 hours.
+
+Schedule `python3 tools/alert_canary.py verify HUB_URL ENTITY TOPIC_URL` on the
+independent host after 00:25 UTC. Give it a read-only Syndex token via
+`SYNDEX_CANARY_TOKEN` and, if required, a subscriber token via
+`SYNDEX_CANARY_NTFY_TOKEN`. Configure the independent scheduler to notify on a
+nonzero exit using its own notification route. The verifier requires a recovered
+incident in the expected window and its ticket in the private ntfy feed.

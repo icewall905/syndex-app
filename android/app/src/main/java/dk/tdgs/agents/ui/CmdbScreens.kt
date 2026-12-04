@@ -657,7 +657,7 @@ fun CiScreen(vm: AppVm, route: Screen.Ci, modifier: Modifier) {
     val type = n.text("type").ifBlank { ciType(key) }
     val reload: () -> Unit = { revision++ }
     val isHost = type == "server" || type == "guest"
-    val graphs = if (isHost && tab == "graphs" && d != null) hostGraphItems(vm, key, revision, reload) else null
+    val graphs = if (isHost && tab == "graphs" && d != null) hostGraphItems(vm, key, d, revision, reload) else null
     CmList(modifier, r.loading, reload) {
         item {
             Card {

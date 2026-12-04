@@ -339,6 +339,9 @@ def run_http(c, secrets):
                     parts = ([f"{j['path']}: " + ", ".join(map(str, extra))] if extra else []) \
                         + ([f"no longer {j['path']}: " + ", ".join(map(str, gone))] if gone else []) \
                         + (["readings: " + ", ".join(vals)] if vals else [])
+                    evidence = doc.get("evidence", {})
+                    if isinstance(evidence, dict):
+                        parts.extend(f"{x}: {evidence[x]}" for x in extra if isinstance(evidence.get(x), str))
                     return _res("down", f"HTTP {code}, " + "; ".join(parts)[:400], started, code=code)
                 return _res("down", f"HTTP {code}, {j['path']} = {json.dumps(value)[:60]}, expected {json.dumps(want)[:60]}", started, code=code)
         except ValueError:

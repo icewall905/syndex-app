@@ -108,12 +108,149 @@ GUEST_GRAPH_SUMMARIES = (
 )
 
 
+GRAPH_LIMIT = 30 * 86400
+
+
+def graph_range(query, now):
+    if "start" not in query and "end" not in query:
+        window = query.get("window", ["1h"])[0]
+        seconds, step = (GRAPH_LIMIT, 5400) if window == "30d" else METRIC_WINDOWS[window]
+        anchor = int(query.get("anchor", [now])[0])
+        if not now - GRAPH_LIMIT <= anchor <= now + 5:
+            raise ValueError("Invalid history anchor")
+        alignment = 60 if "anchor" in query else step
+        end = min(anchor, now) // alignment * alignment
+        return end - seconds, end, step
+    start, end = (int(query[key][0]) for key in ("start", "end"))
+    if not now - GRAPH_LIMIT - 5400 <= start <= end - 300 or end > now or end - start > GRAPH_LIMIT:
+        raise ValueError("Invalid history range")
+    return start, end, max(60, ((end - start + 21599) // 21600) * 60)
+
+
 def graph_sources(entity, agents):
     direct = agents.get(entity) if entity.startswith(("server:", "guest:")) else None
-    match = re.fullmatch(r"guest:(.+):([0-9]{1,10})", entity)
-    parent = agents.get("server:" + match[1]) if match else None
-    return (f'agent="{direct}"' if direct else None,
-            f'agent="{parent}",vmid="{match[2]}"' if parent else None)
+    match = re.fullmatch(r"guest:([a-zA-Z0-9.:-]{1,253}):([0-9]{1,10})", entity)
+    if not match:
+        return (f'agent="{direct}"' if direct else None), None
+    parent = agents.get("server:" + match[1])
+    nodes = {parent} if parent else set()
+    guest_type = None
+    try:
+        ci = graph_ci(entity)
+        node = ci.get("node") or {}
+        guest_type = node.get("guest_kind")
+        cluster = node.get("cluster") or ""
+        if cluster.startswith("group:cluster:") and not cluster.startswith("group:cluster:standalone:") and guest_type in ("qemu", "lxc"):
+            members = graph_ci(cluster).get("downstream", [])
+            for member in members:
+                if member.get("kind") == "member_of" and member.get("state") == "current" and member.get("child", "").startswith("server:"):
+                    if agent := agents.get(member["child"]):
+                        nodes.add(agent)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass  # The mapped parent can still provide local history during CMDB downtime.
+    guest = None
+    if nodes:
+        agent_match = 'agent="' + next(iter(nodes)) + '"' if len(nodes) == 1 else 'agent=~"' + "|".join(
+            agent.replace(".", "[.]") for agent in sorted(nodes)) + '"'
+        guest = f'{agent_match},vmid="{match[2]}"'
+        if guest_type in ("qemu", "lxc"):
+            guest += f',type="{guest_type}"'
+    return (f'agent="{direct}"' if direct else None), guest
+
+
+def graph_ci(entity):
+    qs = urllib.parse.urlencode({"view": "cmdb_ci", "slug": entity})
+    raw = cached("lab:" + qs, False,
+                 lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout("cmdb_ci")))
+    return json.loads(raw)
+
+
+def graph_matrix_expression(expression, step):
+    if step <= 60:
+        return expression
+    # Subquery resolution follows the Prometheus scrape cadence. Three labeled vectors
+    # fit into one Prometheus request and preserve both extremes per bucket.
+    return " or ".join(
+        f'label_replace({fn}_over_time(({expression})[{step}s:30s]),"graph_stat","{stat}","agent",".*")'
+        for fn, stat in (("avg", "mean"), ("min", "low"), ("max", "high"))
+    )
+
+
+def graph_matrix_payload(result, start, end, step, stitch=False):
+    rows = result["data"]["result"]
+    by_series = {}
+    for row in rows:
+        labels = row["metric"].copy()
+        stat = labels.pop("graph_stat", "mean")
+        key = tuple(sorted(labels.items()))
+        series = by_series.setdefault(key, {"metric": labels, "values": []})
+        series[{"mean": "values", "low": "min_values", "high": "max_values"}[stat]] = row["values"]
+    series = list(by_series.values())
+    if stitch:
+        groups = {}
+        for row in series:
+            labels = tuple(sorted((key, value) for key, value in row["metric"].items() if key != "agent"))
+            groups.setdefault(labels, []).append(row)
+        combined, original = [], []
+        for labels, group in groups.items():
+            group = [row for row in group if row["values"]]
+            if not group:
+                continue
+            if len(group) == 1:
+                group[0]["metric"]["graph_stitched"] = "true"
+                combined.extend(group)
+                continue
+            original.extend(group)
+            group.sort(key=lambda row: row["values"][0][0])
+            rows_at = {}
+            for row in group:
+                for stamp, value in row["values"]:
+                    rows_at.setdefault(stamp, []).append(value)
+            values = [[stamp, vals[0]] for stamp, vals in sorted(rows_at.items()) if len(vals) == 1]
+            if not values:
+                continue
+            accepted = {stamp for stamp, _ in values}
+            sources = " → ".join(row["metric"]["agent"] for row in group)
+            combined.append({
+                "metric": dict(labels, agent=sources, graph_stitched="true"), "values": values,
+                **{field: sorted(point for row in group for point in row.get(field, []) if point[0] in accepted)
+                   for field in ("min_values", "max_values")},
+            })
+        series = combined + original
+    result["data"]["result"] = series
+    result["range"] = {"start": start, "end": end, "step": step}
+    return result
+
+
+def graph_events(rows, kind, start, end):
+    events = []
+    timeline = {}
+    for row in rows:
+        agent = row["metric"].get("agent", "")
+        previous = None
+        for stamp, value in row["values"]:
+            value = float(value)
+            if not (float("-inf") < value < float("inf")):
+                continue
+            if kind == "placement":
+                if value == 1:
+                    timeline.setdefault(stamp, set()).add(agent)
+                elif previous == 1 and start <= stamp <= end:
+                    events.append({"at": stamp, "label": f"Guest stopped reporting as running on {agent}"})
+            elif kind == "uptime" and start <= stamp <= end and previous is not None and value < previous:
+                events.append({"at": round(stamp - value), "label": "Probe observed a reboot"})
+            elif kind == "backup" and start <= value <= end:
+                events.append({"at": round(value), "label": "Backup completed", "source": agent})
+            previous = value
+    previous_agent = None
+    for stamp, agents_at_stamp in sorted(timeline.items()):
+        if len(agents_at_stamp) != 1:
+            continue
+        agent = next(iter(agents_at_stamp))
+        if previous_agent and agent != previous_agent:
+            events.append({"at": stamp, "label": f"Guest observed on {agent} after {previous_agent}", "source": agent})
+        previous_agent = agent
+    return events
 
 
 def graph_choice(metric, guest):
@@ -139,6 +276,8 @@ def graph_expression(metric, direct, guest):
     if scope in ("probe", "guest"):
         selector = direct if scope == "probe" else guest
         if selector and PROBE_METRIC.fullmatch(name) and (scope == "probe" or GUEST_METRICS.fullmatch(name)):
+            if scope == "guest" and name.startswith("syndex_probe_pve_backup_guests_"):
+                selector = selector.split(",type=", 1)[0]
             return f"{name}{{{selector}}}"
     elif direct and name in {row[0] for row in HOST_GRAPH_SUMMARIES} and scope == "summary":
         return METRIC_CHARTS[name] % direct.removeprefix('agent="').removesuffix('"')
@@ -820,7 +959,9 @@ def check_ntfy_inbox():
     items = {
         json.dumps([i["slug"], i["ref"], i["kind"] == "approval", i["kind"] == "wazuh_bundle"]
                    + (["escalated"] if i.get("escalated_at") else [])): i
-        for i in overview["attention"] if not i.get("bundle")
+        for i in overview["attention"]
+        if not i.get("bundle") and not (i.get("slug") == "health" and os.getenv("SYNDEX_CANARY_ENTITY")
+                                        and i.get("entity") == os.getenv("SYNDEX_CANARY_ENTITY"))
     }
     seen = sorted(items)
     with _ntfy_lock:
@@ -859,10 +1000,23 @@ def check_ntfy_resource_recoveries():
             window_end = datetime.fromisoformat(checked_at)
             recovered = [item for item in response["items"]
                          if window_start < datetime.fromisoformat(item["resolved_at"]) <= window_end]
+            canary_entity = os.getenv("SYNDEX_CANARY_ENTITY")
+            canaries = [item for item in recovered if canary_entity and item.get("entity") == canary_entity]
+            recovered = [item for item in recovered if item not in canaries]
             if recovered:
                 tickets = ", ".join(f'INC-H-{item["id"]}' for item in recovered[:10])
                 suffix = f" and {len(recovered) - 10} more" if len(recovered) > 10 else ""
                 publish_ntfy(config, "Syndex resource warning recovered", tickets + suffix, inbox_url())
+            if canaries:
+                try:
+                    canary_config = validate_ntfy({
+                        "enabled": True, "server": config["server"], "topic": os.getenv("SYNDEX_CANARY_NTFY_TOPIC"),
+                        "token": os.getenv("SYNDEX_CANARY_NTFY_TOKEN", ""),
+                    })
+                    for item in canaries:
+                        publish_ntfy(canary_config, "Syndex alert canary recovered", f'INC-H-{item["id"]}')
+                except ValueError:
+                    print("Syndex alert canary notification failed", flush=True)
         config["resource_recovery_cursor"] = checked_at
         save_ntfy(config)
 
@@ -2636,7 +2790,7 @@ class Handler(SimpleHTTPRequestHandler):
         return False
 
     def prometheus(self, route, args):
-        url = METRICS_PROMETHEUS + route + "?" + urllib.parse.urlencode(args)
+        url = METRICS_PROMETHEUS + route + "?" + urllib.parse.urlencode(args, doseq=True)
         with urllib.request.urlopen(url, timeout=7) as reply:
             return reply.read(4 * 1024 * 1024 + 1)
 
@@ -2661,10 +2815,44 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, json.dumps({
                     "alerts": sorted({r["name"] for r in active}),
                     "readings": {r["name"]: r["value"] for r in active if r["value"] is not None},
+                    "evidence": self.resource_alert_evidence(agent, active),
                     "muted": sorted({r["name"] for r in rows if r["mute"]})}).encode())
         except (OSError, ValueError, KeyError, TypeError):
             return self.send_json(503, b'{"ok":false,"error":"metrics history unavailable"}')
         return self.send_json(503, b'{"ok":false,"error":"no recent usable resource sample"}')
+
+    def resource_alert_evidence(self, agent, active):
+        """Capture the effective policy and peak for the first firing series."""
+        if not active:
+            return {}
+        row = active[0]
+        try:
+            response = json.loads(self.prometheus("/api/v1/rules", {"type": "alert"}))
+            for group in response["data"]["groups"]:
+                for rule in group["rules"]:
+                    if rule["name"] != row["alert"] or rule["labels"].get("syndex_resource") != "true":
+                        continue
+                    entries = json.loads(rule["annotations"]["syndex_policy"])
+                    entry = next(e for e in entries if all((agent if k == "agent" else row["labels"].get(k)) == v for k, v in e["match"].items()))
+                    if "trigger" not in entry:
+                        return {}
+                    duration = int(rule["duration"])
+                    details = f"trigger {entry['trigger']:g} for {duration}s, clear at {entry['clear']:g}"
+                    selector = ",".join(k + "=" + json.dumps(v) for k, v in {"agent": agent, **row["labels"]}.items())
+                    fired = next((a for a in rule.get("alerts", []) if a.get("state") == "firing"
+                                  and a["labels"].get("agent") == agent and alert_series(a["labels"]) == row["labels"]), None)
+                    if fired:
+                        started = datetime.fromisoformat(fired["activeAt"].replace("Z", "+00:00")).timestamp()
+                        window = min(30 * 86400, max(duration, int(time.time() - started) + 60))
+                        query = f"max_over_time(syndex_resource:{row['alert']}{{{selector}}}[{window}s])"
+                        record = json.loads(self.prometheus("/api/v1/query", {"query": query}))
+                        points = record["data"]["result"]
+                        if points:
+                            details += f", peak {float(points[0]['value'][1]):.1f}"
+                    return {row["name"]: details}
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            pass
+        return {}
 
     def resource_alert_rows(self, agent):
         """Firing resource alerts on one probe: name, series labels, current value, matching UI mute."""
@@ -2727,14 +2915,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def host_graphs(self, query):
         entity = query["entity"][0]
-        window = query.get("window", ["1h"])[0]
         metric = query.get("metric", ["catalog"])[0]
-        if window not in METRIC_WINDOWS:
-            return self.send_json(400, b'{"error":"Invalid time range."}')
+        try:
+            start, end, step = graph_range(query, int(time.time()))
+        except (ValueError, KeyError):
+            return self.send_json(400, b'{"error":"Choose a range from 5 minutes to 30 days."}')
         direct, guest = graph_sources(entity, resource_agents())
-        seconds, step = METRIC_WINDOWS[window]
-        end = int(time.time()) // step * step
-        start = end - seconds
         try:
             if metric == "catalog":
                 summaries, readings = [], []
@@ -2742,7 +2928,10 @@ class Handler(SimpleHTTPRequestHandler):
                     if not selector:
                         continue
                     response = json.loads(self.prometheus("/api/v1/label/__name__/values", {
-                        "match[]": '{__name__=~"syndex_probe_.+",' + selector + '}',
+                        "match[]": [
+                            '{__name__=~"syndex_probe_.+",' + selector + '}',
+                            *(['{__name__=~"syndex_probe_pve_backup_guests_.+",' + selector.split(",type=", 1)[0] + '}'] if is_guest else []),
+                        ],
                         "start": start, "end": end,
                     }))
                     if response.get("status") != "success" or not isinstance(response.get("data"), list):
@@ -2756,17 +2945,71 @@ class Handler(SimpleHTTPRequestHandler):
                                            key=lambda choice: (choice["label"].casefold(), choice["key"])))
                 return self.send_json(200, json.dumps({"mapped": bool(direct or guest),
                                                        "metrics": summaries + readings}).encode())
+            if metric == "context":
+                return self.host_graph_context(direct, guest, start, end, step)
             expression = graph_expression(metric, direct, guest)
             if not expression:
                 return self.send_json(400, b'{"error":"Invalid host metric selection."}')
             out = self.prometheus("/api/v1/query_range", {
-                "query": expression, "start": start, "end": end, "step": step,
+                "query": graph_matrix_expression(expression, step), "start": start, "end": end, "step": step,
             })
             if len(out) > 4 * 1024 * 1024:
-                return self.send_json(502, b'{"error":"Metrics response exceeds the query limit."}')
-            return self.send_json(200, out)
+                return self.send_json(502, b'{"error":"Metrics response exceeds the query limit. Choose a shorter range."}')
+            stitch = bool(guest and (metric.startswith("guest/syndex_probe_pve_guest_")
+                                     or metric.startswith("summary/guest-")))
+            payload = graph_matrix_payload(json.loads(out), start, end, step, stitch=stitch)
+            return self.send_json(200, json.dumps(payload).encode())
         except (OSError, ValueError, TypeError, KeyError):
             return self.send_json(503, b'{"error":"Host metrics are unavailable."}')
+
+    def host_graph_context(self, direct, guest, start, end, step):
+        sources = []
+        events = []
+        for selector, guest_scope in ((direct, False), (guest, True)):
+            if not selector:
+                continue
+            probe = selector.split(",", 1)[0]
+            instant = json.loads(self.prometheus("/api/v1/query", {
+                "query": "syndex_probe_last_sample_timestamp_seconds{" + probe + "}",
+            }))
+            for row in instant["data"]["result"]:
+                sources.append({"name": row["metric"]["agent"], "sampledAt": float(row["value"][1])})
+            if guest_scope:
+                queries = [("placement", f"syndex_probe_pve_guest_running{{{selector}}}"),
+                           ("backup", f"syndex_probe_pve_backup_guests_latest{{{selector.split(',type=', 1)[0]}}}")]
+            else:
+                queries = [("uptime", f"syndex_probe_uptime_seconds{{{selector}}}"),
+                           ("backup", f"syndex_probe_pve_backup_tasks_last_end{{{selector}}}")]
+            for kind, expression in queries:
+                result = json.loads(self.prometheus("/api/v1/query_range", {
+                    "query": expression, "start": start - step, "end": end, "step": step,
+                }))
+                events.extend(graph_events(result["data"]["result"], kind, start, end))
+        unique = {(event["at"], event["label"]): event for event in events if start <= event["at"] <= end}
+        return self.send_json(200, json.dumps({
+            "range": {"start": start, "end": end, "step": step},
+            "sources": sources, "events": sorted(unique.values(), key=lambda event: event["at"])[-120:],
+        }).encode())
+
+    def resource_hardware_coverage(self, agent):
+        if agent not in resource_agents().values():
+            return self.send_json(404, b'{"error":"Unknown resource probe."}')
+        selectors = {
+            "temperature": 'syndex_probe_sensor_celsius',
+            "smart": 'syndex_probe_smart_passed',
+        }
+        try:
+            checks = {}
+            for name, metric in selectors.items():
+                query = ('count((' + metric + '{agent="' + agent + '"}) unless on(agent) '
+                         'syndex_resource:HardwareExcluded)')
+                result = json.loads(self.prometheus("/api/v1/query", {"query": query}))
+                if result["status"] != "success":
+                    raise ValueError("coverage query failed")
+                checks[name] = bool(result["data"]["result"])
+            return self.send_json(200, json.dumps(checks).encode())
+        except (OSError, KeyError, TypeError, ValueError):
+            return self.send_json(503, b'{"error":"Hardware coverage unavailable."}')
 
     def resource_metrics(self, query):
         if not METRICS_PROMETHEUS:
@@ -2774,6 +3017,8 @@ class Handler(SimpleHTTPRequestHandler):
         if "entity" in query:
             return self.host_graphs(query)
         metric = query.get("metric", ["agents"])[0]
+        if metric == "hardware-coverage":
+            return self.resource_hardware_coverage(query.get("agent", [""])[0])
         if metric == "policy":
             return self.resource_alert_policy(query.get("agent", [""])[0])
         if metric == "alerts":

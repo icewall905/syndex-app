@@ -24,7 +24,7 @@ async function fetchResourceData(params, options) {
   return result;
 }
 
-function drawResourceChart(canvas, points, [seconds, step], height = 240) {
+function drawResourceChart(canvas, points, [seconds, step], height = 240, history = {}) {
   const width = Math.max(100, canvas.clientWidth);
   const pixelRatio = window.devicePixelRatio || 1;
   canvas.width = width * pixelRatio;
@@ -32,10 +32,12 @@ function drawResourceChart(canvas, points, [seconds, step], height = 240) {
   canvas.style.height = height + 'px';
   const ctx = canvas.getContext('2d');
   ctx.scale(pixelRatio, pixelRatio);
-  const end = Math.floor(Date.now() / 1000 / step) * step;
+  const end = history.end ?? Math.floor(Date.now() / 1000 / step) * step;
   const start = end - seconds;
-  const low = Math.min(0, ...points.map(point => point[1]));
-  const high = Math.max(low + 1, ...points.map(point => point[1]));
+  const lows = new Map(history.lows || []);
+  const highs = new Map(history.highs || []);
+  const low = Math.min(0, ...points.map(([time, value]) => lows.get(time) ?? value));
+  const high = Math.max(low + 1, ...points.map(([time, value]) => highs.get(time) ?? value));
   const x = t => 55 + (t - start) / seconds * (width - 72);
   const y = v => 12 + (high - v) / (high - low) * (height - 43);
   ctx.strokeStyle = ctx.fillStyle = getComputedStyle(document.body).color;
@@ -60,6 +62,15 @@ function drawResourceChart(canvas, points, [seconds, step], height = 240) {
   ctx.globalAlpha = 1;
   ctx.strokeStyle = ctx.fillStyle = '#527ee8';
   ctx.lineWidth = 2;
+  ctx.globalAlpha = 0.26;
+  for (const [time, lo] of lows) {
+    if (highs.has(time)) ctx.fillRect(x(time) - 1, y(highs.get(time)), 2, Math.max(1, y(lo) - y(highs.get(time))));
+  }
+  ctx.globalAlpha = 0.5;
+  ctx.fillStyle = getComputedStyle(document.body).color;
+  for (const event of history.events || []) ctx.fillRect(x(event.at), 12, 1, height - 43);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#527ee8';
   let previous;
   ctx.beginPath();
   for (const [time, value] of points) {

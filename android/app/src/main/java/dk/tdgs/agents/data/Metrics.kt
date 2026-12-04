@@ -44,7 +44,28 @@ fun parseMetricAgents(o: JSONObject): List<ProbeAgent> = promResult(o)
     .map { ProbeAgent(it.optJSONObject("metric")?.optString("agent").orEmpty(), it.optJSONArray("value")?.optString(1) == "1") }
     .filter { it.name.isNotBlank() }.sortedBy { it.name }
 
-data class MetricSeries(val name: String, val points: List<Pair<Long, Double>>) {
+data class GraphBounds(val start: Long, val end: Long, val step: Long)
+data class GraphEvent(val at: Long, val label: String, val ticket: String? = null)
+data class GraphSource(val name: String, val sampledAt: Long)
+data class GraphContext(val events: List<GraphEvent>, val sources: List<GraphSource>, val bounds: GraphBounds?)
+
+fun parseGraphBounds(o: JSONObject): GraphBounds? = o.optJSONObject("range")?.let {
+    GraphBounds(it.getLong("start"), it.getLong("end"), it.getLong("step"))
+}
+
+fun parseGraphContext(o: JSONObject) = GraphContext(
+    o.optJSONArray("events").objs().map { GraphEvent(it.getLong("at"), it.getString("label")) },
+    o.optJSONArray("sources").objs().map { GraphSource(it.getString("name"), it.getLong("sampledAt")) },
+    parseGraphBounds(o),
+)
+
+data class MetricSeries(
+    val name: String,
+    val points: List<Pair<Long, Double>>,
+    val key: String = name,
+    val lows: Map<Long, Double> = emptyMap(),
+    val highs: Map<Long, Double> = emptyMap(),
+) {
     val latest get() = points.lastOrNull()
 }
 
@@ -61,17 +82,22 @@ fun parseHostMetricCatalog(o: JSONObject) = HostMetricCatalog(
     },
 )
 
-/** query_range matrix -> named series with finite numeric samples (seriesName + resourcePoints). */
-fun parseMetricSeries(o: JSONObject, fallback: String): List<MetricSeries> = promResult(o).map { s ->
-    val m = s.optJSONObject("metric") ?: JSONObject()
-    val name = LABEL_FIELDS.mapNotNull { m.str(it) }.joinToString(" · ").ifBlank { fallback }
-    val v = s.optJSONArray("values")
-    val pts = (0 until (v?.length() ?: 0)).mapNotNull { i ->
-        val p = v!!.optJSONArray(i) ?: return@mapNotNull null
-        val y = p.optString(1).toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
-        p.optDouble(0).toLong() to y
+private fun seriesPoints(s: JSONObject, field: String): List<Pair<Long, Double>> {
+    val values = s.optJSONArray(field) ?: return emptyList()
+    return (0 until values.length()).mapNotNull { i ->
+        val point = values.optJSONArray(i) ?: return@mapNotNull null
+        val value = point.optString(1).toDoubleOrNull()?.takeIf(Double::isFinite) ?: return@mapNotNull null
+        point.getLong(0) to value
     }
-    MetricSeries(name, pts)
+}
+
+/** query_range matrix with source labels and optional min/max buckets. */
+fun parseMetricSeries(o: JSONObject, fallback: String, showSource: Boolean = false): List<MetricSeries> = promResult(o).map { s ->
+    val labels = s.optJSONObject("metric") ?: JSONObject()
+    val fields = if (showSource) listOf("agent") + LABEL_FIELDS else LABEL_FIELDS
+    val name = fields.mapNotNull { labels.str(it) }.joinToString(" · ").ifBlank { fallback }
+    val key = labels.keys().asSequence().filter { it != "__name__" && !(labels.has("graph_stitched") && it == "agent") }.sorted().joinToString("\n") { "$it=${labels.getString(it)}" }
+    MetricSeries(name, seriesPoints(s, "values"), key, seriesPoints(s, "min_values").toMap(), seriesPoints(s, "max_values").toMap())
 }
 
 /** Round axis ticks covering [lo, hi] (about [n] of them). */

@@ -997,7 +997,7 @@ BEGIN
   ELSIF v = 'health_incidents' AND s = 'resource_recoveries' THEN
     RETURN jsonb_build_object(
       'checked_at', statement_timestamp(),
-      'items', coalesce((SELECT jsonb_agg(jsonb_build_object('id', i.id, 'resolved_at', i.resolved_at)
+      'items', coalesce((SELECT jsonb_agg(jsonb_build_object('id', i.id, 'entity', i.entity, 'resolved_at', i.resolved_at)
                                          ORDER BY i.resolved_at, i.id)
         FROM lab_health_incident i
         WHERE i.check_name = 'resource-thresholds' AND i.resolution = 'recovered'

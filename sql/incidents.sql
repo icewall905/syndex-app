@@ -127,7 +127,11 @@ WITH sources AS (
   UNION ALL   -- native health checks (sql/health.sql)
 
   SELECT 'INC-H-' || i.id, 'health', i.id, i.opened_at, i.updated_at,
-         CASE WHEN i.kind = 'storm' THEN split_part(i.last_detail, ' | ', 1)
+         CASE WHEN i.check_name = 'resource-thresholds' THEN
+                coalesce(nullif(split_part(i.entity, ':', 3), ''), split_part(i.entity, ':', 2))
+                || ': ' || coalesce(nullif(split_part(split_part(i.last_detail, 'alerts: ', 2), ';', 1), ''),
+                                    'Resource threshold check')
+              WHEN i.kind = 'storm' THEN split_part(i.last_detail, ' | ', 1)
               WHEN i.kind = 'inventory' THEN 'Failed units / containers: ' || split_part(i.last_detail, ':', 1)
               ELSE split_part(i.entity, ':', 3) || CASE WHEN i.entity LIKE 'server:%' THEN split_part(i.entity, ':', 2) ELSE '' END
                 || ' down (' || i.check_name || ')' END,

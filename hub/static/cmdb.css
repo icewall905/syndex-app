@@ -616,3 +616,8 @@ button.wk-tw:hover { background: var(--surface-3); color: var(--ink); }
 .cm-graph-controls label { min-width:0; }
 .cm-graph-controls select { display:block; width:100%; margin-top:4px; }
 .cm-graph-controls [data-graph-picker] { grid-column:1/-1; }
+.cm-graph-controls input { width:100%; min-width:0; margin-top:4px; }
+.cm-graph-controls + .cm-btns, .cm-graph-controls + .cm-graph-controls { margin-top:12px; }
+[data-graph-events] li { margin:6px 0; }
+[data-graph-custom] { grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); }
+[data-graph-custom][hidden] { display:none; }
