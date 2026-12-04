@@ -276,11 +276,33 @@ BEGIN
   RETURN FOUND;
 END $$;
 
+-- Remember both directions of an address's MAC change, even after the finding is closed.
+CREATE TABLE IF NOT EXISTS lab_scout_reported_mac_pair (
+  addr text NOT NULL,
+  mac_low text NOT NULL,
+  mac_high text NOT NULL,
+  PRIMARY KEY (addr, mac_low, mac_high)
+);
+
+INSERT INTO lab_scout_reported_mac_pair (addr, mac_low, mac_high)
+SELECT subject, least(lower(detail->>'old_mac'), lower(detail->>'mac')),
+       greatest(lower(detail->>'old_mac'), lower(detail->>'mac'))
+FROM lab_scout_finding
+WHERE kind = 'changed' AND detail->>'what' = 'mac'
+  AND lower(detail->>'old_mac') <> lower(detail->>'mac')
+ON CONFLICT DO NOTHING;
+
 CREATE OR REPLACE FUNCTION lab_scout_flag_changed(rid int, a text, ttl text, d jsonb) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
   IF lab_scout_ignored(a, d->>'mac') THEN RETURN false; END IF;
   IF EXISTS (SELECT 1 FROM lab_scout_finding WHERE kind = 'changed' AND subject = a AND status = 'dismissed'
              AND decided_at > now() - interval '7 days' AND detail->>'what' = d->>'what') THEN RETURN false; END IF;
+  IF d->>'what' = 'mac' AND lower(d->>'old_mac') <> lower(d->>'mac') THEN
+    INSERT INTO lab_scout_reported_mac_pair (addr, mac_low, mac_high)
+    VALUES (a, least(lower(d->>'old_mac'), lower(d->>'mac')), greatest(lower(d->>'old_mac'), lower(d->>'mac')))
+    ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN RETURN false; END IF;
+  END IF;
   INSERT INTO lab_scout_finding (run_id, kind, subject, title, detail) VALUES (rid, 'changed', a, ttl, d)
   ON CONFLICT (kind, subject) WHERE status = 'open'
   DO UPDATE SET title = EXCLUDED.title, detail = EXCLUDED.detail || jsonb_build_object('text',
