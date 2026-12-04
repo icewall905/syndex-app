@@ -121,12 +121,12 @@ const displayStatus = g => g.snoozed_until ? 'snoozed' : g.recheck_requested_at 
 function renderGroups() {
   const q = $('#q').value.toLowerCase(), counts = {};
   data.groups.forEach(g => { const status = displayStatus(g); counts[status] = (counts[status] || 0) + 1; });
-  const opts = [['all', 'All', data.groups.length], ...Object.keys(STATUS).filter(s => counts[s] || s === filter).map(s => [s, STATUS[s][0], counts[s] || 0])];
+  const opts = [['all', 'All', data.groups.length], ['changed', 'Patch availability changed', data.groups.filter(g => g.patch_change).length], ...Object.keys(STATUS).filter(s => counts[s] || s === filter).map(s => [s, STATUS[s][0], counts[s] || 0])];
   $('#chips').innerHTML = opts.map(([kk, l, n]) => `<button class="chip" data-k="${kk}" aria-pressed="${filter === kk}">${esc(l)}<span class="n">${n}</span></button>`).join('');
   $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderGroups(); });
-  const rows = data.groups.filter(g => (filter === 'all' || displayStatus(g) === filter) && (!q || JSON.stringify(g).toLowerCase().includes(q)));
+  const rows = data.groups.filter(g => (filter === 'all' || (filter === 'changed' ? g.patch_change : displayStatus(g) === filter)) && (!q || JSON.stringify(g).toLowerCase().includes(q)));
   $('#grows').innerHTML = rows.map(g => `<tr class="click" data-id="${g.id}"><td class="small mono" style="white-space:nowrap">${ago(g.last_seen)}</td><td>${esc(g.agent)}${g.srcip ? `<div class="small">← ${esc(g.srcip)}</div>` : ''}</td>
-    <td><div style="font-weight:550">${esc(short(g.summary || g.display_description || g.description, 160))}</div><div class="small">rule ${esc(g.rule_id)} · level ${g.max_level} · ${esc(short(g.display_description || g.description, 80))}</div></td>
+    <td><div style="font-weight:550">${esc(short(g.summary || g.display_description || g.description, 160))}</div>${filter === 'changed' ? `<div class="small">Patch available: ${String(g.patch_change.previous_patch_available) === 'true' ? 'yes' : 'no'} → ${String(g.patch_change.patch_available) === 'true' ? 'yes' : 'no'}</div>` : ''}<div class="small">rule ${esc(g.rule_id)} · level ${g.max_level} · ${esc(short(g.display_description || g.description, 80))}</div></td>
     <td class="num"><a class="dlink" data-evg="${g.id}" title="Show these alerts">${num(g.count)}</a></td><td>${sevBadge(g.severity)}</td><td>${stBadge(displayStatus(g))}</td>
     <td>${g.exec_id && g.replay ? `<button class="thmini" data-th="${esc(g.exec_id)}" title="Replay the triage run">▶</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7" class="empty">Nothing here${filter === 'needs_action' ? ' - all clear' : ''}.</td></tr>`;
   $('#grows').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => {

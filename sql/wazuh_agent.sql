@@ -652,8 +652,15 @@ BEGIN
   WHERE id = g.id;
 
   INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
-  VALUES (g.id, 'analysis', 'agent', lab_left(r->>'summary', 2000), p_exec,
+  VALUES (g.id, 'analysis', 'agent', lab_left(concat_ws(E'\n',
+          CASE WHEN g.analysis->>'patch_available' = 'false' AND r->>'patch_available' = 'true'
+                 THEN 'Change: a patch is now available.'
+               WHEN g.analysis->>'patch_available' = 'true' AND r->>'patch_available' = 'false'
+                 THEN 'Change: a patch could no longer be confirmed.' END,
+          r->>'summary'), 2000), p_exec,
           jsonb_build_object('verdict', v_verdict, 'severity', v_sev, 'confidence', v_conf, 'fixed', v_fixed,
+                             'patch_available', r->'patch_available',
+                             'previous_patch_available', g.analysis->'patch_available',
                              'actions_taken', r->'actions_taken'));
 
   SELECT coalesce(e->>'action','') || CASE WHEN e->>'command' IS NOT NULL THEN E'\n$ ' || (e->>'command') ELSE '' END
@@ -800,6 +807,12 @@ BEGIN
     'groups', (SELECT coalesce(jsonb_agg((to_jsonb(x) - 'analysis')
                  || jsonb_build_object('replay', x.exec_id IS NOT NULL AND (x.status = 'analyzing' OR lab_replay_ok('wazuh', x.exec_id)), 'evidence', x.analysis->'evidence', 'actions_taken', x.analysis->'actions_taken',
                       'remediation', (SELECT to_jsonb(r) FROM wazuh_remediation r WHERE r.group_id = x.id ORDER BY requested_at DESC LIMIT 1),
+                      'patch_change', (SELECT a.data FROM wazuh_group_activity a
+                        WHERE a.group_id = x.id AND a.kind = 'analysis' AND a.ts > now() - interval '7 days'
+                          AND a.data->>'patch_available' IN ('true','false')
+                          AND a.data->>'previous_patch_available' IN ('true','false')
+                          AND a.data->>'patch_available' <> a.data->>'previous_patch_available'
+                        ORDER BY a.ts DESC, a.id DESC LIMIT 1),
                       'notes_count', (SELECT count(*) FROM wazuh_group_activity a WHERE a.group_id = x.id AND a.kind = 'note'),
                       'check_running', EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = x.id AND a.kind = 'investigation' AND a.status = 'running')) ORDER BY wazuh_sev_rank(x.severity) DESC, x.last_seen DESC), '[]') FROM
         (SELECT * FROM wazuh_alert_group ORDER BY (status IN ('needs_action','remediating')) DESC, last_seen DESC LIMIT 150) x),
