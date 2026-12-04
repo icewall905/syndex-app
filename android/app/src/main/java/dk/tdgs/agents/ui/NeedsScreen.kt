@@ -3,6 +3,7 @@ package dk.tdgs.agents.ui
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dk.tdgs.agents.data.Agent
 import dk.tdgs.agents.data.Approval
+import dk.tdgs.agents.data.AutoRepair
 import dk.tdgs.agents.data.Attention
 import dk.tdgs.agents.data.Btn
 import dk.tdgs.agents.data.Overview
@@ -273,6 +275,22 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 onMember = { m, b -> onButton(m, b) },
                 onButton = { b -> onButton(x, b) },
                 onWatch = { exec -> vm.go(Screen.RunS("dispatcher", exec)) })
+        }
+
+        val auto = o.autoRepairs.filter { "auto:${it.id}" !in hidden.value }
+        if (auto.isNotEmpty()) {
+            val unseen = auto.filter { !it.seen }
+            item(key = "t4") {
+                SectionHeader("Handled automatically", (if (unseen.isNotEmpty()) "${unseen.size} new · " else "") + "${auto.size} repair${if (auto.size > 1) "s" else ""} in the last 7 days, no one asked") {
+                    if (unseen.isNotEmpty()) TextButton(onClick = { vm.act({ "Marked all seen" }, body = arrayOf("action" to "command_seen")) }) { Text("All seen") }
+                }
+            }
+            items(auto, key = { "auto:" + it.id }) { r ->
+                AutoRepairCard(r, o.agents,
+                    onTicket = { t -> vm.go(Screen.Incident(t)) },
+                    onRun = r.execId?.let { e -> { vm.go(Screen.RunS(r.agent, e)) } },
+                    onSeen = { vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id)) })
+            }
         }
 
         val ds = o.dispatches
@@ -537,6 +555,40 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
             }
             Spacer(Modifier.weight(1f))
             if (onContext != null) TextButton(onClick = onContext) { Text(if (a.wazuhFindingId != null) "Open finding" else "Open run") }
+        }
+    }
+}
+
+internal val AUTO_RESULT = mapOf("ok" to "Solved", "warn" to "Not run", "bad" to "Not solved", "running" to "Running", "unknown" to "Unknown")
+
+/** Same card as the web Inbox "Handled automatically": What was wrong / What I did / The result. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AutoRepairCard(r: AutoRepair, agents: List<Agent>, onTicket: (String) -> Unit, onRun: (() -> Unit)?, onSeen: () -> Unit) {
+    val h = LocalHub.current
+    val state = if (r.state in AUTO_RESULT) r.state else "unknown"
+    val tone = when (state) { "ok" -> h.good; "bad" -> h.crit; "unknown" -> MaterialTheme.colorScheme.onSurfaceVariant; else -> h.warn }
+    val shape = RoundedCornerShape(Radius.card)
+    fun cap(s: String?) = s?.trim()?.takeIf { it.isNotEmpty() }?.let { it[0].uppercase() + it.substring(1) } ?: "—"
+    SyndexCard(Modifier.clip(shape).drawWithContent {
+        drawContent()
+        drawRect(tone, size = Size(4.dp.toPx(), size.height))
+    }, accent = if (r.seen) null else MaterialTheme.colorScheme.primary) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s - Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.xs), itemVerticalAlignment = Alignment.CenterVertically) {
+            AgentBadge(r.agent, agents)
+            Tag(AUTO_RESULT.getValue(state), tone)
+            r.ticket?.let { t -> Box(Modifier.clip(RoundedCornerShape(Radius.s)).clickable { onTicket(t) }) { Tag(t, MaterialTheme.colorScheme.primary) } }
+            if (!r.seen) Tag("new", MaterialTheme.colorScheme.primary)
+            Text(ago(r.at) + (r.host?.let { " · $it" } ?: ""), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(short(r.title, 160), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = Space.s))
+        listOf("What was wrong" to r.wrong, "What I did" to r.did, "The result" to r.result).forEach { (label, v) ->
+            Overline(label, color = if (label == "The result") tone else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.m))
+            Text(cap(v), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = Space.xxs))
+        }
+        FlowRow(Modifier.padding(top = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s), itemVerticalAlignment = Alignment.CenterVertically) {
+            if (onRun != null) OutlinedButton(onClick = onRun) { Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Open run") }
+            if (!r.seen) OutlinedButton(onClick = onSeen) { Text("Seen") }
         }
     }
 }

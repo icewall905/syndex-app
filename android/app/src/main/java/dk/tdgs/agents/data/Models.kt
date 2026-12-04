@@ -158,6 +158,22 @@ data class QueuedAgentJob(val slug: String, val source: String, val ref: String,
     }
 }
 
+/** Inbox "Handled automatically" (hub kuma_auto_actions): a repair an agent ran without asking, as three plain answers. */
+data class AutoRepair(
+    val id: Long, val agent: String, val host: String?, val ticket: String?, val title: String,
+    val wrong: String?, val did: String?, val result: String?, val state: String, val execId: String?, val at: Long?, val seen: Boolean,
+) {
+    companion object {
+        fun parse(o: JSONObject) = AutoRepair(
+            o.long("id"), o.str("agent") ?: "kuma", o.str("host"), o.str("ticket"),
+            o.str("title") ?: o.str("service") ?: "Repair", o.str("wrong"), o.str("did"), o.str("result"),
+            o.str("result_state") ?: "unknown", o.str("exec_id"), parseTime(o.str("requested_at")), o.optBoolean("seen"),
+        )
+        /** Only repair plans; read-only checks the judge allowed are not incidents. */
+        fun list(a: JSONObject?) = a?.optJSONArray("rows").objs().filter { it.str("class") == "repair_plan" }.map(::parse)
+    }
+}
+
 data class Overview(
     val agents: List<Agent>, val pending: List<Approval>, val attention: List<Attention>, val recent: List<RecentRun>,
     val dispatches: List<Dispatch>, val status: Map<String, Long>, val tokensIn: Long, val tokensOut: Long,
@@ -167,6 +183,7 @@ data class Overview(
     /** Saved plans that expired unapproved (hub late_plans): still runnable, running late, or failed late. */
     val late: List<Approval> = emptyList(),
     val fixQueue: List<QueuedAgentJob> = emptyList(),
+    val autoRepairs: List<AutoRepair> = emptyList(),
 ) {
     /** Inbox = attention minus approvals (those are listed from [pending]). Same predicate as the web page. */
     val inbox get() = attention.filter { it.kind != "approval" }
@@ -199,6 +216,7 @@ data class Overview(
                 recent = o.optJSONArray("recent").objs().map(RecentRun::parse),
                 dispatches = o.optJSONArray("dispatches").objs().map(Dispatch::parse),
                 fixQueue = o.optJSONArray("fix_queue").objs().map(QueuedAgentJob::parse),
+                autoRepairs = AutoRepair.list(o.optJSONObject("auto_actions")),
                 status = map("status"), tokensIn = tk.long("in"), tokensOut = tk.long("out"),
                 toolsByAgent = map("tools_by_agent"),
                 approvalTimeout = o.optString("approval_timeout").toIntOrNull() ?: 15,

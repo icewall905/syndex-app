@@ -2,6 +2,7 @@ package dk.tdgs.agents
 
 import dk.tdgs.agents.data.Approval
 import dk.tdgs.agents.data.Attention
+import dk.tdgs.agents.data.AutoRepair
 import dk.tdgs.agents.data.Btn
 import dk.tdgs.agents.data.Overview
 import dk.tdgs.agents.data.Tone
@@ -37,6 +38,19 @@ class LogicTest {
 
     private val appr = """[{"id":7,"agent":"kuma","host":"192.0.2.5","command":"systemctl restart x","reason":"restart","status":"pending","requested_at":"2026-11-14T22:00:00+01:00"}]"""
     private val att = """[{"slug":"kuma","ref":"123","kind":"agent_report","title":"x down","monitor":"x","now_up":false,"at":"2026-11-14T19:35:02.357924+01:00"}]"""
+
+    @Test fun autoRepairsKeepOnlyRepairPlans() {
+        val a = JSONObject("""{"rows":[
+          {"id":226,"agent":"dispatcher","class":"repair_plan","ticket":"INC-H-497","title":"sendspin: cannot connect","wrong":"start limit hit",
+           "did":"reset-failed and start","result":"Fixed: the plan ran.","result_state":"ok","exec_id":1133,"seen":false,"requested_at":"2026-12-04T20:05:00+01:00"},
+          {"id":225,"agent":"dispatcher","class":"investigation_judged","seen":true}]}""")
+        val rows = AutoRepair.list(a)
+        assertEquals(1, rows.size)
+        val r = rows[0]
+        assertEquals("INC-H-497", r.ticket); assertEquals("ok", r.state); assertEquals("1133", r.execId); assertEquals(false, r.seen)
+        assertEquals("sendspin: cannot connect", r.title)
+        assertEquals(emptyList<AutoRepair>(), AutoRepair.list(null))
+    }
 
     @Test fun firstPollSeedsSilentlyExceptApprovals() {
         val e = diff(ov(appr, att), null)
