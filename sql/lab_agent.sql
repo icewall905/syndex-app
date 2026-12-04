@@ -1035,6 +1035,7 @@ BEGIN
   ELSIF act = 'scout_decide' THEN RETURN lab_scout_decide(a);        -- sql/scout.sql
   ELSIF act = 'scout_restore' THEN RETURN lab_scout_restore(a);
   ELSIF act = 'settings_set' THEN RETURN lab_settings_set(a);
+  ELSIF act IN ('command_review', 'command_allow', 'command_unallow') THEN RETURN kuma_command_review(a);
   ELSIF act = 'kuma_stats' THEN
     RETURN kuma_stats((SELECT value FROM kuma_agent_settings WHERE key = 'webhook_token'));
   ELSIF act LIKE 'kuma_%' THEN

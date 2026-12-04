@@ -399,14 +399,29 @@ CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE s
 -- never qualify; one automatic attempt per host+script every 6 h and at most 6 per hour overall.
 INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'off') ON CONFLICT DO NOTHING;   -- on | off
 INSERT INTO kuma_agent_settings VALUES ('auto_restart', 'false') ON CONFLICT DO NOTHING;
+INSERT INTO kuma_agent_settings (key, value)
+SELECT k, CASE WHEN value = 'on' THEN 'true' ELSE 'false' END
+FROM kuma_agent_settings CROSS JOIN (VALUES ('auto_container_start'), ('auto_unit_start')) v(k)
+WHERE key = 'auto_repair' ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS kuma_command_allowlist (
+  agent text NOT NULL,
+  host text NOT NULL,
+  policy text NOT NULL,
+  target_key text NOT NULL,
+  source_id int NOT NULL,
+  added_by text NOT NULL,
+  added_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (agent, host, policy, target_key)
+);
+
 
 -- Match the whole script emitted by n8n/restart_plan.js before approving any restart.
-CREATE OR REPLACE FUNCTION kuma_restart_policy(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+CREATE OR REPLACE FUNCTION kuma_restart_template(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
 DECLARE n text; target_id text;
   protected_name constant text := '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)';
 BEGIN
-  IF (SELECT value FROM kuma_agent_settings WHERE key = 'auto_restart') IS DISTINCT FROM 'true'
-     OR lab_site_addr_ok(p_host) IS DISTINCT FROM true
+  IF lab_site_addr_ok(p_host) IS DISTINCT FROM true
      OR p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN RETURN NULL; END IF;
   n := substring(split_part(c, E'\n', 1) FROM ' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\) \|\| \{ echo PLAN_STALE; exit 1; \}$');
   target_id := substring(split_part(c, E'\n', 2) FROM '^\[ "\$s" = "/[a-zA-Z0-9_.-]+ ([a-f0-9]{64}) running/unhealthy" \]');
@@ -432,18 +447,15 @@ BEGIN
   RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION kuma_auto_policy(p_agent text, p_host text, p_command text) RETURNS text LANGUAGE plpgsql STABLE AS $$
-DECLARE n text; c text := replace(coalesce(p_command, ''), E'\r', '');
+CREATE OR REPLACE FUNCTION kuma_restart_policy(p_host text, c text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (SELECT value FROM kuma_agent_settings WHERE key = 'auto_restart') = 'true'
+              THEN kuma_restart_template(p_host, c) END;
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_start_template(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE n text;
 BEGIN
-  IF coalesce((SELECT value FROM kuma_agent_settings WHERE key = 'auto_repair'), 'off') <> 'on' THEN RETURN NULL; END IF;
-  IF p_host IS NULL OR NOT lab_site_addr_ok(p_host) THEN RETURN NULL; END IF;
-  -- Overseer CMDB change set: lab_overseer_cmdb_apply checks and rolls back in one transaction (database metadata only).
-  IF p_agent = 'overseer' AND p_host = lab_site_text('db.host')
-     AND c ~ ('^cd /tmp; export LC_ALL=C\nops=\$\(cat <<''OPS_JSON''\n\[[^\n]*\]\nOPS_JSON\n\)\n'
-              || 'out=\$\(printf ''%s\\n'' "SELECT lab_overseer_cmdb_apply\(:''ops''::jsonb\);" \| sudo -n -u postgres psql -d ' || lab_site_re(lab_site_text('db.name')) || ' -At -v ON_ERROR_STOP=1 -v ops="\$ops" 2>&1\); rc=\$\?\n'
-              || 'echo "\$out"\n\[ \$rc -eq 0 \] \|\| \{ case "\$out" in \*PLAN_STALE\*\) echo PLAN_STALE;; esac; exit 1; \}$') THEN
-    RETURN 'cmdb_change_set';
-  END IF;
+  IF lab_site_addr_ok(p_host) IS DISTINCT FROM true THEN RETURN NULL; END IF;
   -- syndex.toml ssh.protected_hosts: the same list lab_build.py puts into templatePlan (n8n/agent_fix_plan.js)
   IF p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN
     RETURN NULL;
@@ -468,6 +480,89 @@ BEGIN
   END IF;
   RETURN NULL;
 END $$;
+
+CREATE OR REPLACE FUNCTION kuma_policy_allowed(p_agent text, p_host text, p_command text, p_policy text)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT coalesce((SELECT value = 'true' FROM kuma_agent_settings WHERE key =
+    CASE p_policy WHEN 'container_start' THEN 'auto_container_start'
+                  WHEN 'unit_start' THEN 'auto_unit_start'
+                  WHEN 'container_restart' THEN 'auto_restart'
+                  WHEN 'unit_restart' THEN 'auto_restart' END), false)
+    OR EXISTS (SELECT 1 FROM kuma_command_allowlist
+      WHERE agent = p_agent AND host = p_host AND policy = p_policy AND target_key = split_part(p_command, E'\n', 1));
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_auto_policy(p_agent text, p_host text, p_command text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE pol text; c text := replace(coalesce(p_command, ''), E'\r', '');
+BEGIN
+  IF p_host IS NULL OR NOT lab_site_addr_ok(p_host) THEN RETURN NULL; END IF;
+  -- Overseer CMDB change set: lab_overseer_cmdb_apply checks and rolls back in one transaction (database metadata only).
+  IF p_agent = 'overseer' AND (SELECT value FROM kuma_agent_settings WHERE key = 'auto_repair') = 'on' AND p_host = lab_site_text('db.host')
+     AND c ~ ('^cd /tmp; export LC_ALL=C\nops=\$\(cat <<''OPS_JSON''\n\[[^\n]*\]\nOPS_JSON\n\)\n'
+              || 'out=\$\(printf ''%s\\n'' "SELECT lab_overseer_cmdb_apply\(:''ops''::jsonb\);" \| sudo -n -u postgres psql -d ' || lab_site_re(lab_site_text('db.name')) || ' -At -v ON_ERROR_STOP=1 -v ops="\$ops" 2>&1\); rc=\$\?\n'
+              || 'echo "\$out"\n\[ \$rc -eq 0 \] \|\| \{ case "\$out" in \*PLAN_STALE\*\) echo PLAN_STALE;; esac; exit 1; \}$') THEN
+    RETURN 'cmdb_change_set';
+  END IF;
+  pol := kuma_start_template(p_host, c);
+  RETURN CASE WHEN kuma_policy_allowed(p_agent, p_host, p_command, pol) THEN pol END;
+END $$;
+
+CREATE OR REPLACE FUNCTION kuma_command_candidate(c kuma_command) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN c.agent IN ('dispatcher', 'wazuh') AND c.class = 'repair_plan'
+    AND c.status IN ('denied', 'blocked', 'expired') AND length(c.command) < 4000
+    THEN coalesce(kuma_restart_template(c.host, c.command), kuma_start_template(c.host, c.command)) END;
+$$;
+
+CREATE OR REPLACE FUNCTION kuma_command_review(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE c kuma_command; pol text; cursor_id int := nullif(a->>'before', '')::int;
+  target_id int := nullif(a->>'id', '')::int; action text := a->>'action';
+BEGIN
+  IF action = 'command_review' THEN
+    RETURN jsonb_build_object('ok', true, 'agents', coalesce((
+      SELECT jsonb_agg(DISTINCT agent ORDER BY agent) FROM kuma_command WHERE status IN ('denied', 'blocked', 'expired')
+    ), '[]'::jsonb), 'rows', coalesce((
+      SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id DESC) FROM (
+        SELECT id, agent, host, command, status, reason, requested_at, kuma_command_candidate(logged) AS policy
+        FROM kuma_command logged
+        WHERE status IN ('denied', 'blocked', 'expired')
+          AND (cursor_id IS NULL OR id < cursor_id)
+          AND (nullif(a->>'agent', '') IS NULL OR agent = a->>'agent')
+        ORDER BY id DESC LIMIT 50
+      ) r), '[]'::jsonb), 'allowlist', coalesce((
+        SELECT jsonb_agg(jsonb_build_object('agent', x.agent, 'host', x.host, 'policy', x.policy, 'id', x.source_id,
+          'command', logged.command) ORDER BY x.added_at DESC)
+        FROM kuma_command_allowlist x JOIN kuma_command logged ON logged.id = x.source_id
+      ), '[]'::jsonb));
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+  IF action = 'command_unallow' THEN
+    DELETE FROM kuma_command_allowlist WHERE source_id = target_id;
+  ELSIF action = 'command_allow' THEN
+    SELECT * INTO c FROM kuma_command WHERE id = target_id;
+    pol := kuma_command_candidate(c);
+    IF pol IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Only a supported maintenance plan can be allowlisted');
+    END IF;
+    INSERT INTO kuma_command_allowlist (agent, host, policy, target_key, source_id, added_by)
+    VALUES (c.agent, c.host, pol, split_part(c.command, E'\n', 1), c.id, lab_left(coalesce(a->>'by', 'operator'), 60))
+    ON CONFLICT DO NOTHING;
+  END IF;
+  RETURN jsonb_build_object('ok', true);
+END $$;
+
+-- Record read-only guard rejections alongside approval-gate rejections.
+CREATE OR REPLACE FUNCTION kuma_log_rejection(p_exec text, p_agent text, p_host text, p_command text, p_reason text)
+RETURNS void LANGUAGE sql AS $$
+  INSERT INTO kuma_command (exec_id, agent, host, command, class, reason, status)
+  VALUES (CASE WHEN split_part(p_exec, ':', 1) ~ '^[0-9]{1,18}$' THEN split_part(p_exec, ':', 1)::bigint END,
+    lab_left(coalesce(nullif(p_agent, ''),
+      (SELECT 'dispatcher' FROM lab_dispatch WHERE exec_id::text = split_part(p_exec, ':', 1) LIMIT 1),
+      (SELECT 'wazuh' FROM wazuh_alert_group WHERE exec_id = split_part(p_exec, ':', 1) LIMIT 1),
+      (SELECT 'wazuh' FROM wazuh_remediation WHERE exec_id = split_part(p_exec, ':', 1) LIMIT 1),
+      'unknown'), 60), lab_left(p_host, 253), lab_left(coalesce(p_command, ''), 4000),
+    'investigation_rejected', lab_left(p_reason, 1000), 'blocked');
+$$;
+
 
 -- lab-ssh-guard: a command the safety filter flagged. p = {exec, agent, service, host, command, class, reason}
 -- Returns {decision: wait|deny, id}. Commands the filter passes never reach this.
@@ -503,8 +598,9 @@ BEGIN
         AND h.resolved_at IS NULL AND h.suppressed_by IS NULL
         AND (h.snoozed_until IS NULL OR h.snoozed_until <= now())
     ))) THEN
-      pol := kuma_restart_policy(p->>'host', p->>'command');
-      restart := pol IS NOT NULL;
+      pol := kuma_restart_template(p->>'host', p->>'command');
+      restart := kuma_policy_allowed(p->>'agent', p->>'host', p->>'command', pol);
+      IF NOT restart THEN pol := NULL; END IF;
     END IF;
     -- Serialize grants so concurrent checks share the same cooldown and global limit.
     IF pol IS NOT NULL THEN
@@ -520,7 +616,7 @@ BEGIN
       INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)
       VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
               p->>'command', 'repair_plan', p->>'reason', 'approved', now(),
-              'auto: ' || pol || CASE WHEN restart THEN ' (standard template, auto_restart on)' ELSE ' (standard template, auto_repair on)' END)
+              'auto: ' || pol || ' (standard template)')
       RETURNING id INTO i;
       RETURN jsonb_build_object('decision', 'wait', 'id', i, 'status', 'approved', 'auto', pol,
         'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
@@ -535,18 +631,18 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION kuma_poll(cid int) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE c kuma_command; reply_status text; restart_setting text;
+DECLARE c kuma_command; reply_status text; pol text;
 BEGIN
   UPDATE kuma_command SET status = 'expired', decided_at = now(), note = coalesce(note, 'no decision in time')
   WHERE id = cid AND status = 'pending'
     AND requested_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
   SELECT * INTO c FROM kuma_command WHERE id = cid;
-  IF c.status = 'approved' AND c.claimed_at IS NULL
-     AND split_part(c.note, ' ', 2) IN ('unit_restart', 'container_restart')
-     AND c.note LIKE 'auto: %' THEN
-    SELECT value INTO restart_setting FROM kuma_agent_settings WHERE key = 'auto_restart' FOR SHARE;
-    IF restart_setting IS DISTINCT FROM 'true' THEN
-      UPDATE kuma_command SET status = 'pending', decided_at = NULL, note = 'Automatic service restarts switched off'
+  pol := split_part(c.note, ' ', 2);
+  IF c.status = 'approved' AND c.claimed_at IS NULL AND c.note LIKE 'auto: %'
+     AND pol IN ('unit_restart', 'container_restart', 'unit_start', 'container_start') THEN
+    PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+    IF NOT kuma_policy_allowed(c.agent, c.host, c.command, pol) THEN
+      UPDATE kuma_command SET status = 'pending', decided_at = NULL, note = 'Automatic command permission removed before execution'
       WHERE id = cid AND status = 'approved' AND claimed_at IS NULL RETURNING * INTO c;
       IF NOT FOUND THEN SELECT * INTO c FROM kuma_command WHERE id = cid; END IF;
     END IF;

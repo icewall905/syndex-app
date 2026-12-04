@@ -152,7 +152,8 @@
           "value": {
             "command": "={{ $json.command }}",
             "host": "={{ $json.host }}",
-            "parent_exec": "={{ $json.parent_exec }}"
+            "parent_exec": "={{ $json.parent_exec }}",
+            "agent": "scout"
           },
           "matchingColumns": [],
           "schema": [
@@ -172,6 +173,12 @@
               "name": "parent_exec",
               "id": "parent_exec",
               "displayName": "parent_exec",
+              "type": "string"
+            },
+            {
+              "name": "agent",
+              "id": "agent",
+              "displayName": "agent",
               "type": "string"
             }
           ],
@@ -395,7 +402,8 @@
           "value": {
             "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
             "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
-            "parent_exec": "={{ String($execution.id) }}"
+            "parent_exec": "={{ String($execution.id) }}",
+            "agent": "scout"
           },
           "matchingColumns": [],
           "schema": [
@@ -422,6 +430,16 @@
             {
               "id": "parent_exec",
               "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
               "required": false,
               "defaultMatch": false,
               "display": true,

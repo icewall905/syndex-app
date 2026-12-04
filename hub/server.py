@@ -1544,6 +1544,7 @@ READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monit
 WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
 WORKER_ONLY_PREFIX = ("patch_",)   # sql/patching.sql: collectors and tools/patch_agent.py
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
+TOKEN_DENY.update({"command_review", "command_allow", "command_unallow"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,

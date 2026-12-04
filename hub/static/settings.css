@@ -161,3 +161,10 @@ main.settings { max-width: 1120px; }
 .llmpick .llmlim input[type=number] { width: 72px; font: inherit; font-size: 13px; padding: 5px 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--page); color: var(--ink); }
 .llmpick .llmlim label { display: flex; align-items: center; gap: 6px; }
 .llmpick .llmlim small { flex-basis: 100%; text-align: right; color: var(--muted); font-size: 11px; }
+.command-review { padding: 1rem; border-top: 1px solid var(--border); }
+.command-review h3 { margin: 0 0 .75rem; }
+.command-review [data-history], .command-review [data-rules] { margin: .75rem 0; }
+.command-review [data-more] { margin-bottom: 1rem; }
+.command-review-entry { padding: .5rem 0; }
+.command-review-entry summary { cursor: pointer; }
+.command-review-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }

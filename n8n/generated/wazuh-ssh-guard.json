@@ -21,6 +21,9 @@
             },
             {
               "name": "parent_exec"
+            },
+            {
+              "name": "agent"
             }
           ]
         }
@@ -204,9 +207,9 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT wazuh_tool_block($1) AS blocked;",
+        "query": "SELECT wazuh_tool_block($1) AS blocked, kuma_log_rejection($1, $2, $3, $4, $5);",
         "options": {
-          "queryReplacement": "={{ [ String($('Start').first().json.parent_exec || 'unknown') ] }}"
+          "queryReplacement": "={{ [ String($('Start').first().json.parent_exec || 'unknown'), $('Start').first().json.agent || '', $json.host, $json.command, $json.reason ] }}"
         }
       },
       "credentials": {

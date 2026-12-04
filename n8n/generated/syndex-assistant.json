@@ -290,7 +290,8 @@
           "value": {
             "command": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
             "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
-            "parent_exec": "={{ String($execution.id) }}"
+            "parent_exec": "={{ String($execution.id) }}",
+            "agent": "assistant"
           },
           "matchingColumns": [],
           "schema": [
@@ -317,6 +318,16 @@
             {
               "id": "parent_exec",
               "displayName": "parent_exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
               "required": false,
               "defaultMatch": false,
               "display": true,

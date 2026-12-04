@@ -47,6 +47,7 @@ const a = sql.indexOf('-- Automatic repair: deterministic');
 const b = sql.indexOf('END $$;', sql.indexOf('CREATE OR REPLACE FUNCTION kuma_auto_policy', a)) + 7;
 process.stdout.write(`BEGIN;\nSET client_min_messages = warning;\n${sql.slice(a, b)}\n`
   + `INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'on') ON CONFLICT (key) DO UPDATE SET value = 'on';\n`
+  + `UPDATE kuma_agent_settings SET value = 'true' WHERE key IN ('auto_container_start', 'auto_unit_start');\n`
   + `SELECT i, c->>'exp' AS expected, kuma_auto_policy(c->>'agent', c->>'host', c->>'command') AS got,\n`
   + `  kuma_auto_policy(c->>'agent', c->>'host', c->>'command') IS NOT DISTINCT FROM c->>'exp' AS pass\n`
   + `FROM jsonb_array_elements($j$${json}$j$::jsonb) WITH ORDINALITY AS x(c, i);\n`
@@ -55,4 +56,28 @@ process.stdout.write(`BEGIN;\nSET client_min_messages = warning;\n${sql.slice(a,
   + `UPDATE kuma_agent_settings SET value = 'true' WHERE key = 'auto_restart';\n`
   + `SELECT i, c->>'exp' AS expected, kuma_restart_policy(c->>'host', c->>'command') AS got,\n`
   + `  kuma_restart_policy(c->>'host', c->>'command') IS NOT DISTINCT FROM c->>'exp' AS pass\n`
-  + `FROM jsonb_array_elements($j$${restarts}$j$::jsonb) WITH ORDINALITY AS x(c, i);\nROLLBACK;\n`);
+  + `FROM jsonb_array_elements($j$${restarts}$j$::jsonb) WITH ORDINALITY AS x(c, i);\n`
+  + `
+DO $test$
+DECLARE denied_id int; unsupported_id int;
+  plan text := $c$${container.command}$c$;
+BEGIN
+  UPDATE kuma_agent_settings SET value = 'false' WHERE key = 'auto_restart';
+  INSERT INTO kuma_command (agent, host, command, status, class) VALUES
+    ('wazuh', '${host}', plan, 'denied', 'repair_plan') RETURNING id INTO denied_id;
+  INSERT INTO kuma_command (agent, host, command, status, class) VALUES
+    ('wazuh', '${host}', 'sudo -n docker restart sample-web', 'blocked', 'investigation_rejected') RETURNING id INTO unsupported_id;
+  IF NOT (kuma_command_review(jsonb_build_object('action','command_allow','id',denied_id))->>'ok')::boolean
+    OR (kuma_command_review(jsonb_build_object('action','command_allow','id',unsupported_id))->>'ok')::boolean THEN
+    RAISE EXCEPTION 'Unexpected allowlist admission'; END IF;
+  IF NOT kuma_policy_allowed('wazuh','${host}',plan,'container_restart')
+    OR kuma_policy_allowed('dispatcher','${host}',plan,'container_restart')
+    OR kuma_policy_allowed('wazuh','192.0.2.24',plan,'container_restart') THEN
+    RAISE EXCEPTION 'Unexpected allowlist scope'; END IF;
+  IF jsonb_array_length(kuma_command_review('{"action":"command_review","agent":"wazuh"}')->'rows') < 2 THEN
+    RAISE EXCEPTION 'Rejected commands missing from history'; END IF;
+  PERFORM kuma_command_review(jsonb_build_object('action','command_unallow','id',denied_id));
+  IF kuma_policy_allowed('wazuh','${host}',plan,'container_restart') THEN RAISE EXCEPTION 'Permission still active'; END IF;
+END $test$;
+ROLLBACK;
+`);

@@ -391,8 +391,9 @@ def ssh_check(name, pos, exec_expr, ns=D, unit_state=False):
                         "? 'systemctl show --property=LoadState,ActiveState,SubState -- ' + unit : ''; })() }}"
                         if unit_state else "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}"),
             "host": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
-            "parent_exec": exec_expr},
-            "matchingColumns": [], "schema": [col("command"), col("host"), col("parent_exec")],
+            "parent_exec": exec_expr,
+            "agent": {"labagent-dispatcher": "dispatcher"}.get(ns, ns.removeprefix("syndex-"))},
+            "matchingColumns": [], "schema": [col("command"), col("host"), col("parent_exec"), col("agent")],
             "attemptToConvertTypes": False, "convertFieldsToString": False}}, pos)
 
 def approval(name, pos, ns=D, agent="dispatcher"):
@@ -1090,8 +1091,8 @@ sc_nodes = [
     node(SC, "Sweep (read-only)", "n8n-nodes-base.executeWorkflow", 1.2, {
         "workflowId": {"__rl": True, "value": wf_ref("wazuh-ssh-guard"), "mode": "list", "cachedResultName": "wazuh-ssh-guard"},
         "workflowInputs": {"mappingMode": "defineBelow", "value": {
-            "command": "={{ $json.command }}", "host": "={{ $json.host }}", "parent_exec": "={{ $json.parent_exec }}"},
-            "matchingColumns": [], "schema": [_sweep_col(i) for i in ("command", "host", "parent_exec")],
+            "command": "={{ $json.command }}", "host": "={{ $json.host }}", "parent_exec": "={{ $json.parent_exec }}", "agent": "scout"},
+            "matchingColumns": [], "schema": [_sweep_col(i) for i in ("command", "host", "parent_exec", "agent")],
             "attemptToConvertTypes": False, "convertFieldsToString": True},
         "mode": "each", "options": {"waitForSubWorkflow": True}}, [880, 300], onError="continueRegularOutput"),
     code(SC, "Parse sweep", SC_PARSE_JS, [1100, 300]),

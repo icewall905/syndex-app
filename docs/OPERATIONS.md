@@ -460,19 +460,19 @@ and the recorded decision. Earlier assessments show an unrecorded mode and need 
 
 ### Automatic repair
 
-When an operator enables `auto_repair`, `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
+The **Repair approvals** settings control whether `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
 `sql/kuma_agent.sql` rebuilds the text and compares; the names date from the retired Kuma agent, the gate serves
 every agent):
 
 - `container_start:<name>` / `unit_start:<unit>.service` from `templatePlan` (`n8n/agent_fix_plan.js`): start one
   exited container / failed unit, `PLAN_STALE` if the state changed, verify running/healthy. The Dispatcher picks
   these when starting the target is the whole fix.
-- the Overseer's CMDB change set (`cmdbPlan`, database metadata, applied and verified in one transaction).
+- the Overseer's CMDB change set (`cmdbPlan`, database metadata, applied and verified in one transaction) uses the separate `auto_repair` database setting.
 
 Protected hosts and names never qualify (same list as `permittedRepairTarget`). One automatic attempt per
 host+script every 6 h, at most 6 per hour overall. Auto-approved rows carry `note = 'auto: <policy> ...'`. New
-installs seed `off`, and upgrades preserve the configured value. Set it to `on` or `off` with
-`UPDATE kuma_agent_settings SET value = 'off' WHERE key = 'auto_repair';` (substitute `on` to enable it). After changing a template or the
+installs start with both start policies off. Upgrades initialize the two start switches from the previous `auto_repair` value.
+After changing a template or the
 policy, pipe `node n8n/agent_fix_plan_test.js` into `psql -X -q -f -` against the Syndex database on the database
 host; every row must say `pass = t`.
 
@@ -494,6 +494,13 @@ unclaimed automatic restart approvals to the queue. **Dangerous commands → Blo
 For rollout, apply `sql/kuma_agent.sql` and `sql/scout.sql`, rebuild `n8n/lab_build.py`, and update the
 Dispatcher and Wazuh workflows and the Settings web assets. The Wazuh workflow receives the shared restart
 template during `tools/push_workflow.py` import.
+
+Admins can review denied, blocked, and expired commands in **Rejected commands** and filter by agent. The
+history includes older approval records and captures individual read-only guard rejections after the updated
+`wazuh-ssh-guard` workflow is deployed. A supported standard repair plan can be allowlisted for future
+requests from the same agent on the same host and workload, even with its general switch off. The gate
+revalidates each future plan and applies the same target protections and rate limits. Remove permissions
+under **Command allowlist**. A prior rejected request stays rejected.
 
 ## Wazuh vulnerability alerts without an LLM run
 

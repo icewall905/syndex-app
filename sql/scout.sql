@@ -53,6 +53,8 @@ INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, so
   ('kuma.approval_timeout', '15', 'kuma', 'Live wait (minutes)', 'How long an agent waits for your answer. A repair plan that re-checks its own preconditions then stays in Approvals with no deadline and runs when you approve it; other commands expire.', 'int', '{"key":"approval_timeout_minutes","min":5,"max":240}', 20, 'kuma'),
   ('kuma.no_outcome', '45', 'kuma', 'Give up after (minutes)', 'A troubleshooter run without a report after this long counts as crashed.', 'int', '{"key":"no_outcome_minutes","min":10,"max":240}', 30, 'kuma'),
   ('kuma.auto_restart', 'false', 'kuma', 'Automatic service restarts', 'Let the health and Wazuh agents restart one unhealthy Docker container or one unresponsive systemd service without asking. Protected targets are excluded. Limits: one automatic restart per target every 6 hours and six automatic repairs per hour.', 'bool', '{"key":"auto_restart"}', 40, 'kuma'),
+  ('kuma.auto_container_start', 'false', 'kuma', 'Start exited Docker containers', 'Automatically run the standard checked start plan for one existing exited container.', 'bool', '{"key":"auto_container_start"}', 50, 'kuma'),
+  ('kuma.auto_unit_start', 'false', 'kuma', 'Start failed systemd services', 'Automatically run the standard checked start plan for one failed service.', 'bool', '{"key":"auto_unit_start"}', 60, 'kuma'),
   ('wazuh.notify_min_severity', '"high"', 'wazuh', 'Notify from severity', 'Lowest severity that sends a notification.', 'enum', '{"key":"notify_min_severity","choices":[["low","Low"],["medium","Medium"],["high","High"],["critical","Critical"]]}', 10, 'wazuh'),
   ('wazuh.max_notifications_per_hour', '6', 'wazuh', 'Notifications per hour', 'Most Wazuh notifications in one hour.', 'int', '{"key":"max_notifications_per_hour","min":0,"max":60}', 20, 'wazuh'),
   ('wazuh.notify_cooldown_minutes', '60', 'wazuh', 'Repeat cooldown (minutes)', 'Quiet time before the same alert group notifies again.', 'int', '{"key":"notify_cooldown_minutes","min":0,"max":1440}', 30, 'wazuh'),
@@ -143,6 +145,9 @@ DECLARE s lab_syndex_setting; v jsonb := a->'value'; err text; who text := lab_l
 BEGIN
   IF a->>'key' LIKE 'maintenance.%' THEN
     PERFORM pg_advisory_xact_lock(hashtext('lab-maintenance-settings'));
+  END IF;
+  IF a->>'key' IN ('kuma.auto_restart', 'kuma.auto_container_start', 'kuma.auto_unit_start') THEN
+    PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
   END IF;
   SELECT * INTO s FROM lab_syndex_setting WHERE key = a->>'key' FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'unknown setting'); END IF;

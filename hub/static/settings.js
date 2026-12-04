@@ -398,6 +398,67 @@ function wireAppearance() {
 document.addEventListener('lab-theme', redrawAppearance);
 
 /* ---------------------------------------------------------------- page */
+function wireCommandReview() {
+  const panel = $('#command-review');
+  if (!panel) return;
+  const agent = panel.querySelector('select');
+  const history = panel.querySelector('[data-history]');
+  const rules = panel.querySelector('[data-rules]');
+  const message = panel.querySelector('[role=status]');
+  const more = panel.querySelector('[data-more]');
+  let before = null;
+  let request = 0;
+  const entries = (rows, allowlist) => rows.map(row => {
+    const header = [row.agent, row.host, row.status, row.requested_at && clock(row.requested_at)].filter(Boolean).join(' · ');
+    const action = allowlist ? 'command_unallow' : row.policy ? 'command_allow' : '';
+    return `<details class="command-review-entry"><summary>${esc(header || 'Command')}</summary>
+      ${row.reason ? `<p>${esc(row.reason)}</p>` : ''}
+      <pre>${esc(row.command || '(empty command)')}</pre>
+      ${action ? `<button class="btn" type="button" data-action="${action}" data-id="${row.id}">${allowlist ? 'Remove permission' : 'Allow this plan for this target'}</button>`
+        : '<p>Automation is available for supported maintenance plans.</p>'}
+    </details>`;
+  }).join('');
+  async function loadReview(append = false) {
+    const version = ++request;
+    const selected = agent.value;
+    more.disabled = true;
+    message.textContent = 'Loading…';
+    try {
+      const result = await act({ action: 'command_review', agent: selected, before: append ? before : null });
+      if (version !== request) return;
+      agent.innerHTML = '<option value="">All agents</option>' + result.agents.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
+      agent.value = selected;
+      const rows = entries(result.rows, false);
+      if (append) history.insertAdjacentHTML('beforeend', rows);
+      else history.innerHTML = rows || '<p>No recorded rejections for this selection.</p>';
+      rules.innerHTML = entries(result.allowlist, true) || '<p>No target-specific permissions.</p>';
+      before = result.rows.at(-1)?.id;
+      more.hidden = result.rows.length < 50;
+      message.textContent = '';
+    } catch (e) {
+      if (version === request) message.textContent = e.message;
+    } finally {
+      if (version === request) more.disabled = false;
+    }
+  }
+  agent.onchange = () => loadReview();
+  more.onclick = () => loadReview(true);
+  panel.onclick = async event => {
+    const button = event.target.closest('button[data-action]');
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await act({ action: button.dataset.action, id: Number(button.dataset.id), by: me.user });
+      await loadReview();
+    } catch (e) {
+      message.textContent = e.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  loadReview();
+}
+
 function render(o) {
   const ro = me.role !== 'admin';
   const by = {};
@@ -412,10 +473,21 @@ function render(o) {
       const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
       const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
       const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'ntfy' ? ntfyBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      const review = k === 'kuma' && !ro ? `<div id="command-review" class="command-review" data-find="rejected commands allowlist">
+        <h3>Rejected commands</h3>
+        <label>Agent <select><option value="">All agents</option></select></label>
+        <p role="status" aria-live="polite"></p>
+        <div data-history></div>
+        <button class="btn" type="button" data-more hidden>Load older commands</button>
+        <h3>Command allowlist</h3>
+        <p>Each permission covers one agent, host, and maintenance target. It applies to future plans.</p>
+        <div data-rules></div>
+      </div>` : '';
       return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">
-        <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}</section>`;
+        <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}${review}</section>`;
     }).join('') + '<p class="setempty" id="noresult" hidden></p>';
   wire(); wireNtfy();
+  wireCommandReview();
   updateMaintenanceClock();
   filter();
   focusSection(true);
@@ -478,7 +550,7 @@ async function save(s, rowEl) {
     if (s.key === 'maintenance.timezone') updateMaintenanceClock();
     if (s.key.startsWith('scout.enabled') || s.key === 'scout.run_at') { data = await view('settings', null, true); const sec = $('#sec-scout .runbar'); if (sec) sec.outerHTML = scoutHead(false); wireRun(); }
   } catch (e) {
-    if (s.section === 'maintenance' || s.key === 'kuma.auto_restart') {
+    if (s.section === 'maintenance' || s.key.startsWith('kuma.auto_')) {
       const input = rowEl.querySelector('input, select');
       if (s.kind === 'bool') {
         input.checked = s.value;
