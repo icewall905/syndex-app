@@ -415,6 +415,94 @@ CREATE TABLE IF NOT EXISTS kuma_command_allowlist (
   PRIMARY KEY (agent, host, policy, target_key)
 );
 
+-- Settings › Repair approvals › Rejected commands: rules added from a rejected row (kuma_command_review).
+--   readonly: a sub-command prefix the read-only guard accepts (n8n/wazuh_guard.js ALLOW). The rest of the command line is
+--             still checked; hard-denied commands, secrets, redirects and words that change things stay refused.
+--   change:   one exact flagged command (whitespace-normalized) kuma_gate approves without asking.
+--   never:    one exact command the safety judge may not approve.
+-- host NULL = any host.
+CREATE TABLE IF NOT EXISTS kuma_command_rule (
+  id serial PRIMARY KEY,
+  kind text NOT NULL CHECK (kind IN ('readonly', 'change', 'never')),
+  command text NOT NULL,
+  host text,
+  source_id int,
+  added_by text NOT NULL,
+  added_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS kuma_command_rule_uq ON kuma_command_rule (kind, command, coalesce(host, ''));
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS piece text;            -- read-only rejection: the sub-command that was refused
+-- automatic decisions: seen in the Inbox (Handled automatically). Older ones count as seen when the column arrives.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'kuma_command' AND column_name = 'seen_at') THEN
+    ALTER TABLE kuma_command ADD COLUMN seen_at timestamptz;
+    UPDATE kuma_command SET seen_at = now() WHERE note LIKE 'auto:%' OR note LIKE 'judge:%';
+  END IF;
+END $$;
+
+-- Safety judge (n8n syndex-judge): off | readonly (blocked read-only commands) | all (also commands that wait for approval)
+INSERT INTO kuma_agent_settings VALUES ('auto_judge', 'off') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS kuma_judge_log (
+  id serial PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now(),
+  kind text NOT NULL,          -- readonly | change
+  agent text, host text, exec_id bigint, command_id int,
+  command text NOT NULL,
+  reason text,                 -- why the guard stopped it
+  verdict text, risk text, why text, model text,
+  allowed boolean NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kuma_judge_log_at ON kuma_judge_log (at);
+
+CREATE OR REPLACE FUNCTION kuma_norm_cmd(c text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT btrim(regexp_replace(replace(coalesce(c, ''), E'\r', ''), '\s+', ' ', 'g'));
+$$;
+
+-- Never automatic, whatever a rule or the judge says (same idea as HARD_DENY in n8n/wazuh_guard.js).
+CREATE OR REPLACE FUNCTION kuma_hard_deny(c text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  -- command position only (start of a line, after ; & | ( or sudo / nohup / timeout), not words in comments or paths
+  SELECT coalesce(c, '') ~* ('(^|[;&|(`\n][[:space:]]*|\m(sudo|nohup)[[:space:]]+(-[^[:space:]]+[[:space:]]+)*|\mtimeout[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]*/)?'
+      || '(reboot|shutdown|poweroff|halt|mkfs(\.[a-z0-9]+)?|wipefs|kexec|init[[:space:]]+[06])([[:space:];&|)]|$)')
+    OR coalesce(c, '') ~* 'systemctl[[:space:]]+([^;&|]*[[:space:]])?(reboot|poweroff|halt|kexec)\M'
+    OR coalesce(c, '') ~* '\mrm[[:space:]]+(-[a-z]*[[:space:]]+)*-[a-z]*r[a-z]*[[:space:]]+(-[a-z]+[[:space:]]+)*/(\*)?([[:space:];&|]|$)'
+    OR coalesce(c, '') ~* '\mdd[[:space:]][^;&|]*of=/dev/'
+    OR coalesce(c, '') ~* '(^|[;&|(`\n][[:space:]]*|\msudo[[:space:]]+)(fdisk|sfdisk|parted)[[:space:]]+[^-[:space:]]'
+    OR coalesce(c, '') ~* '(/etc/(g?shadow|sudoers)|id_rsa|id_ed25519)';
+$$;
+
+-- A word that changes things; a read-only rule never covers a command line that has one (CHANGING in n8n/wazuh_guard.js).
+CREATE OR REPLACE FUNCTION kuma_changing_word(c text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT x FROM unnest(regexp_split_to_array(kuma_norm_cmd(c), ' ')) x
+  WHERE x ~* '^(rm|rmi|kill|stop|restart|start|down|up|prune|delete|destroy|remove|purge|install|uninstall|upgrade|update|reset|reload|enable|disable|mask|unmask|create|set|set-[a-z0-9-]+|apply|push|exec|run|flushall|flushdb|drop|truncate|vacuum[a-z0-9-]*|rotate|-i|--in-place|--delete|--remove|--vacuum[a-z0-9=-]*|--rotate)$'
+  LIMIT 1;
+$$;
+
+-- NULL when p may become a read-only rule, else why not.
+CREATE OR REPLACE FUNCTION kuma_readonly_prefix_error(p text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE w text[] := regexp_split_to_array(kuma_norm_cmd(p), ' '); w0 text; bad text;
+BEGIN
+  IF kuma_norm_cmd(p) = '' THEN RETURN 'Give the start of the command to allow'; END IF;
+  IF length(p) > 200 THEN RETURN 'Keep the allowed command under 200 characters'; END IF;
+  IF p ~ '[;&|<>`$\\(){}]' THEN RETURN 'One command only: no ; & | < > $ ( ) { } \ or backticks'; END IF;
+  w0 := regexp_replace(w[1], '^.*/', '');
+  IF w0 ~* '^(rm|rmdir|unlink|dd|mkfs.*|wipefs|fdisk|sfdisk|parted|shred|truncate|reboot|shutdown|poweroff|halt|init|kexec|kill|killall|pkill|su|sudo|doas|chmod|chown|chgrp|chattr|setfacl|mv|cp|install|ln|tee|sed|eval|exec|source|\.|sh|bash|dash|zsh|python.*|perl|ruby|php|node|crontab|passwd|chpasswd|useradd|userdel|usermod|groupadd|groupdel|visudo|iptables|ip6tables|nft|ufw|mount|umount|psql|mysql|mariadb|sqlite3|redis-cli|mongo.*)$' THEN
+    RETURN format('"%s" can change the system or run arbitrary code; ask the safety judge or approve it per run instead', w0);
+  END IF;
+  IF w0 ~* '^(docker|podman|systemctl|apt|apt-get|dpkg|snap|pip3?|npm|git|pct|qm|pvesh|pvesm|zfs|zpool|ip|virsh|kubectl|journalctl)$'
+     AND NOT EXISTS (SELECT 1 FROM unnest(w[2:]) x WHERE x !~ '^-') THEN
+    RETURN format('"%s" alone is too broad: include the subcommand, e.g. "%s ps"', w0, w0);
+  END IF;
+  bad := kuma_changing_word(p);
+  IF bad IS NOT NULL THEN RETURN format('"%s" changes things; a read-only rule cannot include it', bad); END IF;
+  IF kuma_hard_deny(p) THEN RETURN 'This command is never allowed automatically'; END IF;
+  RETURN NULL;
+END $$;
+
+-- Rejected read-only rows the Rules can cover: refused by the parser, not by the budget, time limit or hard rules.
+CREATE OR REPLACE FUNCTION kuma_readonly_rejection_ruleable(reason text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce(reason, '') !~ '^(TOOL BUDGET|TIME LIMIT|[0-9]+ commands in this run|hard-denied|reading secrets|missing |invalid host|disk-destroying|reboot/shutdown)';
+$$;
+
 
 -- Match the whole script emitted by n8n/restart_plan.js before approving any restart.
 CREATE OR REPLACE FUNCTION kuma_restart_template(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
@@ -478,18 +566,39 @@ BEGIN
        format('sleep 5; systemctl is-active --quiet %s && echo PLAN_OK || { systemctl status --no-pager -n 20 %s; exit 1; }', n, n)) THEN
     RETURN 'unit_start';
   END IF;
+  n := substring(c FROM '^\[ "\$\(systemctl show --property=ActiveState --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)" = inactive \]');
+  IF n IS NOT NULL AND n !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+     AND c = concat_ws(E'\n',
+       format($cmd$[ "$(systemctl show --property=ActiveState --value %s)" = inactive ] && [ "$(systemctl show --property=Id --value %s)" = "%s" ] || { echo PLAN_STALE; exit 1; }$cmd$, n, n, n),
+       format('sudo -n systemctl start %s || exit 1', n),
+       format('sleep 5; systemctl is-active --quiet %s && echo PLAN_OK || { systemctl status --no-pager -n 20 %s; exit 1; }', n, n)) THEN
+    RETURN 'unit_start';
+  END IF;
   RETURN NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION kuma_policy_allowed(p_agent text, p_host text, p_command text, p_policy text)
 RETURNS boolean LANGUAGE sql STABLE AS $$
-  SELECT coalesce((SELECT value = 'true' FROM kuma_agent_settings WHERE key =
+  WITH plan AS (SELECT split_part(p_command, E'\n', 1) AS target_key),
+  start_target AS (
+    SELECT target_key, CASE p_policy
+      WHEN 'container_start' THEN substring(target_key FROM ' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\) \|\| \{ echo PLAN_STALE; exit 1; \}$')
+      WHEN 'unit_start' THEN substring(target_key FROM '^\[ "\$\(systemctl show --property=ActiveState --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)"')
+    END AS name FROM plan
+  )
+  SELECT (coalesce((SELECT value = 'true' FROM kuma_agent_settings WHERE key =
     CASE p_policy WHEN 'container_start' THEN 'auto_container_start'
                   WHEN 'unit_start' THEN 'auto_unit_start'
                   WHEN 'container_restart' THEN 'auto_restart'
                   WHEN 'unit_restart' THEN 'auto_restart' END), false)
-    OR EXISTS (SELECT 1 FROM kuma_command_allowlist
-      WHERE agent = p_agent AND host = p_host AND policy = p_policy AND target_key = split_part(p_command, E'\n', 1));
+    AND (p_policy <> 'unit_start' OR strpos(s.target_key, ' = inactive ]') = 0))
+    OR EXISTS (SELECT 1 FROM kuma_command_allowlist a WHERE a.agent = p_agent AND a.host = p_host AND (
+      (a.policy = p_policy AND a.target_key = s.target_key)
+      OR (p_policy = 'container_start' AND a.policy = 'container_restart' AND s.name IS NOT NULL
+        AND a.target_key = format($cmd$s=$(sudo -n docker inspect --type container --format '{{.Name}} {{.Id}} {{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' %s) || { echo PLAN_STALE; exit 1; }$cmd$, s.name))
+      OR (p_policy = 'unit_start' AND a.policy = 'unit_restart' AND s.name IS NOT NULL
+        AND a.target_key = format($cmd$i=$(systemctl show --property=InvocationID --value %s) || { echo PLAN_STALE; exit 1; }$cmd$, s.name))
+    )) FROM start_target s;
 $$;
 
 CREATE OR REPLACE FUNCTION kuma_auto_policy(p_agent text, p_host text, p_command text) RETURNS text LANGUAGE plpgsql STABLE AS $$
@@ -513,16 +622,32 @@ CREATE OR REPLACE FUNCTION kuma_command_candidate(c kuma_command) RETURNS text L
     THEN coalesce(kuma_restart_template(c.host, c.command), kuma_start_template(c.host, c.command)) END;
 $$;
 
+-- What a rejected row can become: template (kuma_command_allowlist), readonly (prefix rule), change (exact rule) or NULL.
+CREATE OR REPLACE FUNCTION kuma_command_allow_kind(c kuma_command) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE
+    WHEN kuma_command_candidate(c) IS NOT NULL THEN 'template'
+    WHEN c.class = 'investigation_rejected' AND kuma_readonly_rejection_ruleable(c.reason) THEN 'readonly'
+    WHEN c.class IN ('dangerous', 'repair_plan') AND c.host IS NOT NULL AND NOT kuma_hard_deny(c.command) THEN 'change'
+  END;
+$$;
+
+-- The blocked sub-command (guard output; older rows: the command word named in the reason).
+CREATE OR REPLACE FUNCTION kuma_command_piece(c kuma_command) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(nullif(c.piece, ''), substring(c.reason FROM '"([^"]+)" is not on the read-only allowlist'));
+$$;
+
 CREATE OR REPLACE FUNCTION kuma_command_review(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE c kuma_command; pol text; cursor_id int := nullif(a->>'before', '')::int;
-  target_id int := nullif(a->>'id', '')::int; action text := a->>'action';
+DECLARE c kuma_command; pol text; cursor_id int := nullif(a->>'before', '')::int; kind text; cmd text; err text;
+  target_id int := nullif(a->>'id', '')::int; action text := a->>'action'; n int;
+  scope_host text; by_name text := lab_left(coalesce(nullif(a->>'by', ''), 'operator'), 60);
 BEGIN
   IF action = 'command_review' THEN
     RETURN jsonb_build_object('ok', true, 'agents', coalesce((
       SELECT jsonb_agg(DISTINCT agent ORDER BY agent) FROM kuma_command WHERE status IN ('denied', 'blocked', 'expired')
     ), '[]'::jsonb), 'rows', coalesce((
       SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id DESC) FROM (
-        SELECT id, agent, host, command, status, reason, requested_at, kuma_command_candidate(logged) AS policy
+        SELECT id, agent, host, command, status, class, reason, requested_at, kuma_command_candidate(logged) AS policy,
+          kuma_command_allow_kind(logged) AS allow, kuma_command_piece(logged) AS piece
         FROM kuma_command logged
         WHERE status IN ('denied', 'blocked', 'expired')
           AND (cursor_id IS NULL OR id < cursor_id)
@@ -532,35 +657,133 @@ BEGIN
         SELECT jsonb_agg(jsonb_build_object('agent', x.agent, 'host', x.host, 'policy', x.policy, 'id', x.source_id,
           'command', logged.command) ORDER BY x.added_at DESC)
         FROM kuma_command_allowlist x JOIN kuma_command logged ON logged.id = x.source_id
+      ), '[]'::jsonb), 'rules', coalesce((
+        SELECT jsonb_agg(to_jsonb(r) ORDER BY r.added_at DESC) FROM kuma_command_rule r
       ), '[]'::jsonb));
+  END IF;
+  IF action = 'command_seen' THEN
+    UPDATE kuma_command SET seen_at = now()
+     WHERE seen_at IS NULL AND (note LIKE 'auto:%' OR note LIKE 'judge:%') AND (target_id IS NULL OR id = target_id);
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN jsonb_build_object('ok', true, 'changed', n);
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
   IF action = 'command_unallow' THEN
-    DELETE FROM kuma_command_allowlist WHERE source_id = target_id;
+    IF nullif(a->>'rule', '') IS NOT NULL THEN
+      DELETE FROM kuma_command_rule WHERE id = (a->>'rule')::int;
+    ELSE
+      DELETE FROM kuma_command_allowlist WHERE source_id = target_id;
+    END IF;
   ELSIF action = 'command_allow' THEN
     SELECT * INTO c FROM kuma_command WHERE id = target_id;
-    pol := kuma_command_candidate(c);
-    IF pol IS NULL THEN
-      RETURN jsonb_build_object('ok', false, 'error', 'Only a supported maintenance plan can be allowlisted');
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Unknown command'); END IF;
+    kind := CASE WHEN a->>'kind' = 'never' THEN 'never'
+                 WHEN c.class = 'investigation_judged' THEN 'readonly'
+                 WHEN c.status = 'approved' AND c.note LIKE 'auto: judge%' THEN 'change'
+                 ELSE kuma_command_allow_kind(c) END;
+    scope_host := CASE WHEN a->>'scope' = 'host' THEN c.host END;
+    IF kind = 'template' THEN
+      pol := kuma_command_candidate(c);
+      INSERT INTO kuma_command_allowlist (agent, host, policy, target_key, source_id, added_by)
+      VALUES (c.agent, c.host, pol, split_part(c.command, E'\n', 1), c.id, by_name)
+      ON CONFLICT DO NOTHING;
+    ELSIF kind = 'readonly' THEN
+      cmd := kuma_norm_cmd(coalesce(nullif(a->>'prefix', ''), kuma_command_piece(c)));
+      err := kuma_readonly_prefix_error(cmd);
+      IF err IS NOT NULL THEN RETURN jsonb_build_object('ok', false, 'error', err); END IF;
+      INSERT INTO kuma_command_rule (kind, command, host, source_id, added_by)
+      VALUES ('readonly', cmd, scope_host, c.id, by_name) ON CONFLICT DO NOTHING;
+    ELSIF kind IN ('change', 'never') THEN
+      IF kind = 'change' AND kuma_hard_deny(c.command) THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'This command is never allowed automatically');
+      END IF;
+      INSERT INTO kuma_command_rule (kind, command, host, source_id, added_by)
+      VALUES (kind, kuma_norm_cmd(c.command), scope_host, c.id, by_name) ON CONFLICT DO NOTHING;
+    ELSE
+      RETURN jsonb_build_object('ok', false, 'error', 'This rejection comes from a limit (budget, time, hard rule), not from the command');
     END IF;
-    INSERT INTO kuma_command_allowlist (agent, host, policy, target_key, source_id, added_by)
-    VALUES (c.agent, c.host, pol, split_part(c.command, E'\n', 1), c.id, lab_left(coalesce(a->>'by', 'operator'), 60))
-    ON CONFLICT DO NOTHING;
   END IF;
   RETURN jsonb_build_object('ok', true);
 END $$;
 
--- Record read-only guard rejections alongside approval-gate rejections.
-CREATE OR REPLACE FUNCTION kuma_log_rejection(p_exec text, p_agent text, p_host text, p_command text, p_reason text)
+-- Record read-only guard rejections alongside approval-gate rejections. p_piece: the sub-command the guard refused.
+CREATE OR REPLACE FUNCTION kuma_log_rejection(p_exec text, p_agent text, p_host text, p_command text, p_reason text, p_piece text)
 RETURNS void LANGUAGE sql AS $$
-  INSERT INTO kuma_command (exec_id, agent, host, command, class, reason, status)
+  INSERT INTO kuma_command (exec_id, agent, host, command, class, reason, status, piece)
   VALUES (CASE WHEN split_part(p_exec, ':', 1) ~ '^[0-9]{1,18}$' THEN split_part(p_exec, ':', 1)::bigint END,
     lab_left(coalesce(nullif(p_agent, ''),
       (SELECT 'dispatcher' FROM lab_dispatch WHERE exec_id::text = split_part(p_exec, ':', 1) LIMIT 1),
       (SELECT 'wazuh' FROM wazuh_alert_group WHERE exec_id = split_part(p_exec, ':', 1) LIMIT 1),
       (SELECT 'wazuh' FROM wazuh_remediation WHERE exec_id = split_part(p_exec, ':', 1) LIMIT 1),
       'unknown'), 60), lab_left(p_host, 253), lab_left(coalesce(p_command, ''), 4000),
-    'investigation_rejected', lab_left(p_reason, 1000), 'blocked');
+    'investigation_rejected', lab_left(p_reason, 1000), 'blocked', lab_left(nullif(kuma_norm_cmd(p_piece), ''), 400));
+$$;
+CREATE OR REPLACE FUNCTION kuma_log_rejection(p_exec text, p_agent text, p_host text, p_command text, p_reason text)
+RETURNS void LANGUAGE sql AS $$ SELECT kuma_log_rejection(p_exec, p_agent, p_host, p_command, p_reason, NULL); $$;
+
+-- Read-only rules for one host (wazuh-ssh-guard Read Switch).
+CREATE OR REPLACE FUNCTION kuma_readonly_rules(p_host text) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(DISTINCT command), '[]'::jsonb) FROM kuma_command_rule
+  WHERE kind = 'readonly' AND (host IS NULL OR host = p_host);
+$$;
+
+-- Safety judge may look at this command (hard limits it can never override).
+CREATE OR REPLACE FUNCTION kuma_judge_eligible(p_kind text, p_host text, p_command text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT CASE (SELECT value FROM kuma_agent_settings WHERE key = 'auto_judge')
+           WHEN 'all' THEN p_kind IN ('readonly', 'change')
+           WHEN 'readonly' THEN p_kind = 'readonly'
+           ELSE false END
+    AND lab_site_addr_ok(p_host) IS TRUE
+    AND NOT (p_host = ANY (lab_site_list('ssh.protected_hosts')) AND p_kind = 'change')
+    AND NOT kuma_hard_deny(p_command)
+    AND length(coalesce(p_command, '')) BETWEEN 1 AND 4000
+    AND NOT EXISTS (SELECT 1 FROM kuma_command_rule r WHERE r.kind = 'never' AND r.command = kuma_norm_cmd(p_command)
+                      AND (r.host IS NULL OR r.host = p_host));
+$$;
+
+-- syndex-judge result. p = {kind, agent, host, exec, command_id, command, reason, piece, verdict, risk, why, model}.
+-- Allows only verdict=allow with risk=low that is still eligible; a change also needs a free slot in the automatic-repair
+-- limit (6 per hour) and must still be pending. Returns {allow, why}.
+CREATE OR REPLACE FUNCTION kuma_judge_record(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE kind text := p->>'kind'; cid int := nullif(p->>'command_id', '')::int; ok boolean; why text := lab_left(coalesce(p->>'why', ''), 600);
+  c kuma_command;
+BEGIN
+  ok := p->>'verdict' = 'allow' AND p->>'risk' = 'low' AND kuma_judge_eligible(kind, p->>'host', p->>'command');
+  IF kind = 'change' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+    SELECT * INTO c FROM kuma_command WHERE id = cid FOR UPDATE;
+    ok := ok AND FOUND AND c.status = 'pending' AND kuma_norm_cmd(c.command) = kuma_norm_cmd(p->>'command')
+      AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6;
+    IF ok THEN
+      UPDATE kuma_command SET status = 'approved', decided_at = now(), note = lab_left('auto: judge ' || why, 1000) WHERE id = cid;
+    ELSIF FOUND AND c.status = 'pending' THEN
+      UPDATE kuma_command SET note = lab_left('judge declined: ' || coalesce(nullif(why, ''), 'no usable answer'), 1000) WHERE id = cid;
+    END IF;
+  ELSIF kind = 'readonly' AND ok THEN
+    INSERT INTO kuma_command (exec_id, agent, host, command, class, reason, status, decided_at, note, piece)
+    VALUES (CASE WHEN split_part(p->>'exec', ':', 1) ~ '^[0-9]{1,18}$' THEN split_part(p->>'exec', ':', 1)::bigint END,
+      lab_left(coalesce(nullif(p->>'agent', ''), 'unknown'), 60), lab_left(p->>'host', 253), lab_left(p->>'command', 4000),
+      'investigation_judged', lab_left(p->>'reason', 1000), 'auto', now(), lab_left('judge: ' || why, 1000),
+      lab_left(nullif(kuma_norm_cmd(p->>'piece'), ''), 400))
+    RETURNING id INTO cid;
+  END IF;
+  INSERT INTO kuma_judge_log (kind, agent, host, exec_id, command_id, command, reason, verdict, risk, why, model, allowed)
+  VALUES (coalesce(kind, '?'), p->>'agent', p->>'host',
+    CASE WHEN split_part(p->>'exec', ':', 1) ~ '^[0-9]{1,18}$' THEN split_part(p->>'exec', ':', 1)::bigint END, cid,
+    lab_left(coalesce(p->>'command', ''), 4000), lab_left(p->>'reason', 1000), lab_left(p->>'verdict', 20), lab_left(p->>'risk', 20),
+    why, lab_left(p->>'model', 120), coalesce(ok, false));
+  RETURN jsonb_build_object('allow', coalesce(ok, false), 'why', why);
+END $$;
+
+-- Inbox "Handled automatically": what the agents ran without asking (templates, rules, judge), newest first.
+CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('unseen', (SELECT count(*) FROM kuma_command WHERE seen_at IS NULL AND requested_at > now() - interval '7 days'
+                                         AND (note LIKE 'auto:%' OR note LIKE 'judge:%')),
+    'rows', coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.id DESC), '[]'::jsonb))
+  FROM (SELECT id, agent, host, service, exec_id, class, status, lab_left(command, 2000) AS command, lab_left(reason, 600) AS reason,
+          note, piece, requested_at, late_status, seen_at IS NOT NULL AS seen
+        FROM kuma_command WHERE (note LIKE 'auto:%' OR note LIKE 'judge:%') AND requested_at > now() - interval '7 days'
+        ORDER BY id DESC LIMIT 30) r;
 $$;
 
 
@@ -622,11 +845,32 @@ BEGIN
         'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
     END IF;
   END IF;
+  -- Settings › Repair approvals: Robin allowed this exact command (kuma_command_rule kind change). Shares the
+  -- automatic-repair limit of 6 per hour; hard-denied commands never qualify.
+  IF st = 'pending' AND coalesce(p->>'class', 'dangerous') IN ('dangerous', 'repair_plan')
+     AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb AND NOT kuma_hard_deny(p->>'command')
+     AND EXISTS (SELECT 1 FROM kuma_command_rule r WHERE r.kind = 'change' AND r.command = kuma_norm_cmd(p->>'command')
+                   AND (r.host IS NULL OR r.host = p->>'host')) THEN
+    PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+    IF (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6 THEN
+      INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)
+      VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
+              lab_left(p->>'command', 4000), coalesce(p->>'class', 'dangerous'), p->>'reason', 'approved', now(),
+              'auto: allowlist (exact command allowed in Settings)')
+      RETURNING id INTO i;
+      RETURN jsonb_build_object('decision', 'wait', 'id', i, 'status', 'approved', 'auto', 'allowlist',
+        'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
+    END IF;
+  END IF;
   INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status)
   VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
           lab_left(p->>'command', 4000), coalesce(p->>'class', 'dangerous'), p->>'reason', st)
   RETURNING id INTO i;
+  -- judge: lab-ssh-guard asks syndex-judge before waiting (Settings › Repair approvals › Safety judge = all)
   RETURN jsonb_build_object('decision', CASE st WHEN 'pending' THEN 'wait' ELSE 'deny' END, 'id', i, 'status', st,
+    'judge', st = 'pending' AND coalesce(p->>'class', 'dangerous') IN ('dangerous', 'repair_plan')
+             AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb AND kuma_judge_eligible('change', p->>'host', p->>'command')
+             AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6,
     'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
 END $$;
 
@@ -638,6 +882,13 @@ BEGIN
     AND requested_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
   SELECT * INTO c FROM kuma_command WHERE id = cid;
   pol := split_part(c.note, ' ', 2);
+  -- an exact-command permission removed before the agent picked the approval up
+  IF c.status = 'approved' AND c.claimed_at IS NULL AND pol = 'allowlist' AND NOT EXISTS (
+      SELECT 1 FROM kuma_command_rule r WHERE r.kind = 'change' AND r.command = kuma_norm_cmd(c.command) AND (r.host IS NULL OR r.host = c.host)) THEN
+    UPDATE kuma_command SET status = 'pending', decided_at = NULL, note = 'Automatic command permission removed before execution'
+    WHERE id = cid AND status = 'approved' AND claimed_at IS NULL RETURNING * INTO c;
+    IF NOT FOUND THEN SELECT * INTO c FROM kuma_command WHERE id = cid; END IF;
+  END IF;
   IF c.status = 'approved' AND c.claimed_at IS NULL AND c.note LIKE 'auto: %'
      AND pol IN ('unit_restart', 'container_restart', 'unit_start', 'container_start') THEN
     PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));

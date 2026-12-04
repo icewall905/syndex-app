@@ -506,7 +506,7 @@ CREATE OR REPLACE FUNCTION lab_health_action(a jsonb) RETURNS jsonb LANGUAGE plp
 DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0; sus text[];
         gateway text; previous lab_health_state; observed timestamptz;
   http_up text[] := '{}'; followups jsonb;
-  touched text[] := '{}'; k text; removed jsonb; kept jsonb; lat int; iid text; nspec jsonb; bad text;
+  touched text[] := '{}'; k text; removed jsonb; kept jsonb; lat int; iid text; nspec jsonb; bad text; backend text; route_check text;
 BEGIN
   PERFORM set_config('lab.actor', lab_left(coalesce(nullif(a->>'actor', ''), CASE WHEN op = 'health_results' THEN 'health' ELSE 'deploy' END), 60), true);
 
@@ -864,13 +864,33 @@ BEGIN
     -- "Send agent" on a degraded/down CMDB item: its open INC-H if it has one, otherwise the item itself (source 'ci')
     k := a->>'entity';
     IF coalesce(k, '') = '' OR lab_cmdb_node(k) IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'Unknown CMDB item'); END IF;
+    IF EXISTS (SELECT 1 FROM lab_health_suspended WHERE entity = k)
+       OR EXISTS (SELECT 1 FROM lab_cmdb_retired WHERE entity = k)
+       OR lab_cmdb_is_parked(k) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'This item is not actively monitored');
+    END IF;
     st := (SELECT status FROM lab_cmdb_health WHERE entity = k);
     IF st IS NULL OR st NOT IN ('degraded', 'down') THEN
       RETURN jsonb_build_object('ok', false, 'error', 'It is ' || coalesce(st, 'not checked') || ', not degraded or down');
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+    PERFORM lab_fix_sweep();
+    IF EXISTS (SELECT 1 FROM lab_dispatch d WHERE d.status IN ('queued', 'running')
+      AND ((d.source_slug = 'ci' AND d.ref = k) OR (d.source_slug = 'health' AND EXISTS (
+        SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref AND i.entity = k)))) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'An agent is already working on this item');
+    END IF;
     SELECT i.id::text INTO iid FROM lab_health_incident i WHERE i.entity = k AND i.resolved_at IS NULL
     ORDER BY i.suppressed_by IS NULL DESC, i.opened_at LIMIT 1;
     r := CASE WHEN iid IS NULL THEN lab_dispatch_create('ci', k, a->>'instructions') ELSE lab_dispatch_create('health', iid, a->>'instructions') END;
+    IF r->>'dispatch_id' IS NOT NULL THEN
+      IF k LIKE 'group:route:%' THEN
+        SELECT lab_health_route_service(k, route.spec->>'host_header'), route.id INTO backend, route_check
+        FROM lab_health_check route WHERE route.entity = k AND route.name = 'route' AND route.enabled LIMIT 1;
+      END IF;
+      UPDATE lab_dispatch SET context = context || jsonb_strip_nulls(jsonb_build_object(
+        'service_health_dispatch', true, 'route_backend_ci', backend, 'route_check_id', route_check)) WHERE id = (r->>'dispatch_id')::int;
+    END IF;
     RETURN r || jsonb_build_object('ticket', 'INC-H-' || iid);
   END IF;
   RETURN jsonb_build_object('error', 'Unknown health action');

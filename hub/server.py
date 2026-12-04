@@ -1095,8 +1095,9 @@ LLM_ROLES = [   # (slug, label, help) - the workflows request model "syndex-<slu
     ("overseer", "Overseer", "Hub errors and the CMDB patrol; writes change sets."),
     ("scout", "Scout", "Names and describes new devices after the nightly sweep."),
     ("status", "Status page", "Rewrites incident updates for the public status page."),
-    ("assistant", "Assistant", "The Assistant chat page (large context)."),
+    ("assistant", "Assistant", "The Assistant chat page for questions and investigations."),
     ("matrix", "Matrix chat", "The Matrix chat agent."),
+    ("judge", "Safety judge", "Decides whether a command a guard stopped is harmless enough to run without asking (Settings > Repair approvals > Safety judge). One short call while an agent waits: first in line by default."),
     ("wiki", "Wiki agent", "Checks wiki pages against the CMDB and live state and corrects them. Background priority by default: it waits while any other role is working, one call at a time."),
     ("retry", "Second try (hard tasks)", "Wazuh, Dispatcher and Overseer start a second analyst when the first answer was unusable (gave up, broken JSON, out of steps). Point this at a big model so the cases the regular model cannot handle get it."),
 ]
@@ -1111,23 +1112,25 @@ LLM_DEFAULTS = {
 LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue_seconds": 600},
                       # status runs every 2 min and keeps its template text when the model is busy; a long wait holds an
                       # n8n worker slot that page loads need
-                      "status": {"queue_seconds": 60}}
+                      "status": {"queue_seconds": 60},
+                      # an agent waits on the answer; past this the command stays blocked / waits for Robin
+                      "judge": {"queue_seconds": 40}}
 # Priority (0 = first). A role waits while a higher-priority role has a call in flight, and briefly (LLM_LEASE_WAIT) while
 # one finished a call in the last LLM_LEASE seconds - the gap while its tools run - so an agent run keeps the model's prompt
 # cache warm instead of a background agent evicting it between steps. Legacy low_priority = 4.
-LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1, "retry": 1,
+LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "judge": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1, "retry": 1,
                          "wazuh": 2, "default": 2, "overseer": 3, "scout": 3, "wiki": 4}
 LLM_LEASE, LLM_LEASE_WAIT = 90, 30   # 120 s starved background roles behind a dispatcher backlog
 # Thinking (Settings > AI models, per role): "first" = think on the planning call only (no tool results yet) and answer
 # tool steps directly; "off"; "on". Local reasoning models spend 5-15k hidden tokens per tool step otherwise. Applied only
 # to models marked thinking_switch (they accept chat_template_kwargs.enable_thinking).
 LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "overseer": "first", "default": "first",
-                         "assistant": "first", "matrix": "off", "status": "off", "scout": "off", "wiki": "off", "retry": "on"}
+                         "assistant": "first", "matrix": "off", "status": "off", "judge": "on", "scout": "off", "wiki": "off", "retry": "on"}
 # Effort (per role): how hard the model thinks when it does, sent as chat_template_kwargs.reasoning_effort (Qwen3.8-style
 # templates: low / medium / xhigh). "" = the model's own default. Low roughly halves the hidden tokens of a thinking call;
 # roles that write text or name things don't need more.
 LLM_EFFORTS = ("low", "medium", "xhigh")
-LLM_EFFORT_DEFAULTS = {"status": "low", "scout": "low", "matrix": "low", "wiki": "low"}
+LLM_EFFORT_DEFAULTS = {"judge": "low", "status": "low", "scout": "low", "matrix": "low", "wiki": "low"}
 LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
 _llm_last_done = {}               # role -> time.time() its last call finished (run lease)
@@ -1698,7 +1701,7 @@ READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monit
 WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
 WORKER_ONLY_PREFIX = ("patch_",)   # sql/patching.sql: collectors and tools/patch_agent.py
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
-TOKEN_DENY.update({"command_review", "command_allow", "command_unallow"})
+TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
@@ -2296,239 +2299,77 @@ def mcp_handle(msg, me, role, client="", mcp_max=MCP_MAX):
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-# ---- Assistant (/assistant.html). The hub snapshots the lab into ~64k tokens of text; n8n syndex-assistant runs the agent
-# (llama.cpp currentmodel; Syndex MCP + gateway docs + ssh_check/ssh_change + Qdrant, like the Matrix agent). The snapshot
-# is fixed per chat and leads the system prompt, so llama.cpp keeps that prefix cached: only the first turn
-# ("Loading expert...") pays for reading it. Chats live in data/assistant/<id>.json; turns run as background jobs.
+# ---- Assistant (/assistant.html). Overview replies use Syndex's read API. Other turns run in n8n.
 ASSIST_DIR = os.path.join(os.path.dirname(USERS_FILE), "assistant")
-ASSIST_BUDGET = 225000      # chars of snapshot, ~62k tokens at ~3.6 chars/token
-ASSIST_TIMEOUT = 1200       # a turn may wait up to 15 min for an ssh_change approval on the phone
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")     # mcp-gateway, e.g. https://mcp.example.net/mcp/full (docs)
+ASSIST_TIMEOUT = 1200       # ssh_change may wait up to 15 min for phone approval
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")
 GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").removeprefix("Bearer ").strip()
-ASSIST_WARMUP = (f"[Chat opened. Reply in 2-4 short lines: say you're ready, then what needs {SITE_OWNER}'s attention right now, "
-                 "with ticket IDs. Answer from the snapshot; no tool calls.]")
 _jobs, _alock = {}, threading.Lock()
 STATUS_PUBLIC = ("/status.html", "/status.css", "/status.js", "/api/status", "/syndex.svg")
 _CID = re.compile(r"^[a-z0-9]{12}$")
-_EMPTY = (None, "", [], {})
+_ASSIST_OVERVIEW = re.compile(
+    r"(?:(?:how is|how's) (?:my |the )?(?:home ?lab|lab)(?: (?:doing|looking))?"
+    r"|(?:give me (?:a |an )?)?(?:home ?lab|lab) (?:status|overview|health)"
+    r"|what needs (?:my )?attention)(?: right now| today| now)?"
+)
 
 
-def _one(v):
-    if isinstance(v, dict):
-        return "; ".join(f"{k}={_one(w)}" for k, w in v.items() if w not in _EMPTY)
-    if isinstance(v, list):
-        return "[" + ", ".join(_one(w) for w in v) + "]"
-    return str(v).replace("\n", " ")
+def assistant_is_overview(text):
+    return bool(_ASSIST_OVERVIEW.fullmatch(" ".join(text.lower().split()).rstrip("?.!")))
 
 
-def _txt(x, ind=""):
-    """JSON -> compact indented text for the model: empties dropped, a list of objects is one line per object"""
-    if isinstance(x, dict):
-        out = []
-        for k, v in x.items():
-            if v in _EMPTY:
-                continue
-            flat = not isinstance(v, (dict, list)) or (isinstance(v, list) and all(not isinstance(w, (dict, list)) for w in v)) \
-                or (isinstance(v, dict) and all(not isinstance(w, (dict, list)) for w in v.values()) and len(_one(v)) < 200)
-            out.append(f"{ind}{k}: {_one(v) if not isinstance(v, list) else ', '.join(map(str, v))}" if flat else f"{ind}{k}:\n{_txt(v, ind + '  ')}")
-        return "\n".join(out)
-    if isinstance(x, list):
-        return "\n".join(f"{ind}- {_one(v)}" for v in x if v not in _EMPTY)
-    return f"{ind}{x}"
+def assistant_overview():
+    """Summarize the current monitoring records without making an LLM or host call."""
+    from concurrent.futures import ThreadPoolExecutor
 
-
-def _cut(text, n, hint):
-    if len(text) <= n:
-        return text, False
-    keep = text[:max(0, n - 120)].rsplit("\n", 1)[0]
-    return keep + f"\n[... {len(text) - len(keep)} more chars not loaded - use {hint}]", True
-
-
-_NOISE = re.compile(r"^(console-getty|container-getty@.*|(serial-)?getty@.*|systemd-.*|dbus.*|cron|rsyslog|sshd?|networkd-dispatcher|"
-                    r"polkit|unattended-upgrades|postfix.*|user@\d+|ifup@.*|lvm2-.*|multipathd|snapd.*|udisks2|ModemManager|"
-                    r"accounts-daemon|atd|irqbalance|blk-availability|keyboard-setup|kmod.*|console-setup|e2scrub.*|apparmor|"
-                    r"setvtrgb|plymouth.*|qemu-guest-agent|chrony|ntp|rpcbind|nfs-.*|smartmontools|zfs-.*|ksmtuned|lxcfs)$")
-
-
-def cmdb_compact(items):
-    """every CI as one line per host: guests, compose projects, services(:port, !health), datastores, route count"""
-    by, servers, other, missing = {}, {}, [], []
-    for x in items:
-        t, a = x.get("type"), x.get("address") or "?"
-        hs = "" if x.get("health") in (None, "up") else f" !{x['health']}"
-        b = by.setdefault(a, {"guests": [], "compose": [], "services": [], "datastores": [], "routes": 0})
-        if t == "server":
-            servers[a] = x
-        elif t == "service":
-            if not hs and _NOISE.match(x.get("name", "")):
-                continue
-            b["services"].append(x["name"] + (f":{x['port']}" if x.get("port") else "") + hs)
-        elif t == "compose":
-            b["compose"].append(x["name"])
-        elif t == "guest":
-            b["guests"].append(" ".join(str(v) for v in (x.get("vmid"), x.get("name"), x.get("guest_kind"), x.get("runtime_state")) if v) + hs)
-        elif t == "datastore":
-            b["datastores"].append(x["name"] + hs)
-        elif t == "route":
-            b["routes"] += 1
-        else:
-            other.append(f"{t} {x.get('name')} ({x.get('key')}){hs}")
-
-    def ipkey(a):
+    def read(view):
         try:
-            return tuple(int(p) for p in a.split("."))
-        except ValueError:
-            return (999,)
-    lines = []
-    for a in sorted(set(servers) | set(by), key=ipkey):
-        s, b = servers.get(a, {}), by.get(a, {})
-        if not any(b.values()) and s.get("freshness") == "missing":
-            missing.append(f"{a} {s.get('name', '?')}")
-            continue
-        h, fr = s.get("health"), s.get("freshness")
-        parts = [f"{a} {s.get('name', '?')}" + (f" !{h}" if h and h != "up" else "") + (f" ({fr})" if fr and fr != "fresh" else "")]
-        parts += [f"{k}: " + ", ".join(sorted(v) if k == "services" else v) for k, v in b.items() if k != "routes" and v]
-        if b.get("routes"):
-            parts.append(f"{b['routes']} traefik routes")
-        lines.append(" | ".join(parts))
-    if missing:
-        lines.append("Known names not seen by any collector (DNS/inventory only): " + ", ".join(missing))
-    return "\n".join(lines + other)
-
-
-def gateway_session():
-    """mcp-gateway (streamable HTTP, SSE replies) -> call(tool, args) returning the tool's text"""
-    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + GATEWAY_TOKEN}
-    sid = [None]
-
-    def rpc(body):
-        req = urllib.request.Request(GATEWAY_URL, json.dumps(body).encode(), {**h, **({"Mcp-Session-Id": sid[0]} if sid[0] else {})})
-        with urllib.request.urlopen(req, timeout=25) as r:
-            raw = r.read().decode("utf-8", "replace")
-            sid[0] = r.headers.get("Mcp-Session-Id") or sid[0]
-        data = [ln[5:].strip() for ln in raw.splitlines() if ln.startswith("data:")]
-        raw = data[-1] if data else raw
-        return json.loads(raw) if raw.strip() else {}
-    rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "syndex-assistant", "version": "1"}}})
-    rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    def call(tool, args):
-        r = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}})
-        if r.get("error"):
-            raise ValueError(r["error"].get("message"))
-        text = "".join(c.get("text", "") for c in (r.get("result") or {}).get("content", []))
-        try:   # fastmcp may wrap the text as {"result": "..."}
-            j = json.loads(text)
-            text = j.get("result", text) if isinstance(j, dict) and isinstance(j.get("result"), str) else text
-        except ValueError:
+            result = lab_view(view)
+            if isinstance(result, dict) and not result.get("error"):
+                return result
+        except (OSError, ValueError):
             pass
-        return text
-    return call
+        return {}
 
+    with ThreadPoolExecutor(2) as pool:
+        brief_job = pool.submit(read, "mcp_brief")
+        health_job = pool.submit(read, "health_badge")
+        brief, health = brief_job.result(), health_job.result()
 
-def _src_wiki():
-    pages = lab_view("wiki_list").get("pages") or []
-    return "\n".join(f"- {p['title']} ({p['slug']})" + (" #" + " #".join(p["tags"]) if p.get("tags") else "")
-                     + (f" [{p['review_status']}]" if p.get("review_status") in ("flagged",) else "") for p in pages)
+    lines = []
+    decisions = next((key for key in brief if key.startswith("needs_")), "needs_robin")
+    sections = (
+        ("act_now", "Needs attention"),
+        (decisions, "Needs your decision"),
+        ("agent_problems", "Monitoring or agent issues"),
+    )
+    if all(isinstance(brief.get(key), dict) for key, _ in sections):
+        for key, label in sections:
+            section = brief[key]
+            if not section["count"]:
+                continue
+            lines.append(f"**{label} ({section['count']})**")
+            for item in section["items"][:2]:
+                refs = ", ".join(item.get("tickets", [])[:2]) or item.get("ref")
+                subject = item.get("host") or item.get("agent")
+                item_text = " · ".join(str(part) for part in (refs, item.get("what"), subject, item.get("why")) if part)
+                lines.append("- " + " ".join(item_text.split())[:350])
+            remaining = section["count"] - min(2, len(section["items"]))
+            if remaining:
+                lines.append(f"- {remaining} more in the lab brief.")
+            lines.append("")
+        if not lines:
+            lines.extend(["Nothing is flagged for urgent attention, a decision, or agent follow-up in the lab brief.", ""])
+    else:
+        lines.extend(["The lab brief is unavailable.", ""])
 
-
-def _src_wiki_text():
-    pages = sorted(lab_view("wiki_list").get("pages") or [], key=lambda p: -((p.get("ci_links") or 0) * 3 + (p.get("links_in") or 0)))
-    out, size = [], 0
-    for p in pages[:60]:
-        try:
-            body = lab_view("wiki_page", p["slug"]).get("body") or ""
-        except (ValueError, OSError):
-            continue
-        out.append(f"### {p['title']} ({p['slug']})\n{body}")
-        size += len(out[-1])
-        if size > 90000:
-            break
-    return "\n\n".join(out)
-
-
-def _src_infra():
-    parts = [("Feeds", mcp_call("infra_health", {}, "assistant")), ("Problem containers", mcp_call("containers", {}, "assistant")),
-             ("Problem routes", mcp_call("routes", {}, "assistant"))]
-    return "\n".join(f"### {t}\n{_txt(v)}" for t, v in parts)
-
-
-def _src_changes():
-    r = mcp_call("changes", {"hours": 72}, "assistant")
-    r["events"] = [e for e in r.get("events", []) if e.get("kind") != "cmdb_health_check"]
-    return _txt(r)
-
-
-def _src_agents():
-    return "### Status\n" + _txt(mcp_call("agents_status", {}, "assistant")) + "\n### Failure patterns (7d)\n" + _txt(mcp_call("agent_health", {}, "assistant"))
-
-
-def _src_kuma():
-    r = mcp_call("kuma_stats", {}, "assistant")
-    keep = ("monitor", "type", "state", "host", "target", "url", "down", "agent", "last_down")
-    r["monitors"] = [{k: m.get(k) for k in keep if m.get(k) not in _EMPTY} for m in r.get("monitors", [])]
-    return _txt(r)
-
-
-# priority order; each gets min(cap, what is left of ASSIST_BUDGET)
-ASSIST_SOURCES = [
-    ("brief", "Priority brief: every open item", "lab_brief / brief_section / incident_get", lambda: _txt(mcp_call("lab_brief", {}, "assistant")), 12000),
-    ("infra", "Infrastructure: feeds, problem containers, problem routes", "infra_health / containers / routes", _src_infra, 16000),
-    ("health", "Health checks not up, open INC-H incidents", "health_checks", lambda: _txt(mcp_call("health_checks", {}, "assistant")), 9000),
-    ("cmdb", "CMDB inventory: one line per host (services :port, !health)", "cmdb_search / cmdb_ci / cmdb_depends / topology(focus)",
-     lambda: cmdb_compact(lab_view("cmdb_cis").get("items", [])), 40000),
-    ("wiki", "Wiki: every page (title, tags, CIs it links)", "wiki_search / wiki_get / wiki_save", _src_wiki, 24000),
-    ("changes", "What happened, last 72h (routine health ticks left out)", "changes(hours, kind)", _src_changes, 12000),
-    ("agents", "Built-in agents: status and where they fail", "agents_status / agent_health / agent_run", _src_agents, 9000),
-    ("kuma", "Uptime Kuma: KPIs, down/muted/pending, every monitor", "kuma_stats / kuma_monitor", _src_kuma, 12000),
-    ("wazuh", "Wazuh: KPIs, status, top rules/agents/groups", "wazuh_stats / wazuh_events", lambda: _txt(mcp_call("wazuh_stats", {}, "assistant")), 8000),
-    ("howto", "How-to notes: code location, deploy, gotchas per CI", "howto(target) / howto_note", lambda: _txt(howto_data()), 8000),
-    ("inbox", "Inbox: pending approvals, fix queue, dispatches", "inbox / dispatch", lambda: _txt(mcp_call("inbox", {}, "assistant")), 7000),
-    ("units", "Failed systemd units", "infra_health kind=units", lambda: _txt(mcp_call("infra_health", {"kind": "units"}, "assistant")), 8000),
-    ("storage", "Proxmox datastores and the guests on them", "infra_health kind=storage / kind=guests",
-     lambda: _txt(mcp_call("infra_health", {"kind": "storage"}, "assistant")), 8000),
-    ("cmdbsum", "CMDB summary: hotspots, gaps, recent history", "cmdb_summary / cmdb_gaps", lambda: _txt(mcp_call("cmdb_summary", {}, "assistant")), 7000),
-    ("traefik", "Traefik routes (router -> backend -> health)", "routes(q)", lambda: _txt(mcp_call("routes", {}, "assistant")), 26000),
-    ("wikitext", "Wiki pages most linked to the CMDB, full text (fills what is left of the budget)", "wiki_get(page)", _src_wiki_text, 80000),
-]
-
-
-def assistant_context(progress=lambda s: None):
-    """-> (snapshot text, meta). Sources load in parallel; a failed one is listed as not loaded."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    got, t0 = {}, time.time()
-    with ThreadPoolExecutor(8) as ex:
-        futs = {ex.submit(fn): key for key, _, _, fn, _ in ASSIST_SOURCES}
-        for f in as_completed(futs):
-            try:
-                got[futs[f]] = (f.result() or "").strip() or None
-            except Exception as e:
-                got[futs[f]] = e
-            n = sum(len(v) for v in got.values() if isinstance(v, str))
-            progress(f"Read {len(got)} of {len(ASSIST_SOURCES)} sources · ~{n // 3600}k tokens")
-    taken = time.strftime("%Y-%m-%d %H:%M %Z")
-    head = (f"# Syndex lab snapshot, taken {taken}\nLive state loaded when this chat opened. It ages: re-check with the named tool "
-            "before acting on anything, and say when an answer comes from the snapshot.\n")
-    left, parts, sources = ASSIST_BUDGET - len(head), [head], []
-    for key, title, hint, _, cap in ASSIST_SOURCES:
-        v = got.get(key)
-        if not isinstance(v, str):
-            sources.append({"key": key, "title": title, "status": "failed" if v else "empty", "note": str(v)[:200] if v else ""})
-            continue
-        block_head = f"\n## {title}\n(drill down: {hint})\n"
-        text, trimmed = _cut(v, max(0, min(cap, left - len(block_head))), hint)
-        if len(text) < 200 and trimmed:
-            sources.append({"key": key, "title": title, "status": "skipped", "note": "no budget left", "chars": len(v)})
-            continue
-        parts.append(block_head + text + "\n")
-        left -= len(parts[-1])
-        sources.append({"key": key, "title": title, "status": "trimmed" if trimmed else "ok", "chars": len(text), "full": len(v)})
-    failed = [s["title"] for s in sources if s["status"] in ("failed", "empty")]
-    if failed:
-        parts.append("\n## Not loaded\n" + "\n".join(f"- {t}" for t in failed) + "\n")
-    ctx = "".join(parts)
-    return ctx, {"chars": len(ctx), "tokens": len(ctx) * 10 // 36, "taken": taken, "sources": sources, "secs": round(time.time() - t0, 1)}
+    if isinstance(health.get("down"), int) and isinstance(health.get("degraded"), int):
+        lines.append(f"**Service health** · {health['down']} down, {health['degraded']} degraded in recent checks.")
+    else:
+        lines.append("The service health count is unavailable.")
+    if brief or health:
+        lines.extend(["", "Source: Syndex monitoring records. Container observations can be older than the brief."])
+    return "\n".join(lines)
 
 
 def _now_iso():
@@ -2579,12 +2420,12 @@ def chat_public(c):
         c.pop("job", None)
         c["messages"].append({"role": "error", "text": "This turn was interrupted (the hub restarted). Ask again.", "at": _now_iso()})
         chat_save(c)
-    return {k: v for k, v in c.items() if k != "context"} | {"job": job}
+    return {k: v for k, v in c.items() if k not in ("context", "meta")} | {"job": job}
 
 
 def assist_start_job(c, kind, text=None):
     jid = secrets.token_hex(6)
-    job = {"id": jid, "chat": c["id"], "kind": kind, "status": "loading" if kind != "say" else "thinking", "stage": "", "started": time.time()}
+    job = {"id": jid, "chat": c["id"], "kind": kind, "status": "checking" if kind == "overview" else "thinking", "started": time.time()}
     with _alock:
         for k in [k for k, j in _jobs.items() if j["status"] in ("done", "error") and time.time() - j["started"] > 3600]:
             del _jobs[k]
@@ -2601,33 +2442,32 @@ def _assist_run(job, cid, text):
             job.update(kw)
     try:
         c = chat_load(cid)
-        greeting = job["kind"] != "say"
-        if greeting:
-            set_(stage="Reading the lab")
-            c["context"], c["meta"] = assistant_context(lambda s: set_(stage=s))
-            if job["kind"] == "refresh":
-                c["messages"].append({"role": "event", "text": f"Snapshot refreshed ({c['meta']['taken']})", "at": _now_iso()})
-            chat_save(c)
-            text = ASSIST_WARMUP
-            set_(status="warming", stage=f"Loading ~{c['meta']['tokens'] // 1000}k tokens into the model")
-        t0 = time.time()
-        body = {"chat_id": cid, "context": c["context"], "text": text, "user": c.get("user"),
-                "now": time.strftime("%A %Y-%m-%d %H:%M %Z")}
-        req = urllib.request.Request(f"{N8N}/syndex-assistant", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json", "X-Lab-Token": LAB_TOKEN})
-        with urllib.request.urlopen(req, timeout=ASSIST_TIMEOUT) as r:
-            out = json.loads(r.read() or b"{}")
-        out = (out[0] if out else {}) if isinstance(out, list) else out
-        reply = str(out.get("reply") or out.get("output") or "").strip()
-        if not reply:
-            raise ValueError(out.get("error") or "the agent returned no reply")
+        t0 = time.monotonic()
+        overview = job["kind"] == "overview"
+        if overview:
+            reply, steps = assistant_overview(), []
+        else:
+            previous = next((m for m in reversed(c["messages"]) if m.get("overview")), None)
+            context = (f"Earlier monitoring summary ({previous['at']}):\n{previous['text']}" if previous
+                       else "No monitoring summary is attached. Use the live tools for lab facts.")
+            body = {"chat_id": cid, "context": context, "text": text, "user": c.get("user"),
+                    "now": time.strftime("%A %Y-%m-%d %H:%M %Z")}
+            req = urllib.request.Request(f"{N8N}/syndex-assistant", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json", "X-Lab-Token": LAB_TOKEN})
+            with urllib.request.urlopen(req, timeout=ASSIST_TIMEOUT) as r:
+                out = json.loads(r.read() or b"{}")
+            out = (out[0] if out else {}) if isinstance(out, list) else out
+            reply = str(out.get("reply") or out.get("output") or "").strip()
+            if not reply:
+                raise ValueError(out.get("error") or "the agent returned no reply")
+            steps = out.get("steps") or []
         c = chat_load(cid)
-        c["messages"].append({"role": "assistant", "text": reply, "steps": out.get("steps") or [], "ms": int((time.time() - t0) * 1000),
-                              "at": _now_iso(), **({"greeting": True} if greeting else {})})
+        c["messages"].append({"role": "assistant", "text": reply, "steps": steps, "ms": int((time.monotonic() - t0) * 1000),
+                              "at": _now_iso(), **({"overview": True} if overview else {})})
         c.pop("job", None)
         c["updated"] = _now_iso()
         chat_save(c)
-        set_(status="done", stage="")
+        set_(status="done")
     except Exception as e:
         err = json.loads(http_error(e))["error"] if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"
         report_error("server", f"assistant: {err[:200]}", {"chat": cid, "kind": job["kind"]})
@@ -2645,8 +2485,8 @@ def assist_op(me, j):
     op = j.get("op")
     if op == "start":
         c = {"id": "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(12)), "user": me, "title": "New chat",
-             "created": _now_iso(), "updated": _now_iso(), "messages": [], "context": "", "meta": {}}
-        assist_start_job(c, "start")
+             "created": _now_iso(), "updated": _now_iso(), "messages": []}
+        chat_save(c)
         return 200, chat_public(c)
     c = chat_load(j.get("id"))
     if c.get("user") != me:
@@ -2661,17 +2501,16 @@ def assist_op(me, j):
     if op in ("say", "refresh"):
         if c.get("job") and chat_public(c)["job"]:
             return 409, {"error": "The assistant is still working on the last message"}
-        if op == "say":
-            text = str(j.get("text") or "").strip()[:8000]
-            if not text:
-                return 400, {"error": "empty message"}
-            if not c.get("context"):
-                return 409, {"error": "The snapshot did not load: press Refresh"}
-            c["messages"].append({"role": "user", "text": text, "at": _now_iso()})
-            if c.get("title") == "New chat":
-                c["title"] = re.sub(r"\s+", " ", text)[:60]
-            c["updated"] = _now_iso()
-        assist_start_job(c, op, text if op == "say" else None)
+        text = str(j.get("text") or "").strip()[:8000] if op == "say" else "How is my homelab doing?"
+        if not text:
+            return 400, {"error": "empty message"}
+        c["messages"].append({"role": "user", "text": text, "at": _now_iso()})
+        if c.get("title") == "New chat":
+            c["title"] = re.sub(r"\s+", " ", text)[:60]
+        c["updated"] = _now_iso()
+        c.pop("context", None)
+        c.pop("meta", None)
+        assist_start_job(c, "overview" if assistant_is_overview(text) else "say", text)
         return 200, chat_public(c)
     return 400, {"error": "unknown op"}
 

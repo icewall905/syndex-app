@@ -48,11 +48,11 @@ function parseAgentJson(j) {
 const TEMPLATE_PROTECTED_HOSTS = ['192.0.2.7', '192.0.2.10', '192.0.2.12', '192.0.2.29', '192.0.2.41', '192.0.2.55', '192.0.2.60', '192.0.2.81', '192.0.2.150', '198.51.100.1', '198.51.100.16'];
 const TEMPLATE_PROTECTED_NAME = /(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd)/i;
 function templatePlan(t, { host, service, issue }) {
-  const m = /^(container_start|unit_start):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$/.exec(String(t || '').trim());
+  const m = /^(container_start|unit_start|unit_start_inactive):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$/.exec(String(t || '').trim());
   if (!m || !/^(?:192\.0\.2|198\.51\.100)\.(?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$/.test(host)) return null;
   const [, kind, name] = m;
   if (TEMPLATE_PROTECTED_HOSTS.includes(host) || TEMPLATE_PROTECTED_NAME.test(name)) return null;
-  let command, change, verification;
+  let command, change, verification, state;
   if (kind === 'container_start') {
     if (name.includes('@')) return null;
     command = [
@@ -64,14 +64,18 @@ function templatePlan(t, { host, service, issue }) {
     ].join('\n');
     change = 'start the existing stopped container ' + name + ' once (no recreate, no image pull, no config change)';
     verification = 'the container is running (and healthy, if it has a healthcheck) within 150 s';
+    state = 'exited';
   } else {
     if (!/\.service$/.test(name)) return null;
+    state = kind === 'unit_start_inactive' ? 'inactive' : 'failed';
+    const activeState = '[ "$(systemctl show --property=ActiveState --value ' + name + ')" = ' + state + ' ]';
+    const canonical = '[ "$(systemctl show --property=Id --value ' + name + ')" = "' + name + '" ]';
     command = [
-      '[ "$(systemctl show --property=ActiveState --value ' + name + ')" = failed ] || { echo PLAN_STALE; exit 1; }',
+      (state === 'inactive' ? activeState + ' && ' + canonical : activeState) + ' || { echo PLAN_STALE; exit 1; }',
       'sudo -n systemctl start ' + name + ' || exit 1',
       'sleep 5; systemctl is-active --quiet ' + name + ' && echo PLAN_OK || { systemctl status --no-pager -n 20 ' + name + '; exit 1; }',
     ].join('\n');
-    change = 'start the failed systemd unit ' + name + ' once (no config change)';
+    change = 'start the ' + state + ' systemd unit ' + name + ' once (no config change)';
     verification = 'systemd reports the unit active 5 s after the start';
   }
   const text = String(issue || '').replace(/\s+/g, ' ').trim().slice(0, 700);
@@ -81,10 +85,10 @@ function templatePlan(t, { host, service, issue }) {
       'Repair plan',
       'Issue: ' + (text || 'see the command'),
       'Change: ' + change + '.',
-      'Before changing anything: the script confirms the target is still ' + (kind === 'container_start' ? 'exited' : 'failed') + ', otherwise PLAN_STALE.',
+      'Before changing anything: the script confirms the target is still ' + state + ', otherwise PLAN_STALE.',
       'Verification: ' + verification + '.',
       'Risk: low',
-      'Standard template: runs without waiting for approval when automatic repair is on (one attempt per target every 6 h).',
+      'Standard template: automatic execution depends on the repair policy and target permissions.',
     ].join('\n'),
   };
 }

@@ -85,4 +85,53 @@ BEGIN
   END IF;
 END $$;
 
+DO $$
+DECLARE
+  route text := 'group:route:192.0.2.60:sample';
+  backend text := 'service:192.0.2.23:sample';
+  request jsonb := jsonb_build_object('action', 'health_dispatch', 'entity', route, 'instructions', 'Verify the route');
+  response jsonb;
+  incident bigint;
+  job lab_dispatch;
+BEGIN
+  INSERT INTO lab_cmdb_relation (child, parent, kind, source) VALUES (route, backend, 'exposed_by', 'test');
+  INSERT INTO lab_health_check (id, entity, name, kind, spec, hash)
+    VALUES (route || '#route', route, 'route', 'http', '{"host_header":"sample.example.net"}', 'test');
+  INSERT INTO lab_health_state (check_id, status, detail, observed_at) VALUES (route || '#route', 'down', '502', now());
+  INSERT INTO lab_cmdb_health (entity, status, detail) VALUES (route, 'down', 'HTTP 502');
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail)
+    VALUES (route, route || '#route', 'route', 'http', '502', '502') RETURNING id INTO incident;
+
+  response := lab_health_action(request);
+  SELECT * INTO job FROM lab_dispatch WHERE id = (response->>'dispatch_id')::int;
+  IF response->>'ticket' IS DISTINCT FROM 'INC-H-' || incident
+     OR job.source_slug IS DISTINCT FROM 'health'
+     OR job.context->'service_health_dispatch' IS DISTINCT FROM 'true'::jsonb
+     OR job.context->>'route_backend_ci' IS DISTINCT FROM backend
+     OR job.context->>'route_check_id' IS DISTINCT FROM route || '#route'
+     OR job.instructions IS DISTINCT FROM 'Verify the route' THEN
+    RAISE EXCEPTION 'Service health did not dispatch the route incident with backend context: %', response;
+  END IF;
+  IF lab_health_action(request)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Duplicate Service health dispatch was accepted';
+  END IF;
+  UPDATE lab_dispatch SET status = 'skipped' WHERE id = job.id;
+  UPDATE lab_health_incident SET resolved_at = now() WHERE id = incident;
+  response := lab_health_action(request);
+  SELECT * INTO job FROM lab_dispatch WHERE id = (response->>'dispatch_id')::int;
+  IF job.source_slug IS DISTINCT FROM 'ci' OR job.context->>'route_backend_ci' IS DISTINCT FROM backend THEN
+    RAISE EXCEPTION 'Failing route without an open incident was not dispatched: %', response;
+  END IF;
+  UPDATE lab_dispatch SET status = 'running', exec_id = 123 WHERE id = job.id;
+  UPDATE lab_health_state SET status = 'up' WHERE check_id = route || '#route';
+  IF lab_dispatch_probe(job.id, 123, now())->>'status' IS DISTINCT FROM 'up'
+    OR lab_dispatch_probe(job.id, 123, now() + interval '1 second') IS NOT NULL THEN
+    RAISE EXCEPTION 'Repair should verify the route using a fresh scheduled result';
+  END IF;
+  UPDATE lab_cmdb_health SET status = 'up' WHERE entity = route;
+  IF lab_health_action(request)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Recovered Service health check was dispatched';
+  END IF;
+END $$;
+
 ROLLBACK;

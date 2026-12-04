@@ -53,3 +53,13 @@
   .overview .nowitem .ab { justify-self: start; white-space: normal; }
   .overview .nowitem .ab svg { flex: none; }
 }
+
+#autosect .sect-title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+#autosect #autoseen { margin-left: auto; }
+.autolist { display: grid; gap: 8px; }
+.autorow { border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; min-width: 0; }
+.autorow.new { border-color: var(--syn, var(--s4)); }
+.autorow summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.autorow[open] { display: grid; gap: 8px; }
+.autorow .why { font-size: 13px; color: var(--ink-2); white-space: pre-wrap; }
+.autorow .btns { display: flex; flex-wrap: wrap; gap: 8px; }

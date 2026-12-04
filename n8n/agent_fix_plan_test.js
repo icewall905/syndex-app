@@ -30,6 +30,8 @@ const json = JSON.stringify(cases.map(([agent, host, command, exp]) => ({ agent,
 const host = '192.0.2.23';
 const container = restartPlan({ host, template: 'container_restart:sample-web', restart_id: 'a'.repeat(64) }, {});
 const unit = restartPlan({ host, template: 'unit_restart:sample-worker.service', restart_id: 'b'.repeat(32) }, {});
+const stoppedContainer = tp('container_start:sample-web', host);
+const inactiveUnit = tp('unit_start_inactive:sample-worker.service', host);
 const restarts = JSON.stringify([
   [host, container.command, 'container_restart'],
   [host, unit.command, 'unit_restart'],
@@ -59,25 +61,45 @@ process.stdout.write(`BEGIN;\nSET client_min_messages = warning;\n${sql.slice(a,
   + `FROM jsonb_array_elements($j$${restarts}$j$::jsonb) WITH ORDINALITY AS x(c, i);\n`
   + `
 DO $test$
-DECLARE denied_id int; unsupported_id int;
+DECLARE denied_id int; unit_denied_id int; unsupported_id int;
   plan text := $c$${container.command}$c$;
+  stopped text := $c$${stoppedContainer}$c$;
+  inactive text := $c$${inactiveUnit}$c$;
 BEGIN
   UPDATE kuma_agent_settings SET value = 'false' WHERE key = 'auto_restart';
+  UPDATE kuma_agent_settings SET value = 'false' WHERE key = 'auto_container_start';
+  IF kuma_start_template('${host}', inactive) IS DISTINCT FROM 'unit_start'
+    OR kuma_auto_policy('wazuh','${host}',inactive) IS NOT NULL THEN
+    RAISE EXCEPTION 'Inactive unit start should require an explicit permission'; END IF;
   INSERT INTO kuma_command (agent, host, command, status, class) VALUES
     ('wazuh', '${host}', plan, 'denied', 'repair_plan') RETURNING id INTO denied_id;
   INSERT INTO kuma_command (agent, host, command, status, class) VALUES
+    ('wazuh', '${host}', $c$${unit.command}$c$, 'denied', 'repair_plan') RETURNING id INTO unit_denied_id;
+  INSERT INTO kuma_command (agent, host, command, status, class) VALUES
     ('wazuh', '${host}', 'sudo -n docker restart sample-web', 'blocked', 'investigation_rejected') RETURNING id INTO unsupported_id;
   IF NOT (kuma_command_review(jsonb_build_object('action','command_allow','id',denied_id))->>'ok')::boolean
+    OR NOT (kuma_command_review(jsonb_build_object('action','command_allow','id',unit_denied_id))->>'ok')::boolean
     OR (kuma_command_review(jsonb_build_object('action','command_allow','id',unsupported_id))->>'ok')::boolean THEN
     RAISE EXCEPTION 'Unexpected allowlist admission'; END IF;
   IF NOT kuma_policy_allowed('wazuh','${host}',plan,'container_restart')
     OR kuma_policy_allowed('dispatcher','${host}',plan,'container_restart')
     OR kuma_policy_allowed('wazuh','192.0.2.24',plan,'container_restart') THEN
     RAISE EXCEPTION 'Unexpected allowlist scope'; END IF;
+  IF kuma_auto_policy('wazuh','${host}',stopped) IS DISTINCT FROM 'container_start'
+    OR kuma_auto_policy('wazuh','${host}',inactive) IS DISTINCT FROM 'unit_start'
+    OR kuma_auto_policy('dispatcher','${host}',inactive) IS NOT NULL
+    OR kuma_auto_policy('wazuh','192.0.2.24',stopped) IS NOT NULL
+    OR kuma_auto_policy('wazuh','${host}',replace(stopped,'sample-web','other-web')) IS NOT NULL
+    OR kuma_auto_policy('wazuh','${host}',inactive || E'\\necho extra') IS NOT NULL THEN
+    RAISE EXCEPTION 'Unexpected stopped-workload permission'; END IF;
   IF jsonb_array_length(kuma_command_review('{"action":"command_review","agent":"wazuh"}')->'rows') < 2 THEN
     RAISE EXCEPTION 'Rejected commands missing from history'; END IF;
   PERFORM kuma_command_review(jsonb_build_object('action','command_unallow','id',denied_id));
-  IF kuma_policy_allowed('wazuh','${host}',plan,'container_restart') THEN RAISE EXCEPTION 'Permission still active'; END IF;
+  PERFORM kuma_command_review(jsonb_build_object('action','command_unallow','id',unit_denied_id));
+  IF kuma_policy_allowed('wazuh','${host}',plan,'container_restart')
+    OR kuma_auto_policy('wazuh','${host}',stopped) IS NOT NULL
+    OR kuma_auto_policy('wazuh','${host}',inactive) IS NOT NULL THEN
+    RAISE EXCEPTION 'Permission still active'; END IF;
 END $test$;
 ROLLBACK;
 `);

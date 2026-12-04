@@ -9,7 +9,14 @@ const granted = String($input.first().json.granted) === 'true';
 const autoRemediate = granted;
 const calls = Number($input.first().json.calls || 0), maxCalls = Number($input.first().json.max_calls || 10);
 
-const block = reason => [{ json: { allowed: 'no', host, command, reason } }];
+// Settings › Repair approvals: read-only rules (sub-command prefixes, kuma_readonly_rules) and the safety judge mode.
+let ALLOW = $input.first().json.allow || [];
+if (typeof ALLOW === 'string') { try { ALLOW = JSON.parse(ALLOW); } catch (e) { ALLOW = []; } }
+ALLOW = (Array.isArray(ALLOW) ? ALLOW : []).map(p => String(p).replace(/\s+/g, ' ').trim()).filter(Boolean);
+const judgeOn = ['readonly', 'all'].includes(String($input.first().json.judge_mode || 'off'));
+let piece = '';   // the sub-command the parser refused (shown in Rejected commands, where it can become a rule)
+// judgeable: refused by the parser (not a limit or hard rule), so syndex-judge may take a look when it is switched on
+const block = (reason, judgeable = false) => [{ json: { allowed: 'no', host, command, reason, piece, judge: judgeable && judgeOn ? 'yes' : 'no' } }];
 if (!host) return block('missing host: call ssh_check again with host=<IP or hostname> and command=<the command>');
 if (!/^[A-Za-z0-9._:-]{1,253}$/.test(host)) return block(`invalid host "${host}" - pass a bare IP or hostname`);
 if (!command) return block('missing command: call ssh_check again with host=<IP or hostname> and command=<the command>');
@@ -196,6 +203,8 @@ const HINT = {
   wget: 'use curl -s to a lab address or a CVE page, or web_search', eval: 'write the command out',
   'lxc-attach': 'on Proxmox use pct exec <vmid> -- <command>, or ssh_check the container IP directly',
 };
+// A word that changes things: a read-only rule never covers a command that has one (kuma_changing_word in sql/kuma_agent.sql).
+const CHANGING = /^(rm|rmi|kill|stop|restart|start|down|up|prune|delete|destroy|remove|purge|install|uninstall|upgrade|update|reset|reload|enable|disable|mask|unmask|create|set|set-[a-z0-9-]+|apply|push|exec|run|flushall|flushdb|drop|truncate|vacuum[a-z0-9-]*|rotate|-i|--in-place|--delete|--remove|--vacuum[a-z0-9=-]*|--rotate)$/i;
 function segment(seg, depth) {
   let w = words(seg);
   for (;;) {
@@ -215,6 +224,13 @@ function segment(seg, depth) {
     if (k === 'export' || k === 'local' || k === 'declare') { const bad = w.slice(1).find(x => BAD_ENV.test(x)); return bad ? `setting ${bad.split('=')[0]} is not allowed` : null; }
     break;
   }
+  const line = w.join(' ');
+  if (ALLOW.some(p => line === p || line.startsWith(p + ' ')) && !w.some(x => CHANGING.test(unq(x))) && !line.includes('__SUB__')) return null;
+  const r = rules(w, depth);
+  if (r && !piece) piece = line;
+  return r;
+}
+function rules(w, depth) {
   const w0 = w[0].replace(/^.*\//, ''), t = w.slice(1), rest = t.join(' ');
   if (w0 === '__SUB__' || /^\$/.test(w0) || /^["']?\$/.test(w[0])) return 'cannot run a command from a variable or $( ) - name the command';
   if (!SIMPLE.has(w0)) return `"${w0}" is not on the read-only allowlist (read-only mode)` + (HINT[w0] ? ' - ' + HINT[w0] : '');
@@ -324,5 +340,5 @@ function segment(seg, depth) {
   return bad;
 }
 const why = check(command, 0);
-if (why) return block(why);
+if (why) return block(why, true);
 return [{ json: { allowed: 'yes', host, command, mode: 'read-only' } }];

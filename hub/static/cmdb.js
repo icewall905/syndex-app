@@ -482,16 +482,21 @@ function cmTabRelations(body, d, key) {
 }
 /* Send agent: a degraded/down item gets the Dispatcher (its open INC-H, or the item itself; lab_health_action 'health_dispatch') */
 function cmSendBox(d, s) {
+  if (LAB.me?.role !== 'admin' || d.retired || d.parked || d.health_ignore) return '';
   const x = d.health_checks?.dispatch, busy = x && ['queued', 'running'].includes(x.status);
   const run = x?.exec_id ? `/agent.html?slug=dispatcher#run${x.exec_id}` : '';
   if (busy) return `<div class="cm-ign cm-send"><p><b>Dispatcher ${x.status === 'queued' ? 'queued' : 'working on this'}</b> since ${esc(ago(x.at))}.
-      ${x.status === 'queued' ? 'It starts when the running fix agent finishes.' : 'Any fix plan waits for your approval.'}</p>${run ? `<div class="cm-btns"><a class="btn sm" href="${esc(run)}">Watch the run</a></div>` : ''}</div>`;
+      ${x.status === 'queued' ? 'It starts when the running fix agent finishes.' : 'Repairs follow your approval settings.'}</p>${run ? `<div class="cm-btns"><a class="btn sm" href="${esc(run)}">Watch the run</a></div>` : ''}</div>`;
   if (!['degraded', 'down'].includes(s)) return '';
   const last = x?.finished_at && Date.now() - Date.parse(x.finished_at) < 7 * 864e5
     ? `<p class="cm-muted" style="font-size:12.5px">Last agent ${esc(ago(x.finished_at))}: ${esc(x.fix_status || x.status)}${x.summary ? ' · ' + esc(x.summary.slice(0, 220)) : ''}${run ? ` <a href="${esc(run)}">run</a>` : ''}</p>` : '';
-  return `<form class="cm-ign cm-send" id="cm-send"><p><b>${s === 'down' ? 'Down' : 'Degraded'}.</b> Send the Dispatcher: it checks the host read-only over SSH, finds the cause and proposes one fix plan for your approval.</p>${last}
+  return `<form class="cm-ign cm-send" id="cm-send"><p>Send the Dispatcher to diagnose the outage and prepare a repair under your approval settings.</p>${last}
     <label class="cm-field">Instructions (optional)<input class="cm-input" name="instructions" maxlength="600" placeholder="e.g. check only, change nothing"></label>
     <div class="cm-btns"><button class="btn primary sm" type="submit">Send agent</button></div></form>`;
+}
+async function cmSendAgent(entity, instructions) {
+  const r = await cmAct({ action: 'health_dispatch', entity, instructions: instructions.trim() });
+  toast((r.ticket ? r.ticket + ': ' : '') + (r.run === 'queued' ? `Queued as #${r.position || '?'} - starts when the running fix agent finishes` : 'Dispatcher sent - follow the run in Agents'));
 }
 /* ignore a health check: for services you only start now and then (lab_cmdb_health_ignore) */
 function cmIgnoreBox(d) {
@@ -639,7 +644,7 @@ function cmCheckFormRead(f, c, F) {
   return spec;
 }
 function cmTabHealth(body, d, key) {
-  const det = d.details || {}, h = d.health, s = cmHealth(d.node);
+  const det = d.details || {}, h = d.health, s = cmHealth({ ...d.node, health: h || d.node?.health });
   const paused = d.health_checks?.monitoring_suspended;
   const hist = (d.history || []).filter(x => x.kind === 'health');
   const typed = (d.health_checks?.checks || []).length;
@@ -732,8 +737,7 @@ function cmTabHealth(body, d, key) {
   if (sb) sb.onsubmit = async e => {
     e.preventDefault(); const b = e.submitter; b.disabled = true;
     try {
-      const r = await cmAct({ action: 'health_dispatch', entity: key, instructions: sb.elements.instructions.value.trim() });
-      toast((r.ticket ? r.ticket + ': ' : '') + (r.run === 'queued' ? `Queued as #${r.position || '?'} - starts when the running fix agent finishes` : 'Dispatcher sent - it reports in Agents in a few minutes'));
+      await cmSendAgent(key, sb.elements.instructions.value);
       await cmInspReload();
     } catch (err) { toast(err.message, { err: true }); b.disabled = false; }
   };
@@ -1391,10 +1395,20 @@ CM.views.health = async (el, params) => {
       <tbody>${shown.map(c => `<tr><td><button class="cm-link" data-ci="${esc(c.entity)}" data-tab="health">${esc(cmCI(c.entity)?.name || c.entity)}</button>
         <div class="small">${esc(c.name)} · ${esc(c.kind)}</div></td>
         <td>${cmState(state(c), marks[c.freshness] || CM_HEALTH_LABEL[state(c)] || state(c))}
-        <div class="small">${esc(c.summary || c.detail || '')}</div></td>
+        <div class="small">${esc(c.summary || c.detail || '')}</div>
+        ${LAB.me?.role === 'admin' && ['down', 'degraded'].includes(state(c)) ? `<button class="btn sm" type="button" data-health-send="${esc(c.entity)}">Send agent</button>` : ''}</td>
         <td>${dur(c.interval)}</td><td>${c.checked_at ? clock(c.checked_at) : '–'}</td>
         <td>${c.last_observed_ok_at ? clock(c.last_observed_ok_at) : '–'}</td></tr>`).join('') ||
           '<tr><td colspan="5" class="cm-empty">No checks match.</td></tr>'}</tbody></table></div>`;
+    el.querySelectorAll('[data-health-send]').forEach(button => button.onclick = async () => {
+      button.disabled = true;
+      const instructions = await ask('Send agent', 'The Dispatcher will investigate this outage and follow your repair approval settings.', 'Optional instructions', 'Send agent');
+      if (instructions === null) { button.disabled = false; return; }
+      try {
+        await cmSendAgent(button.dataset.healthSend, instructions);
+        button.textContent = 'Agent sent';
+      } catch (err) { toast(err.message, { err: true }); button.disabled = false; }
+    });
     $('#cm-h-at').textContent = 'Refreshed ' + clockTime(new Date(), { second: '2-digit' });
   }
   async function draw(force) {

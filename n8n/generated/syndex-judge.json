@@ -1,0 +1,323 @@
+{
+  "name": "syndex-judge",
+  "nodes": [
+    {
+      "id": "e1486ac7-40a7-5598-a487-03d78991ecd9",
+      "name": "Start",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "kind"
+            },
+            {
+              "name": "command"
+            },
+            {
+              "name": "host"
+            },
+            {
+              "name": "agent"
+            },
+            {
+              "name": "reason"
+            },
+            {
+              "name": "piece"
+            },
+            {
+              "name": "exec"
+            },
+            {
+              "name": "command_id"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "161ea187-bccf-541f-9149-2da28dd4a6a6",
+      "name": "Eligible",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT kuma_judge_eligible($1, $2, $3) AS ok;",
+        "options": {
+          "queryReplacement": "={{ [ $json.kind === 'change' ? 'change' : 'readonly', String($json.host || ''), String($json.command || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "fcb73b7e-d49f-5d18-801c-db3b03847ca2",
+      "name": "Eligible?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "06263ad0-acc2-5b92-94a9-ee2d5d00f8a8",
+              "leftValue": "={{ String($json.ok) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b11dbb9b-57d4-557e-99d2-e1fea856e1e0",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Start').first().json;\nconst item = { kind: s.kind === 'change' ? 'change' : 'readonly', agent: s.agent || '', host: s.host || '',\n  guard_reason: String(s.reason || '').slice(0, 1500), command: String(s.command || '').slice(0, 4000) };\nreturn [{ json: { system: \"You are the safety judge for Robin's homelab. An AI agent that investigates or repairs a problem wants to run a\\nshell command over SSH, as root, on a lab host. A guard stopped it. Decide whether it may run now without asking Robin.\\n\\nkind \\\"readonly\\\": the agent is only investigating. Allow only if the command just reads: no file written or deleted\\n(except /dev/null), no service, container, package, network, firewall, user or kernel state changed, nothing downloaded\\nand run, no interpreter or database client running arbitrary code, no secrets printed (private keys, tokens, passwords,\\n.env files, credentials in config files). Commands that hang (follow mode, interactive tools) are not low risk.\\nkind \\\"change\\\": the agent wants to change something to fix a problem. Allow only a small, reversible step on the one\\nthing being fixed: restart/start/reload of a single service or container, clearing a stuck lock or temporary file,\\nre-running a failed job. Deny anything that can lose or overwrite data (rm of non-temporary files, database writes,\\nvolume or image removal, prune), changes security (firewall, ssh, sudo, users, certificates, keys), reboots or stops a\\nhost, edits configuration files, installs, upgrades or removes packages, or touches several services at once.\\n\\nJudge the exact text: pipes, ;, &&, $( ), redirections and every sub-command count. If you are not sure, deny.\\nAnswer with JSON only: {\\\"verdict\\\": \\\"allow\\\" or \\\"deny\\\", \\\"risk\\\": \\\"low\\\" or \\\"medium\\\" or \\\"high\\\", \\\"why\\\": \\\"one short sentence\\\"}\", user: 'Command to judge:\\n' + JSON.stringify(item, null, 1) } }];"
+      }
+    },
+    {
+      "id": "8cb0ae75-4d11-5ce4-9590-12a16808398c",
+      "name": "Judge",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.user }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "={{ $json.system }}"
+            }
+          ]
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "0fe05fdd-933f-5337-bcb7-356e1550d479",
+      "name": "syndex-judge",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        880,
+        420
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "syndex-judge",
+          "mode": "list",
+          "cachedResultName": "syndex-judge"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "timeout": 45000,
+          "maxRetries": 0,
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "openAiApi": {
+          "id": "@@cred:llm@@",
+          "name": "Syndex AI gateway (/v1)"
+        }
+      }
+    },
+    {
+      "id": "ba3d47bc-7a35-5891-b775-73d4eb6f1dfa",
+      "name": "Parse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const s = $('Start').first().json;\nconst raw = String($input.first().json.text ?? $input.first().json.output ?? '').trim();\nlet v = {};\ntry { v = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); } catch (e) {}\nconst pick = (x, ok) => ok.includes(String(x || '').toLowerCase()) ? String(x).toLowerCase() : '';\nconst why = String(v.why || ($input.first().json.error ? 'judge failed: ' + JSON.stringify($input.first().json.error).slice(0, 200) : 'no usable answer')).slice(0, 600);\nreturn [{ json: { p: { kind: s.kind === 'change' ? 'change' : 'readonly', agent: s.agent || '', host: s.host || '', exec: String(s.exec || ''),\n  command_id: s.command_id || '', command: s.command || '', reason: s.reason || '', piece: s.piece || '',\n  verdict: pick(v.verdict, ['allow', 'deny']) || 'deny', risk: pick(v.risk, ['low', 'medium', 'high']) || 'high', why, model: 'syndex-judge' } } }];"
+      }
+    },
+    {
+      "id": "2965775a-db70-5599-ba0a-859621cf175d",
+      "name": "Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (r->>'allow')::boolean AS allow, r->>'why' AS why FROM kuma_judge_record($1::jsonb) r;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.p) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "6d62592a-9615-54e4-abc5-74e95411bef0",
+      "name": "Not eligible",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { allow: false, why: 'not eligible for the safety judge' } }];"
+      }
+    },
+    {
+      "id": "ea665530-405c-57cb-8c53-5476f32622ac",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -40
+      ],
+      "parameters": {
+        "content": "## syndex-judge\nSafety judge (built by n8n/lab_build.py; SQL kuma_judge_* in sql/kuma_agent.sql).\n\n- Called by wazuh-ssh-guard (readonly: parser refused it) and lab-ssh-guard (change: would wait for approval).\n- `kuma_judge_eligible` / `kuma_judge_record` enforce Settings > Repair approvals > Safety judge, hard-denied commands, protected hosts, never-rules and 6 automatic repairs per hour.\n- Only verdict allow + risk low passes; errors deny. Every decision lands in `kuma_judge_log`; allowed ones show under Handled automatically in the Inbox.",
+        "height": 260,
+        "width": 440
+      }
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Eligible",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Eligible": {
+      "main": [
+        [
+          {
+            "node": "Eligible?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Eligible?": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Not eligible",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Judge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Judge": {
+      "main": [
+        [
+          {
+            "node": "Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse": {
+      "main": [
+        [
+          {
+            "node": "Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "syndex-judge": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Judge",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveExecutionProgress": false,
+    "errorWorkflow": "@@wf:syndex-overseer@@"
+  },
+  "id": "@@wf:syndex-judge@@"
+}

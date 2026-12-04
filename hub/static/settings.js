@@ -408,16 +408,34 @@ function wireCommandReview() {
   const more = panel.querySelector('[data-more]');
   let before = null;
   let request = 0;
-  const entries = (rows, allowlist) => rows.map(row => {
-    const header = [row.agent, row.host, row.status, row.requested_at && clock(row.requested_at)].filter(Boolean).join(' · ');
-    const action = allowlist ? 'command_unallow' : row.policy ? 'command_allow' : '';
-    return `<details class="command-review-entry"><summary>${esc(header || 'Command')}</summary>
+  const header = row => [row.agent, row.host, row.status, row.requested_at && clock(row.requested_at)].filter(Boolean).join(' · ');
+  const scope = row => row.host ? `<label class="command-scope"><input type="checkbox" data-scope> only on ${esc(row.host)}</label>` : '';
+  // what a rejected row can become: template plan permission, read-only rule (editable prefix) or exact-command rule
+  const allowForm = row => row.allow === 'template'
+    ? `<button class="btn" type="button" data-action="command_allow" data-id="${row.id}">${row.policy.endsWith('_restart') ? 'Allow restart and start for this target' : 'Allow this plan for this target'}</button>`
+    : row.allow === 'readonly'
+    ? `<div class="command-allow">
+        <label>Allow commands starting with <input type="text" data-prefix value="${esc(row.piece || '')}" placeholder="e.g. systemd-analyze blame" spellcheck="false"></label>
+        ${scope(row)}<button class="btn" type="button" data-action="command_allow" data-id="${row.id}">Allow read-only</button>
+        <p class="hint">Trim it to the part that is always safe. The rest of the line is still checked: redirects, secrets and words such as rm, restart, set or exec stay blocked.</p></div>`
+    : row.allow === 'change'
+    ? `<div class="command-allow">${scope(row)}<button class="btn" type="button" data-action="command_allow" data-id="${row.id}">Always allow this exact command</button>
+        <p class="hint">Runs without asking next time, within the limit of six automatic repairs per hour.</p></div>`
+    : '<p class="hint">Stopped by a limit (command budget, time or a hard rule), not by the command itself: nothing to allow.</p>';
+  const entries = rows => rows.map(row => `<details class="command-review-entry"><summary>${esc(header(row) || 'Command')}</summary>
       ${row.reason ? `<p>${esc(row.reason)}</p>` : ''}
       <pre>${esc(row.command || '(empty command)')}</pre>
-      ${action ? `<button class="btn" type="button" data-action="${action}" data-id="${row.id}">${allowlist ? 'Remove permission' : 'Allow this plan for this target'}</button>`
-        : '<p>Automation is available for supported maintenance plans.</p>'}
-    </details>`;
-  }).join('');
+      ${allowForm(row)}
+    </details>`).join('');
+  const RULE_KIND = { readonly: 'Read-only, starts with', change: 'Exact command', never: 'Never automatic' };
+  const ruleList = (rules, plans) => [
+    ...rules.map(r => `<div class="command-rule"><span class="tag">${esc(RULE_KIND[r.kind] || r.kind)}</span> <span class="tag">${esc(r.host || 'any host')}</span>
+        <code>${esc(r.command.length > 300 ? r.command.slice(0, 300) + '…' : r.command)}</code>
+        <button class="btn" type="button" data-action="command_unallow" data-rule="${r.id}">Remove</button></div>`),
+    ...plans.map(p => `<div class="command-rule"><span class="tag">${esc(p.policy)}</span> <span class="tag">${esc(p.agent)} · ${esc(p.host)}</span>
+        <code>${esc(String(p.command || '').split('\n')[0].slice(0, 200))}</code>
+        <button class="btn" type="button" data-action="command_unallow" data-id="${p.id}">Remove</button></div>`),
+  ].join('');
   async function loadReview(append = false) {
     const version = ++request;
     const selected = agent.value;
@@ -428,10 +446,10 @@ function wireCommandReview() {
       if (version !== request) return;
       agent.innerHTML = '<option value="">All agents</option>' + result.agents.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
       agent.value = selected;
-      const rows = entries(result.rows, false);
+      const rows = entries(result.rows);
       if (append) history.insertAdjacentHTML('beforeend', rows);
       else history.innerHTML = rows || '<p>No recorded rejections for this selection.</p>';
-      rules.innerHTML = entries(result.allowlist, true) || '<p>No target-specific permissions.</p>';
+      rules.innerHTML = ruleList(result.rules || [], result.allowlist || []) || '<p>No rules yet. Allow a command from the list above.</p>';
       before = result.rows.at(-1)?.id;
       more.hidden = result.rows.length < 50;
       message.textContent = '';
@@ -446,9 +464,15 @@ function wireCommandReview() {
   panel.onclick = async event => {
     const button = event.target.closest('button[data-action]');
     if (!button) return;
+    const box = button.closest('details, .command-rule');
+    const body = { action: button.dataset.action, id: Number(button.dataset.id) || null, rule: Number(button.dataset.rule) || null, by: me.user };
+    const prefix = box?.querySelector('[data-prefix]');
+    if (prefix) body.prefix = prefix.value.trim();
+    if (box?.querySelector('[data-scope]')?.checked) body.scope = 'host';
     button.disabled = true;
     try {
-      await act({ action: button.dataset.action, id: Number(button.dataset.id), by: me.user });
+      await act(body);
+      toast(body.action === 'command_unallow' ? 'Rule removed' : 'Allowed - agents can use it from their next command');
       await loadReview();
     } catch (e) {
       message.textContent = e.message;
@@ -479,8 +503,8 @@ function render(o) {
         <p role="status" aria-live="polite"></p>
         <div data-history></div>
         <button class="btn" type="button" data-more hidden>Load older commands</button>
-        <h3>Command allowlist</h3>
-        <p>Each permission covers one agent, host, and maintenance target. It applies to future plans.</p>
+        <h3>Command rules</h3>
+        <p>Read-only rules let investigations use a command; exact-command rules let a flagged command run without asking; never rules keep the safety judge away from a command. Plan permissions cover one agent, host and workload (a restart permission also covers a checked start).</p>
         <div data-rules></div>
       </div>` : '';
       return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">

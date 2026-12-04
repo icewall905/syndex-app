@@ -168,3 +168,10 @@ main.settings { max-width: 1120px; }
 .command-review-entry { padding: .5rem 0; }
 .command-review-entry summary { cursor: pointer; }
 .command-review-entry pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
+.command-allow { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; }
+.command-allow label { display: flex; gap: .5rem; align-items: center; flex: 1 1 22rem; }
+.command-allow input[type=text] { flex: 1; min-width: 12rem; font-family: var(--mono, monospace); }
+.command-allow .hint, .command-review-entry .hint { flex-basis: 100%; margin: 0; opacity: .75; font-size: .85em; }
+.command-scope { flex: 0 0 auto !important; }
+.command-rule { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; padding: .35rem 0; border-bottom: 1px solid var(--border); }
+.command-rule code { flex: 1 1 16rem; overflow-wrap: anywhere; }

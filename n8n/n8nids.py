@@ -33,7 +33,7 @@ CREDS = {
 
 # every workflow Syndex ships, in push order (sub-workflows first so callers can resolve them)
 WORKFLOWS = [
-    "ssh-jumphost-tool", "lab-ssh-guard", "wazuh-ssh-guard", "syndex-overseer", "labagent-dispatcher", "labagent-hub",
+    "ssh-jumphost-tool", "syndex-judge", "lab-ssh-guard", "wazuh-ssh-guard", "syndex-overseer", "labagent-dispatcher", "labagent-hub",
     "wazuh-alert-agent", "kuma-troubleshooter", "matrix-chat-agent", "syndex-scout", "syndex-scout-watch",
     "syndex-status", "syndex-assistant", "syndex-wiki",
 ]

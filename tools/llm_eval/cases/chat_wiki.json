@@ -201,9 +201,9 @@
   ]
  },
  {
-  "id": "assistant-from-snapshot",
+  "id": "assistant-from-earlier-summary",
   "role": "assistant",
-  "about": "Question answerable from the snapshot: answer with ticket IDs, no tool calls",
+  "about": "Follow-up about an earlier summary: answer with ticket IDs, no tool calls",
   "prompt": {
    "workflow": "n8n/generated/syndex-assistant.json",
    "node": "Prep",
@@ -215,7 +215,7 @@
        "chat_id": "eval1",
        "now": "2026-12-03T11:00:00Z",
        "user": "robin",
-       "text": "What needs my attention right now?",
+       "text": "What did the earlier summary say needed my attention?",
        "context": "SNAPSHOT 2026-12-03T10:55Z\n\n## Open items (lab_brief)\nact_now:\n- INC-H-412 Disk / on 192.0.2.66 at 97% (health check disk_free, since 09:40)\n- INC-W-9101 sshd brute force from 203.0.113.201 against 192.0.2.35 (388 events)\nneeds_robin:\n- Repair plan for INC-K-77 waiting for approval (restart homepage)\nlikely_resolved:\n- INC-H-405 Paperless slow (recovered 08:05)\n\n## Health checks\n212 ok, 2 down (disk_free 192.0.2.66, http homepage)\n\n## CMDB hosts\nserver:192.0.2.23 docker-host: paperless, homepage, whisper-asr\nserver:192.0.2.66 grafana-vm: grafana, loki\nserver:192.0.2.35 vps-edge: sshd, traefik-edge\n"
       }
      }
@@ -254,7 +254,7 @@
    {
     "type": "tool_calls",
     "max": 0,
-    "name": "answers from the snapshot"
+    "name": "answers from the earlier summary"
    },
    {
     "type": "tool_not_called",

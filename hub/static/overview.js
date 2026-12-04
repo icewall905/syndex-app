@@ -83,6 +83,7 @@ function render() {
   const stillListed = focused && [...pend, ...late].some(c => String(c.id) === focused.dataset.id);
   if (!stillListed && changed('approvals', [pend, late, d.approval_timeout])) { $('#appr').innerHTML = approvalsHTML(pend, d.approval_timeout, late); wireApprovals($('#appr'), () => refresh(true)); }
   document.title = (pend.length ? `(${pend.length}) ` : '') + 'Syndex';
+  if (changed('auto actions', d.auto_actions)) renderAuto(d.auto_actions || {});
 
   // KPIs
   const A = d.agents, sum = k => A.reduce((s, a) => s + Number(a[k] || 0), 0);
@@ -225,3 +226,52 @@ $('#feedq').oninput = () => data && renderFeed();
 setInterval(() => document.querySelectorAll('[data-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.since)) / 1000)), 1000);
 refresh();
 setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#dlg').open && !$('#mdlg').open && !$('#theater')) refresh(); }, 10000);
+
+// ---------------------------------------------------------------- handled automatically (kuma_auto_actions)
+// Commands the agents ran without asking in the last 7 days: standard plans, Robin's rules and the safety judge.
+function autoKind(c) {
+  const n = String(c.note || '');
+  return n.startsWith('judge:') || n.startsWith('auto: judge') ? ['Safety judge', n.replace(/^(judge:|auto: judge)\s*/, '')]
+    : n.startsWith('auto: allowlist') ? ['Your rule', 'exact command allowed in Settings']
+    : ['Standard plan', n.replace(/^auto:\s*/, '')];
+}
+function renderAuto(a) {
+  const rows = a.rows || [], unseen = Number(a.unseen || 0);
+  $('#autosect').hidden = !rows.length;
+  $('#autosub').innerHTML = rows.length ? `${unseen ? `<b>${unseen} new</b> · ` : ''}${rows.length} in the last 7 days` : '';
+  $('#autoseen').hidden = !unseen;
+  $('#auto').innerHTML = rows.map(c => {
+    const [kind, why] = autoKind(c), judged = kind === 'Safety judge';
+    const plan = String(c.reason || '').startsWith('Repair plan\n');
+    const what = c.class === 'investigation_judged' ? 'read-only check' : plan ? 'repair plan' : 'command';
+    return `<details class="autorow${c.seen ? '' : ' new'}" data-id="${c.id}">
+      <summary>${badge(c.agent || 'kuma')}<b>${esc(kind)}</b> ran a ${what} on <span class="mono">${esc(c.host || '?')}</span>
+        <span class="small">${ago(c.requested_at)}${c.late_status ? ' · ' + esc(c.late_status) : ''}</span></summary>
+      ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : c.reason ? `<div class="why">Stopped first because: ${esc(c.reason)}</div>` : ''}
+      <div class="why">${judged ? 'Judge: ' : ''}${esc(why)}</div>
+      <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div>
+      <div class="btns">
+        ${c.exec_id ? `<button class="btn ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : ''}
+        ${judged ? `<button class="btn" data-a="allow">Always allow</button><button class="btn" data-a="never">Never automatic</button>` : ''}
+        ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
+      </div></details>`;
+  }).join('');
+}
+$('#autoseen').onclick = async () => {
+  try { await act({ action: 'command_seen' }); refresh(true); } catch (e) { toast('Failed: ' + e.message, { err: true }); }
+};
+$('#auto').onclick = async ev => {
+  const b = ev.target.closest('button[data-a]'), row = b?.closest('.autorow');
+  if (!b || !row) return;
+  if (b.dataset.a === 'ctx') return openContext(b.dataset.agent, b.dataset.exec);
+  const id = Number(row.dataset.id);
+  const body = b.dataset.a === 'seen' ? { action: 'command_seen', id }
+    : { action: 'command_allow', id, kind: b.dataset.a === 'never' ? 'never' : undefined, by: LAB.me?.user };
+  b.disabled = true;
+  try {
+    await act(body);
+    if (body.action === 'command_allow') await act({ action: 'command_seen', id });
+    toast(b.dataset.a === 'never' ? 'The judge will leave this command to you' : b.dataset.a === 'allow' ? 'Allowed - rules are in Settings › Repair approvals' : 'Marked seen');
+    refresh(true);
+  } catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; }
+};

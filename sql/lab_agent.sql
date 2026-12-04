@@ -869,6 +869,7 @@ BEGIN
     'pending', kuma_pending_plans(),
     'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),
     'late_plans', kuma_late_plans(),
+    'auto_actions', kuma_auto_actions(),
     -- the phone's watchdog alerts when this stops moving (health worker or its feed stopped)
     'health_last_check', (SELECT max(checked_at) FROM lab_health_state),
     'critical_recovery', (SELECT jsonb_build_object(
@@ -1075,7 +1076,7 @@ BEGIN
   ELSIF act = 'scout_decide' THEN RETURN lab_scout_decide(a);        -- sql/scout.sql
   ELSIF act = 'scout_restore' THEN RETURN lab_scout_restore(a);
   ELSIF act = 'settings_set' THEN RETURN lab_settings_set(a);
-  ELSIF act IN ('command_review', 'command_allow', 'command_unallow') THEN RETURN kuma_command_review(a);
+  ELSIF act IN ('command_review', 'command_allow', 'command_unallow', 'command_seen') THEN RETURN kuma_command_review(a);
   ELSIF act = 'kuma_stats' THEN
     RETURN kuma_stats((SELECT value FROM kuma_agent_settings WHERE key = 'webhook_token'));
   ELSIF act LIKE 'kuma_%' THEN
@@ -1345,10 +1346,11 @@ LANGUAGE sql STABLE AS $$
     FROM jsonb_array_elements(d.context->'remaining_checks') AS w
     LEFT JOIN lab_health_state sample ON sample.check_id = w->>'check_id'
   ) ELSE jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail) END
-  FROM lab_dispatch d JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
-  LEFT JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
+  FROM lab_dispatch d LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
+  LEFT JOIN lab_health_check c ON c.id = coalesce(d.context->>'route_check_id', i.check_id) AND c.enabled
   LEFT JOIN lab_health_state s ON s.check_id = c.id
   WHERE d.id = dispatch_id AND d.exec_id = execution_id AND d.status = 'running'
+    AND (i.id IS NOT NULL OR d.context ? 'route_check_id')
     AND (d.context ? 'repair_storm' OR (
       coalesce(s.observed_at, s.checked_at) >= after_sample
       AND coalesce(s.observed_at, s.checked_at) >= now() - make_interval(secs => greatest(c.interval_s * 2, 120))))

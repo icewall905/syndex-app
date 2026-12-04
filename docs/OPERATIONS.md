@@ -449,6 +449,10 @@ workflow carries an inline copy).
 
 ### Dispatcher decision timing and fast-path trial
 
+In **Service health**, **Send agent** on a failing check opens a Dispatcher job under the current repair approval policy.
+It uses the **Default** model route for the first investigation and the existing retry route if it needs another pass.
+For a proxy route, the Dispatcher gets the backend CI when the CMDB identifies one, and checks for a fresh passing route probe after the repair.
+
 The Dispatcher reads the latest typed check observation, related failures, verified placement, linked wiki revisions,
 and recent incident history at claim time. The dispatch row records `created_at`, `started_at` (queue reservation),
 `investigation_started_at`, `evidence_ready_at`, and `decision_at` (first Inbox report or prepared plan summary).
@@ -511,9 +515,43 @@ template during `tools/push_workflow.py` import.
 Admins can review denied, blocked, and expired commands in **Rejected commands** and filter by agent. The
 history includes older approval records and captures individual read-only guard rejections after the updated
 `wazuh-ssh-guard` workflow is deployed. A supported standard repair plan can be allowlisted for future
-requests from the same agent on the same host and workload, even with its general switch off. The gate
+requests from the same agent on the same host and workload, even with its general switch off. A restart permission also
+covers a standard start of that stopped workload, including an inactive systemd service. The gate
 revalidates each future plan and applies the same target protections and rate limits. Remove permissions
-under **Command allowlist**. A prior rejected request stays rejected.
+under **Command rules**. A prior rejected request stays rejected.
+
+Every other rejected row can become a rule too (`kuma_command_rule`, `kuma_command_review` action `command_allow`):
+
+- **Read-only rule** (a read-only guard rejection): the guard records the sub-command it refused (`kuma_command.piece`),
+  prefilled in an editable field. The rule is a prefix: `wazuh_guard.js` accepts any sub-command that starts with it
+  (`ALLOW`, from `kuma_readonly_rules(host)` in the Read Switch), anywhere in a command line, inside `docker exec` too.
+  The rest of the line is still checked; hard-denied commands, secrets, redirects and words that change things
+  (`kuma_changing_word` / `CHANGING`: rm, restart, set, exec, -i, …) are never covered. `kuma_readonly_prefix_error`
+  refuses interpreters, database clients, shells, file and permission changers, and bare multiplexers (`docker`).
+- **Exact-command rule** (a flagged command or custom repair plan): `kuma_gate` approves the same whitespace-normalized
+  command without asking (note `auto: allowlist`), counted against the six automatic repairs per hour.
+- **Never rule**: the safety judge leaves that exact command to you.
+
+Rules apply to any host unless "only on <host>" is ticked. Rows stopped by a limit (command budget, time, hard rule)
+offer nothing to allow.
+
+### Safety judge
+
+Settings › Repair approvals › **Safety judge** (`kuma_agent_settings.auto_judge`: `off` | `readonly` | `all`) lets the
+`syndex-judge` workflow (`n8n/lab_build.py`, model role **Safety judge** = `syndex-judge` in AI models) decide on a
+command a guard stopped:
+
+- `readonly`: `wazuh-ssh-guard` sends commands the read-only parser refused (not limits or hard rules). If allowed,
+  the command continues to `lab-ssh-guard`, whose safety filter still applies.
+- `all`: also commands that would wait for approval. `lab-ssh-guard` asks the judge after `kuma_gate` returns
+  `judge: true`; `kuma_judge_record` approves the pending row (note `auto: judge …`) and Poll runs it.
+
+Only `{"verdict": "allow", "risk": "low"}` passes; errors and timeouts deny. `kuma_judge_eligible` and
+`kuma_judge_record` enforce the hard limits whatever the model says: hard-denied commands (`kuma_hard_deny`),
+protected hosts for changes, never rules, the six-per-hour repair limit, and that the row is still pending. Every
+decision is in `kuma_judge_log`. Allowed commands, rule approvals and standard plans show in the Inbox under
+**Handled automatically** (`kuma_auto_actions`, last 7 days; Seen / Mark all seen sets `seen_at`), with Always allow /
+Never automatic on judge decisions. There is no push notification for them.
 
 ## Wazuh vulnerability alerts without an LLM run
 

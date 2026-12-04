@@ -19,8 +19,7 @@
     <header class="as-head">
       <h1 id="title">Assistant</h1>
       <div class="as-tools">
-        <span class="as-chip" id="chip" hidden tabindex="0"><i></i><span id="chiptxt"></span><div class="as-pop" id="srcpop"></div></span>
-        <button class="iconbtn" id="refresh" type="button" title="Take a fresh snapshot of the lab (the next answer is slower)" hidden>↻ Refresh</button>
+        <button class="iconbtn" id="overview" type="button" hidden>Lab status</button>
         <button class="iconbtn" id="rename" type="button" title="Rename chat" hidden>✎</button>
         <button class="iconbtn" id="del" type="button" title="Delete chat" hidden>🗑</button>
       </div>
@@ -31,7 +30,7 @@
       <textarea id="text" rows="2" placeholder="Ask about anything in the lab, or ask it to fix something…" aria-label="Message" disabled></textarea>
       <button class="btn primary" id="send" type="submit" disabled>Send</button>
     </form>
-    <p class="small as-foot">Has the whole lab loaded (CMDB, health, incidents, docs) plus live tools. Changes on hosts go to your phone for approval first.</p>
+    <p class="small as-foot">Host changes require approval on your phone.</p>
   </section>
 </main>
 <script src="/common.js"></script>

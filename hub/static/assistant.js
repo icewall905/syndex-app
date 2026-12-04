@@ -1,8 +1,8 @@
-/* Assistant: chat with an agent that has a ~64k-token snapshot of the lab loaded (server.py assistant_*, n8n syndex-assistant). */
+/* Syndex Assistant chat and monitoring overview. */
 shell('assistant');
 bootAgents();
 
-const AS = { chats: [], chat: null, poll: null, t0: 0 };
+const AS = { chats: [], chat: null, poll: null };
 const AAPI = '/api/assistant';
 
 function asHashId() { const m = location.hash.match(/c=([a-z0-9]{12})/); return m ? m[1] : null; }
@@ -44,7 +44,6 @@ async function asNew() {
     asSetHash(AS.chat.id);
     AS.chats.unshift({ id: AS.chat.id, title: AS.chat.title, updated: AS.chat.updated, messages: 0 });
     asRenderList(); asRender();
-    asWatch(AS.chat.job);
   } catch (e) { toast('Could not start a chat: ' + e.message, { err: true }); }
   finally { $('#newchat').disabled = false; }
 }
@@ -63,35 +62,23 @@ function asMsgHTML(m) {
 
 function asPendingHTML(job) {
   if (!job) return '';
-  if (job.status === 'loading' || job.status === 'warming') {
-    return `<div class="as-loading" id="pending"><div class="as-orb"></div><b>Loading expert...</b><div class="stage" id="stage">${esc(job.stage || 'Reading the lab')}</div>
-      <div class="small">Live state, CMDB, health checks, incidents and the wiki go into its context. The first answer takes a while; later ones are quick.</div></div>`;
-  }
-  return `<div class="msg bot" id="pending"><div class="bub"><span class="typing"><i></i><i></i><i></i></span> <span class="small" id="stage">thinking</span></div>
-    <div class="meta" id="pendmeta"></div></div>`;
+  return `<div class="msg bot" id="pending"><div class="bub"><span class="typing"><i></i><i></i><i></i></span> <span class="small" id="stage">${job.status === 'checking' ? 'Checking monitoring' : 'Working on your question'}</span></div>
+    </div>`;
 }
 
 function asRender() {
   const c = AS.chat, busy = asBusy();
-  const tools = ['#refresh', '#rename', '#del'];
+  const tools = ['#overview', '#rename', '#del'];
   tools.forEach(s => $(s).hidden = !c);
   $('#title').textContent = c ? c.title || 'New chat' : 'Assistant';
-  const meta = c && c.meta || {};
-  $('#chip').hidden = !meta.tokens;
-  if (meta.tokens) {
-    $('#chiptxt').textContent = `Expert · ~${Math.round(meta.tokens / 1000)}k tokens · ${String(meta.taken || '').slice(11, 16)}`;
-    $('#srcpop').innerHTML = `<div class="small" style="margin-bottom:6px">Snapshot taken ${esc(meta.taken)} in ${meta.secs}s. Answers lean on it; the agent re-checks live before acting.</div>`
-      + (meta.sources || []).map(s => `<div class="row"><span>${esc(s.title)}</span><span class="st ${['failed', 'empty', 'skipped'].includes(s.status) ? 'bad' : s.status === 'trimmed' ? 'trim' : ''}" title="${esc(s.note || '')}">${s.status === 'ok' ? Math.round(s.chars / 1000) + 'k' : s.status === 'trimmed' ? `${Math.round(s.chars / 1000)}k of ${Math.round(s.full / 1000)}k` : esc(s.status)}</span></div>`).join('');
-  }
-  $('#refresh').disabled = busy;
+  $('#overview').disabled = busy;
   if (!c) {
-    $('#log').innerHTML = `<div class="as-empty"><div class="as-orb" style="animation:none"></div><b>Ask the lab anything</b>
-      <div>A new chat loads the whole lab into the agent's context first.</div><button class="btn primary" type="button" onclick="asNew()">Start a chat</button></div>`;
+    $('#log').innerHTML = '<div class="as-empty"><button class="btn primary" type="button" onclick="asNew()">Start a chat</button></div>';
   } else {
     const msgs = c.messages.map(asMsgHTML).join('');
     $('#log').innerHTML = msgs + asPendingHTML(busy ? c.job : null);
   }
-  $('#text').disabled = !c || busy || !(c && meta.tokens);
+  $('#text').disabled = !c || busy;
   $('#send').disabled = $('#text').disabled;
   if (c && !busy && !$('#text').disabled) $('#text').focus({ preventScroll: true });
   const log = $('#log'); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
@@ -100,25 +87,25 @@ function asRender() {
 function asWatch(job) {
   clearInterval(AS.poll);
   if (!job) return;
-  AS.t0 = job.started ? job.started * 1000 : Date.now();
+  let fetching = false;
   const tick = async () => {
+    if (fetching) return;
+    fetching = true;
     let j;
     try { j = await api(`${AAPI}?job=${job.id}`); } catch (e) { return; }
-    if (!AS.chat || AS.chat.id !== job.chat) { clearInterval(AS.poll); return; }
-    const secs = (Date.now() - AS.t0) / 1000;
-    if (j.status === 'done' || j.status === 'error' || j.status === 'gone') {
+    finally { fetching = false; }
+    if (!AS.chat || AS.chat.job?.id !== job.id) return;
+    if (['done', 'error', 'gone'].includes(j.status)) {
       clearInterval(AS.poll);
       await asOpen(job.chat);
       asLoadList().catch(() => {});
       return;
     }
-    const was = AS.chat.job && AS.chat.job.status;
-    AS.chat.job = j;
-    if (was !== j.status) return asRender();
-    if ($('#stage')) $('#stage').textContent = j.status === 'thinking' ? `thinking · ${dur(secs)}` : (j.stage || '') + (j.status === 'warming' ? ` · ${dur(secs)}` : '');
-    if ($('#pendmeta')) $('#pendmeta').textContent = secs > 45 ? 'Working through tools. If it asked to change something, approve it on your phone.' : '';
+    const secs = Math.max(0, Date.now() / 1000 - j.started);
+    const label = j.status === 'checking' ? 'Checking monitoring' : 'Working on your question';
+    if ($('#stage')) $('#stage').textContent = `${label} · ${dur(secs)}`;
   };
-  AS.poll = setInterval(tick, 1500);
+  AS.poll = setInterval(tick, 750);
   tick();
 }
 
@@ -142,10 +129,13 @@ $('#text').addEventListener('input', asGrow);
 $('#newchat').onclick = asNew;
 $('#chats').onclick = e => { const a = e.target.closest('a[data-id]'); if (!a) return; e.preventDefault(); asOpen(a.dataset.id); };
 $('#chatsel').onchange = e => asOpen(e.target.value);
-$('#refresh').onclick = async () => {
+$('#overview').onclick = async () => {
   if (!AS.chat || asBusy()) return;
+  const button = $('#overview');
+  button.disabled = true;
   try { AS.chat = await api(AAPI, { op: 'refresh', id: AS.chat.id }); asRender(); asWatch(AS.chat.job); }
   catch (e) { toast(e.message, { err: true }); }
+  finally { button.disabled = asBusy(); }
 };
 $('#rename').onclick = async () => {
   const t = await ask('Rename chat', '', AS.chat.title, 'Rename', true);

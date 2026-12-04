@@ -175,6 +175,160 @@
       }
     },
     {
+      "id": "3b27650e-b3ab-51ce-8ce4-5eeb2797cf3e",
+      "name": "Judge?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6a1b1378-714c-5dca-910b-8e34320e787b",
+              "leftValue": "={{ String($json.g.judge) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9e98153e-c661-5896-bb51-a7ca9f594b84",
+      "name": "Ask safety judge",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        1210,
+        520
+      ],
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "@@wf:syndex-judge@@",
+          "mode": "list",
+          "cachedResultName": "syndex-judge",
+          "cachedResultUrl": "/workflow/@@wf:syndex-judge@@"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "kind": "change",
+            "command": "={{ $('Safety Check').first().json.command }}",
+            "host": "={{ $('Safety Check').first().json.host }}",
+            "agent": "={{ $('Start').first().json.agent || 'kuma' }}",
+            "reason": "={{ $('Safety Check').first().json.reason }}",
+            "piece": "",
+            "exec": "={{ $('Start').first().json.parent_exec || '' }}",
+            "command_id": "={{ String($('Gate').first().json.g.id) }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "command",
+              "displayName": "command",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "host",
+              "displayName": "host",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "agent",
+              "displayName": "agent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "piece",
+              "displayName": "piece",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "exec",
+              "displayName": "exec",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "command_id",
+              "displayName": "command_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
       "id": "f331050d-3d28-5355-b955-4f2e180c872e",
       "name": "Wait",
       "type": "n8n-nodes-base.wait",
@@ -314,7 +468,7 @@
         0
       ],
       "parameters": {
-        "content": "## lab-ssh-guard\nShared SSH tool for homelab agents (Kuma troubleshooter, Wazuh guard).\n\n- Commands the original SSH_jumphost_tool safety filter passes run straight away - same behaviour as before.\n- Commands it flags wait for a human: row in `kuma_command` (syndex), approve/deny on https://agents.example.net. Polls every 15 s; expires after `approval_timeout_minutes`.\n- `kuma_agent_settings.approval_mode` = `ask` (default) or `block` (old behaviour: reject).\n- `force_approval` input: caller can demand approval for anything (Wazuh uses it for reboot/shutdown).",
+        "content": "## lab-ssh-guard\nShared SSH tool for homelab agents (Kuma troubleshooter, Wazuh guard).\n\n- Commands the original SSH_jumphost_tool safety filter passes run straight away - same behaviour as before.\n- Commands it flags wait for a human: row in `kuma_command` (syndex), approve/deny on https://agents.example.net. Polls every 15 s; expires after `approval_timeout_minutes`.\n- `kuma_agent_settings.approval_mode` = `ask` (default) or `block` (old behaviour: reject).\n- `force_approval` input: caller can demand approval for anything (Wazuh uses it for reboot/shutdown).\n- Safety judge = all: syndex-judge looks first; if it allows, kuma_judge_record approves the row and Poll picks it up.",
         "height": 300,
         "width": 460
       }
@@ -387,7 +541,7 @@
       "main": [
         [
           {
-            "node": "Wait",
+            "node": "Judge?",
             "type": "main",
             "index": 0
           }
@@ -395,6 +549,35 @@
         [
           {
             "node": "Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Judge?": {
+      "main": [
+        [
+          {
+            "node": "Ask safety judge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask safety judge": {
+      "main": [
+        [
+          {
+            "node": "Poll",
             "type": "main",
             "index": 0
           }
