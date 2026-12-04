@@ -147,6 +147,17 @@ data class Dispatch(
     }
 }
 
+data class ActiveAgentRun(val slug: String, val execId: String?, val at: Long?, val dispatch: Dispatch? = null)
+
+data class QueuedAgentJob(val slug: String, val source: String, val ref: String, val title: String, val position: Int, val at: Long?) {
+    companion object {
+        fun parse(o: JSONObject) = QueuedAgentJob(
+            o.optString("slug"), o.optString("source"), o.optString("ref"), o.optString("title"),
+            o.optInt("position"), parseTime(o.str("at")),
+        )
+    }
+}
+
 data class Overview(
     val agents: List<Agent>, val pending: List<Approval>, val attention: List<Attention>, val recent: List<RecentRun>,
     val dispatches: List<Dispatch>, val status: Map<String, Long>, val tokensIn: Long, val tokensOut: Long,
@@ -155,12 +166,26 @@ data class Overview(
     val healthLastCheck: Long? = null,
     /** Saved plans that expired unapproved (hub late_plans): still runnable, running late, or failed late. */
     val late: List<Approval> = emptyList(),
+    val fixQueue: List<QueuedAgentJob> = emptyList(),
 ) {
     /** Inbox = attention minus approvals (those are listed from [pending]). Same predicate as the web page. */
     val inbox get() = attention.filter { it.kind != "approval" }
     /** Findings, not bundle rows: a bundle is a view of its members. */
     val needsYou get() = inbox.count { !it.isBundle } + pending.size
     fun agent(slug: String) = agents.firstOrNull { it.slug == slug }
+
+    fun activeAgentRuns(): List<ActiveAgentRun> {
+        val running = dispatches.filter { it.status == "running" }
+        val runningById = running.mapNotNull { d -> d.execId?.let { it to d } }.toMap()
+        val finished = dispatches.filter { it.status in setOf("done", "failed", "skipped") }.mapNotNull { it.execId }.toSet()
+        val collected = agents.flatMap { agent ->
+            agent.running.filter { it.id.isNotBlank() && (agent.slug != "dispatcher" || it.id !in finished) }.map { run ->
+                ActiveAgentRun(agent.slug, run.id, run.started, runningById[run.id].takeIf { agent.slug == "dispatcher" })
+            }
+        }.distinctBy { it.slug to it.execId }
+        val knownDispatches = collected.filter { it.slug == "dispatcher" }.mapNotNull { it.execId }.toSet()
+        return collected + running.filter { it.execId !in knownDispatches }.map { ActiveAgentRun("dispatcher", it.execId, it.at, it) }
+    }
 
     companion object {
         fun parse(o: JSONObject): Overview {
@@ -173,6 +198,7 @@ data class Overview(
                 attention = o.optJSONArray("attention").objs().map(::Attention),
                 recent = o.optJSONArray("recent").objs().map(RecentRun::parse),
                 dispatches = o.optJSONArray("dispatches").objs().map(Dispatch::parse),
+                fixQueue = o.optJSONArray("fix_queue").objs().map(QueuedAgentJob::parse),
                 status = map("status"), tokensIn = tk.long("in"), tokensOut = tk.long("out"),
                 toolsByAgent = map("tools_by_agent"),
                 approvalTimeout = o.optString("approval_timeout").toIntOrNull() ?: 15,

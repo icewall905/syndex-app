@@ -139,6 +139,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
                         else Image(painterResource(R.drawable.ic_brand), "Syndex", Modifier.padding(start = 16.dp, end = 4.dp).size(26.dp))
                     },
                     actions = {
+                        WorkingAgentsAction(vm, ov)
                         SearchAction(openSearch)
                         if (screen is Screen.Home) IconButton(onClick = { vm.go(Screen.Settings) }) { Icon(Icons.Outlined.Settings, "Settings") }
                     },
@@ -173,7 +174,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
         screenState.SaveableStateProvider(screenKey) {
             when (screen) {
                 is Screen.AgentS -> AgentScreen(vm, screen.slug, m)
-                is Screen.RunS -> RunScreen(vm, screen.slug, screen.id, m)
+                is Screen.RunS -> RunScreen(vm, screen.slug, screen.id, m, followLive = screen.live)
                 is Screen.Cis -> CisScreen(vm, screen, m)
                 is Screen.Ci -> CiScreen(vm, screen, m)
                 is Screen.Blast -> BlastScreen(vm, screen, m)

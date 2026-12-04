@@ -54,7 +54,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import dk.tdgs.agents.data.RunDetail
 import dk.tdgs.agents.data.ToolCall
 import dk.tdgs.agents.data.agentOutput
@@ -62,28 +65,48 @@ import dk.tdgs.agents.data.dur
 import dk.tdgs.agents.data.num
 import dk.tdgs.agents.data.toolLabel
 import dk.tdgs.agents.data.toolOutput
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier) {
+fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier, followLive: Boolean = false) {
     val ov by vm.overview.collectAsStateWithLifecycle()
     var run by remember { mutableStateOf<RunDetail?>(null) }
     var err by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
     var acked by remember { mutableStateOf(false) }
+    var live by remember(slug, id, followLive) { mutableStateOf(followLive) }
     val ctx = LocalContext.current
-    LaunchedEffect(slug, id, tick) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(slug, id, tick, followLive) {
         loading = true
-        try { run = vm.api.run(slug, id); err = null } catch (e: Exception) { err = e.message }
+        try {
+            if (live) {
+                val (detail, inProgress) = vm.api.liveRun(slug, id)
+                run = detail
+                live = inProgress
+            } else {
+                run = vm.api.run(slug, id)
+            }
+            err = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            err = e.message
+        }
         loading = false
     }
-    // a run still going (e.g. a dispatcher you just sent): follow it
-    val running = ov?.agent(slug)?.running?.any { it.id == id } == true
-    LaunchedEffect(running, tick) { if (running) { delay(8000); tick++ } }
+    val running = if (followLive) live else ov?.agent(slug)?.running?.any { it.id == id } == true
+    LaunchedEffect(lifecycle, running, loading, tick) {
+        if (running && !loading) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(8_000)
+            tick++
+        }
+    }
 
     val agents = ov?.agents ?: emptyList()
     val h = LocalHub.current

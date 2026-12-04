@@ -86,6 +86,11 @@ class Api(private val prefs: Prefs) {
     suspend fun run(slug: String, id: String) =
         RunDetail.parse(call("/api/lab/action", JSONObject().put("action", "run").put("slug", slug).put("id", id)).getJSONObject("run"))
 
+    suspend fun liveRun(slug: String, id: String): Pair<RunDetail, Boolean> {
+        val result = call("/api/lab/live?slug=${enc(slug)}&id=${enc(id)}")
+        return RunDetail.parse(result.getJSONObject("run")) to result.optBoolean("live")
+    }
+
     /** POST /api/lab/action: approvals, ack, dispatch, mute. */
     suspend fun act(vararg kv: Pair<String, Any?>): JSONObject = call("/api/lab/action", obj(*kv))
 

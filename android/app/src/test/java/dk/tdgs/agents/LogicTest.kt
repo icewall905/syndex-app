@@ -76,6 +76,30 @@ class LogicTest {
         assertEquals(listOf("4"), e.dispatches.map { it.id })
     }
 
+    @Test fun workingAgentsMergesRunningDispatchesAndKeepsTheLiveQueue() {
+        val overview = Overview.parse(JSONObject("""
+            {
+                "agents":[
+                    {"slug":"dispatcher","meta":{"running":[{"id":10},{"id":11}]}},
+                    {"slug":"overseer","meta":{"running":[{"id":20}]}}
+                ],
+                "dispatches":[
+                    {"id":1,"status":"running","exec_id":10,"title":"Group investigation"},
+                    {"id":2,"status":"done","exec_id":11},
+                    {"id":3,"status":"running","title":"Starting"},
+                    {"id":4,"status":"queued"}
+                ],
+                "fix_queue":[{"slug":"dispatcher","source":"health","ref":"45","position":1,"title":"Queued group"}]
+            }
+        """))
+        val active = overview.activeAgentRuns()
+        assertEquals(listOf("10", "20", null), active.map { it.execId })
+        assertEquals("Group investigation", active.first().dispatch?.title)
+        assertEquals("45", overview.fixQueue.single().ref)
+        assertEquals(1, overview.fixQueue.single().position)
+        assertTrue(ov().fixQueue.isEmpty())
+    }
+
     @Test fun describeKumaStillDown() {
         val d = describe(Attention(org.json.JSONArray(att).getJSONObject(0)))
         assertEquals(Tone.Crit, d.tone)

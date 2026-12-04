@@ -24,7 +24,7 @@ import org.json.JSONObject
 sealed interface Screen {
     data object Home : Screen
     data class AgentS(val slug: String) : Screen
-    data class RunS(val slug: String, val id: String) : Screen
+    data class RunS(val slug: String, val id: String, val live: Boolean = false) : Screen
     /** CMDB (Syndex). Keys are CI keys like server:192.0.2.7, service:192.0.2.7:nginx, guest:192.0.2.5:101. */
     data class Cis(val type: String = "all", val filter: String = "", val pickBlast: Boolean = false) : Screen
     data class Ci(val key: String, val name: String = "", val tab: String = "overview") : Screen
