@@ -172,7 +172,31 @@ CREATE OR REPLACE FUNCTION lab_cmdb_is_parked(k text) RETURNS boolean LANGUAGE s
                           SELECT 1 FROM lab_cmdb_relation r WHERE r.child = k AND r.parent = p.entity AND r.state = 'current')));
 $$;
 
+-- Group route symptoms with their backend workload when its mapping is unambiguous.
+CREATE OR REPLACE FUNCTION lab_storm_repair_checks(storm bigint)
+RETURNS TABLE (id bigint, target text, entity text, check_id text, kind text, detail text)
+LANGUAGE sql STABLE AS $$
+  SELECT i.id, coalesce(backend.parent, i.entity), i.entity, i.check_id, i.kind, i.last_detail
+  FROM lab_health_incident i JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
+  LEFT JOIN LATERAL (
+    SELECT min(r.parent) AS parent FROM lab_cmdb_relation r
+    WHERE i.entity LIKE 'group:route:%' AND r.child = i.entity AND r.kind = 'exposed_by'
+      AND r.state = 'current' AND r.parent LIKE 'service:%'
+    HAVING count(DISTINCT r.parent) = 1
+  ) backend ON true
+  WHERE i.suppressed_by = storm AND i.resolved_at IS NULL
+    AND coalesce(i.snoozed_until, '-infinity') <= now()
+    AND NOT lab_cmdb_is_parked(coalesce(backend.parent, i.entity))
+    AND EXISTS (SELECT 1 FROM lab_health_incident p WHERE p.id = storm AND p.kind = 'storm'
+      AND p.resolved_at IS NULL AND coalesce(p.snoozed_until, '-infinity') <= now());
+$$;
+
 CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS $$
+  UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
+    report = jsonb_build_object('summary', 'No active checks remain for this repair target.')
+  WHERE d.status = 'queued' AND d.context ? 'repair_storm' AND NOT EXISTS (
+    SELECT 1 FROM lab_storm_repair_checks((d.context->>'repair_storm')::bigint) c
+    WHERE c.target = d.context->>'repair_target');
   -- Do this before expiring waiting jobs: a closed check no longer needs automatic investigation.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
     report = jsonb_build_object('summary', CASE h.resolution
@@ -783,6 +807,20 @@ BEGIN
       'detail', i.last_detail, 'summary', lab_health_detail_text(i.entity, i.last_detail), 'hint', lab_health_hint(i.last_detail), 'host', split_part(i.entity, ':', 2), 'entity', i.entity, 'ticket', 'INC-H-' || i.id,
       'check', i.check_name, 'check_kind', i.kind, 'fails', i.fails, 'escalated_at', i.escalated_at,
       'carried', (SELECT count(*) FROM lab_health_incident c WHERE c.suppressed_by = i.id AND c.resolved_at IS NULL),
+      'repairs', CASE WHEN i.kind = 'storm' THEN (
+        SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.target), '[]') FROM (
+          SELECT DISTINCT ON (d.context->>'repair_target')
+            d.context->>'repair_target' AS target, d.id, d.exec_id,
+            CASE WHEN EXISTS (SELECT 1 FROM kuma_command p WHERE p.exec_id = d.exec_id AND p.agent = 'dispatcher'
+                AND (p.status = 'pending' OR (kuma_saved_plan_current(p) AND p.late_status IS NULL)))
+              THEN 'approval' ELSE d.status END AS status,
+            lab_left(lab_dispatch_summary(d.report), 330) AS summary,
+            d.report->>'fix_status' AS fix_status, d.report->'needs_action' AS needs_action,
+            CASE WHEN d.status = 'done' THEN lab_dispatch_monitoring_options(d) END AS monitoring,
+            d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)) AS replay
+          FROM lab_dispatch d WHERE d.context->>'repair_storm' = i.id::text
+          ORDER BY d.context->>'repair_target', d.id DESC
+        ) r) END,
       'dispatch', lab_dispatch_state('health', i.id::text))
     FROM lab_health_incident i WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL
       AND (i.ack_at IS NULL OR i.ack_at < i.escalated_at)
@@ -1028,6 +1066,8 @@ BEGIN
       'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
   ELSIF act = 'dispatch' THEN
     RETURN lab_dispatch_create(s, a->>'ref', a->>'instructions');
+  ELSIF act = 'dispatch_monitoring_apply' THEN
+    RETURN lab_dispatch_apply_monitoring(e::int, a->>'check_id', a->>'expected_change');
   ELSIF act = 'ack' THEN
     UPDATE lab_activity SET ack_at = now() WHERE slug = s AND exec_id = e AND ack_at IS NULL; GET DIAGNOSTICS n = ROW_COUNT;
   ELSIF act = 'unack' THEN
@@ -1051,8 +1091,10 @@ END $$;
 
 -- Build the context the Dispatcher gets for one attention item
 CREATE OR REPLACE FUNCTION lab_dispatch_create(src text, ref text, instr text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE ctx jsonb; ttl text; k kuma_agent_run; a lab_activity; i int; sf lab_scout_finding; hi lab_health_incident;
+DECLARE ctx jsonb; ttl text; k kuma_agent_run; a lab_activity; i int; sf lab_scout_finding; hi lab_health_incident; queued int;
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+  PERFORM lab_fix_sweep();
   IF EXISTS (SELECT 1 FROM lab_dispatch WHERE source_slug = src AND lab_dispatch.ref = lab_dispatch_create.ref AND status IN ('queued', 'running')) THEN
     RETURN jsonb_build_object('ok', false, 'error', 'an agent is already working on this');
   END IF;
@@ -1073,6 +1115,34 @@ BEGIN
   ELSIF src = 'health' THEN   -- a native health check incident INC-H-<n> (sql/health.sql)
     SELECT * INTO hi FROM lab_health_incident WHERE id::text = ref;
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'incident not found'); END IF;
+    IF hi.kind = 'storm' AND EXISTS (SELECT 1 FROM lab_dispatch d WHERE d.context->>'repair_storm' = hi.id::text
+                                    AND d.status IN ('queued', 'running')) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'The remaining repairs are already queued.');
+    END IF;
+    IF hi.kind = 'storm' AND (instr = 'Repair remaining checks.' OR (
+      nullif(btrim(instr), '') IS NULL AND EXISTS (SELECT 1 FROM lab_dispatch d
+        WHERE d.source_slug = 'health' AND d.ref = hi.id::text AND d.status = 'done' AND d.report IS NOT NULL)
+    )) THEN
+      INSERT INTO lab_dispatch (source_slug, ref, title, context, instructions)
+      SELECT 'health', c.id::text, 'Repair ' || c.target || ' (INC-H-' || hi.id || ')',
+        jsonb_build_object('repair_storm', hi.id, 'repair_target', c.target),
+        'Investigate and repair this workload and verify its current failing checks.'
+      FROM (
+        SELECT DISTINCT ON (w.target) w.* FROM lab_storm_repair_checks(hi.id) w
+        ORDER BY w.target, (w.entity = w.target) DESC, (w.kind IN ('container', 'systemd')) DESC, w.id
+      ) c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM lab_dispatch d
+        WHERE d.source_slug = 'health' AND (d.ref IN (hi.id::text, c.id::text)
+          OR (d.context->>'repair_storm' = hi.id::text AND d.context->>'repair_target' = c.target))
+          AND (d.status IN ('queued', 'running') OR EXISTS (
+            SELECT 1 FROM kuma_command p WHERE p.exec_id = d.exec_id AND p.agent = 'dispatcher'
+              AND (p.status = 'pending' OR (kuma_saved_plan_current(p) AND (p.late_status IS NULL OR p.late_status = 'running')))))
+      )
+      ORDER BY (c.kind IN ('container', 'systemd')) DESC, c.id;
+      GET DIAGNOSTICS queued = ROW_COUNT;
+      RETURN jsonb_build_object('ok', true, 'run', 'storm_repairs', 'queued', queued);
+    END IF;
     ttl := lab_health_alert_title(hi);
     ctx := jsonb_build_object('source', 'Syndex native health check (health/checks in the agents repo)', 'ticket', 'INC-H-' || hi.id,
       'ci', hi.entity, 'check', (SELECT spec FROM lab_health_check WHERE id = hi.check_id), 'opened_at', hi.opened_at,
@@ -1085,7 +1155,7 @@ BEGIN
         'correlated', 'These checks all failed on ' || hi.entity || ' within a short window. Treat them as ONE problem: '
           || 'find the single common cause on that host (Docker daemon or its logs, a shared mount or compose root, '
           || 'an update/auto-update tool, GPU driver/runtime, disk, a reboot) before looking at any one service, '
-          || 'and propose one plan that fixes the cause. Fixing services one by one is the fallback, not the plan.',
+          || 'and propose one plan that fixes the cause if it is still active. If it has recovered, account for the remaining failures separately.',
         'signature', lab_health_storm_signature(hi.id));
     END IF;
     IF hi.kind = 'inventory' THEN   -- fleet-wide sweep: the CI is only where the sweep runs, the problems are elsewhere
@@ -1125,8 +1195,6 @@ BEGIN
     ctx := ctx || jsonb_build_object('previous_tool_calls', (SELECT coalesce(jsonb_agg(jsonb_build_object('tool', t->>'tool', 'input', t->'input',
       'output', lab_left(t->>'output', 600))), '[]') FROM (SELECT t FROM jsonb_array_elements(a.tools) t LIMIT 20) q));
   END IF;
-  PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
-  PERFORM lab_fix_sweep();
   INSERT INTO lab_dispatch (source_slug, ref, title, context, instructions)
   VALUES (src, ref, ttl, ctx, nullif(lab_left(trim(coalesce(instr, '')), 2000), '')) RETURNING id INTO i;
   -- one fix agent at a time: wait behind a running Dispatcher / Wazuh fix and anything queued earlier
@@ -1190,20 +1258,84 @@ $$;
 
 -- Dispatcher workflow: bind the job to its execution once, then assemble current evidence.
 CREATE OR REPLACE FUNCTION lab_dispatch_start(did int, exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE d lab_dispatch; evidence jsonb; fast_mode text;
+DECLARE d lab_dispatch; evidence jsonb; fast_mode text; remaining jsonb;
 BEGIN
   UPDATE lab_dispatch SET started_at = coalesce(started_at, now()), exec_id = nullif(exec, '')::bigint,
     investigation_started_at = coalesce(investigation_started_at, clock_timestamp())
   WHERE id = did AND status = 'running' AND (exec_id IS NULL OR exec_id = nullif(exec, '')::bigint)
   RETURNING * INTO d;
   IF NOT FOUND THEN RETURN NULL; END IF;
+  IF d.context ? 'repair_storm' THEN
+    SELECT jsonb_agg(to_jsonb(c) || jsonb_build_object('hash', h.hash, 'container', h.spec->>'container',
+      'url', h.spec->>'url', 'keyword', h.spec->>'keyword') ORDER BY c.id) INTO remaining
+    FROM lab_storm_repair_checks((d.context->>'repair_storm')::bigint) c JOIN lab_health_check h ON h.id = c.check_id
+    WHERE c.target = d.context->>'repair_target';
+    IF remaining IS NULL THEN
+      UPDATE lab_dispatch SET status = 'skipped', finished_at = now(),
+        report = jsonb_build_object('summary', 'No active checks remain for this repair target.') WHERE id = did;
+      RETURN NULL;
+    END IF;
+    d.context := d.context || jsonb_build_object('remaining_checks', remaining);
+    IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(remaining) c WHERE c->>'id' = d.ref) THEN
+      SELECT c->>'id' INTO d.ref FROM jsonb_array_elements(remaining) c
+      ORDER BY (c->>'entity' = d.context->>'repair_target') DESC, (c->>'kind' IN ('container', 'systemd')) DESC, (c->>'id')::bigint
+      LIMIT 1;
+    END IF;
+  END IF;
   IF d.source_slug = 'health' THEN
     evidence := lab_dispatch_health_evidence(d.ref);
     SELECT value INTO fast_mode FROM lab_settings WHERE key = 'dispatcher_health_fast_path';
   END IF;
-  UPDATE lab_dispatch SET evidence_ready_at = coalesce(evidence_ready_at, clock_timestamp()) WHERE id = d.id;
+  UPDATE lab_dispatch SET evidence_ready_at = coalesce(evidence_ready_at, clock_timestamp()), context = d.context, ref = d.ref WHERE id = d.id;
   RETURN jsonb_build_object('id', d.id, 'title', d.title, 'source', d.source_slug, 'ref', d.ref,
     'context', d.context, 'instructions', d.instructions, 'evidence', evidence, 'fast_mode', fast_mode);
+END $$;
+
+-- A report can propose a new container name or HTTP path for the same workload.
+-- Applying it is an explicit operator action, with the original spec checked again.
+CREATE OR REPLACE FUNCTION lab_dispatch_monitoring_options(d lab_dispatch) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(x ORDER BY x->>'check_id'), '[]') FROM (
+    SELECT DISTINCT ON (h.id) jsonb_build_object('check_id', h.id, 'hash', h.hash,
+      'from', CASE h.kind WHEN 'container' THEN h.spec->>'container' ELSE h.spec->>'url' END,
+      'to', CASE h.kind WHEN 'container' THEN f->>'container' ELSE
+        substring(h.spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || (f->>'path') END,
+      'drop_keyword', h.kind = 'http' AND h.spec ? 'keyword' AND f->'drop_keyword' = 'true'::jsonb,
+      'evidence', lab_left(f->>'evidence', 280)) AS x
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.report->'monitoring_fixes') = 'array'
+      THEN d.report->'monitoring_fixes' ELSE '[]' END) f
+    JOIN jsonb_array_elements(d.context->'remaining_checks') w ON w->>'check_id' = f->>'check_id'
+    JOIN lab_health_check h ON h.id = w->>'check_id' AND h.hash = w->>'hash' AND h.enabled
+    JOIN lab_storm_repair_checks((d.context->>'repair_storm')::bigint) c ON c.check_id = h.id
+    WHERE d.status = 'done' AND h.entity = d.context->>'repair_target' AND coalesce(f->>'evidence', '') <> ''
+      AND ((h.kind = 'container' AND f->>'container' ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+            AND f->>'container' IS DISTINCT FROM h.spec->>'container')
+        OR (h.kind = 'http' AND coalesce(h.spec->>'method', 'GET') = 'GET'
+            AND h.spec->>'url' ~ '^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/%-]*)?$'
+            AND f->>'path' ~ '^/([A-Za-z0-9_.~-]+(/|$))*$' AND length(f->>'path') <= 180
+            AND substring(h.spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || (f->>'path') <> h.spec->>'url'))
+    ORDER BY h.id, f::text
+  ) q;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_apply_monitoring(did int, check_key text, expected_change text) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; c lab_health_check; p jsonb; spec jsonb;
+BEGIN
+  SELECT * INTO d FROM lab_dispatch WHERE id = did;
+  SELECT * INTO c FROM lab_health_check WHERE id = check_key FOR UPDATE;
+  SELECT x INTO p FROM jsonb_array_elements(lab_dispatch_monitoring_options(d)) x WHERE x->>'check_id' = check_key;
+  IF p IS NULL OR c.hash <> p->>'hash' OR (p->>'to') IS DISTINCT FROM expected_change OR EXISTS (
+    SELECT 1 FROM lab_dispatch newer WHERE newer.id > d.id
+      AND newer.context->>'repair_storm' = d.context->>'repair_storm'
+      AND newer.context->>'repair_target' = d.context->>'repair_target'
+  ) THEN RETURN jsonb_build_object('ok', false, 'error', 'This monitoring proposal is stale. Refresh and investigate again.'); END IF;
+  spec := c.spec || CASE c.kind WHEN 'container' THEN jsonb_build_object('container', p->>'to')
+    ELSE jsonb_build_object('url', p->>'to') END;
+  IF p->'drop_keyword' = 'true'::jsonb THEN
+    spec := (spec - 'keyword') || jsonb_build_object('expect_status', jsonb_build_array(200));
+  END IF;
+  RETURN lab_health_action(jsonb_build_object('action', 'health_edit', 'id', c.id, 'spec', spec));
 END $$;
 
 -- Publish the first decision before waiting for a repair approval. Repeated publication keeps the original timing.
@@ -1226,13 +1358,20 @@ $$;
 -- Dispatcher workflow: store the report; a verified fix closes the item it was sent for
 CREATE OR REPLACE FUNCTION lab_dispatch_probe(dispatch_id int, execution_id bigint, after_sample timestamptz) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
-  SELECT jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail)
+  SELECT CASE WHEN d.context ? 'repair_storm' THEN (
+    SELECT jsonb_build_object('status', CASE WHEN count(*) > 0 AND count(*) FILTER (WHERE coalesce(sample.status, '') <> 'up'
+          OR coalesce(sample.observed_at, sample.checked_at, '-infinity') < after_sample) = 0 THEN 'up' ELSE 'pending' END,
+      'detail', count(*) || ' checks to verify for this workload')
+    FROM jsonb_array_elements(d.context->'remaining_checks') AS w
+    LEFT JOIN lab_health_state sample ON sample.check_id = w->>'check_id'
+  ) ELSE jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail) END
   FROM lab_dispatch d JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
-  JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
-  JOIN lab_health_state s ON s.check_id = c.id
+  LEFT JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
+  LEFT JOIN lab_health_state s ON s.check_id = c.id
   WHERE d.id = dispatch_id AND d.exec_id = execution_id AND d.status = 'running'
-    AND coalesce(s.observed_at, s.checked_at) >= after_sample
-    AND coalesce(s.observed_at, s.checked_at) >= now() - make_interval(secs => greatest(c.interval_s * 2, 120))
+    AND (d.context ? 'repair_storm' OR (
+      coalesce(s.observed_at, s.checked_at) >= after_sample
+      AND coalesce(s.observed_at, s.checked_at) >= now() - make_interval(secs => greatest(c.interval_s * 2, 120))))
 $$;
 
 CREATE OR REPLACE FUNCTION lab_dispatch_done(did int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
@@ -1247,7 +1386,7 @@ BEGIN
     UPDATE lab_health_incident SET ack_at = now(),
       ack_note = CASE WHEN lower(rep->>'fix_status') = 'fixed' THEN 'fixed by dispatcher #'
                       ELSE 'verified by dispatcher #' END || did
-    WHERE id::text = d.ref AND ack_at IS NULL;
+    WHERE id::text = d.ref AND ack_at IS NULL AND (kind <> 'storm' OR resolved_at IS NOT NULL);
   ELSIF fixed THEN
     UPDATE lab_activity SET ack_at = now() WHERE slug = d.source_slug AND exec_id::text = d.ref AND ack_at IS NULL;
   END IF;

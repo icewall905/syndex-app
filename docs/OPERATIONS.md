@@ -611,6 +611,13 @@ while it is open. Its summary lists what the failures share (`lab_health_storm_s
 spread). It takes the single automatic investigation, with an instruction to find the common cause on the host. It
 closes when its last child recovers; resolving it by hand resolves the children too.
 
+After the Dispatcher reports on the shared cause, use **Repair remaining checks** on the Inbox card. Syndex queues one
+job per workload still failing and includes route checks with their mapped backend. Jobs refresh their evidence when
+claimed and skip workloads that have recovered. Each job can use an allowed start or restart template, or ask for
+approval of its own repair script. **Workload repairs** shows individual progress, outstanding decisions and verified
+monitoring corrections. Use **Review check update** to approve a renamed container or a corrected HTTP path. These
+are regular app edits and can be copied into the private check files with `tools/health.py edits --write`.
+
 The incident timeline (`/cmdb.html#/timeline`) charts incidents opened per 15 minutes (1m to 1d) over a window
 (1h to 30d, or a custom UTC range), stacked by severity, with the matching tickets listed below newest first. Click a
 bar or drag across bars to zoom in; Back zooms out. It takes the register's filters and comes from

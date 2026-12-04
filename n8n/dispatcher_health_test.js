@@ -87,4 +87,24 @@ const normal = run('Parse Report', {
 });
 assert.equal(normal.rep.summary, 'Still investigating');
 
+const grouped = { Claim: { d: { ...claim.Claim.d, source: 'health', fast_mode: 'on', context: {
+  repair_storm: 2, repair_target: 'service:192.0.2.21:demo', remaining_checks: [],
+} } } };
+const prompt = run('Build Prompt', grouped);
+assert.equal(prompt.assess_fast, false);
+assert.match(prompt.system, /GROUPED HEALTH FOLLOW-UP/);
+const groupedPlan = {
+  ...grouped, 'Build plan': planned, 'Request plan approval': { result: 'PLAN_OK' },
+  Dispatcher: { output: '{"summary":"Started the service","fix_status":"needs_fix"}' },
+};
+assert.equal(run('Parse Report', groupedPlan).rep.fix_status, 'needs_human');
+assert.equal(run('Parse Report', { ...groupedPlan, 'Check independent recovery': { probe: { status: 'up' } } }).rep.fix_status, 'fixed');
+const proposed = run('Parse Report', {
+  ...grouped, Dispatcher: { output: JSON.stringify({
+    summary: 'Container renamed', fix_status: 'needs_human',
+    monitoring_fixes: [{ check_id: 'service:192.0.2.21:demo#container', container: 'current-name', evidence: 'Replacement is healthy' }],
+  }) },
+});
+assert.equal(proposed.rep.monitoring_fixes[0].container, 'current-name');
+
 console.log('Dispatcher fast-path and report checks passed');

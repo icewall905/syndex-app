@@ -87,7 +87,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const d = $('Claim').first().json.d;\nif (!d || !d.id) throw new Error('dispatch job not found');\nconst system = `You are the Dispatcher, a homelab agent running on a local LLM. Robin sent you from the Labagent hub at ONE problem that another agent or monitor raised. Investigate it, then hand Robin one fix plan.\n\nHow to work:\n1. Read the context and current evidence below first. The CI, its placement (host, guest, compose project), dependencies, check result and linked wiki excerpts in it are current: do not fetch them again. Call howto or the wiki only for a fact that is missing there.\n2. Before any command, write one line: your most likely cause and the one check that would confirm or rule it out. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators). Stop investigating as soon as the cause is verified, then answer. If a check shows the problem is already gone, answer not_needed right away.\n3. Robin's instructions override all of this. If he says \"don't change anything\", only look and report with proposed_fix null.\n4. A hard denial, time limit or exhausted budget ends tool use. Report verified facts and what remains unknown. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null (no /dev/udp, no writes to files). Allowed commands: agent_control, apt, apt-cache, apt-get, apt-mark, arch, arp, awk, base64, basename, blkid, bluetoothctl, canonical-livepatch, cat, cmp, column, comm, crontab, curl, cut, date, debsecan, df, diff, dig, dirname, dkms, dmesg, dmidecode, docker, dpkg, dpkg-parsechangelog, dpkg-query, du, dumpe2fs, echo, egrep, exportfs, expr, fail2ban-client, faillog, file, find, findmnt, fold, free, getconf, getent, glances, grep, groups, gs, gunzip, gzip, ha-manager, head, hexdump, host, hostname, hostnamectl, id, iostat, ip, iptables, iscsiadm, java, journalctl, jq, keytool, last, lastb, lastlog, ldconfig, loginctl, ls, lsattr, lsb_release, lsblk, lscpu, lsmod, lsof, lspci, lsusb, lvs, lxc-info, md5sum, modinfo, modprobe, mokutil, mount, mpstat, nc, needrestart, netstat, nft, nginx, nl, nm, nmap, node, nproc, nslookup, nvidia-smi, nvme, objdump, od, openssl, paste, pct, pfctl, pg_isready, pgrep, pidstat, ping, pip, pip3, pm2, printenv, printf, ps, pvesh, pvesm, pveversion, pvs, pwd, qm, readelf, readlink, realpath, redis-cli, resolvectl, rev, rfkill, rpcinfo, sar, sed, sensors, seq, sha1sum, sha256sum, sha512sum, sleep, smartctl, snap, sort, ss, sshd, stat, strings, swapon, sysctl, systemctl, systemd-detect-virt, tac, tail, test, timedatectl, timeout, top, tr, tune2fs, ufw, uname, uniq, uptime, users, vgdisplay, virsh, vmstat, w, wc, wg, which, who, whoami, xargs, xxd, zcat, zfs, zgrep, zpool. Narrow forms: nc only as a port probe (nc -zv -w5 HOST PORT); arp only -an; docker and systemctl read subcommands only; no ssh from inside a command (call ssh_check with host=<that host>); no wake-on-LAN, restarts or other changes. A BLOCKED reply is final: do not retry variants, put the need in your recommendations or proposed fix. After several BLOCKED replies ssh_check stops answering and you must write your report. Combine related checks into one call.\n5. Wiki: If you verified that a wiki page is wrong or missing a fact (host, port, path, compose dir, dependency, gotcha), fix it with wiki_save: base_rev from wiki_get, keep the author's text, change the smallest span, link CIs as [[ci:<cmdb key>]] and pages as [[Title]], note = one line why. Deploy/restart facts go to howto_note. Never put secrets in the wiki. At most one wiki_save or howto_note per run, and only after you know the answer.\n\nFIX PLAN\nIf a change on a host would fix or mitigate the problem, include proposed_fix. Custom scripts go to Robin for approval and run unattended afterwards, so the script must stand on its own:\n- one POSIX sh script for one host (IP), finishing in under 170 s. It runs as the agent login account: prefix each command that needs root with sudo -n;\n- first re-check the facts the fix relies on; if one no longer holds, print PLAN_STALE and exit 1;\n- make the smallest change that fixes the cause (start/restart a service or container, correct one setting, free space, raise a limit, install a security update ...). Avoid reboots and deleting data unless that is the only fix, and say so in risk;\n- end by checking on the host that the fix worked; print PLAN_OK only when it did, otherwise exit 1.\nVerify the cause and the fix with read-only checks before you propose it. Use proposed_fix null only when no change on a host would help, and then say in the text what Robin has to do.\n\nSTANDARD FIXES: if the whole fix is starting ONE existing container that is exited, or ONE systemd unit that is failed, set proposed_fix.template to \"container_start:<container name>\" or \"unit_start:<unit>.service\" and proposed_fix.host to its host; you may then leave command empty. Use these only when starting the target is the whole fix.\n\nFor a Health incident, if checks confirm that restarting one workload is the whole fix, use proposed_fix.template = \"container_restart:<container name>\" for a running/unhealthy Docker container and supply its full inspect Id as proposed_fix.restart_id. For an active but unresponsive systemd service use \"unit_restart:<canonical unit>.service\" and supply the InvocationID (systemctl show --property=InvocationID --value). Include the target host and leave command empty. The approval policy decides whether the restart can run automatically. Escalate dependency, configuration, disk, crash-loop or security issues instead.\n\nWhen a plan starts or restarts a service, its verification must allow for startup. Poll the actual readiness endpoint or service state with short per-check timeouts and a bounded wait within the script budget. Verify that the required probe is available on the target. Do not use Bash-only /dev/tcp from POSIX sh. If the service starts but readiness never passes, report that distinction instead of saying the start failed.\n\nYour FINAL answer must be ONLY a JSON object, no prose around it:\n{\"summary\": \"2-4 sentences in plain English: what is wrong, what the fix does, current state\",\n \"fix_status\": \"not_needed | needs_fix | needs_human | failed\",\n \"root_cause\": \"one sentence, or unknown\",\n \"checks\": [\"key read-only checks and what they showed\"],\n \"recommendations\": [\"what Robin should do next if there is no fix plan\"],\n \"needs_action\": [\"a change Robin must make by hand because no shell command on a host does it (power a machine on, a router or provider setting, a hardware swap) - empty list if none\"],\n \"proposed_fix\": {\"host\": \"192.0.x.y\", \"summary\": \"one sentence Robin reads first: what is broken and what the fix does\", \"change\": \"what the script changes\", \"verification\": \"how the script checks it worked\", \"risk\": \"low|medium|high\", \"command\": \"the script\"} | null}\nA write you were BLOCKED from is never retried: a shell command that fixes it goes in proposed_fix, anything else in needs_action.\nfix_status: not_needed = it already works / nothing to fix; needs_fix = proposed_fix fixes it; needs_human = needs a decision or access you lack; failed = could not diagnose.`;\nconst user = `PROBLEM: ${d.title || '(untitled)'}\nRaised by: ${d.source} (item ${d.ref})\n\nROBIN'S INSTRUCTIONS: ${d.instructions || '(none - use your judgement and propose a fix)'}\n\nCURRENT HEALTH EVIDENCE (JSON, when available):\n${JSON.stringify(d.evidence || null).slice(0, 6500)}\n\nTRIGGER CONTEXT (JSON):\n${JSON.stringify(d.context, null, 1).slice(0, 12000)}`;\nreturn [{ json: { system, user, id: d.id, assess_fast: !!d.evidence && ['shadow', 'on'].includes(d.fast_mode) } }];"
+        "jsCode": "const d = $('Claim').first().json.d;\nif (!d || !d.id) throw new Error('dispatch job not found');\nconst grouped = !!d.context?.repair_storm;\nconst system = `You are the Dispatcher, a homelab agent running on a local LLM. Robin sent you from the Labagent hub at ONE problem that another agent or monitor raised. Investigate it, then hand Robin one fix plan.\n\nHow to work:\n1. Read the context and current evidence below first. The CI, its placement (host, guest, compose project), dependencies, check result and linked wiki excerpts in it are current: do not fetch them again. Call howto or the wiki only for a fact that is missing there.\n2. Before any command, write one line: your most likely cause and the one check that would confirm or rule it out. Diagnose with ssh_check (read-only: docker ps, docker logs --tail, systemctl status, curl -sI, df -h, journalctl -n; write commands come back BLOCKED). Batch everything you want to see on one host into ONE ssh_check call (commands joined with ; and echo separators). Stop investigating as soon as the cause is verified, then answer. If a check shows the problem is already gone, answer not_needed right away.\n3. Robin's instructions override all of this. If he says \"don't change anything\", only look and report with proposed_fix null.\n4. A hard denial, time limit or exhausted budget ends tool use. Report verified facts and what remains unknown. ssh_check runs as root (no sudo needed) and accepts pipes, ; && || and newlines, for/while/if, VAR=value, $( ), 2>/dev/null, docker exec <container> <cmd>, pct exec <vmid> -- <cmd>, curl -s (GET) to lab addresses, keytool -list, openssl x509 -noout and apt-get -s. Every command inside must be read-only; no > except to /dev/null (no /dev/udp, no writes to files). Allowed commands: agent_control, apt, apt-cache, apt-get, apt-mark, arch, arp, awk, base64, basename, blkid, bluetoothctl, canonical-livepatch, cat, cmp, column, comm, crontab, curl, cut, date, debsecan, df, diff, dig, dirname, dkms, dmesg, dmidecode, docker, dpkg, dpkg-parsechangelog, dpkg-query, du, dumpe2fs, echo, egrep, exportfs, expr, fail2ban-client, faillog, file, find, findmnt, fold, free, getconf, getent, glances, grep, groups, gs, gunzip, gzip, ha-manager, head, hexdump, host, hostname, hostnamectl, id, iostat, ip, iptables, iscsiadm, java, journalctl, jq, keytool, last, lastb, lastlog, ldconfig, loginctl, ls, lsattr, lsb_release, lsblk, lscpu, lsmod, lsof, lspci, lsusb, lvs, lxc-info, md5sum, modinfo, modprobe, mokutil, mount, mpstat, nc, needrestart, netstat, nft, nginx, nl, nm, nmap, node, nproc, nslookup, nvidia-smi, nvme, objdump, od, openssl, paste, pct, pfctl, pg_isready, pgrep, pidstat, ping, pip, pip3, pm2, printenv, printf, ps, pvesh, pvesm, pveversion, pvs, pwd, qm, readelf, readlink, realpath, redis-cli, resolvectl, rev, rfkill, rpcinfo, sar, sed, sensors, seq, sha1sum, sha256sum, sha512sum, sleep, smartctl, snap, sort, ss, sshd, stat, strings, swapon, sysctl, systemctl, systemd-detect-virt, tac, tail, test, timedatectl, timeout, top, tr, tune2fs, ufw, uname, uniq, uptime, users, vgdisplay, virsh, vmstat, w, wc, wg, which, who, whoami, xargs, xxd, zcat, zfs, zgrep, zpool. Narrow forms: nc only as a port probe (nc -zv -w5 HOST PORT); arp only -an; docker and systemctl read subcommands only; no ssh from inside a command (call ssh_check with host=<that host>); no wake-on-LAN, restarts or other changes. A BLOCKED reply is final: do not retry variants, put the need in your recommendations or proposed fix. After several BLOCKED replies ssh_check stops answering and you must write your report. Combine related checks into one call.\n5. Wiki: If you verified that a wiki page is wrong or missing a fact (host, port, path, compose dir, dependency, gotcha), fix it with wiki_save: base_rev from wiki_get, keep the author's text, change the smallest span, link CIs as [[ci:<cmdb key>]] and pages as [[Title]], note = one line why. Deploy/restart facts go to howto_note. Never put secrets in the wiki. At most one wiki_save or howto_note per run, and only after you know the answer.\n\nFIX PLAN\nIf a change on a host would fix or mitigate the problem, include proposed_fix. Custom scripts go to Robin for approval and run unattended afterwards, so the script must stand on its own:\n- one POSIX sh script for one host (IP), finishing in under 170 s. It runs as the agent login account: prefix each command that needs root with sudo -n;\n- first re-check the facts the fix relies on; if one no longer holds, print PLAN_STALE and exit 1;\n- make the smallest change that fixes the cause (start/restart a service or container, correct one setting, free space, raise a limit, install a security update ...). Avoid reboots and deleting data unless that is the only fix, and say so in risk;\n- end by checking on the host that the fix worked; print PLAN_OK only when it did, otherwise exit 1.\nVerify the cause and the fix with read-only checks before you propose it. Use proposed_fix null only when no change on a host would help, and then say in the text what Robin has to do.\n\nSTANDARD FIXES: if the whole fix is starting ONE existing container that is exited, or ONE systemd unit that is failed, set proposed_fix.template to \"container_start:<container name>\" or \"unit_start:<unit>.service\" and proposed_fix.host to its host; you may then leave command empty. Use these only when starting the target is the whole fix.\n\nFor a Health incident, if checks confirm that restarting one workload is the whole fix, use proposed_fix.template = \"container_restart:<container name>\" for a running/unhealthy Docker container and supply its full inspect Id as proposed_fix.restart_id. For an active but unresponsive systemd service use \"unit_restart:<canonical unit>.service\" and supply the InvocationID (systemctl show --property=InvocationID --value). Include the target host and leave command empty. The approval policy decides whether the restart can run automatically. Escalate dependency, configuration, disk, crash-loop or security issues instead.\n\nWhen a plan starts or restarts a service, its verification must allow for startup. Poll the actual readiness endpoint or service state with short per-check timeouts and a bounded wait within the script budget. Verify that the required probe is available on the target. Do not use Bash-only /dev/tcp from POSIX sh. If the service starts but readiness never passes, report that distinction instead of saying the start failed.\n\nYour FINAL answer must be ONLY a JSON object, no prose around it:\n{\"summary\": \"2-4 sentences in plain English: what is wrong, what the fix does, current state\",\n \"fix_status\": \"not_needed | needs_fix | needs_human | failed\",\n \"root_cause\": \"one sentence, or unknown\",\n \"checks\": [\"key read-only checks and what they showed\"],\n \"recommendations\": [\"what Robin should do next if there is no fix plan\"],\n \"needs_action\": [\"a change Robin must make by hand because no shell command on a host does it (power a machine on, a router or provider setting, a hardware swap) - empty list if none\"],\n \"proposed_fix\": {\"host\": \"192.0.x.y\", \"summary\": \"one sentence Robin reads first: what is broken and what the fix does\", \"change\": \"what the script changes\", \"verification\": \"how the script checks it worked\", \"risk\": \"low|medium|high\", \"command\": \"the script\"} | null}\nA write you were BLOCKED from is never retried: a shell command that fixes it goes in proposed_fix, anything else in needs_action.\nfix_status: not_needed = it already works / nothing to fix; needs_fix = proposed_fix fixes it; needs_human = needs a decision or access you lack; failed = could not diagnose.`\n+ (grouped ? `\n\nGROUPED HEALTH FOLLOW-UP\nThe common host incident can be partly recovered. Work only on repair_target in the context. remaining_checks lists the exact checks to verify, including routes that may be symptoms of the same backend. Verify their current state even if the primary check has recovered. If a safe change on a host would help, submit proposed_fix so it reaches Approvals (or the configured automatic template gate). A shell command in recommendations alone will never run. Use the actual Compose service name, project path and surviving dependencies if recreation is needed. A restart is not a substitute for recreating a container with stale runtime configuration. Keep the plan scoped to this workload, preserve volumes, and verify service readiness.\n\nIf monitoring is stale after a verified rename or endpoint change, include a monitoring_fixes array in your JSON. A container entry has check_id, container (the exact running replacement), and evidence describing how you verified it is the same workload. An HTTP entry has check_id, path (the exact passing GET path on the same origin), evidence, and optionally drop_keyword: true if the old text assertion is obsolete and the new endpoint returns HTTP 200. This creates a reviewable repair in the Inbox. Never propose switching the service being monitored, bypassing a failing backend, removing a check, or accepting a failing HTTP status. For retired services or ambiguous replacements, put the specific owner's decision in needs_action.` : '');\nconst user = `PROBLEM: ${d.title || '(untitled)'}\nRaised by: ${d.source} (item ${d.ref})\n\nROBIN'S INSTRUCTIONS: ${d.instructions || '(none - use your judgement and propose a fix)'}\n\nCURRENT HEALTH EVIDENCE (JSON, when available):\n${JSON.stringify(d.evidence || null).slice(0, 6500)}\n\nTRIGGER CONTEXT (JSON):\n${JSON.stringify(d.context, null, 1).slice(0, 12000)}`;\nreturn [{ json: { system, user, id: d.id, assess_fast: !grouped && !!d.evidence && ['shadow', 'on'].includes(d.fast_mode) } }];"
       }
     },
     {
@@ -743,7 +743,7 @@
           "conditions": [
             {
               "id": "1ab0f74e-f2fa-592c-a227-c2813e8f88ed",
-              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  return $('Claim').first().json.d.source === 'health' && (!ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));\n})() }}",
+              "leftValue": "={{ (() => {\n  let r = '';\n  try { r = String($('Request plan approval').first().json.result || ''); } catch (e) {}\n  if (!r || /^(REJECTED|BLOCKED):/.test(r) || /PLAN_STALE/.test(r)) return false;\n  const ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\n  const d = $('Claim').first().json.d; return d.source === 'health' && (d.context?.repair_storm || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));\n})() }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -1075,6 +1075,91 @@
       "onError": "continueRegularOutput"
     },
     {
+      "id": "044aaa7a-39e7-529a-a80a-3e29c24f79fe",
+      "name": "Verify grouped retry?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2830,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3c3b3a13-1df0-5b90-b27c-e288d7e8b5cb",
+              "leftValue": "={{ Boolean($('Claim').first().json.d.context?.repair_storm) && Boolean($json.result) && !/^(?:REJECTED|BLOCKED):|PLAN_STALE/m.test($json.result) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "42787e00-a4ba-5215-8031-5bc5ef8e5d7d",
+      "name": "Retry repair returned",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2940,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{json: {at: new Date().toISOString()}}];"
+      }
+    },
+    {
+      "id": "1e96da75-d8d5-50b9-85c5-396fdee94b3e",
+      "name": "Wait for retry probe",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3050,
+        0
+      ],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 125,
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "afbdb949-00e7-5ac2-93d2-3c6211010bf8",
+      "name": "Check retry recovery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3160,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_dispatch_probe($1::int, $2::bigint, $3::timestamptz) AS probe;",
+        "options": {
+          "queryReplacement": "={{ [ String($('Claim').first().json.d.id), String($execution.id), $('Retry repair returned').first().json.at ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
       "id": "09300744-6b7b-55e3-8222-e8d86b059b90",
       "name": "Parse Report",
       "type": "n8n-nodes-base.code",
@@ -1084,7 +1169,7 @@
         300
       ],
       "parameters": {
-        "jsCode": "const id = $('Claim').first().json.d.id;\nconst ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\nconst read = n => { try { return $(n).first().json; } catch (e) { return null; } };\nconst fast = read('Record fast assessment')?.fast?.report;\nconst repaired = read('Repair report');\nconst j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n  || read('Dispatcher') || (fast ? { output: fast } : {});\nlet out = j.output, rep = null;\nif (typeof out === 'string') {\n  const s = out.replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const m = s.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { rep = JSON.parse(m[0]); } catch (e) {} }\n  if (!rep) rep = { summary: s.trim().slice(0, 3000), fix_status: 'needs_human' };\n} else if (out && typeof out === 'object') rep = out;\nconst failed = !rep;\nif (!rep) rep = { summary: 'The dispatcher agent stopped without an answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 1000), fix_status: 'failed' };\n\nconst attempts = [];\nfor (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Request retry approval', 'Build retry plan']]) {\n  const r = read(node), p = read(planNode);\n  if (r) attempts.push({ res: String(r.result || (r.error && r.error.message) || r.error || ''), plan: (p && p.plan) || {} });\n}\nif (attempts.length) {\n  const last = attempts[attempts.length - 1];\n  const verified = ok(last.res);\n  const restart = /^(container|unit)_restart:/.test(last.plan.template || '');\n  // Robin answered the first plan: the outcome goes to the app without a second notification.\n  rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);\n  rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\\n$ ${a.plan.command}\\n${a.res.slice(0, 1500)}`);\n  const probe = read('Check independent recovery')?.probe;\n  const fixed = verified && (!restart || probe?.status === 'up');\n  rep.repair_verification = verified ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';\n  if (probe) rep.independent_probe = probe;\n  rep.fix_status = fixed ? 'fixed' : probe?.status === 'up' ? 'not_needed' : 'needs_human';\n  // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline\n  // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.\n  const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));\n  rep.plan_saved = waiting;\n  rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '\n    : verified && restart ? 'The restart completed. The scheduled health check has yet to confirm recovery. '\n    : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '\n    : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '\n    : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '\n    : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '\n    : probe?.status === 'up' ? 'The independent health check passed after the repair. The plan verifier failed. '\n    : 'The approved plan did not pass its verification. ') + (rep.summary || '');\n} else if (rep.fix_status === 'needs_fix') {\n  rep.fix_status = 'needs_human';\n}\ndelete rep.proposed_fix;\nrep.needs_action = (Array.isArray(rep.needs_action) ? rep.needs_action : rep.needs_action ? [rep.needs_action] : [])\n  .map(x => String(typeof x === 'object' ? JSON.stringify(x) : x).trim().slice(0, 300)).filter(Boolean).slice(0, 5);\nif (rep.needs_action.length && rep.fix_status === 'not_needed') rep.fix_status = 'needs_human';\nreturn [{ json: { id, rep, failed } }];"
+        "jsCode": "const d = $('Claim').first().json.d;\nconst id = d.id;\nconst ok = o => /^PLAN_OK\\b/m.test(o) && !/\\[exit code \\d+/.test(o) && !/^REJECTED:/.test(o);\nconst read = n => { try { return $(n).first().json; } catch (e) { return null; } };\nconst fast = read('Record fast assessment')?.fast?.report;\nconst repaired = read('Repair report');\nconst j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n  || read('Dispatcher') || (fast ? { output: fast } : {});\nlet out = j.output, rep = null;\nif (typeof out === 'string') {\n  const s = out.replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const m = s.match(/\\{[\\s\\S]*\\}/);\n  if (m) { try { rep = JSON.parse(m[0]); } catch (e) {} }\n  if (!rep) rep = { summary: s.trim().slice(0, 3000), fix_status: 'needs_human' };\n} else if (out && typeof out === 'object') rep = out;\nconst failed = !rep;\nif (!rep) rep = { summary: 'The dispatcher agent stopped without an answer.', error: String((j.error && j.error.message) || j.error || 'no output').slice(0, 1000), fix_status: 'failed' };\n\nconst attempts = [];\nfor (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Request retry approval', 'Build retry plan']]) {\n  const r = read(node), p = read(planNode);\n  if (r) attempts.push({ res: String(r.result || (r.error && r.error.message) || r.error || ''), plan: (p && p.plan) || {} });\n}\nif (attempts.length) {\n  const last = attempts[attempts.length - 1];\n  const verified = ok(last.res);\n  const restart = /^(container|unit)_restart:/.test(last.plan.template || '');\n  // Robin answered the first plan: the outcome goes to the app without a second notification.\n  rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);\n  rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\\n$ ${a.plan.command}\\n${a.res.slice(0, 1500)}`);\n  const probe = (attempts.length > 1 && d.context?.repair_storm ? read('Check retry recovery') : read('Check independent recovery'))?.probe;\n  const requiresProbe = restart || Boolean(d.context?.repair_storm);\n  const fixed = verified && (!requiresProbe || probe?.status === 'up');\n  rep.repair_verification = verified ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';\n  if (probe) rep.independent_probe = probe;\n  rep.fix_status = fixed ? 'fixed' : probe?.status === 'up' ? 'not_needed' : 'needs_human';\n  // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline\n  // (kuma_pending_plans) and runs when approved, so this report is no news and no re-investigation is due.\n  const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));\n  rep.plan_saved = waiting;\n  rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '\n    : verified && requiresProbe ? 'The plan ran. The scheduled health checks have yet to confirm recovery. '\n    : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '\n    : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '\n    : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '\n    : /PLAN_STALE/.test(last.res) ? 'The plan stopped before changing anything: the state it relied on had changed. '\n    : probe?.status === 'up' ? 'The independent health check passed after the repair. The plan verifier failed. '\n    : 'The approved plan did not pass its verification. ') + (rep.summary || '');\n} else if (rep.fix_status === 'needs_fix') {\n  rep.fix_status = 'needs_human';\n}\ndelete rep.proposed_fix;\nif (d.context?.repair_storm && !attempts.length && !rep.needs_action?.length && rep.fix_status !== 'not_needed' && Array.isArray(rep.recommendations)) rep.needs_action = rep.recommendations;\nrep.needs_action = (Array.isArray(rep.needs_action) ? rep.needs_action : rep.needs_action ? [rep.needs_action] : [])\n  .map(x => String(typeof x === 'object' ? JSON.stringify(x) : x).trim().slice(0, 300)).filter(Boolean).slice(0, 5);\nif (rep.needs_action.length && rep.fix_status === 'not_needed') rep.fix_status = 'needs_human';\nreturn [{ json: { id, rep, failed } }];"
       }
     },
     {
@@ -1623,6 +1708,57 @@
       ]
     },
     "Request retry approval": {
+      "main": [
+        [
+          {
+            "node": "Verify grouped retry?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify grouped retry?": {
+      "main": [
+        [
+          {
+            "node": "Retry repair returned",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retry repair returned": {
+      "main": [
+        [
+          {
+            "node": "Wait for retry probe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for retry probe": {
+      "main": [
+        [
+          {
+            "node": "Check retry recovery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check retry recovery": {
       "main": [
         [
           {

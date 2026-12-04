@@ -68,4 +68,81 @@ BEGIN
   END IF;
 END $$;
 
+DO $$
+DECLARE
+  host text := 'server:192.0.2.35';
+  app text := 'service:192.0.2.35:photos';
+  route text := 'group:route:192.0.2.60:photos';
+  api text := 'service:192.0.2.35:scraper';
+  storm bigint; app_inc bigint; api_inc bigint; did int; r jsonb;
+BEGIN
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail)
+    VALUES (host, host || '#storm', 'correlated', 'storm', 'down', 'down') RETURNING id INTO storm;
+  INSERT INTO lab_health_check (id, entity, name, kind, spec, hash) VALUES
+    (app || '#container', app, 'container', 'container', '{}', 'test'),
+    (route || '#route', route, 'route', 'http', '{}', 'test'),
+    (api || '#web', api, 'web', 'http', '{}', 'test');
+  INSERT INTO lab_cmdb_relation (child, parent, kind, source) VALUES (route, app, 'exposed_by', 'test');
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail, suppressed_by)
+    VALUES (app, app || '#container', 'container', 'container', 'down', 'down', storm) RETURNING id INTO app_inc;
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail, suppressed_by)
+    VALUES (route, route || '#route', 'route', 'http', '502', '502', storm);
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail, suppressed_by)
+    VALUES (api, api || '#web', 'web', 'http', 'down', 'down', storm) RETURNING id INTO api_inc;
+
+  INSERT INTO lab_dispatch (source_slug, ref, status) VALUES ('health', storm::text, 'running') RETURNING id INTO did;
+  PERFORM lab_dispatch_done(did, '{"summary":"Host up","fix_status":"fixed"}', false);
+  IF (SELECT ack_at FROM lab_health_incident WHERE id = storm) IS NOT NULL THEN
+    RAISE EXCEPTION 'A partial host repair hid the open storm';
+  END IF;
+  r := lab_dispatch_create('health', storm::text, '');
+  IF r->>'run' IS DISTINCT FROM 'storm_repairs' OR r->>'queued' IS DISTINCT FROM '2' THEN
+    RAISE EXCEPTION 'Expected two workload jobs, with the route folded into its backend: %', r;
+  END IF;
+  IF (lab_dispatch_create('health', storm::text, 'Repair remaining checks.')->>'ok')::boolean THEN
+    RAISE EXCEPTION 'Repeated dispatch duplicated the repair queue';
+  END IF;
+
+  UPDATE lab_health_incident SET resolved_at = now() WHERE id IN (app_inc, api_inc);
+  PERFORM lab_fix_skip_recovered();
+  IF NOT EXISTS (SELECT 1 FROM lab_dispatch WHERE ref = api_inc::text AND status = 'skipped') THEN
+    RAISE EXCEPTION 'Recovered workload retained its queued repair';
+  END IF;
+  UPDATE lab_dispatch SET status = 'running' WHERE ref = app_inc::text RETURNING id INTO did;
+  r := lab_dispatch_start(did, '105');
+  IF r->'context'->>'repair_target' IS DISTINCT FROM app
+    OR r->'context'->'remaining_checks'->0->>'entity' IS DISTINCT FROM route THEN
+    RAISE EXCEPTION 'Claim did not refresh the failing checks after primary recovery: %', r;
+  END IF;
+  IF lab_dispatch_probe(did, 105, now())->>'status' IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 'Repair counted as recovered without an independent sample';
+  END IF;
+  INSERT INTO lab_health_state (check_id, status, checked_at, detail)
+    VALUES (route || '#route', 'up', now(), 'HTTP 200');
+  IF lab_dispatch_probe(did, 105, now())->>'status' IS DISTINCT FROM 'up' THEN
+    RAISE EXCEPTION 'Fresh route sample did not verify recovery';
+  END IF;
+
+  UPDATE lab_health_check SET spec = '{"host":"192.0.2.35","container":"photos-old","note":"Container is running"}'
+    WHERE id = app || '#container';
+  UPDATE lab_health_incident SET resolved_at = NULL WHERE id = app_inc;
+  INSERT INTO lab_dispatch (source_slug, ref, status, context, report)
+    VALUES ('health', app_inc::text, 'done', jsonb_build_object('repair_storm', storm, 'repair_target', app,
+      'remaining_checks', jsonb_build_array(jsonb_build_object('check_id', app || '#container', 'hash', 'test'))),
+      jsonb_build_object('monitoring_fixes', jsonb_build_array(
+        jsonb_build_object('check_id', app || '#container', 'container', 'photos-new', 'evidence', 'Observed running replacement'),
+        jsonb_build_object('check_id', api || '#web', 'path', '/unrelated', 'evidence', 'Outside target'))))
+  RETURNING id INTO did;
+  IF lab_dispatch_apply_monitoring(did, app || '#container', 'other')->>'ok' IS DISTINCT FROM 'false'
+    OR lab_dispatch_apply_monitoring(did, api || '#web', '/unrelated')->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Accepted a changed or out-of-scope proposal';
+  END IF;
+  r := lab_dispatch_apply_monitoring(did, app || '#container', 'photos-new');
+  IF r->>'changed' IS DISTINCT FROM '1'
+    OR (SELECT spec->>'container' FROM lab_health_check WHERE id = app || '#container') IS DISTINCT FROM 'photos-new'
+    OR lab_dispatch_apply_monitoring(did, app || '#container', 'photos-new')->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Monitoring proposal was not applied exactly once: %', r;
+  END IF;
+END $$;
+
 ROLLBACK;

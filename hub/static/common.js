@@ -873,8 +873,10 @@ function describeAttention(x) {
   }
   if (x.slug === 'health' && x.check_kind === 'storm') {   // correlated host incident (lab_health_correlate): one problem, many checks
     const [head, classes] = String(x.detail || '').split(' | ');
-    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(head)}</b>. ${esc(`${classes ? 'Together: ' + classes + '. ' : ''}One investigation covers all of them. Closes once every check passes again.`)}`,
-      buttons: [B('dispatch', 'Send agent', true), B('ci', 'Open in CMDB'), B('ack', 'Acknowledge'),
+    const followUp = x.dispatch?.status === 'done' || x.repairs?.length;
+    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(head)}</b>. ${esc(`${classes ? 'Together: ' + classes + '. ' : ''}Closes once every check recovers.`)}`,
+      buttons: [...(followUp ? [B('repair_remaining', 'Repair remaining checks', true)] : []),
+        B('dispatch', followUp ? 'Send instructions' : 'Send agent', !followUp), B('ci', 'Open in CMDB'), B('ack', 'Acknowledge'),
         B('h_snooze1', 'Snooze 1d')] };
   }
   if (x.slug === 'health') {   // native health check incident INC-H-<n> (sql/health.sql); resolves itself after 2 good checks
@@ -918,15 +920,32 @@ function inboxHTML(items) {
   if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';
   const card = (x, i) => {
     const D = describeAttention(x), busy = x.dispatch && ['queued', 'running'].includes(x.dispatch.status);
+    const repairs = x.repairs || [];
+    const repairing = repairs.some(r => ['queued', 'running'].includes(r.status));
+    const repairRows = repairs.map(r => {
+      const state = { queued: 'Queued', running: 'Investigating', approval: 'Awaiting approval',
+        failed: 'Investigation failed', skipped: 'Skipped',
+        done: { fixed: 'Verified', not_needed: 'No repair needed', needs_human: 'Needs review' }[r.fix_status] || 'Reported' }[r.status];
+      const monitoring = (r.monitoring || []).map(p => `<div>
+        <button type="button" class="btn" data-monitoring-repair="${esc(r.id)}" data-monitoring-check="${esc(p.check_id)}">Review check update</button>
+        ${esc(p.check_id)} · ${esc(p.from)} → ${esc(p.to)}${p.drop_keyword ? ' · Verify HTTP 200' : ''}
+      </div>`).join('');
+      return `<div class="small"><b>${esc(r.target)}</b> · ${esc(monitoring ? 'Check update ready' : state || r.status)}
+        ${r.exec_id && r.replay ? `<a href="#" data-replay="${esc(r.exec_id)}" data-live="${r.status === 'running' ? 1 : 0}">watch ▶</a>` : ''}
+        ${r.summary ? `<div>${esc(r.summary)}</div>` : ''}
+        ${Array.isArray(r.needs_action) ? r.needs_action.map(note => `<div>${esc(note)}</div>`).join('') : ''}
+        ${monitoring}</div>`;
+    }).join('');
     const ev = [x.detail && !['wazuh', 'scout'].includes(x.slug) ? `<div><b>Alert:</b> ${esc(short(x.detail, 400))}</div>` : '', x.root_cause ? `<div><b>Root cause (agent):</b> ${esc(x.root_cause)}</div>` : '',
       x.error ? `<div class="mono small">${esc(x.error)}</div>` : '', x.next_steps ? `<div><b>Agent's next steps:</b> ${esc(x.next_steps)}</div>` : ''].filter(Boolean).join('');
     return `<div class="ibx t-${D.tone}" data-i="${i}">
       <div class="r1">${badge(x.slug)}<b class="ttl">${esc(short(x.title, 120))}</b>${x.severity ? `<span class="tag ${/high|critical/.test(x.severity) ? 'crit' : ''}">${esc(x.severity)}</span>` : ''}${x.count > 1 && x.kind !== 'wazuh_bundle' ? `<span class="tag">${x.count} alerts</span>` : ''}${x.now_up === true ? '<span class="tag up">up again</span>' : x.now_up === false ? '<span class="tag crit">still down</span>' : ''}<span class="when">${ago(x.at)}</span></div>
       <div class="need"><span class="lbl">What's needed</span><div>${D.raw ? D.need : esc(D.need)}</div></div>
       ${dispatchLine(x)}
+      ${repairs.length ? `<details${repairing ? ' open' : ''}><summary>Workload repairs (${repairs.length})</summary><div class="evd">${repairRows}</div></details>` : ''}
       ${ev ? `<details><summary>Evidence</summary><div class="evd">${ev}</div></details>` : ''}
       ${D.hint ? `<div class="hint">${D.hint}</div>` : ''}
-      <div class="btns">${D.buttons.filter(b => b.a !== 'replay' || x.replay).map(b => `<button class="btn ${b.primary ? 'primary' : ''}" data-a="${b.a}" ${(b.a === 'dispatch' && busy || x.fixing && ['prepare_repair', 'reanalyze'].includes(b.a)) ? 'disabled' : ''}>${esc(b.label)}</button>`).join('')}</div>
+      <div class="btns">${D.buttons.filter(b => b.a !== 'replay' || x.replay).map(b => `<button class="btn ${b.primary ? 'primary' : ''}" data-a="${b.a}" ${(['dispatch', 'repair_remaining'].includes(b.a) && (busy || repairing) || x.fixing && ['prepare_repair', 'reanalyze'].includes(b.a)) ? 'disabled' : ''}>${esc(b.label)}</button>`).join('')}</div>
       ${x.kind === 'wazuh_bundle' ? `<details class="bmem"><summary>Show the ${x.count} findings</summary><div class="inbox">${items.map((m, j) => m.slug === 'wazuh' && m.bundle === x.ref && m.kind !== 'wazuh_bundle' ? card(m, j) : '').join('')}</div></details>` : ''}</div>`;
   };
   return items.map((x, i) => x.bundle && x.kind !== 'wazuh_bundle' && items.some(b => b.kind === 'wazuh_bundle' && b.ref === x.bundle) ? '' : card(x, i)).join('');
@@ -934,8 +953,25 @@ function inboxHTML(items) {
 async function dispatchOne(x, instr) {
   return act({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: instr });
 }
+function stormRepairMessage(result) {
+  const count = Number(result.queued) || 0;
+  return count ? `Queued ${count} workload repair${count === 1 ? '' : 's'}` : 'No additional workload repairs to queue';
+}
 function wireInbox(root, items) {
   root.querySelectorAll('[data-replay]').forEach(a => a.onclick = e => { e.preventDefault(); e.stopPropagation(); openTheater('dispatcher', a.dataset.replay, { live: !!a.dataset.live }); });
+  root.querySelectorAll('[data-monitoring-repair]').forEach(b => b.onclick = async () => {
+    const item = items[+b.closest('.ibx').dataset.i];
+    const repair = item.repairs.find(r => String(r.id) === b.dataset.monitoringRepair);
+    const proposal = repair?.monitoring.find(p => p.check_id === b.dataset.monitoringCheck);
+    if (!proposal) return;
+    const review = [proposal.check_id, `${proposal.from} → ${proposal.to}`,
+      proposal.drop_keyword ? 'Replace the old text assertion with HTTP 200.' : '', proposal.evidence].filter(Boolean).join('\n');
+    if (await ask('Update this health check?', review, '', 'Apply update', false, '', true) === null) return;
+    b.disabled = true;
+    const applied = await doAct({ action: 'dispatch_monitoring_apply', id: repair.id,
+      check_id: proposal.check_id, expected_change: proposal.to }, 'Check updated. Waiting for the next probe.');
+    if (!applied) b.disabled = false;
+  });
   root.querySelectorAll('.ibx').forEach(card => card.querySelectorAll(':scope > .btns button').forEach(b => b.onclick = async () => {
     const x = items[+card.dataset.i], a = b.dataset.a;
     const open = () => x.slug === 'wazuh' ? location.href = '/wazuh/#g' + x.ref : x.slug === 'kuma' ? location.href = '/kuma.html#run' + x.ref : openRun(x.slug, x.ref);
@@ -968,11 +1004,17 @@ function wireInbox(root, items) {
       return doAct({ action: 'kuma_mute', monitor: x.monitor || x.host, days: m.days, reason: m.reason }, r => `Muted ${x.monitor || x.host} ${m.days ? 'for ' + m.days + ' day' + (m.days > 1 ? 's' : '') : 'forever'}${r.changed ? ' · ' + r.changed + ' item(s) cleared' : ''}`,
         r => ({ action: 'kuma_unmute', monitor: x.monitor || x.host, ids: r.ids }));
     }
+    if (a === 'repair_remaining') {
+      b.disabled = true;
+      const queued = await doAct({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: 'Repair remaining checks.' }, stormRepairMessage);
+      if (!queued) b.disabled = false;
+      return;
+    }
     if (a === 'dispatch') {
       const t = await ask('Dispatch an agent', `The Dispatcher gets this item's full context (alert, previous agent's report, tool calls, notes) and works it over SSH: it diagnoses, fixes simple things, verifies and reports back in Agents. Dangerous commands still wait for your approval.`, 'Optional instructions, e.g. "check only, change nothing" or "restart the app container if it is unhealthy"', 'Dispatch');
       if (t === null) return;
       b.disabled = true;
-      return doAct({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: t }, r => r.run === 'queued'
+      return doAct({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: t }, r => r.run === 'storm_repairs' ? stormRepairMessage(r) : r.run === 'queued'
         ? `Queued as #${r.position || '?'} - another fix agent is working; this one starts when it finishes`
         : 'Dispatcher sent - watch it here; it reports in a few minutes');
     }

@@ -421,6 +421,7 @@ PLAN_OK_JS = r"""const ok = o => /^PLAN_OK\b/m.test(o) && !/\[exit code \d+/.tes
 PROMPT_JS = r"""
 const d = $('Claim').first().json.d;
 if (!d || !d.id) throw new Error('dispatch job not found');
+const grouped = !!d.context?.repair_storm;
 const system = `You are the Dispatcher, a homelab agent running on a local LLM. Robin sent you from the Labagent hub at ONE problem that another agent or monitor raised. Investigate it, then hand Robin one fix plan.
 
 How to work:
@@ -447,7 +448,13 @@ Your FINAL answer must be ONLY a JSON object, no prose around it:
  "needs_action": ["a change Robin must make by hand because no shell command on a host does it (power a machine on, a router or provider setting, a hardware swap) - empty list if none"],
  """ + FIX_SCHEMA + r"""}
 A write you were BLOCKED from is never retried: a shell command that fixes it goes in proposed_fix, anything else in needs_action.
-fix_status: not_needed = it already works / nothing to fix; needs_fix = proposed_fix fixes it; needs_human = needs a decision or access you lack; failed = could not diagnose.`;
+fix_status: not_needed = it already works / nothing to fix; needs_fix = proposed_fix fixes it; needs_human = needs a decision or access you lack; failed = could not diagnose.`
++ (grouped ? `
+
+GROUPED HEALTH FOLLOW-UP
+The common host incident can be partly recovered. Work only on repair_target in the context. remaining_checks lists the exact checks to verify, including routes that may be symptoms of the same backend. Verify their current state even if the primary check has recovered. If a safe change on a host would help, submit proposed_fix so it reaches Approvals (or the configured automatic template gate). A shell command in recommendations alone will never run. Use the actual Compose service name, project path and surviving dependencies if recreation is needed. A restart is not a substitute for recreating a container with stale runtime configuration. Keep the plan scoped to this workload, preserve volumes, and verify service readiness.
+
+If monitoring is stale after a verified rename or endpoint change, include a monitoring_fixes array in your JSON. A container entry has check_id, container (the exact running replacement), and evidence describing how you verified it is the same workload. An HTTP entry has check_id, path (the exact passing GET path on the same origin), evidence, and optionally drop_keyword: true if the old text assertion is obsolete and the new endpoint returns HTTP 200. This creates a reviewable repair in the Inbox. Never propose switching the service being monitored, bypassing a failing backend, removing a check, or accepting a failing HTTP status. For retired services or ambiguous replacements, put the specific owner's decision in needs_action.` : '');
 const user = `PROBLEM: ${d.title || '(untitled)'}
 Raised by: ${d.source} (item ${d.ref})
 
@@ -458,7 +465,7 @@ ${JSON.stringify(d.evidence || null).slice(0, 6500)}
 
 TRIGGER CONTEXT (JSON):
 ${JSON.stringify(d.context, null, 1).slice(0, 12000)}`;
-return [{ json: { system, user, id: d.id, assess_fast: !!d.evidence && ['shadow', 'on'].includes(d.fast_mode) } }];
+return [{ json: { system, user, id: d.id, assess_fast: !grouped && !!d.evidence && ['shadow', 'on'].includes(d.fast_mode) } }];
 """
 
 ASSESS_HEALTH_JS = FIX_PLAN_JS + "\n" + open(os.path.join(HERE, "dispatcher_health.js")).read() + r"""
@@ -572,6 +579,21 @@ D_PARSE_JS = PARSE_JS.replace(
     "const repaired = read('Repair report');\n"
     "const j = read('Dispatcher Retry') || (repaired && repaired.text ? { output: repaired.text } : null)\n"
     "  || read('Dispatcher') || (fast ? { output: fast } : {});",
+).replace(
+    "const id = $('Claim').first().json.d.id;",
+    "const d = $('Claim').first().json.d;\nconst id = d.id;",
+).replace(
+    "const probe = read('Check independent recovery')?.probe;",
+    "const probe = (attempts.length > 1 && d.context?.repair_storm ? read('Check retry recovery') : read('Check independent recovery'))?.probe;\n"
+    "  const requiresProbe = restart || Boolean(d.context?.repair_storm);",
+).replace("(!restart ||", "(!requiresProbe ||").replace(
+    "verified && restart ? 'The restart completed. The scheduled health check has yet to confirm recovery. '",
+    "verified && requiresProbe ? 'The plan ran. The scheduled health checks have yet to confirm recovery. '",
+).replace(
+    "delete rep.proposed_fix;",
+    "delete rep.proposed_fix;\n"
+    "if (d.context?.repair_storm && !attempts.length && !rep.needs_action?.length "
+    "&& rep.fix_status !== 'not_needed' && Array.isArray(rep.recommendations)) rep.needs_action = rep.recommendations;",
 )
 
 # A run that ends without the report JSON (empty output, prose, a raw <tool_call>) gets ONE repair call with no tools:
@@ -642,7 +664,7 @@ disp_nodes = [
     if_true("First plan published?", "={{ $json.published === true }}", [1490, -20]),
     approval("Request plan approval", [1400, 200]),
     if_true("Needs independent check?", FAILED_FIRST.replace("return !ok(r);",
-        "return $('Claim').first().json.d.source === 'health' && (!ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));"), [1430, 390]),
+        "const d = $('Claim').first().json.d; return d.source === 'health' && (d.context?.repair_storm || !ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));"), [1430, 390]),
     code(D, "First repair returned", "return [{json: {at: new Date().toISOString()}}];", [1460, 390]),
     node(D, "Wait for scheduled probe", "n8n-nodes-base.wait", 1.1,
          {"resume": "timeInterval", "amount": 125, "unit": "seconds"}, [1510, 460]),
@@ -657,6 +679,14 @@ disp_nodes = [
     code(D, "Build retry plan", BUILD_RETRY_JS, [2280, 100]),
     if_true("Has retry plan?", "={{ Boolean($json.plan) }}", [2500, 100]),
     approval("Request retry approval", [2720, 0]),
+    if_true("Verify grouped retry?", "={{ Boolean($('Claim').first().json.d.context?.repair_storm) && "
+        "Boolean($json.result) && !/^(?:REJECTED|BLOCKED):|PLAN_STALE/m.test($json.result) }}", [2830, 0]),
+    code(D, "Retry repair returned", "return [{json: {at: new Date().toISOString()}}];", [2940, 0]),
+    node(D, "Wait for retry probe", "n8n-nodes-base.wait", 1.1,
+         {"resume": "timeInterval", "amount": 125, "unit": "seconds"}, [3050, 0]),
+    pgq(D, "Check retry recovery", "SELECT lab_dispatch_probe($1::int, $2::bigint, $3::timestamptz) AS probe;",
+        "={{ [ String($('Claim').first().json.d.id), String($execution.id), $('Retry repair returned').first().json.at ] }}",
+        [3160, 0]),
     code(D, "Parse Report", D_PARSE_JS, [2940, 300]),
     pgq(D, "Store Report", "SELECT lab_dispatch_done($1::int, $2::jsonb, $3::boolean) AS r;",
         "={{ [ String($json.id), JSON.stringify($json.rep), String($json.failed) ] }}", [3160, 300]),
@@ -683,7 +713,11 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "Build Retry Prompt": conn("Dispatcher Retry"), "Dispatcher Retry": conn("Build retry plan"),
     "Build retry plan": conn("Has retry plan?"),
     "Has retry plan?": conn(out=[["Request retry approval"], ["Parse Report"]]),
-    "Request retry approval": conn("Parse Report"),
+    "Request retry approval": conn("Verify grouped retry?"),
+    "Verify grouped retry?": conn(out=[["Retry repair returned"], ["Parse Report"]]),
+    "Retry repair returned": conn("Wait for retry probe"),
+    "Wait for retry probe": conn("Check retry recovery"),
+    "Check retry recovery": conn("Parse Report"),
     "Parse Report": conn("Store Report"), "Store Report": conn("Next Fix Job"),
     "currentmodel (dispatcher)": {"ai_languageModel": [[LM(0)]]},
     "syndex-retry (dispatcher)": {"ai_languageModel": [[{"node": "Dispatcher Retry", "type": "ai_languageModel", "index": 0},

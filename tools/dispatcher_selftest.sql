@@ -69,6 +69,7 @@ BEGIN
   END IF;
 
   UPDATE kuma_agent_settings SET value = 'on' WHERE key = 'auto_repair';
+  UPDATE kuma_agent_settings SET value = 'true' WHERE key = 'auto_unit_start';
   UPDATE kuma_agent_settings SET value = 'ask' WHERE key = 'approval_mode';
   INSERT INTO lab_settings (key, value) VALUES ('site.site.networks', '["192.0.2.0/24"]')
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
