@@ -12,6 +12,7 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 val hasKeystore = keystoreProps.getProperty("storeFile") != null
+val unsignedRelease = findProperty("unsignedRelease") == "true"
 val defaultHubUrl = System.getenv("SYNDEX_DEFAULT_URL")?.takeIf { it.isNotBlank() } ?: "https://agents.example.net"
 val appLinkHost = requireNotNull(URI(defaultHubUrl).host) { "SYNDEX_DEFAULT_URL must have a hostname" }
 
@@ -51,7 +52,11 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = if (hasKeystore) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            signingConfig = when {
+                unsignedRelease -> null
+                hasKeystore -> signingConfigs.getByName("release")
+                else -> signingConfigs.getByName("debug")
+            }
         }
     }
 

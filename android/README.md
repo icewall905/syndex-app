@@ -76,8 +76,8 @@ In Obtainium, add `https://github.com/icewall905/syndex-app` and set **Filter re
 to `^Syndex `. Leave **Include prereleases** off. You can also download the signed APK from the
 [GitHub releases](https://github.com/icewall905/syndex-app/releases).
 
-Official builds start with `https://agents.example.net`. Enter your own hub address in Settings. CI builds and tests
-the app. Official releases are signed locally with the public distribution key and only the APK is uploaded.
+Official builds start with `https://agents.example.net`. Enter your own hub address in Settings. GitHub Actions
+builds and tests the app. Official release APKs are signed locally with the public distribution key.
 
 Syndex Inbox notifications sent through ntfy use HTTPS App Links. On a device with the matching
 signed app and verified domain, tapping a notification opens **Needs you**. Other clients can follow
@@ -125,10 +125,10 @@ Debug builds allow plain HTTP. For `tools/preview.py` on your workstation, use t
 alias and the port printed by the preview tool.
 
 Release signing uses `keystore.properties` (git-ignored) in `android/`: `storeFile`, `storePassword`, `keyAlias`,
-`keyPassword`. CI writes it from the secrets above for forks that use CI signing. For the official build, use the
-dedicated public distribution key locally. Build from the release commit with `SYNDEX_DEFAULT_URL=https://agents.example.net`,
-set `-PappVersionCode` to the commit count and `-PappVersionName` to `1.0.<commit count>`, and verify the APK with
-`apksigner verify` before attaching it to a GitHub release. Keep signing materials out of source, logs and release assets.
+`keyPassword`. CI writes it from the secrets above for forks that use CI signing. For an official release, download
+the `syndex-unsigned-release` artifact from the successful Android workflow for the release commit. Sign it with the
+dedicated public distribution key and verify the APK and certificate with `apksigner verify --print-certs` before
+attaching it to a GitHub release. Keep signing materials out of source, logs and release assets.
 
 ## Code map
 

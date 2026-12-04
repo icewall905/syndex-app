@@ -41,8 +41,22 @@ jobs:
       - name: Unit tests + debug build
         run: ./gradlew --no-daemon :app:testDebugUnitTest assembleDebug
 
-      # Every push to main touching android/ publishes android-v1.0.<commit count> with syndex-<version>.apk
-      # (commit count of the whole syndex repo: higher than the old agents-android counts, so it still updates)
+      - name: Build public APK for local signing
+        if: github.repository == 'icewall905/syndex-app' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && env.HAS_KEYSTORE != 'true'
+        run: |
+          code="$(git rev-list --count HEAD)"
+          ./gradlew --no-daemon "-PappVersionCode=$code" "-PappVersionName=1.0.$code" -PunsignedRelease=true assembleRelease
+
+      - name: Upload unsigned public APK
+        if: github.repository == 'icewall905/syndex-app' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && env.HAS_KEYSTORE != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: syndex-unsigned-release
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      # Repositories with CI signing publish android-v1.0.<commit count>.
       - name: Publish signed release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && env.HAS_KEYSTORE == 'true'
         env:
