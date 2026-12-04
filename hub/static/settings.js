@@ -8,7 +8,7 @@ const SECTIONS = {
   llm: { group: 'Agents', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it without touching n8n. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
   scout: { group: 'Agents', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
   overseer: { group: 'Agents', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
-  kuma: { group: 'Agents', title: 'Uptime responder', slug: 'kuma', lede: 'Investigates Uptime Kuma DOWN alerts. These also apply to the Dispatcher and Overseer plans, which share the approval gate.' },
+  kuma: { group: 'Agents', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
   wazuh: { group: 'Agents', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
   wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
   maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Enter times in 24-hour format (HH:MM), using Copenhagen local time. The window can cross midnight.' },
@@ -446,7 +446,7 @@ async function save(s, rowEl) {
     if (s.kind === 'list' || s.kind === 'cidrs') rowEl.querySelector('textarea').value = (r.value || []).join('\n');
     if (s.key.startsWith('scout.enabled') || s.key === 'scout.run_at') { data = await view('settings', null, true); const sec = $('#sec-scout .runbar'); if (sec) sec.outerHTML = scoutHead(false); wireRun(); }
   } catch (e) {
-    if (s.section === 'maintenance') {
+    if (s.section === 'maintenance' || s.key === 'kuma.auto_restart') {
       const input = rowEl.querySelector('input');
       if (s.kind === 'bool') {
         input.checked = s.value;

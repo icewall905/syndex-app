@@ -24,6 +24,7 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "n8n")]
 import n8nids  # noqa: E402
 from siteconf import get  # noqa: E402
+from wazuh_restart import build_restart_support  # noqa: E402
 
 SECRET_RX = re.compile(r"@@secret:([a-z0-9-]+)@@")
 WAZUH_NODES = {"Attach CVE research", "Request plan approval", "Record repair outcome", "Claim Due Snooze"}
@@ -123,8 +124,10 @@ def push(path, ids, dry, diff, forced_id=None):
     wf = json.loads(text)
     own = n8nids.WF_RX.fullmatch(wf.get("id", "") or "")
     name = own.group(1) if own else os.path.basename(path)[:-5]
-    if name == "wazuh-alert-agent" and not WAZUH_NODES.issubset(n["name"] for n in wf["nodes"]):
-        sys.exit("Wazuh workflow is missing mitigation or patch recheck nodes; publish the live copy (tools/sanitize_workflow.py --live).")
+    if name == "wazuh-alert-agent":
+        if not WAZUH_NODES.issubset(n["name"] for n in wf["nodes"]):
+            sys.exit("Wazuh workflow is missing mitigation or patch recheck nodes; publish the live copy (tools/sanitize_workflow.py --live).")
+        build_restart_support(wf)
     literal = wf.get("id") if wf.get("id") and not own else None      # a live copy carries its real id
     wid = forced_id or ids["workflows"].get(name) or literal
     if not wid and not dry:

@@ -473,6 +473,25 @@ installs seed `off`, and upgrades preserve the configured value. Set it to `on` 
 policy, pipe `node n8n/agent_fix_plan_test.js` into `psql -X -q -f -` against the Syndex database on the database
 host; every row must say `pass = t`.
 
+In **Settings → Repair approvals**, **Automatic service restarts** is off by default and independent of
+`auto_repair`. It applies to health incidents handled by the Dispatcher and to operational Wazuh findings.
+The agents can propose a single running Docker container whose healthcheck reports unhealthy, or one active
+systemd service that read-only investigation found unresponsive. The Docker template checks the container name,
+ID and health before restarting it, then waits for Docker to report healthy. The systemd template checks the
+canonical unit and invocation, refuses units with dependents tied to their stop, and verifies that a new
+invocation is active. The Dispatcher checks the monitored endpoint or workload again through its scheduled
+health check before reporting recovery.
+
+The approval gate compares the entire script against the standard template. Protected hosts, shared infrastructure,
+bulk commands and custom scripts are excluded from automatic restarts. The same target has a six-hour cooldown
+across both agents, and restarts count toward the shared six-per-hour automatic repair limit. When the setting
+is off or the limit is reached, plans go through the ordinary approval gate. Switching it off also returns
+unclaimed automatic restart approvals to the queue. **Dangerous commands → Block** blocks these plans too.
+
+For rollout, apply `sql/kuma_agent.sql` and `sql/scout.sql`, rebuild `n8n/lab_build.py`, and update the
+Dispatcher and Wazuh workflows and the Settings web assets. The Wazuh workflow receives the shared restart
+template during `tools/push_workflow.py` import.
+
 ## Wazuh vulnerability alerts without an LLM run
 
 `wazuh_ingest` calls `wazuh_vuln_shortcut` (`sql/wazuh_agent.sql`) before queueing a vulnerability-detector group

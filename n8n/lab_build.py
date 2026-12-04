@@ -361,13 +361,14 @@ WIKI_UPDATE = ("If you verified that a wiki page is wrong or missing a fact (hos
                "and pages as [[Title]], note = one line why. Deploy/restart facts go to howto_note. Never put secrets in the wiki.")
 
 FIX_PLAN_JS = open(os.path.join(HERE, "agent_fix_plan.js")).read()
+RESTART_PLAN_JS = open(os.path.join(HERE, "restart_plan.js")).read()
 # the example host list in the file (used by its test) -> this site's ssh.protected_hosts
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 from siteconf import get as site_get  # noqa: E402
 _ph = re.search(r"const TEMPLATE_PROTECTED_HOSTS = (\[[^\]]*\]);", FIX_PLAN_JS)
 FIX_PLAN_JS = FIX_PLAN_JS.replace(_ph.group(1), "[" + ", ".join(f"'{h}'" for h in site_get("ssh.protected_hosts")) + "]")
 FIX_RULES = """FIX PLAN
-If a change on a host would fix or mitigate the problem, include proposed_fix. Robin gets exactly one message: your plan, which he approves or denies. Nothing runs before he approves it, and it runs unattended afterwards, so it must stand on its own:
+If a change on a host would fix or mitigate the problem, include proposed_fix. Custom scripts go to Robin for approval and run unattended afterwards, so the script must stand on its own:
 - one POSIX sh script for one host (IP), finishing in under 170 s. It runs as the agent login account: prefix each command that needs root with sudo -n;
 - first re-check the facts the fix relies on; if one no longer holds, print PLAN_STALE and exit 1;
 - make the smallest change that fixes the cause (start/restart a service or container, correct one setting, free space, raise a limit, install a security update ...). Avoid reboots and deleting data unless that is the only fix, and say so in risk;
@@ -430,7 +431,9 @@ How to work:
 
 """ + FIX_RULES + r"""
 
-STANDARD FIXES: if the whole fix is starting ONE existing container that is exited, or ONE systemd unit that is failed, set proposed_fix.template to "container_start:<container name>" or "unit_start:<unit>.service" and proposed_fix.host to its host; you may then leave command empty. A standard fix runs straight away without waiting for Robin (one attempt per target every 6 h), so use it only when your checks showed the container exited / the unit failed and starting it is the whole fix (not when it crash-loops, its dependency is down, or config/disk is the cause).
+STANDARD FIXES: if the whole fix is starting ONE existing container that is exited, or ONE systemd unit that is failed, set proposed_fix.template to "container_start:<container name>" or "unit_start:<unit>.service" and proposed_fix.host to its host; you may then leave command empty. Use these only when starting the target is the whole fix.
+
+For a Health incident, if checks confirm that restarting one workload is the whole fix, use proposed_fix.template = "container_restart:<container name>" for a running/unhealthy Docker container and supply its full inspect Id as proposed_fix.restart_id. For an active but unresponsive systemd service use "unit_restart:<canonical unit>.service" and supply the InvocationID (systemctl show --property=InvocationID --value). Include the target host and leave command empty. The approval policy decides whether the restart can run automatically. Escalate dependency, configuration, disk, crash-loop or security issues instead.
 
 When a plan starts or restarts a service, its verification must allow for startup. Poll the actual readiness endpoint or service state with short per-check timeouts and a bounded wait within the script budget. Verify that the required probe is available on the target. Do not use Bash-only /dev/tcp from POSIX sh. If the service starts but readiness never passes, report that distinction instead of saying the start failed.
 
@@ -467,7 +470,7 @@ return [{ json: {
 } }];
 """
 
-BUILD_PLAN_JS = FIX_PLAN_JS + r"""
+BUILD_PLAN_JS = FIX_PLAN_JS + RESTART_PLAN_JS + r"""
 const d = $('Claim').first().json.d;
 if ($json.fast?.plan) return [{ json: { plan: $json.fast.plan, report: $json.fast.report } }];
 const rep = parseAgentJson($json);
@@ -475,7 +478,8 @@ const issue = rep.summary || rep.root_cause || d.title || '';
 const pf = rep.proposed_fix || {};
 const opt = { service: d.title || 'dispatch #' + d.id, issue, attempt: 1 };
 const plan = rep.fix_status === 'not_needed' ? null
-  : (pf.template && templatePlan(pf.template, { host: String(pf.host || '').trim(), service: opt.service, issue }))
+  : (d.source === 'health' && restartPlan(pf, opt))
+    || (pf.template && templatePlan(pf.template, { host: String(pf.host || '').trim(), service: opt.service, issue }))
     || agentFixPlan(pf.command ? pf : null, opt);
 return [{ json: { plan, report: rep } }];
 """
@@ -529,12 +533,14 @@ for (const [node, planNode] of [['Request plan approval', 'Build plan'], ['Reque
 }
 if (attempts.length) {
   const last = attempts[attempts.length - 1];
-  const fixed = ok(last.res);
+  const verified = ok(last.res);
+  const restart = /^(container|unit)_restart:/.test(last.plan.template || '');
   // Robin answered the first plan: the outcome goes to the app without a second notification.
   rep.plan_decided = !/^REJECTED:/.test(attempts[0].res) || /DENIED/.test(attempts[0].res);
   rep.actions_taken = attempts.map((a, i) => `Plan ${i + 1} on ${a.plan.host || '?'}:\n$ ${a.plan.command}\n${a.res.slice(0, 1500)}`);
   const probe = read('Check independent recovery')?.probe;
-  rep.repair_verification = fixed ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';
+  const fixed = verified && (!restart || probe?.status === 'up');
+  rep.repair_verification = verified ? 'passed' : /^REJECTED:|^BLOCKED:|PLAN_STALE/m.test(last.res) ? 'not_run' : 'failed';
   if (probe) rep.independent_probe = probe;
   rep.fix_status = fixed ? 'fixed' : probe?.status === 'up' ? 'not_needed' : 'needs_human';
   // Nobody answered in time, but the plan re-checks its own preconditions: it stays in Approvals with no deadline
@@ -542,6 +548,7 @@ if (attempts.length) {
   const waiting = /^REJECTED:/.test(last.res) && /within the time limit/.test(last.res) && /PLAN_STALE/.test(String(last.plan.command || ''));
   rep.plan_saved = waiting;
   rep.summary = (fixed ? 'Fixed: the approved plan ran and its own verification passed. '
+    : verified && restart ? 'The restart completed. The scheduled health check has yet to confirm recovery. '
     : waiting ? 'The fix plan waits in Approvals and runs when you approve it. '
     : /DENIED/.test(last.res) ? 'Robin denied the fix plan. '
     : /^REJECTED:/.test(last.res) ? 'The fix plan was not approved in time. '
@@ -634,7 +641,7 @@ disp_nodes = [
     if_true("First plan published?", "={{ $json.published === true }}", [1490, -20]),
     approval("Request plan approval", [1400, 200]),
     if_true("Needs independent check?", FAILED_FIRST.replace("return !ok(r);",
-        "return $('Claim').first().json.d.source === 'health' && !ok(r);"), [1430, 390]),
+        "return $('Claim').first().json.d.source === 'health' && (!ok(r) || /^(container|unit)_restart:/.test($('Build plan').first().json.plan?.template || ''));"), [1430, 390]),
     code(D, "First repair returned", "return [{json: {at: new Date().toISOString()}}];", [1460, 390]),
     node(D, "Wait for scheduled probe", "n8n-nodes-base.wait", 1.1,
          {"resume": "timeInterval", "amount": 125, "unit": "seconds"}, [1510, 460]),

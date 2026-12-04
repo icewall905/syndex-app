@@ -398,6 +398,39 @@ CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE s
 -- waiting for Robin when auto_repair = 'on'. The script must equal the template text rebuilt here; protected targets
 -- never qualify; one automatic attempt per host+script every 6 h and at most 6 per hour overall.
 INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'off') ON CONFLICT DO NOTHING;   -- on | off
+INSERT INTO kuma_agent_settings VALUES ('auto_restart', 'false') ON CONFLICT DO NOTHING;
+
+-- Match the whole script emitted by n8n/restart_plan.js before approving any restart.
+CREATE OR REPLACE FUNCTION kuma_restart_policy(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE n text; target_id text;
+  protected_name constant text := '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)';
+BEGIN
+  IF (SELECT value FROM kuma_agent_settings WHERE key = 'auto_restart') IS DISTINCT FROM 'true'
+     OR lab_site_addr_ok(p_host) IS DISTINCT FROM true
+     OR p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN RETURN NULL; END IF;
+  n := substring(split_part(c, E'\n', 1) FROM ' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\) \|\| \{ echo PLAN_STALE; exit 1; \}$');
+  target_id := substring(split_part(c, E'\n', 2) FROM '^\[ "\$s" = "/[a-zA-Z0-9_.-]+ ([a-f0-9]{64}) running/unhealthy" \]');
+  IF n IS NOT NULL AND target_id IS NOT NULL AND n !~* protected_name
+     AND c = concat_ws(E'\n',
+       format($cmd$s=$(sudo -n docker inspect --type container --format '{{.Name}} {{.Id}} {{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' %s) || { echo PLAN_STALE; exit 1; }$cmd$, n),
+       format($cmd$[ "$s" = "/%s %s running/unhealthy" ] || { echo PLAN_STALE; exit 1; }$cmd$, n, target_id),
+       format('sudo -n docker restart %s || exit 1', target_id),
+       format($cmd$i=0; while [ $i -lt 24 ]; do s=$(sudo -n docker inspect --type container --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' %s); [ "$s" = running/healthy ] && { echo PLAN_OK; exit 0; }; sleep 5; i=$((i+1)); done$cmd$, target_id),
+       'echo "$s"; exit 1') THEN
+    RETURN 'container_restart';
+  END IF;
+  n := substring(split_part(c, E'\n', 1) FROM '^i=\$\(systemctl show --property=InvocationID --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)');
+  target_id := substring(split_part(c, E'\n', 2) FROM '^\[ "\$i" = "([a-f0-9]{32})" \]');
+  IF n IS NOT NULL AND target_id IS NOT NULL AND target_id !~ '^0+$' AND n !~* protected_name
+     AND c = concat_ws(E'\n',
+       format($cmd$i=$(systemctl show --property=InvocationID --value %s) || { echo PLAN_STALE; exit 1; }$cmd$, n),
+       format($cmd$[ "$i" = "%s" ] && [ "$(systemctl show --property=Id --value %s)" = "%s" ] && systemctl is-active --quiet %s && d=$(systemctl show --property=BoundBy,ConsistsOf,PropagatesStopTo,RequiredBy --value %s) && [ -z "$d" ] || { echo PLAN_STALE; exit 1; }$cmd$, target_id, n, n, n, n),
+       format('sudo -n systemctl restart %s || exit 1', n),
+       format($cmd$sleep 5; n=$(systemctl show --property=InvocationID --value %s) && [ -n "$n" ] && [ "$n" != "$i" ] && systemctl is-active --quiet %s && echo PLAN_OK$cmd$, n, n)) THEN
+    RETURN 'unit_restart';
+  END IF;
+  RETURN NULL;
+END $$;
 
 CREATE OR REPLACE FUNCTION kuma_auto_policy(p_agent text, p_host text, p_command text) RETURNS text LANGUAGE plpgsql STABLE AS $$
 DECLARE n text; c text := replace(coalesce(p_command, ''), E'\r', '');
@@ -440,7 +473,7 @@ END $$;
 -- Returns {decision: wait|deny, id}. Commands the filter passes never reach this.
 CREATE OR REPLACE FUNCTION kuma_gate(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE mode text := (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode');
-        st text; i int; pol text;
+        st text; i int; pol text; restart boolean := false;
 BEGIN
   st := CASE WHEN p->>'class' = 'invalid' OR mode = 'block' THEN 'blocked' ELSE 'pending' END;
   -- Robin approved this exact repair script in advance (Inbox "Approve and run" on a plan that expired
@@ -464,13 +497,30 @@ BEGIN
   IF st = 'pending' AND p->>'class' = 'repair_plan' AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb
     AND length(p->>'command') <= 4000 THEN
     pol := kuma_auto_policy(coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'host', p->>'command');
-    IF pol IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM kuma_command WHERE note LIKE 'auto:%' AND host = p->>'host'
-                        AND md5(command) = md5(p->>'command') AND requested_at > now() - interval '6 hours')
+    IF pol IS NULL AND (p->>'agent' = 'wazuh' OR (p->>'agent' = 'dispatcher' AND EXISTS (
+      SELECT 1 FROM lab_dispatch d JOIN lab_health_incident h ON h.id::text = d.ref
+      WHERE d.exec_id = nullif(p->>'exec', '')::bigint AND d.source_slug = 'health' AND d.status = 'running'
+        AND h.resolved_at IS NULL AND h.suppressed_by IS NULL
+        AND (h.snoozed_until IS NULL OR h.snoozed_until <= now())
+    ))) THEN
+      pol := kuma_restart_policy(p->>'host', p->>'command');
+      restart := pol IS NOT NULL;
+    END IF;
+    -- Serialize grants so concurrent checks share the same cooldown and global limit.
+    IF pol IS NOT NULL THEN
+      PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+    END IF;
+    IF pol IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM kuma_command WHERE note LIKE 'auto:%' AND host = p->>'host'
+        AND requested_at > now() - interval '6 hours'
+        AND CASE WHEN restart THEN
+          split_part(note, ' ', 2) = pol AND split_part(command, E'\n', 1) = split_part(p->>'command', E'\n', 1)
+        ELSE md5(command) = md5(p->>'command') END)
        AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6 THEN
       INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)
       VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
-              p->>'command', 'repair_plan', p->>'reason', 'approved', now(), 'auto: ' || pol || ' (standard template, auto_repair on)')
+              p->>'command', 'repair_plan', p->>'reason', 'approved', now(),
+              'auto: ' || pol || CASE WHEN restart THEN ' (standard template, auto_restart on)' ELSE ' (standard template, auto_repair on)' END)
       RETURNING id INTO i;
       RETURN jsonb_build_object('decision', 'wait', 'id', i, 'status', 'approved', 'auto', pol,
         'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
@@ -485,12 +535,22 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION kuma_poll(cid int) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE c kuma_command; reply_status text;
+DECLARE c kuma_command; reply_status text; restart_setting text;
 BEGIN
   UPDATE kuma_command SET status = 'expired', decided_at = now(), note = coalesce(note, 'no decision in time')
   WHERE id = cid AND status = 'pending'
     AND requested_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
   SELECT * INTO c FROM kuma_command WHERE id = cid;
+  IF c.status = 'approved' AND c.claimed_at IS NULL
+     AND split_part(c.note, ' ', 2) IN ('unit_restart', 'container_restart')
+     AND c.note LIKE 'auto: %' THEN
+    SELECT value INTO restart_setting FROM kuma_agent_settings WHERE key = 'auto_restart' FOR SHARE;
+    IF restart_setting IS DISTINCT FROM 'true' THEN
+      UPDATE kuma_command SET status = 'pending', decided_at = NULL, note = 'Automatic service restarts switched off'
+      WHERE id = cid AND status = 'approved' AND claimed_at IS NULL RETURNING * INTO c;
+      IF NOT FOUND THEN SELECT * INTO c FROM kuma_command WHERE id = cid; END IF;
+    END IF;
+  END IF;
   reply_status := c.status;
   IF c.class = 'repair_plan' AND c.status = 'approved' THEN
     UPDATE kuma_command SET claimed_at = now()
