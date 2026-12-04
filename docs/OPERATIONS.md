@@ -590,6 +590,15 @@ and, from before Uptime Kuma was retired, Kuma outage tickets (`INC-K-<execution
 record. The correlate view combines service, server, server type, severity, source, status, date range and text
 filters. Wazuh tickets represent groups, which may contain multiple alerts.
 
+Health incidents group under a parent (`suppressed_by`): an open incident on what the CI runs on, routes to the same
+backend, a backup's PBS server. Failures with no such parent but on the same host (`lab_health_host`, routes through
+their `exposed_by` backend) are correlated: once `health_storm_min` (default 3) visible incidents open on one host
+within `health_storm_window_min` (default 30) minutes, `lab_health_correlate` opens one incident on the host
+(kind `storm`, check `correlated`, `check_id` `<host>#storm`) that carries them all. Later failures on that host join it
+while it is open. Its summary lists what the failures share (`lab_health_storm_signature`: failure classes, kinds, time
+spread). It takes the single automatic investigation, with an instruction to find the common cause on the host. It
+closes when its last child recovers; resolving it by hand resolves the children too.
+
 The incident timeline (`/cmdb.html#/timeline`) charts incidents opened per 15 minutes (1m to 1d) over a window
 (1h to 30d, or a custom UTC range), stacked by severity, with the matching tickets listed below newest first. Click a
 bar or drag across bars to zoom in; Back zooms out. It takes the register's filters and comes from

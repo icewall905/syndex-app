@@ -127,7 +127,8 @@ WITH sources AS (
   UNION ALL   -- native health checks (sql/health.sql)
 
   SELECT 'INC-H-' || i.id, 'health', i.id, i.opened_at, i.updated_at,
-         CASE WHEN i.kind = 'inventory' THEN 'Failed units / containers: ' || split_part(i.last_detail, ':', 1)
+         CASE WHEN i.kind = 'storm' THEN split_part(i.last_detail, ' | ', 1)
+              WHEN i.kind = 'inventory' THEN 'Failed units / containers: ' || split_part(i.last_detail, ':', 1)
               ELSE split_part(i.entity, ':', 3) || CASE WHEN i.entity LIKE 'server:%' THEN split_part(i.entity, ':', 2) ELSE '' END
                 || ' down (' || i.check_name || ')' END,
          lab_left(i.last_detail, 500),
@@ -333,6 +334,7 @@ BEGIN
                  FROM lab_health_hourly x WHERE x.check_id = h.check_id
                    AND x.hour >= date_trunc('hour', h.opened_at) - interval '2 hours'
                    AND x.hour <= coalesce(h.resolved_at, now()) + interval '2 hours'));
+    IF h.kind = 'storm' THEN detail := detail || jsonb_build_object('signature', lab_health_storm_signature(h.id)); END IF;
     rel := jsonb_build_object(
       'parent', (SELECT jsonb_agg(to_jsonb(i)) FROM lab_incidents i WHERE h.suppressed_by IS NOT NULL AND i.ticket = 'INC-H-' || h.suppressed_by),
       'children', (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.opened_at) FROM lab_health_incident c

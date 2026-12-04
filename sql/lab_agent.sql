@@ -143,6 +143,15 @@ CREATE OR REPLACE FUNCTION lab_health_host(e text) RETURNS text LANGUAGE plpgsql
 DECLARE p text;
 BEGIN
   IF e LIKE 'server:%' THEN RETURN e; END IF;
+  -- A Traefik route fails where its backend runs (the exposed_by server, or the host of the exposed_by service),
+  -- not where Traefik runs: a 502 on a route is a symptom of the backend host.
+  IF e LIKE 'group:route:%' THEN
+    SELECT CASE WHEN r.parent LIKE 'server:%' THEN r.parent ELSE lab_health_host(r.parent) END INTO p
+    FROM lab_cmdb_relation r
+    WHERE r.child = e AND r.kind = 'exposed_by' AND r.state = 'current' AND r.parent NOT LIKE 'group:route:%'
+    ORDER BY (r.requirement = 'required') DESC, (r.parent LIKE 'server:%') DESC, r.parent LIMIT 1;
+    IF p IS NOT NULL THEN RETURN p; END IF;
+  END IF;
   SELECT CASE WHEN r1.parent LIKE 'server:%' THEN r1.parent ELSE r2.parent END INTO p
   FROM lab_cmdb_relation r1
   LEFT JOIN lab_cmdb_relation r2 ON r2.child = r1.parent AND r2.state = 'current'
@@ -201,6 +210,7 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
               AND lab_health_host(oh.entity) = lab_health_host(h2.entity)
             ORDER BY o.id LIMIT 1) o ON true
          WHERE d2.status = 'queued' AND d2.source_slug = 'health' AND d2.instructions LIKE 'Auto:%'
+           AND h2.kind <> 'storm'   -- the correlated host incident is the one investigation for the whole group
            AND lab_health_host(h2.entity) IS NOT NULL) x
   WHERE d.id = x.did;
 $$;
@@ -651,10 +661,11 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION lab_health_alert_title(i lab_health_incident) RETURNS text LANGUAGE sql STABLE AS $$
-  SELECT coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ': ' || CASE
+  SELECT CASE WHEN i.kind = 'storm' THEN split_part(coalesce(i.last_detail, i.first_detail), ' | ', 1) ELSE   -- already '<host>: ...'
+    coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ': ' || CASE
       WHEN i.kind = 'tls' AND i.first_detail ~ 'expires .* \(-[0-9]+ days?\)' THEN 'certificate expired'
       ELSE lab_health_headline(i.entity, coalesce(i.last_detail, i.first_detail))
-    END;
+    END END;
 $$;
 
 CREATE OR REPLACE FUNCTION lab_kuma_alert_title(k kuma_agent_run) RETURNS text LANGUAGE sql IMMUTABLE AS $$
@@ -1031,6 +1042,14 @@ BEGIN
       'resolved_at', hi.resolved_at, 'other_checks_of_this_ci', lab_health_view('health_ci', hi.entity)->'checks',
       'carried_incidents', (SELECT coalesce(jsonb_agg(jsonb_build_object('ci', entity, 'check', check_name, 'detail', last_detail)), '[]')
                             FROM lab_health_incident WHERE suppressed_by = hi.id AND resolved_at IS NULL));
+    IF hi.kind = 'storm' THEN   -- correlated host incident: many checks on one host failed together
+      ctx := ctx || jsonb_build_object(
+        'correlated', 'These checks all failed on ' || hi.entity || ' within a short window. Treat them as ONE problem: '
+          || 'find the single common cause on that host (Docker daemon or its logs, a shared mount or compose root, '
+          || 'an update/auto-update tool, GPU driver/runtime, disk, a reboot) before looking at any one service, '
+          || 'and propose one plan that fixes the cause. Fixing services one by one is the fallback, not the plan.',
+        'signature', lab_health_storm_signature(hi.id));
+    END IF;
     IF hi.kind = 'inventory' THEN   -- fleet-wide sweep: the CI is only where the sweep runs, the problems are elsewhere
       ctx := ctx || jsonb_build_object(
         'fleet_wide', 'This check covers every host the discovery sweep reaches; ' || hi.entity

@@ -297,6 +297,7 @@ BEGIN
       UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), last_detail = s.detail,
         resolution = CASE WHEN muted THEN 'muted' WHEN ign THEN 'ignored' WHEN s.status = 'asleep' THEN 'stopped by Sablier' ELSE 'recovered' END
       WHERE id = open_i.id;
+      IF open_i.suppressed_by IS NOT NULL THEN PERFORM lab_health_storm_close(open_i.suppressed_by); END IF;
     ELSIF failing THEN
       IF parent_id IS NOT NULL THEN
         -- Keep the group flat when this incident was already carrying routes.
@@ -332,6 +333,11 @@ BEGIN
   END IF;
   INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail, fails, suppressed_by)
   VALUES (c.entity, c.id, c.name, c.kind, s.detail, s.detail, s.fails, parent_id) RETURNING id INTO new_id;
+  -- Many unrelated-looking failures on one host in a short window are one problem (lab_health_correlate).
+  IF parent_id IS NULL AND lab_health_storm_member(c.entity, c.name, c.kind) THEN
+    PERFORM lab_health_correlate(lab_health_host(c.entity));
+    SELECT suppressed_by INTO parent_id FROM lab_health_incident WHERE id = new_id;
+  END IF;
   IF parent_id IS NULL AND s.status = 'down' AND c.name <> 'resource-thresholds' THEN
     PERFORM lab_health_auto_dispatch(new_id);
   END IF;
@@ -367,10 +373,105 @@ BEGIN
 END $$;
 
 
+-- ---------------------------------------------------------------- correlated host incidents ("storms")
+-- When health_storm_min (default 3) visible incidents open on the same host (lab_health_host) within
+-- health_storm_window_min (default 30) minutes and no CMDB parent carries them, they are one problem: a correlated
+-- incident on the host (kind 'storm', check_id '<host>#storm', no check behind it) carries them all, takes the one
+-- automatic investigation, and closes when its last child recovers. Later failures on the host join it while it is open.
+CREATE OR REPLACE FUNCTION lab_health_storm_member(entity text, check_name text, kind text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT kind NOT IN ('certs', 'inventory', 'backup', 'storm')
+    AND check_name NOT IN ('resource-metrics', 'resource-thresholds')
+    AND entity NOT LIKE 'group:backup:%';
+$$;
+
+-- What the carried failures have in common: failure classes, kinds, time spread. Text is for people, jsonb for the agent.
+CREATE OR REPLACE FUNCTION lab_health_storm_signature(storm bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH m AS (
+    SELECT i.*, CASE
+        WHEN i.last_detail ~ '0001-01-01' THEN 'containers never started (Created)'
+        WHEN i.last_detail ~* 'does not exist' THEN 'containers missing'
+        WHEN i.last_detail ~* 'container (stopped|exited)|crashed|restart' THEN 'containers stopped or crashing'
+        WHEN i.last_detail ~ 'HTTP 50[234]' THEN 'proxy gets no answer from the backend (502/503/504)'
+        WHEN i.last_detail ~* 'nothing is listening|connection refused' THEN 'nothing listening on the port'
+        WHEN i.last_detail ~* 'unreachable|timed out|timeout' THEN 'unreachable or timing out'
+        WHEN i.last_detail ~* 'is not running|failed unit|inactive' THEN 'systemd units not running'
+        ELSE 'other failures' END AS class
+    FROM lab_health_incident i WHERE i.suppressed_by = storm AND i.resolved_at IS NULL),
+  c AS (SELECT class, count(*) AS n, jsonb_agg(DISTINCT coalesce(lab_cmdb_node(entity)->>'name', split_part(entity, ':', 3), entity)) AS cis
+        FROM m GROUP BY class)
+  SELECT jsonb_build_object(
+    'failing', (SELECT count(*) FROM m),
+    'cis', (SELECT count(DISTINCT entity) FROM m),
+    'first_opened', (SELECT min(opened_at) FROM m), 'last_opened', (SELECT max(opened_at) FROM m),
+    'spread_min', (SELECT round(extract(epoch FROM max(opened_at) - min(opened_at)) / 60) FROM m),
+    'kinds', (SELECT coalesce(jsonb_object_agg(kind, n), '{}') FROM (SELECT kind, count(*) AS n FROM m GROUP BY kind) k),
+    'classes', (SELECT coalesce(jsonb_agg(jsonb_build_object('class', class, 'count', n, 'cis', cis) ORDER BY n DESC, class), '[]') FROM c),
+    'text', (SELECT string_agg(n || ' ' || class, ', ' ORDER BY n DESC, class) FROM c));
+$$;
+
+CREATE OR REPLACE FUNCTION lab_health_storm_refresh(storm bigint) RETURNS void LANGUAGE sql AS $$
+  UPDATE lab_health_incident i SET updated_at = now(), fails = (sig->>'failing')::int,
+    last_detail = coalesce(lab_cmdb_node(i.entity)->>'name', split_part(i.entity, ':', 2)) || ': ' || (sig->>'failing')
+      || ' checks on ' || (sig->>'cis') || ' items failed within ' || (sig->>'spread_min') || ' min | ' || coalesce(sig->>'text', '')
+  FROM (SELECT lab_health_storm_signature(storm) AS sig) x
+  WHERE i.id = storm AND i.kind = 'storm' AND (sig->>'failing')::int > 0;
+$$;
+
+-- Returns the open storm incident for the host (creating it when the threshold is reached), or NULL.
+CREATE OR REPLACE FUNCTION lab_health_correlate(host text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE storm bigint; created boolean := false; members bigint[];
+        min_n int := coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_storm_min'), '')::int, 3);
+        win interval := make_interval(mins => coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_storm_window_min'), '')::int, 30));
+BEGIN
+  IF host IS NULL OR min_n < 2 THEN RETURN NULL; END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-health-storm:' || host));
+  SELECT id INTO storm FROM lab_health_incident WHERE check_id = host || '#storm' AND resolved_at IS NULL;
+  SELECT array_agg(i.id) INTO members FROM lab_health_incident i
+  WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL AND i.id IS DISTINCT FROM storm
+    AND lab_health_storm_member(i.entity, i.check_name, i.kind)
+    AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())
+    AND (storm IS NOT NULL OR i.opened_at > now() - win)
+    AND lab_health_host(i.entity) = host;
+  IF storm IS NULL THEN
+    IF coalesce(cardinality(members), 0) < min_n THEN RETURN NULL; END IF;
+    INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail, fails, opened_at)
+    VALUES (host, host || '#storm', 'correlated', 'storm', 'correlated failures', 'correlated failures', 0,
+            (SELECT min(opened_at) FROM lab_health_incident WHERE id = ANY(members)))
+    RETURNING id INTO storm;
+    created := true;
+  END IF;
+  IF members IS NOT NULL THEN
+    UPDATE lab_health_incident SET suppressed_by = storm, updated_at = now()
+    WHERE resolved_at IS NULL AND (id = ANY(members) OR suppressed_by = ANY(members));
+  END IF;
+  PERFORM lab_health_storm_refresh(storm);
+  IF created THEN
+    UPDATE lab_health_incident SET first_detail = last_detail WHERE id = storm;
+    PERFORM lab_health_auto_dispatch(storm);
+  END IF;
+  RETURN storm;
+END $$;
+
+-- A storm closes once nothing it carries is open; otherwise its summary follows the remaining children.
+CREATE OR REPLACE FUNCTION lab_health_storm_close(storm bigint) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM lab_health_incident WHERE id = storm AND kind = 'storm' AND resolved_at IS NULL) THEN RETURN; END IF;
+  IF EXISTS (SELECT 1 FROM lab_health_incident WHERE suppressed_by = storm AND resolved_at IS NULL) THEN
+    PERFORM lab_health_storm_refresh(storm);
+  ELSE
+    UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), resolution = 'all checks recovered'
+    WHERE id = storm;
+  END IF;
+END $$;
+
 -- The queue owns re-dispatch. Fresh failing checks keep their incident even after acknowledgement.
 CREATE OR REPLACE FUNCTION lab_health_dispatch_due() RETURNS void LANGUAGE plpgsql AS $$
-DECLARE candidate record;
+DECLARE candidate record; storm bigint;
 BEGIN
+  -- Sweep storms whose children closed some other way (check removed, resolved by hand, suspended).
+  FOR storm IN SELECT id FROM lab_health_incident WHERE kind = 'storm' AND resolved_at IS NULL LOOP
+    PERFORM lab_health_storm_close(storm);
+  END LOOP;
   SELECT i.id, d.count = 1 AS followup INTO candidate
   FROM lab_health_incident i
   JOIN lab_health_check c ON c.id = i.check_id AND c.enabled
@@ -679,6 +780,14 @@ BEGIN
       resolution = 'resolved by ' || coalesce(nullif(current_setting('lab.actor', true), ''), 'ui')
     WHERE id = (a->>'id')::bigint AND resolved_at IS NULL;
     GET DIAGNOSTICS n = ROW_COUNT;
+    IF n > 0 AND (SELECT kind FROM lab_health_incident WHERE id = (a->>'id')::bigint) = 'storm' THEN
+      -- A correlated host incident has no check of its own: resolving it resolves the group it carries.
+      WITH closed AS (
+        UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), ack_note = lab_left(a->>'note', 300),
+          resolution = 'resolved by ' || coalesce(nullif(current_setting('lab.actor', true), ''), 'ui') || ' (with INC-H-' || (a->>'id') || ')'
+        WHERE suppressed_by = (a->>'id')::bigint AND resolved_at IS NULL RETURNING check_id)
+      UPDATE lab_health_state SET fails = 0 WHERE check_id IN (SELECT check_id FROM closed);
+    END IF;
     UPDATE lab_health_incident SET suppressed_by = NULL WHERE suppressed_by = (a->>'id')::bigint AND resolved_at IS NULL;
     UPDATE lab_health_state SET fails = 0 WHERE n > 0 AND check_id = (SELECT check_id FROM lab_health_incident WHERE id = (a->>'id')::bigint);
     RETURN jsonb_build_object('ok', true, 'changed', n);

@@ -871,6 +871,12 @@ function describeAttention(x) {
       : { tone: 'crit', need: `${mon} is down again, and no agent looked (cooldown, or all agents busy).`, buttons: [B('dispatch', 'Send agent', true), B('mute', 'Mute'), B('ack', 'Acknowledge')] };
     return { tone: up ? 'ok' : 'warn', need: `${short(x.title, 160)}${up ? ` ${mon} is up again.` : ` ${mon} is still down.`}`, buttons: [up ? B('ack', 'Acknowledge', true) : B('dispatch', 'Send agent', true), up ? B('dispatch', 'Send agent') : B('ack', 'Acknowledge'), B('mute', 'Mute'), B('replay', 'Replay')] };
   }
+  if (x.slug === 'health' && x.check_kind === 'storm') {   // correlated host incident (lab_health_correlate): one problem, many checks
+    const [head, classes] = String(x.detail || '').split(' | ');
+    return { tone: 'crit', raw: true, need: `${incLink(x.ticket)}: <b>${esc(head)}</b>. ${esc(`${classes ? 'Together: ' + classes + '. ' : ''}One investigation covers all of them. Closes once every check passes again.`)}`,
+      buttons: [B('dispatch', 'Send agent', true), B('ci', 'Open in CMDB'), B('ack', 'Acknowledge'),
+        B('h_snooze1', 'Snooze 1d')] };
+  }
   if (x.slug === 'health') {   // native health check incident INC-H-<n> (sql/health.sql); resolves itself after 2 good checks
     const more = x.carried ? ` It also carries ${x.carried} check${x.carried > 1 ? 's' : ''} on things that run on it.` : '';
     const escalation = x.escalated_at ? ' This priority check has been failing for at least 45 minutes.' : '';
