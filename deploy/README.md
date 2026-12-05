@@ -83,6 +83,9 @@ After applying the schema, use the running hub with its Wiki model role configur
 Pass one to five explicit page revisions. The command records proposals and linked CMDB evidence separately from
 the wiki and the existing n8n review history. It also compares the verdict with an eligible historical n8n verdict
 recorded against the same revision when one is available.
+Each linked CI (up to eight) contributes its facts, operator notes, health checks, observations, current
+relations and recent incidents, redacted and capped at about 8 KB per CI. Claims the evidence does not cover count
+as unverified rather than wrong, so an "ok" verdict means nothing supplied contradicts the page.
 
 ```bash
 docker compose exec -T hub python server.py wiki-shadow network-inventory@4 backup-policy@2
