@@ -35,6 +35,23 @@ CREATE TABLE IF NOT EXISTS lab_health_suspension (
   actor text NOT NULL
 );
 
+-- One installation-wide pause for alerting. Probes and incident recovery keep running.
+CREATE TABLE IF NOT EXISTS lab_health_monitoring_pause (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  paused_until timestamptz NOT NULL,
+  changed_at timestamptz NOT NULL,
+  actor text NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION lab_health_monitoring_paused() RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM lab_health_monitoring_pause WHERE paused_until > statement_timestamp());
+$$;
+
+CREATE OR REPLACE FUNCTION lab_health_monitoring_pause_state() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce((SELECT jsonb_build_object('until', paused_until, 'changed_at', changed_at)
+    FROM lab_health_monitoring_pause), '{}');
+$$;
+
 CREATE OR REPLACE FUNCTION lab_health_owned_scope(root text) RETURNS TABLE(entity text)
 LANGUAGE sql STABLE AS $$
   WITH RECURSIVE owned(entity) AS (
@@ -249,19 +266,20 @@ $$;
 -- Open / update / resolve the check's incident after a result was stored.
 CREATE OR REPLACE FUNCTION lab_health_incident_step(c lab_health_check, s lab_health_state) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE open_i lab_health_incident; parent_id bigint; ign boolean; new_id bigint;
+        paused boolean := lab_health_monitoring_paused();
         failing boolean := lab_health_failing(c.kind, s.status); muted boolean := lab_health_muted(c.id);
 BEGIN
   SELECT * INTO open_i FROM lab_health_incident WHERE check_id = c.id AND resolved_at IS NULL;
   ign := muted OR EXISTS (SELECT 1 FROM lab_cmdb_health_ignore i WHERE i.entity = c.entity AND (i.until IS NULL OR i.until > now()));
   -- Keep the original grouping through staggered recovery. A child becomes
   -- eligible for its own alert only after its next failing observation.
-  IF NOT ign AND failing AND open_i.suppressed_by IS NOT NULL AND EXISTS (
+  IF NOT paused AND NOT ign AND failing AND open_i.suppressed_by IS NOT NULL AND EXISTS (
     SELECT 1 FROM lab_health_incident p WHERE p.id = open_i.suppressed_by AND p.resolved_at IS NOT NULL
   ) THEN
     UPDATE lab_health_incident SET suppressed_by = NULL WHERE id = open_i.id;
     open_i.suppressed_by := NULL;
   END IF;
-  IF NOT ign AND c.kind <> 'certs' AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
+  IF NOT paused AND NOT ign AND c.kind <> 'certs' AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
      AND (open_i.id IS NULL OR c.entity LIKE 'group:route:%' OR c.entity LIKE 'service:%') THEN
     -- dependency-aware: an open incident on what this CI runs on (or another check of the same CI) carries it
     SELECT i.id INTO parent_id FROM lab_health_incident i
@@ -304,7 +322,7 @@ BEGIN
         UPDATE lab_health_incident SET suppressed_by = parent_id, updated_at = now()
         WHERE resolved_at IS NULL AND (id = open_i.id OR suppressed_by = open_i.id);
       END IF;
-      IF c.spec->'critical' = 'true'::jsonb AND s.status = 'down'
+      IF NOT paused AND c.spec->'critical' = 'true'::jsonb AND s.status = 'down'
         AND s.fails >= c.fails_to_alert AND s.since <= now() - interval '45 minutes' THEN
         UPDATE lab_health_incident SET escalated_at = now()
         WHERE id = (SELECT p.id FROM lab_health_incident p
@@ -314,7 +332,7 @@ BEGIN
       END IF;
       UPDATE lab_health_incident SET last_detail = s.detail, fails = s.fails, updated_at = now(),
         escalated_at = CASE
-          WHEN s.status = 'down' AND open_i.escalated_at IS NULL AND open_i.suppressed_by IS NULL
+          WHEN NOT paused AND s.status = 'down' AND open_i.escalated_at IS NULL AND open_i.suppressed_by IS NULL
             AND parent_id IS NULL AND s.oks = 0 AND s.fails >= c.fails_to_alert
             AND s.since <= now() - CASE WHEN c.spec->'critical' = 'true'::jsonb THEN interval '45 minutes'
               -- any other outage escalates once after health_escalate_hours, so an acknowledgement is not a mute
@@ -324,7 +342,7 @@ BEGIN
     END IF;
     RETURN;
   END IF;
-  IF ign OR NOT failing OR s.fails < c.fails_to_alert THEN RETURN; END IF;
+  IF paused OR ign OR NOT failing OR s.fails < c.fails_to_alert THEN RETURN; END IF;
   -- a backup group (group:backup:<pbs>:<guest>) is carried by an open incident on its PBS server
   IF parent_id IS NULL AND c.entity LIKE 'group:backup:%' THEN
     SELECT i.id INTO parent_id FROM lab_health_incident i
@@ -504,13 +522,26 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lab_health_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0; sus text[];
-        gateway text; previous lab_health_state; observed timestamptz;
+        gateway text; previous lab_health_state; observed timestamptz; pause_minutes text; changed timestamptz;
   http_up text[] := '{}'; followups jsonb;
   touched text[] := '{}'; k text; removed jsonb; kept jsonb; lat int; iid text; nspec jsonb; bad text; backend text; route_check text;
 BEGIN
   PERFORM set_config('lab.actor', lab_left(coalesce(nullif(a->>'actor', ''), CASE WHEN op = 'health_results' THEN 'health' ELSE 'deploy' END), 60), true);
 
-  IF op IN ('health_suspend', 'health_resume', 'health_archive_item') THEN
+  IF op = 'health_monitoring_pause' THEN
+    pause_minutes := coalesce(a->>'minutes', '');
+    IF pause_minutes NOT IN ('0', '5', '15', '30', '60') THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Choose 5, 15, 30, or 60 minutes, or resume monitoring.');
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+    changed := clock_timestamp();
+    INSERT INTO lab_health_monitoring_pause (paused_until, changed_at, actor)
+    VALUES (changed + make_interval(mins => pause_minutes::int), changed,
+            lab_left(coalesce(nullif(a->>'by', ''), current_setting('lab.actor')), 60))
+    ON CONFLICT (singleton) DO UPDATE SET paused_until = EXCLUDED.paused_until,
+      changed_at = EXCLUDED.changed_at, actor = EXCLUDED.actor;
+    RETURN jsonb_build_object('ok', true, 'monitoring_pause', lab_health_monitoring_pause_state());
+  ELSIF op IN ('health_suspend', 'health_resume', 'health_archive_item') THEN
     k := a->>'entity';
     IF k IS NULL OR (NOT EXISTS (SELECT 1 FROM lab_cmdb_keys() item WHERE item=k)
       AND NOT EXISTS (SELECT 1 FROM lab_health_check WHERE entity=k)

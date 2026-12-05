@@ -268,23 +268,25 @@ $$;
 
 -- called when a fix agent finishes (and every 2 min by the hub): claim the next job if nothing is running
 CREATE OR REPLACE FUNCTION lab_fix_next() RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE q jsonb; maintenance boolean;
+DECLARE q jsonb; maintenance boolean; health_paused boolean;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
   PERFORM kuma_sweep();   -- keep run cleanup on the scheduled tick even when no Overview is open
   PERFORM lab_fix_sweep();
   IF lab_fix_busy() THEN RETURN jsonb_build_object('kind', 'none', 'why', 'busy'); END IF;
   maintenance := lab_maintenance_active();
-  IF NOT maintenance THEN PERFORM lab_health_dispatch_due(); END IF;
+  health_paused := lab_health_monitoring_paused();
+  IF NOT maintenance AND NOT health_paused THEN PERFORM lab_health_dispatch_due(); END IF;
   SELECT job INTO q FROM jsonb_array_elements(lab_fix_queue()) AS queue(job)
   WHERE NOT EXISTS (
     SELECT 1 FROM lab_dispatch d WHERE job->>'kind' = 'dispatch' AND d.id = (job->>'id')::bigint
       AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
-      AND (maintenance OR EXISTS (
+      AND (maintenance OR health_paused OR EXISTS (
         SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
           AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp()))))
   ORDER BY (job->>'position')::int LIMIT 1;
-  IF q IS NULL THEN RETURN jsonb_build_object('kind', 'none', 'why', CASE WHEN maintenance THEN 'maintenance window' ELSE 'empty' END); END IF;
+  IF q IS NULL THEN RETURN jsonb_build_object('kind', 'none', 'why', CASE WHEN maintenance THEN 'maintenance window'
+    WHEN health_paused THEN 'monitoring paused' ELSE 'empty' END); END IF;
   IF q->>'kind' = 'dispatch' THEN
     -- An Overview poll can sweep a recovered incident between selection and claim.
     UPDATE lab_dispatch d SET status = 'running', started_at = now()
@@ -837,6 +839,7 @@ BEGIN
   PERFORM lab_fix_sweep();
   SELECT jsonb_build_object(
     'generated', now(),
+    'monitoring_pause', lab_health_monitoring_pause_state(),
     'agents', (SELECT jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'kind', g.kind, 'description', g.description, 'color', g.color, 'icon', g.icon,
         'workflow_id', g.workflow_id, 'last_sync', g.last_sync, 'meta', g.meta,
@@ -952,6 +955,7 @@ END $$;
 -- Shared header data, kept read-only for page loads and polling.
 CREATE OR REPLACE FUNCTION lab_header() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object(
+    'monitoring_pause', lab_health_monitoring_pause_state(),
     'agents', (SELECT coalesce(jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'color', g.color, 'icon', g.icon,
         'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running', g.meta->'running')

@@ -280,6 +280,7 @@ function shell(current, pickCI) {
     <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden></div></div>
     <span class="live" id="live"><i></i><span id="livetxt">LIVE</span></span>
     <div class="top-actions">
+      <button class="btn sm ghost" id="monitoring-pause" type="button" aria-haspopup="dialog" hidden>Pause monitoring</button>
       <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>
       <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button>
       <a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out">⎋</a>
@@ -288,6 +289,13 @@ function shell(current, pickCI) {
   <div class="scrim" id="scrim"></div>
   <aside class="drawer" id="drawer" aria-hidden="true"><div class="dh"><h2 id="dtitle"></h2><button class="iconbtn" id="dclose" aria-label="Close details">✕</button></div><div class="db" id="dbody"></div></aside>
   <dialog id="dlg"><h3 id="dlgt"></h3><p class="small" id="dlgp"></p><textarea id="dlgi" rows="3"></textarea><div class="btnrow"><button class="btn" value="cancel" id="dlgc">Cancel</button><button class="btn" id="dlga" hidden></button><button class="btn primary" id="dlgo">OK</button></div></dialog>
+  <dialog id="monitoring-pause-dialog" aria-labelledby="monitoring-pause-title">
+    <h3 id="monitoring-pause-title">Pause monitoring</h3>
+    <p class="small">Pause new health alerts across Syndex. Checks keep running.</p>
+    <p class="small" id="monitoring-pause-until" hidden></p>
+    <div class="chips">${[5, 15, 30, 60].map(minutes => `<button class="chip" type="button" data-pause-minutes="${minutes}">${minutes} min</button>`).join('')}</div>
+    <div class="btnrow"><form method="dialog"><button class="btn">Close</button></form><button class="btn primary" type="button" data-pause-minutes="0" hidden>Resume now</button></div>
+  </dialog>
   <dialog id="mdlg"><h3 id="mdlgt">Mute</h3><p class="small">No attention items for this monitor until the mute ends. Alerts are still logged, and agents still run.</p>
     <div class="chips" id="mdur"><button class="chip" data-d="1" aria-pressed="true">1 day</button><button class="chip" data-d="7" aria-pressed="false">7 days</button><button class="chip" data-d="0" aria-pressed="false">Forever</button></div>
     <textarea id="mdlgi" rows="2" placeholder="Reason (e.g. test box, being rebuilt)"></textarea><div class="btnrow"><button class="btn" id="mdlgc">Cancel</button><button class="btn primary" id="mdlgo">Mute</button></div></dialog>
@@ -303,6 +311,7 @@ function shell(current, pickCI) {
   $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('.search-dialog').open) closeDrawer(); });
   $('#theme').onclick = () => { setTheme(themeNow().mode === 'dark' ? 'light' : 'dark'); };
+  bindMonitoringPause();
   $('#nrbtn').onclick = e => { e.stopPropagation(); const p = $('#nrpop'), open = p.hidden; p.hidden = !open; $('#nrbtn').setAttribute('aria-expanded', String(open)); };
   document.addEventListener('click', e => { if (!e.target.closest('#nowrun')) { $('#nrpop').hidden = true; $('#nrbtn').setAttribute('aria-expanded', 'false'); } });
   // who is signed in: view-only accounts get a badge; the server refuses their changes anyway
@@ -313,6 +322,7 @@ function shell(current, pickCI) {
       document.querySelector('a[href="/logout"]')?.setAttribute('title', `Sign out ${m.user}`);
       if (m.role === 'viewer') $('.top-actions').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
     }
+    showMonitoringPause();
     return m;
   });
   if (current !== 'overview') setInterval(pollNow, 15000);
@@ -324,8 +334,49 @@ function shell(current, pickCI) {
     el.className = 'live' + (LAB.failed ? ' down' : s > 60 ? ' stale' : '');
     $('#livetxt').textContent = LAB.failed ? 'OFFLINE' : LAB.last ? `LIVE · ${Math.round(s)}s` : 'LIVE';
     document.querySelectorAll('[data-count]').forEach(tick);
+    showMonitoringPause();
   }, 1000);
   return hubSearch(pickCI);
+}
+function showMonitoringPause(state) {
+  const trigger = $('#monitoring-pause');
+  if (!trigger) return;
+  if (state && (!LAB.monitoringPause?.changed_at || Date.parse(state.changed_at) >= Date.parse(LAB.monitoringPause.changed_at))) {
+    LAB.monitoringPause = state;
+  }
+  const until = Date.parse(LAB.monitoringPause?.until);
+  const minutes = Math.ceil((until - Date.now()) / 60_000);
+  const active = minutes > 0;
+  const untilText = active ? `Paused until ${clockTime(new Date(until))}` : '';
+  trigger.hidden = LAB.me?.role !== 'admin' || !LAB.monitoringPause;
+  const label = active ? `Paused · ${minutes} min` : 'Pause monitoring';
+  if (trigger.textContent !== label) trigger.textContent = label;
+  trigger.title = untilText || 'Pause new health alerts';
+  trigger.classList.toggle('is-paused', active);
+  const status = $('#monitoring-pause-until');
+  status.hidden = !active;
+  status.textContent = untilText;
+  $('#monitoring-pause-dialog [data-pause-minutes="0"]').hidden = !active;
+}
+function bindMonitoringPause() {
+  const dialog = $('#monitoring-pause-dialog');
+  const buttons = [...dialog.querySelectorAll('[data-pause-minutes]')];
+  $('#monitoring-pause').onclick = () => { showMonitoringPause(); dialog.showModal(); };
+  for (const button of buttons) button.onclick = async () => {
+    const minutes = Number(button.dataset.pauseMinutes);
+    for (const choice of buttons) choice.disabled = true;
+    try {
+      const result = await act({ action: 'health_monitoring_pause', minutes, by: LAB.me.user });
+      if (!result?.ok || !result.monitoring_pause) throw new Error(result?.error || 'Could not change the monitoring pause.');
+      showMonitoringPause(result.monitoring_pause);
+      dialog.close();
+      toast(minutes ? `Health alerts paused for ${minutes} min` : 'Monitoring resumed');
+    } catch (e) {
+      toast(e.message, { err: true });
+    } finally {
+      for (const choice of buttons) choice.disabled = false;
+    }
+  };
 }
 function hubSearch(pickCI) {
   const trigger = $('.hub-search'), dialog = $('.search-dialog');
@@ -538,6 +589,7 @@ function labEvents() {
 }
 function nowRunning(o) {
   if (!o || !$('#nrbtn')) return;
+  showMonitoringPause(o.monitoring_pause);
   LAB.agents = o.agents || LAB.agents;
   const rows = [];
   const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
