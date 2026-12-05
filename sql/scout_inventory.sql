@@ -372,9 +372,16 @@ CREATE OR REPLACE FUNCTION lab_scout_router_cmds() RETURNS jsonb LANGUAGE sql IM
     $c$echo ==WG; wg show wg0 latest-handshakes | awk '$2!=0{print substr($1,1,16),$2}'; echo ==AL; wg show wg0 allowed-ips | awk '{print substr($1,1,16),$2}'$c$);
 $f$;
 
+-- Internal rollout switch, separate from the operator's Scout Watch toggle.
+CREATE OR REPLACE FUNCTION lab_scout_watch_runtime() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (SELECT value FROM lab_settings WHERE key = 'scout.watch_runtime') = 'native'
+              THEN 'native' ELSE 'n8n' END;
+$$;
+
 CREATE OR REPLACE FUNCTION lab_scout_watch_start(tok text) RETURNS jsonb LANGUAGE plpgsql AS $$
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  IF lab_scout_watch_runtime() <> 'n8n' THEN RETURN jsonb_build_object('go', false, 'why', 'native worker owns watch'); END IF;
   IF lab_setting('scout.watch') <> 'true' THEN RETURN jsonb_build_object('go', false, 'why', 'watch is off'); END IF;
   -- the read-only guard counts commands per parent execution; old watch counters are noise
   DELETE FROM wazuh_tool_calls WHERE exec_id ~ ':(watch|scan:[0-9]+)$' AND last_at < now() - interval '1 day';
@@ -383,11 +390,17 @@ BEGIN
 END $$;
 
 -- obs = {"hosts": [{addr, mac?, hostname?, wg?, src: arp|dhcp|wg}], "errors": [...]}
-CREATE OR REPLACE FUNCTION lab_scout_watch(tok text, obs jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION lab_scout_watch_owned(tok text, obs jsonb, runtime text, run_id text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE h jsonb; r jsonb; n int := 0; nnew int := 0; nchg int := 0; newl jsonb := '[]';
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   PERFORM pg_advisory_xact_lock(hashtext('lab-scout-watch'));
+  IF runtime IS DISTINCT FROM lab_scout_watch_runtime() OR lab_setting('scout.watch') IS DISTINCT FROM 'true' THEN
+    RETURN jsonb_build_object('ok', true, 'skipped', true);
+  END IF;
+  IF runtime = 'native' AND coalesce(run_id, '') !~ '^native-watch:[a-f0-9]{32}$' THEN
+    RETURN jsonb_build_object('error', 'invalid native Scout Watch run');
+  END IF;
   PERFORM set_config('lab.actor', 'scout', true);
   -- DHCP first: its hostname rides along when the ARP row for the same MAC comes next
   FOR h IN SELECT x FROM jsonb_array_elements(coalesce(obs->'hosts', '[]')) x
@@ -401,9 +414,14 @@ BEGIN
   -- one careful scan per tick: new/changed devices at once (scout.scan_new_now), stale rescans only in the nightly window
   RETURN jsonb_build_object('ok', true, 'seen', n, 'new', newl, 'changed', nchg, 'night', lab_scout_night(),
     'scans', CASE WHEN NOT lab_maintenance_active() AND (lab_scout_night() OR lab_setting('scout.scan_new_now') = 'true')
-                  THEN lab_scout_scan_claim_inner(1, lab_scout_night(), NULL) ELSE '[]' END);
+                  THEN lab_scout_scan_claim_inner(1, lab_scout_night(), run_id) ELSE '[]' END,
+    'rate', least(50, greatest(5, coalesce(lab_setting('scout.max_rate')::int, 20))),
+    'timing', CASE WHEN lab_setting('scout.timing') = 'T2' THEN 'T2' ELSE 'T3' END);
 END $$;
 
+CREATE OR REPLACE FUNCTION lab_scout_watch(tok text, obs jsonb) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_scout_watch_owned(tok, obs, 'n8n', NULL);
+$$;
 
 -- ================================================================ careful scans
 -- the nightly window: from scout.run_at for 4 hours (Copenhagen), while the nightly run is on
@@ -540,6 +558,33 @@ BEGIN
   RETURN jsonb_build_object('ok', true, 'state', 'done', 'device_id', d.id, 'summary', summary, 'new_ports', to_jsonb(newports));
 END $$;
 
+-- The native worker uses the same inventory and scan queue as the legacy workflow.
+CREATE OR REPLACE FUNCTION lab_scout_watch_worker(tok text, payload jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE run_id text := payload->>'run_id'; sid int; router text := lab_site_text('network.router');
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  IF payload->>'action' = 'start' THEN
+    RETURN jsonb_build_object('go', lab_scout_watch_runtime() = 'native'
+      AND coalesce(lab_setting('scout.watch') = 'true', false) AND router IS NOT NULL, 'router', router);
+  END IF;
+  IF coalesce(run_id, '') !~ '^native-watch:[a-f0-9]{32}$' THEN
+    RETURN jsonb_build_object('error', 'invalid native Scout Watch run');
+  END IF;
+  IF payload->>'action' = 'ingest' THEN
+    IF router IS NULL OR router IS DISTINCT FROM payload->>'router'
+       OR jsonb_typeof(payload->'obs'->'hosts') IS DISTINCT FROM 'array' THEN
+      RETURN jsonb_build_object('error', 'invalid router observations');
+    END IF;
+    RETURN lab_scout_watch_owned(tok, payload->'obs', 'native', run_id);
+  END IF;
+  IF payload->>'action' = 'finish' THEN
+    sid := (payload->>'scan_id')::int;
+    PERFORM 1 FROM lab_scout_scan WHERE id = sid AND state = 'running' AND exec_id = run_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', true, 'skipped', true); END IF;
+    RETURN lab_scout_scan_done(tok, sid, payload->'obs');
+  END IF;
+  RETURN jsonb_build_object('error', 'unsupported Scout Watch action');
+END $$;
 
 -- ================================================================ hub views
 -- one predicate per filter; lab_scout_view counts with the same ones (devices.js F)

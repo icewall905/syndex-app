@@ -46,6 +46,7 @@ name = "worker-example"                            # its short name, as Proxmox 
 
 [jumphost]
 ssh = "root@192.0.2.29"                  # every agent SSH goes through here as agent@<host>
+# scout_worker_ip = "192.0.2.29"         # source IP as seen by the hub, if different from the SSH target
 
 [n8n]
 url = "https://n8n.example.net"          # public REST + webhook base

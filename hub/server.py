@@ -54,6 +54,7 @@ N8N = os.environ.get("N8N_BASE") or (site("n8n.url", "").rstrip("/") + "/webhook
 N8N = N8N.rstrip("/")
 DB_DSN = os.environ.get("SYNDEX_DB_DSN")
 HEALTH_WORKER_IP = os.environ.get("SYNDEX_HEALTH_WORKER_IP")
+SCOUT_WORKER_IP = site("jumphost.scout_worker_ip", "") or urllib.parse.urlsplit("ssh://" + site("jumphost.ssh", "")).hostname
 if DB_DSN:
     import psycopg
 
@@ -3203,6 +3204,31 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(503, b'{"error":"Syndex database unavailable"}')
         return self.send_json(200, out, compress=True)
 
+    def worker_scout_watch(self):
+        if not DB_DSN or not SCOUT_WORKER_IP or self.client_address[0] != SCOUT_WORKER_IP:
+            return self.send_json(404, b'{"error":"not found"}')
+        token = self.headers.get("X-Lab-Token", "").encode()
+        if not hmac.compare_digest(token, LAB_TOKEN.encode()):
+            return self.send_json(403, b'{"error":"unauthorized"}')
+        self.connection.settimeout(8)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 1_048_576:
+                return self.send_json(400, b'{"error":"bad body"}')
+            raw = self.rfile.read(size)
+            body = json.loads(raw)
+            if len(raw) != size or not isinstance(body, dict) or body.get("action") not in ("start", "ingest", "finish"):
+                return self.send_json(400, b'{"error":"bad body"}')
+            out = db_call("SELECT lab_scout_watch_worker(%s, %s::jsonb)::text",
+                          (LAB_TOKEN, json.dumps(body, ensure_ascii=False)), 10)
+        except ValueError:
+            return self.send_json(400, b'{"error":"bad body"}')
+        except TimeoutError:
+            return self.send_json(504, b'{"error":"Scout Watch request timed out"}')
+        except OSError:
+            return self.send_json(503, b'{"error":"Syndex database unavailable"}')
+        return self.send_json(200, out, compress=True)
+
     def do_GET(self):
         self.view_request_id = None
         parsed = urllib.parse.urlsplit(self.path)
@@ -3557,6 +3583,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.ingest_resource_metrics()
         if self.path == "/internal/health":
             return self.worker_health()
+        if self.path == "/internal/scout-watch":
+            return self.worker_scout_watch()
         if not self.authorized():
             return
         routes = {"/api/lab/action": ("labagent-action", {"X-Lab-Token": LAB_TOKEN}),

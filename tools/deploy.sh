@@ -12,6 +12,7 @@
 #   tools/deploy.sh src               copy sql/, collector.js, build scripts to hub src/ (reference copy only)
 #   tools/deploy.sh worker            cmdb_worker.py + health_engine.py + collectors + site config + systemd units -> worker host
 #   tools/deploy.sh topology          topology_refresh.py + collectors + site config + its timer -> jumphost
+#   tools/deploy.sh scout-watch       stage the native Scout Watch service and timer on the jumphost
 #   tools/deploy.sh health            validate site/health/checks/*.toml and make the deployed checks equal to them
 # Workflows: tools/push_workflow.py
 # real site values: when run from a repo checkout, run a rendered copy instead (tools/sitevals.py run)
@@ -192,6 +193,13 @@ case "${1:-}" in
           scp -q tools/systemd/agents-cmdb-topology.service tools/systemd/agents-cmdb-topology.timer $JUMP:/etc/systemd/system/
           ssh $JUMP "systemctl daemon-reload && systemctl enable --now agents-cmdb-topology.timer"
           echo "topology deployed to the jumphost (next run: systemctl list-timers agents-cmdb-topology.timer)";;
+  scout-watch)
+          ssh "$JUMP" 'test -s /etc/agents-cmdb.env && test -s /etc/agents-cmdb/syndex.toml &&
+            test -f /usr/local/lib/agents-cmdb/topology_refresh.py && test -x /usr/bin/nmap'
+          scp -q hub/scout_watch.py tools/scout_watch_worker.py "$JUMP:/usr/local/lib/agents-cmdb/"
+          scp -q tools/systemd/syndex-scout-watch.service tools/systemd/syndex-scout-watch.timer "$JUMP:/etc/systemd/system/"
+          ssh "$JUMP" 'systemctl daemon-reload'
+          echo "Scout Watch staged on the jumphost. Activate after switching ownership in PostgreSQL.";;
   health) python3 tools/health.py sync;;
   *) sed -n 2,11p "$0"; exit 1;;
 esac

@@ -1,0 +1,17 @@
+[Unit]
+Description=Syndex Scout Watch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+EnvironmentFile=/etc/agents-cmdb.env
+Environment=LAB_JUMP= LAB_SSH_KEY=/root/.ssh/id_rsa
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/scout_watch_worker.py
+User=root
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+Nice=10
+TimeoutStartSec=390

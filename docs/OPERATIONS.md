@@ -320,7 +320,7 @@ Workflow ids are per installation and live in `site/n8n/ids.json`; the repo refe
 | `kuma-troubleshooter` | `n8n/workflows/` (retired, keep inactive: the health checks replaced Uptime Kuma) |
 | `matrix-chat-agent` | `n8n/workflows/` |
 | `syndex-scout` | `lab_build.py` (the live copy may be newer; `--diff` first) |
-| `syndex-scout-watch` (passive 5-min watch) | `n8n/workflows/` |
+| `syndex-scout-watch` (passive 5-min watch, legacy runtime) | `n8n/workflows/` |
 | `syndex-status` | `lab_build.py` |
 | `syndex-assistant` | `lab_build.py` |
 
@@ -841,6 +841,24 @@ Agents page → hub action `scout_run` → webhook) skips that check.
    `scout_decide` (approve/dismiss). Removal is soft: `lab_cmdb_retired` hides the CI from `lab_cmdb_keys()` and
    retires its relations; the CI inspector has Restore; an answering device is restored.
    Scout reports a MAC pair only once per address, in either direction. **Expected** closes the current finding.
+
+### Native Scout Watch
+
+The optional native Scout Watch timer runs every five minutes on the configured jumphost. It reads router ARP,
+Kea leases, and WireGuard activity through the topology worker's SSH path. It posts observations directly to the
+hub's private `/internal/scout-watch` endpoint. The hub checks the jumphost source IP and worker token, then calls
+PostgreSQL directly. Scout's existing inventory rules and one-scan-per-tick policy apply. A failed scan part
+does not age out known ports. The nightly Scout and its Run now action still use the separate `syndex-scout` workflow.
+
+1. Apply `sql/scout_inventory.sql`, deploy the hub, and stage the units with `tools/deploy.sh scout-watch`.
+   A restricted hub database role needs its definer entry point for `lab_scout_watch_worker(text, jsonb)`.
+   Run `syndex-scout-watch.service` once and check for `standby` in the jumphost journal.
+2. Set `lab_settings['scout.watch_runtime']` to `native` in a transaction holding
+   `pg_advisory_xact_lock(hashtext('lab-scout-watch'))`. Let any scan already claimed by the old watch finish
+   before starting the timer. Verify a native tick in `journalctl -u syndex-scout-watch.service`, then unpublish
+   the legacy workflow. Settings → Scout → **Watch the router** controls polling in either runtime.
+3. To roll back, disable the timer and let its current service finish. Republish the legacy workflow if necessary
+   and remove the runtime row under the same advisory lock. Check the next scheduled legacy execution.
 
 ## Wiki and the wiki agent
 
