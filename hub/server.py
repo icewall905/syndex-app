@@ -3523,7 +3523,7 @@ def wiki_shadow_cli(args):
     failures = False
     for spec in dict.fromkeys(options.pages):
         slug, rev = spec.split("@")
-        result = run_wiki_shadow(lab_act, lab_view, lambda messages: local_agent_completion("wiki", messages, 120),
+        result = run_wiki_shadow(lab_act, lab_view, lambda messages: local_agent_completion("wiki", messages, 300),
                                  slug, int(rev))
         print(json.dumps(result, ensure_ascii=False), flush=True)
         failures |= "error" in result or result.get("state") not in ("ok", "flagged", "proposed")
