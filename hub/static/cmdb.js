@@ -1498,24 +1498,28 @@ function cmRing(pct) {
     <text x="60" y="62" text-anchor="middle">${pct}%</text><text class="lbl" x="60" y="80" text-anchor="middle">CONFIDENCE</text></svg>`;
 }
 CM.views.quality = async (el, params) => {
-  let p = { ...params }, timer, rev = null;
-  const s = await cmSummary();
-  const e = s.edges, conf = e.total ? Math.round(100 * e.verified_fresh / e.total) : 0;
-  const queued = s.jobs.by_status?.queued || 0, oldestQ = s.jobs.oldest_queued ? Date.now() - Date.parse(s.jobs.oldest_queued) : 0;
-  const refreshAge = s.refresh?.finished_at ? Date.now() - Date.parse(s.refresh.finished_at) : Infinity;
-  const hAge = s.health.last_check ? Date.now() - Date.parse(s.health.last_check) : Infinity;
+  let p = { ...params }, timer, rev = null, approvingAll = false;
   const agent = (ok, title, line, hint) => `<div class="cm-agent"><b>${cmState(ok ? 'up' : 'stale', '')}${esc(title)}</b><small>${line}</small>${!ok && hint ? `<small style="color:var(--ink-2)">${hint}</small>` : ''}</div>`;
-  el.innerHTML = `<div class="cm-pad" style="max-width:none">
-    <div class="cm-card"><div class="cm-score">${cmRing(conf)}<div style="display:grid;gap:12px">
+  function summaryCard(s) {
+    const e = s.edges, conf = e.total ? Math.round(100 * e.verified_fresh / e.total) : 0;
+    const queued = s.jobs.by_status?.queued || 0, oldestQ = s.jobs.oldest_queued ? Date.now() - Date.parse(s.jobs.oldest_queued) : 0;
+    const refreshAge = s.refresh?.finished_at ? Date.now() - Date.parse(s.refresh.finished_at) : Infinity;
+    const hAge = s.health.last_check ? Date.now() - Date.parse(s.health.last_check) : Infinity;
+    return `<div class="cm-score">${cmRing(conf)}<div style="display:grid;gap:12px">
       <div><b style="font-size:15px">${num(e.verified_fresh)} of ${num(e.total)} relationships are verified and were seen by discovery in the last 26 hours.</b>
         <div class="cm-muted" style="font-size:13px">${num(s.gaps.open)} open gaps on ${num(s.gaps.subjects)} items · ${num(e.proposed)} proposed and ${num(e.unverified)} probable links waiting for review · ${num((e.by_freshness?.ageing || 0) + (e.by_freshness?.stale || 0))} links not seen recently.</div></div>
       <div class="cm-agents">
         ${agent(s.refresh?.status === 'ok' && refreshAge < 26 * 3600e3, 'Topology refresh', s.refresh?.refresh_id ? `#${s.refresh.refresh_id} ${esc(s.refresh.status)} · ${esc(ago(s.refresh.finished_at || s.refresh.started_at))}` : 'never ran', 'Runs every 6 h once <span class="cm-mono">agents-cmdb-topology.timer</span> is enabled.')}
         ${agent(!queued || oldestQ < 15 * 60e3, 'Discovery worker', `${num(queued)} queued · ${num(s.jobs.by_status?.done || 0)} done · ${num(s.jobs.by_status?.failed || 0)} failed`, 'Jobs are waiting. Enable <span class="cm-mono">agents-cmdb-discover.timer</span> or run <span class="cm-mono">tools/cmdb_worker.py discover</span>.')}
         ${agent(hAge < 10 * 60e3, 'Health worker', s.health.last_check ? `last check ${esc(ago(s.health.last_check))} · ${num(s.health.configured)} checks` : 'no checks yet', 'Expected every 2 min from <span class="cm-mono">agents-cmdb-health.timer</span>.')}
-      </div></div></div></div>
+      </div></div></div>`;
+  }
+  const s = await cmSummary();
+  el.innerHTML = `<div class="cm-pad" style="max-width:none">
+    <div class="cm-card" id="cm-q-summary">${summaryCard(s)}</div>
     <div class="cm-tabs" id="cm-q-tabs">${CM_Q_TABS.map(([id, l]) => `<button data-t="${id}" aria-selected="false">${l}<span class="cnt" data-c="${id}"></span></button>`).join('')}</div>
     <div id="cm-q-body"></div></div>`;
+  const body = el.querySelector('#cm-q-body'), summary = el.querySelector('#cm-q-summary');
   el.querySelector('#cm-q-tabs').onclick = ev => { const b = ev.target.closest('[data-t]'); if (b) cmPatch({ t: b.dataset.t }); };
   const setCount = (id, n) => { const c = el.querySelector(`[data-c="${id}"]`); if (c) c.textContent = n ? num(n) : ''; };
   async function review(force) {
@@ -1528,18 +1532,48 @@ CM.views.quality = async (el, params) => {
     clearInterval(timer);
     const tab = CM_Q_TABS.some(t => t[0] === p.t) ? p.t : 'review';
     for (const b of el.querySelectorAll('#cm-q-tabs [data-t]')) b.setAttribute('aria-selected', String(b.dataset.t === tab));
-    const body = $('#cm-q-body');
     body.innerHTML = cmLoading();
-    const after = async () => { await review(true); draw(); cmBadges(); };
+    const after = async () => { await review(true); if (body.isConnected) await draw(); cmBadges(); };
     if (tab === 'review') {
       const r = await review();
-      body.innerHTML = r.proposed.length ? `<p class="cm-muted" style="margin:0 0 8px;font-size:13px">Links an agent or refresh proposed, or matched only probably (e.g. by name instead of MAC). Approving makes them count in blast radius.</p>
+      body.innerHTML = r.proposed.length ? `<div class="cm-tools" style="margin-bottom:8px">
+        <span class="cm-muted" style="font-size:13px;flex:1 1 300px">Links an agent or refresh proposed, or matched only probably (e.g. by name instead of MAC). Approving makes them count in blast radius.</span>
+        <button class="btn sm ok" type="button" id="cm-review-all">Approve all</button></div>
         <div class="cm-scroll"><table class="cm-table"><thead><tr><th>Relationship</th><th class="hide-sm">Source</th><th>State</th><th class="hide-sm">Seen</th><th></th></tr></thead><tbody>
         ${r.proposed.map(x => `<tr><td>${relLine(x)}<details><summary class="cm-muted" style="font-size:12px">evidence</summary><pre class="cm-note cm-mono" style="font-size:11px">${esc(JSON.stringify(x.evidence || {}, null, 2))}</pre></details></td>
           <td class="hide-sm">${esc(x.source)}</td><td>${cmConf(x)}</td><td class="hide-sm">${esc(ago(x.last_seen))}</td>
           <td><div class="cm-btns" style="flex-wrap:nowrap"><button class="btn sm ok" data-review="approve" data-c="${esc(x.child)}" data-p="${esc(x.parent)}" data-k="${esc(x.kind)}">Approve</button><button class="btn sm" data-review="reject" data-c="${esc(x.child)}" data-p="${esc(x.parent)}" data-k="${esc(x.kind)}">Reject</button></div></td></tr>`).join('')}</tbody></table></div>`
         : `<div class="cm-empty">${cmI('check')}<br>Nothing to review. Every current relationship is verified.</div>`;
       cmWireRel(body, after);
+      const approveAll = body.querySelector('#cm-review-all');
+      const setApproving = active => {
+        const button = body.querySelector('#cm-review-all');
+        if (!button) return;
+        button.disabled = active;
+        button.textContent = active ? 'Approving…' : 'Approve all';
+        for (const b of body.querySelectorAll('[data-review]')) b.disabled = active;
+      };
+      if (approvingAll) setApproving(true);
+      if (approveAll) approveAll.onclick = async () => {
+        const rowButtons = [...body.querySelectorAll('[data-review]')];
+        if (rowButtons.some(b => b.disabled)) return;
+        if (!confirm('Approve all pending relationships? Competing placements will stay in the review queue.')) return;
+        approvingAll = true;
+        setApproving(true);
+        try {
+          const res = await cmAct({ action: 'cmdb_rel_approve_all' });
+          const message = `Approved ${cmPlural(res.approved, 'relationship')}`;
+          toast(res.conflicts ? `${message}. ${cmPlural(res.conflicts, 'conflicting relationship')} left for individual review.` : message);
+          await Promise.all([
+            after(),
+            cmSummary().then(s => { summary.innerHTML = summaryCard(s); }),
+          ]);
+        } catch (x) { toast(x.message, { err: true }); }
+        finally {
+          approvingAll = false;
+          setApproving(false);
+        }
+      };
     } else if (tab === 'gaps') {
       const r = await review();
       const withAddr = r.gaps.filter(g => /^(198\.51\.100|192\.0\.2)\./.test(g.discovery?.target || ''));

@@ -288,11 +288,32 @@ END $$;
 CREATE OR REPLACE FUNCTION lab_cmdb_rel(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; c text := a->>'child'; p text := a->>'parent'; k text := a->>'kind';
         d jsonb := coalesce(a->'evidence','{}'::jsonb); old lab_cmdb_relation; nr lab_cmdb_relation; changed int;
+        pending record; result jsonb; approved int := 0; conflicts int := 0;
 BEGIN
   IF k IS NOT NULL AND k NOT IN ('hosted_on','runs_on','member_of','exposed_by','depends_on','uses_storage','reachable_via','resolves_to') THEN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown relationship kind');
   END IF;
-  IF op = 'cmdb_rel_add' THEN
+  IF op = 'cmdb_rel_approve_all' THEN
+    -- Keep discovery and individual reviews from changing the queue midway through this action.
+    LOCK TABLE lab_cmdb_relation IN EXCLUSIVE MODE;
+    FOR pending IN
+      SELECT child, parent, kind, count(*) OVER (PARTITION BY child, kind) AS candidates
+        FROM lab_cmdb_relation
+       WHERE state = 'proposed' OR (state = 'current' AND confidence <> 'verified')
+    LOOP
+      IF pending.kind IN ('hosted_on','runs_on','resolves_to') AND pending.candidates > 1 THEN
+        conflicts := conflicts + 1;
+        CONTINUE;
+      END IF;
+      result := lab_cmdb_rel(jsonb_build_object('action', 'cmdb_rel_review', 'decision', 'approve',
+        'child', pending.child, 'parent', pending.parent, 'kind', pending.kind));
+      IF result->>'ok' IS DISTINCT FROM 'true' THEN
+        RAISE EXCEPTION 'Bulk relationship approval failed: %', result->>'error';
+      END IF;
+      approved := approved + 1;
+    END LOOP;
+    RETURN jsonb_build_object('ok', true, 'approved', approved, 'conflicts', conflicts);
+  ELSIF op = 'cmdb_rel_add' THEN
     IF c IS NULL OR p IS NULL OR k IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'child, parent and kind are required'); END IF;
     IF c = p THEN RETURN jsonb_build_object('ok', false, 'error', 'an item cannot relate to itself'); END IF;
     IF k IN ('hosted_on','runs_on','resolves_to') AND EXISTS (SELECT FROM lab_cmdb_relation WHERE child = c AND kind = k AND state = 'current' AND parent <> p) THEN
