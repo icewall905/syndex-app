@@ -300,8 +300,11 @@ def wiki_shadow_verdict(body, evidence, completion):
         if WIKI_HEADING.findall(proposed) != WIKI_HEADING.findall(body):
             raise ValueError("Patch changes page headings")
         return "proposed", {"note": note, "patches": [span[2] for span in spans], "proposed_body": proposed}
-    except (ValueError, KeyError, TypeError):
-        return "flagged", {"note": "The model returned no safe, evidence-linked proposal."}
+    except (ValueError, KeyError, TypeError) as error:
+        reason = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) \
+            else f"{type(error).__name__}: {error}"
+        return "flagged", {"note": "The model returned no safe, evidence-linked proposal.",
+                           "rejected": trace_text(reason, 300), "response": trace_text(response_text(completion), 4000)}
 
 
 def run_wiki_shadow(action, view, complete, slug, revision):
