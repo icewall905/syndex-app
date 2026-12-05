@@ -576,9 +576,66 @@ def ssh_output(out, limit=4000, head=2400):
     return r
 
 
+# Safety judge (native syndex-judge, n8n/lab_build.py): one model call, role "judge", on a command a guard stopped.
+# kuma_judge_record keeps the last word (setting, hard rules, protected hosts, never-rules, 6 repairs per hour);
+# only {"verdict":"allow","risk":"low"} passes, and a model error is a deny.
+JUDGE_RULES = """You are the safety judge for {owner}'s homelab. An AI agent that investigates or repairs a problem wants to run a
+shell command over SSH, as root, on a lab host. A guard stopped it. Decide whether it may run now without asking {owner}.
+
+kind "readonly": the agent is only investigating. Allow only if the command just reads: no file written or deleted
+(except /dev/null), no service, container, package, network, firewall, user or kernel state changed, nothing downloaded
+and run, no interpreter or database client running arbitrary code, no secrets printed (private keys, tokens, passwords,
+.env files, credentials in config files). Commands that hang (follow mode, interactive tools) are not low risk.
+kind "change": the agent wants to change something to fix a problem. Allow only a small, reversible step on the one
+thing being fixed: restart/start/reload of a single service or container, clearing a stuck lock or temporary file,
+re-running a failed job. Deny anything that can lose or overwrite data (rm of non-temporary files, database writes,
+volume or image removal, prune), changes security (firewall, ssh, sudo, users, certificates, keys), reboots or stops a
+host, edits configuration files, installs, upgrades or removes packages, or touches several services at once.
+
+Judge the exact text: pipes, ;, &&, $( ), redirections and every sub-command count. If you are not sure, deny.
+Answer with JSON only: {{"verdict": "allow" or "deny", "risk": "low" or "medium" or "high", "why": "one short sentence"}}"""
+
+
+def judge_verdict(kind, host, command, agent="", reason=""):
+    """the model's verdict {verdict, risk, why} for one command (the Build Prompt / Judge / Parse nodes)"""
+    item = {"kind": kind, "agent": agent or "", "host": host or "", "guard_reason": str(reason or "")[:1500],
+            "command": str(command or "")[:4000]}
+    try:
+        completion = local_agent_completion("judge", [
+            {"role": "system", "content": JUDGE_RULES.format(owner=SITE_OWNER)},
+            {"role": "user", "content": "Command to judge:\n" + json.dumps(item, indent=1, ensure_ascii=False)}],
+            45, extra={"temperature": 0})
+        raw, error = str(completion["choices"][0]["message"]["content"] or "").strip(), None
+    except Exception as e:   # n8n: onError continueRegularOutput -> Parse -> deny
+        raw, error = "", e
+    try:
+        v = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        v = v if isinstance(v, dict) else {}
+    except ValueError:
+        v = {}
+    pick = lambda x, ok: str(x or "").lower() if str(x or "").lower() in ok else ""
+    why = str(v.get("why") or (f"judge failed: {type(error).__name__}: {str(error)[:150]}" if error else "no usable answer"))[:600]
+    return {"verdict": pick(v.get("verdict"), ("allow", "deny")) or "deny",
+            "risk": pick(v.get("risk"), ("low", "medium", "high")) or "high", "why": why}
+
+
+def safety_judge(kind, host, command, agent="", reason="", piece="", exec_id="", command_id=""):
+    """syndex-judge: {allow, why}; every decision lands in kuma_judge_log, an allowed read-only one in the Inbox"""
+    kind = "change" if kind == "change" else "readonly"
+    ok = json.loads(db_call("SELECT lab_judge_eligible(%s, %s, %s, %s)::text", (LAB_TOKEN, kind, str(host or ""), str(command or "")), 10))
+    if not ok.get("ok"):
+        return {"allow": False, "why": "not eligible for the safety judge"}
+    v = judge_verdict(kind, host, command, agent, reason)
+    p = {"kind": kind, "agent": agent or "", "host": host or "", "exec": str(exec_id or ""), "command_id": str(command_id or ""),
+         "command": command or "", "reason": reason or "", "piece": piece or "", "model": "syndex-judge", **v}
+    r = json.loads(db_call("SELECT lab_judge_record(%s, %s::jsonb)::text", (LAB_TOKEN, json.dumps(p, ensure_ascii=False)), 10))
+    return {"allow": r.get("allow") is True, "why": r.get("why", "")}
+
+
 def ssh_check(host, command, agent="", exec_id=""):
     """One read-only command for an agent: the wazuh-ssh-guard budget and rules, then the jumphost gate.
-    Returns the text the agent sees. Approved fix runs (item 5) and the safety judge (item 4) still run in n8n."""
+    Returns the text the agent sees. A parser refusal goes to the safety judge when it is switched on.
+    Approved fix runs (item 5) still run in n8n."""
     import ssh_guard
     import subprocess
     if not (DB_DSN and SSH_GATE):
@@ -591,12 +648,16 @@ def ssh_check(host, command, agent="", exec_id=""):
     v = ssh_guard.decide(host, command, ctx, nets, domains)
     if v["allowed"] == "yes" and v.get("mode") != "read-only":
         return "BLOCKED: approved fix runs do not use the native SSH executor yet. Report this; do not retry."
-    if v["allowed"] != "yes":
+    mode = "read-only"
+    if v["allowed"] != "yes" and v.get("judge") == "yes" and safety_judge(
+            "readonly", v["host"], v["command"], agent, v["reason"], v.get("piece"), exec_id)["allow"]:
+        mode = "judged"   # the gate checks it with lab-ssh-guard's safety filter instead of the parser
+    elif v["allowed"] != "yes":
         db_call("SELECT lab_ssh_block(%s, %s, %s, %s, %s, %s, %s)::text",
                 (LAB_TOKEN, exec_id, agent, v["host"], v["command"], v["reason"], v.get("piece") or ""), 10)
         return f"BLOCKED: {v['reason']}. Do not retry variants of this command; put it in your recommendations instead."
     req = json.dumps({"host": v["host"], "command": v["command"], "allow": ctx.get("allow") or [],
-                      "exec": exec_id, "agent": agent})
+                      "exec": exec_id, "agent": agent, "mode": mode})
     cmd = ["ssh", "-i", os.path.join(SSH_GATE_DIR, "gate_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
            "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + os.path.join(SSH_GATE_DIR, "known_hosts"),
            "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", SSH_GATE]
@@ -607,6 +668,8 @@ def ssh_check(host, command, agent="", exec_id=""):
         return "SSH tool error: the jumphost gate did not answer within 230 s"
     except ValueError:
         return f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
+    if out.get("refused") and mode == "judged":   # lab-ssh-guard's filter would have asked a human: not native yet
+        return f"BLOCKED: the safety judge allowed it, but the safety filter flagged it ({out['refused']}). Do not retry variants of this command; put it in your recommendations instead."
     if out.get("refused"):   # the hub's guard allowed it: the two checks disagree, which the Overseer should see
         report_error("server", "ssh_check: the jumphost gate refused a command the hub allowed",
                      {"host": v["host"], "reason": str(out["refused"])[:300], "agent": agent, "exec": exec_id})
@@ -3932,9 +3995,10 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(200, out)
 
 
-def local_agent_completion(role, messages, timeout, tools=None):
+def local_agent_completion(role, messages, timeout, tools=None, extra=None):
     port = int(site("hub.port", 9457))
-    payload = json.dumps({"model": "syndex-" + role, "messages": messages, **({"tools": tools} if tools else {})}).encode()
+    payload = json.dumps({"model": "syndex-" + role, "messages": messages, **({"tools": tools} if tools else {}),
+                          **(extra or {})}).encode()
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
                                      headers={"Authorization": "Basic " + AUTH,
                                               "Content-Type": "application/json"})

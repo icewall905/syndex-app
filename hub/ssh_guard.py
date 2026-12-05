@@ -9,7 +9,7 @@ decide(host, command, ctx, nmap_nets) returns the same dict the JS Guard node re
 """
 import re
 
-__all__ = ["decide", "readonly", "hard_denied", "nmap_prefixes", "LAB_DOMAINS"]
+__all__ = ["decide", "readonly", "hard_denied", "dangerous", "nmap_prefixes", "LAB_DOMAINS"]
 
 
 def J(src, flags=0):
@@ -575,3 +575,67 @@ def decide(host, command, ctx, nmap_nets, domains=LAB_DOMAINS):
     if why:
         return block(why, True)
     return {"allowed": "yes", "host": host, "command": command, "mode": "read-only"}
+
+
+# ---------------------------------------------------------------- lab-ssh-guard safety filter
+# The "Safety Check" of lab-ssh-guard (n8n/inputs/sshtool.json): catastrophic patterns only. It is the second check
+# for a command the safety judge allowed, as in n8n, and later for approved changes.
+CRITICAL = ["/", "/etc", "/var", "/usr", "/home", "/boot", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/root", "/srv",
+            "/mnt", "/media", "/proc", "/sys", "/dev", "/run"]
+DANGER = [(J(p, f), why) for p, f, why in [
+    (r"dd\s+.*of=\/dev\/[a-z]", I, "dd write to block device"),
+    (r"mkfs(\.\w+)?\s+\/dev\/", I, "Filesystem format on device"),
+    (r">\s*\/dev\/[sh]d[a-z]", I, "Redirect to block device"),
+    (r"shred\s+.*\/dev\/", I, "Shred on device"),
+    (r"wipefs\s+", I, "Wipefs command"),
+    (r"blkdiscard\s+", I, "Block discard command"),
+    (r"hdparm\s+.*--security-erase", I, "Secure erase via hdparm"),
+    (r":\(\)\s*\{.*:\|.*\}|\.\s*\/dev\/urandom", 0, "Fork bomb or resource exhaustion pattern"),
+    (r"docker\s+system\s+prune\s+(-a|--all)", I, "Docker system prune --all removes everything"),
+    (r"docker\s+volume\s+prune", I, "Docker volume prune causes mass data loss"),
+    (r"docker\s+network\s+prune", I, "Docker network prune can break connectivity"),
+    (r"docker\s+volume\s+rm\s+\$\(docker\s+volume\s+ls", I, "Mass docker volume removal"),
+    (r"DROP\s+(DATABASE|SCHEMA)\s+", I, "DROP DATABASE/SCHEMA"),
+    (r"DROP\s+ALL\s+TABLES", I, "DROP ALL TABLES"),
+    (r"TRUNCATE\s+(TABLE\s+)?\w*(user|account|data|backup|config)", I, "TRUNCATE on critical table"),
+    (r"DELETE\s+FROM\s+\w+\s*;", I, "DELETE without WHERE clause"),
+    (r"iptables\s+(-F|--flush)(?!\s+\w)", I, "Firewall flush (could lock out)"),
+    (r"ufw\s+(disable|reset)", I, "UFW disable/reset"),
+    (r"nft\s+(flush|delete)\s+ruleset", I, "nftables ruleset flush"),
+    (r"ip\s+(link|addr)\s+(del|flush)", I, "Network interface deletion"),
+    (r"systemctl\s+(mask|disable)\s+(sshd|ssh|networking|network|systemd-resolved|dbus)", I, "Mask/disable of critical system service"),
+    (r"(curl|wget).*\|\s*(sudo\s+)?(ba)?sh", I, "Piping remote content to shell"),
+    (r"chmod\s+(-R|--recursive)\s+[0-7]{3,4}\s+\/(?!opt|srv|home\/\w)", I, "Recursive chmod on system directory"),
+    (r"chown\s+(-R|--recursive)\s+\S+\s+\/(?!opt|srv|home\/\w)", I, "Recursive chown on system directory"),
+]]
+
+
+def _critical(target):
+    n = J(r"\/+$").sub("", target, count=1)
+    if n in CRITICAL:
+        return True
+    for c in CRITICAL[1:]:
+        if n == c or n.startswith(c + "/"):
+            if t(r"\/(cache|tmp|temp|logs?|build|\.cache)(\/|$)", n, I) or t(r"\/var\/lib\/(docker|containerd)\/overlay", n, I):
+                return False
+            return True
+    return False
+
+
+def dangerous(command):
+    """the reasons lab-ssh-guard's safety filter flags a command for (empty list = it would run straight away)"""
+    command = clean_command(command)
+    reasons = []
+    if t(r"rm\s+.*-[rR]", command) or t(r"rm\s+.*--recursive", command):
+        m = J(r"rm\s+(-[rRfF]+\s+)+(.+)", I).search(command)
+        for target in ([] if not m else [re.sub(r"[\"']", "", a) for a in J(r"\s+").split(m.group(2)) if not a.startswith("-")]):
+            if target in ("/", "/*"):
+                reasons.append("Recursive delete on root filesystem")
+            elif target in ("*", "./*"):
+                pass
+            elif _critical(target):
+                reasons.append(f"Recursive delete on critical path: {target}")
+        if "--no-preserve-root" in command:
+            reasons.append("Use of --no-preserve-root flag")
+    reasons += [why for rx, why in DANGER if rx.search(command)]
+    return reasons

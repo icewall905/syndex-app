@@ -36,9 +36,29 @@ calls, ctx = [], {"calls": 1, "max_calls": 25, "blocked": 0, "max_blocked": 5, "
                   "granted": False, "allows_power": False, "allow": ["systemd-analyze"], "judge_mode": "off"}
 
 
+judge = {"eligible": True, "answer": '{"verdict": "allow", "risk": "low", "why": "reads only"}', "seen": []}
+
+
 def db_call(query, params, timeout):
     calls.append((query.split("(")[0], params))
-    return json.dumps(ctx if "lab_ssh_begin" in query else {"ok": True, "blocked": 1}).encode()
+    if "lab_ssh_begin" in query:
+        return json.dumps(ctx).encode()
+    if "lab_judge_eligible" in query:
+        return json.dumps({"ok": judge["eligible"]}).encode()
+    if "lab_judge_record" in query:   # kuma_judge_record: only allow + low passes
+        p = json.loads(params[1]); judge["seen"].append(p)
+        return json.dumps({"allow": p["verdict"] == "allow" and p["risk"] == "low", "why": p["why"]}).encode()
+    return json.dumps({"ok": True, "blocked": 1}).encode()
+
+
+def completion(role, messages, timeout, tools=None, extra=None):
+    assert role == "judge" and extra == {"temperature": 0} and "Command to judge" in messages[1]["content"]
+    if judge["answer"] is None:
+        raise OSError("model down")
+    return {"choices": [{"message": {"content": judge["answer"]}}]}
+
+
+server.local_agent_completion = completion
 
 
 server.db_call = db_call
@@ -73,7 +93,29 @@ server.report_error = lambda *a, **k: errors.append(a)
 r = check("192.0.2.5", "touch /tmp/x")
 ssh_guard.decide = orig
 assert r.startswith('BLOCKED: "touch" is not on the read-only allowlist') and "(jumphost gate)" in r and errors
+# safety judge: a parser refusal with the judge on goes to the model; allow + low runs it through the gate's filter
+ctx["judge_mode"] = "readonly"
+calls.clear()
+assert check("192.0.2.5", "python3 -c 'print(6*7)'", "wazuh", "42") == "42"
+assert [c[0] for c in calls] == ["SELECT lab_ssh_begin", "SELECT lab_judge_eligible", "SELECT lab_judge_record"]
+p = judge["seen"][-1]
+assert p["kind"] == "readonly" and p["verdict"] == "allow" and p["piece"] == "python3 -c 'print(6*7)'" and p["exec"] == "42"
+# the gate's safety filter still stops what it flags, and the judge never sees hard-denied commands
+assert "safety filter flagged it" in check("192.0.2.5", "python3 -V; docker volume prune -f")
+calls.clear()
+assert check("192.0.2.5", "reboot").startswith("BLOCKED: hard-denied") and "SELECT lab_judge_eligible" not in [c[0] for c in calls]
+# deny, medium risk, garbage and a model error all block (and count)
+for answer in ('{"verdict": "deny", "risk": "low", "why": "writes"}', '{"verdict": "allow", "risk": "medium", "why": "?"}', "no json", None):
+    judge["answer"] = answer; calls.clear()
+    assert check("192.0.2.5", "python3 -V").startswith('BLOCKED: "python3"'), answer
+    assert calls[-1][0] == "SELECT lab_ssh_block"
+assert judge["seen"][-1]["why"].startswith("judge failed: OSError") and judge["seen"][-1]["verdict"] == "deny"
+judge["eligible"], judge["answer"] = False, '{"verdict": "allow", "risk": "low", "why": "x"}'
+n = len(judge["seen"])
+assert check("192.0.2.5", "python3 -V").startswith("BLOCKED") and len(judge["seen"]) == n
+ctx["judge_mode"] = "off"
+
 # approved fix runs stay on n8n until the change executor
 ctx["granted"] = True
 assert "approved fix runs" in check("192.0.2.5", "systemctl restart nginx")
-print("Native SSH executor: hub guard, budget/audit calls, gate re-check, root hosts, output format.")
+print("Native SSH executor: hub guard, budget/audit calls, safety judge, gate re-check and filter, root hosts, output format.")

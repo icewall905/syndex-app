@@ -6,7 +6,8 @@ The hub's key on the jumphost can only start this script:
 It reads one JSON request on stdin, {"host", "command", "allow": [read-only rules]}, checks the command again with
 the read-only guard (ssh_guard.py next to this file; limits are the hub's job), runs it on the host the way the n8n
 lab-ssh-guard does (agent@host with sudo -n -H sh, root@host for ssh.root_hosts, base64 wrapper, 170 s timeout) and
-prints {"code", "stdout", "stderr"} or {"refused": reason}. Every request is logged to syslog (tag syndex-ssh-gate).
+prints {"code", "stdout", "stderr"} or {"refused": reason}. With "mode": "judged" (the hub's safety judge allowed a
+command the parser refused) the check is lab-ssh-guard's safety filter and the hard rules instead. Every request is logged to syslog (tag syndex-ssh-gate).
 
 Config /etc/syndex-ssh-gate.json (tools/deploy.sh gate): {"networks": [...], "domains": [...], "root_hosts": [...]}.
 Self-test: python3 ssh_gate.py --selftest
@@ -58,6 +59,18 @@ def remote(host, command, root_hosts):
 def decide(req, conf):
     host, command = str(req.get("host") or "").strip(), req.get("command")
     allow = req.get("allow") if isinstance(req.get("allow"), list) else []
+    if req.get("mode") == "judged":
+        # the hub's safety judge allowed a command the read-only parser refused: as in n8n, the second check is
+        # lab-ssh-guard's safety filter (catastrophic patterns) plus the hard rules
+        command = ssh_guard.clean_command(command)
+        if not ssh_guard.HOST.search(host) or not command:
+            return None, "invalid host or empty command"
+        if ssh_guard.hard_denied(command):
+            return None, "hard-denied command"
+        flagged = ssh_guard.dangerous(command)
+        if flagged:
+            return None, "; ".join(flagged)
+        return {"host": host, "command": command, "mode": "judged"}, None
     verdict = ssh_guard.decide(host, command, {"allow": allow, "calls": 0, "max_calls": 1},
                                ssh_guard.nmap_prefixes(conf.get("networks", [])), conf.get("domains", []))
     if verdict["allowed"] != "yes" or verdict.get("mode") != "read-only":
@@ -80,7 +93,7 @@ def main():
     if why:
         log(f"refused from={client} host={str(req.get('host'))[:64]!r} cmd={digest} reason={why[:200]!r}")
         print(json.dumps({"refused": why})); return 0
-    log(f"run from={client} host={verdict['host']} cmd={digest} exec={str(req.get('exec', ''))[:40]!r} agent={str(req.get('agent', ''))[:40]!r}")
+    log(f"run from={client} mode={verdict.get('mode', 'read-only')} host={verdict['host']} cmd={digest} exec={str(req.get('exec', ''))[:40]!r} agent={str(req.get('agent', ''))[:40]!r}")
     try:
         p = subprocess.run(remote(verdict["host"], verdict["command"], set(conf.get("root_hosts", []))),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=200)
@@ -100,6 +113,10 @@ def selftest():
     assert decide({"host": "x;rm", "command": "uptime"}, conf)[1]
     assert decide({"host": "192.0.2.5", "command": "systemd-analyze blame", "allow": ["systemd-analyze"]}, conf)[0]
     assert decide({"host": "192.0.2.5", "command": "systemd-analyze set-log-level x", "allow": ["systemd-analyze"]}, conf)[1]
+    assert decide({"host": "192.0.2.5", "command": "python3 -V", "mode": "judged"}, conf)[0]
+    assert decide({"host": "192.0.2.5", "command": "rm -rf /etc", "mode": "judged"}, conf)[1]
+    assert decide({"host": "192.0.2.5", "command": "reboot", "mode": "judged"}, conf)[1]
+    assert decide({"host": "192.0.2.5", "command": "python3 -V"}, conf)[1]
     cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
     assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")
     assert remote("192.0.2.1", "uptime", set(conf["root_hosts"]))[-2] == "root@192.0.2.1"

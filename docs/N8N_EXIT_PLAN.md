@@ -101,7 +101,7 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 | 1 | Worker routes `/internal/labagent-view` and `/internal/labagent-action` (built; OPERATIONS "Worker transport"); repoint `discover`, `sweep`, `patch_agent`, topology timer | — | low | switch = worker env (`SYNDEX_LAB_HUB`); rollback = unset it. No LLM, no SSH. `tools/health.py` (workstation) moves later |
 | 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP (built: `wazuh_stats_reply` / `wazuh_action_reply`, needs `syndex_core` definer wrappers on a restricted hub role) | — | low | LLM follow-ups (`WAZUH_LLM_ACTIONS`: investigate, reanalyze, take_action, prepare_repair, approve_saved_plan, bulk) keep posting to the webhook until item 9; rollback = redeploy the previous hub |
 | 3 | Read-only SSH executor + guard port, design (a) (built: `hub/ssh_guard.py`, `ssh_check`, `tools/ssh_gate.py`; OPERATIONS "Native SSH executor"; no agent uses it until 6-10) | — | high | shadow: replay the guard audit log through both guards, zero differences |
-| 4 | Native safety judge | 3 | medium | shadow verdicts on logged blocked commands |
+| 4 | Native safety judge (built: `safety_judge` / `judge_verdict` in the hub, used by `ssh_check`; gate checks judged commands with the lab-ssh-guard filter; the `change` kind waits for item 5) | 3 | medium | shadow verdicts on logged blocked commands |
 | 5 | Change executor (`lab-ssh-guard`) + `templatePlan` port | 3, 4 | high | plan-text parity vectors; auto-approval stays off for the first week of native plans |
 | 6 | Scout nightly + Run now | 3 | medium | port the **live** graph; switch `scout.runtime`; Run now goes to a hub action |
 | 7 | Assistant say mode | 3, 5 | medium | make native the only mode; `ssh_change` creates plans only; remove the webhook call |
@@ -114,6 +114,22 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 
 Items 1 and 2 can start now and are independent. Items 3–5 are one track; agents 6–10 follow it in order of
 blast radius, with one agent in shadow at a time.
+
+## Status
+
+- **Done and live:** ingress (Wazuh and Matrix senders post to the hub), items 1–4. The native `ssh_check` (guard,
+  safety judge, jumphost gate) exists but no agent calls it yet: agents switch to it in items 6–10.
+- **Checks for items 3–4:** `tools/ssh_guard_test.py`, `tools/guard_shadow.py` (JS and Python guards and safety
+  filters agree on every shared case and logged command), `tools/ssh_gate.py --selftest`, `tools/ssh_exec_test.py`,
+  `node n8n/wazuh_guard_test.js`. `tools/judge_shadow.py` replays `kuma_judge_log` through the native judge (live only).
+- **Next: item 5**, the change executor. It needs approvals (`kuma_gate` / `kuma_poll` rows, phone approval), the
+  judge's `change` kind (`safety_judge("change", ..., command_id=...)` exists), the repair-plan wrapper (no outer
+  `sudo sh`, sudo shim for root hosts), `force_approval`, and a gate mode for approved commands. Until then
+  `ssh_check` answers BLOCKED for approved fix runs, and for judged commands the safety filter flags.
+- **Known gaps carried over unchanged (both guards agree):** the secrets rule does not match API-key files such as
+  `~/.n8n-api-key`; the safety filter misses `rm -fr` (flags in that order). Fix them in both places with a vector.
+- The live `wazuh-ssh-guard` in n8n is older than `n8n/wazuh_guard.js` (no read-only rules or judge flag). The native
+  port follows the repo file; n8n is not updated.
 
 ## Definition of done
 

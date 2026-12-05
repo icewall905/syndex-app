@@ -33,3 +33,16 @@ BEGIN
   PERFORM kuma_log_rejection(v_exec, coalesce(p_agent, ''), p_host, p_command, p_reason, coalesce(p_piece, ''));
   RETURN jsonb_build_object('ok', true, 'blocked', n);
 END $$;
+
+-- Safety judge (hub safety_judge, the native syndex-judge): eligibility and the recorded verdict, through
+-- kuma_judge_eligible / kuma_judge_record (sql/kuma_agent.sql), which keep the last word.
+CREATE OR REPLACE FUNCTION lab_judge_eligible(p_token text, p_kind text, p_host text, p_command text) RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT lab_token_ok(p_token) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  RETURN jsonb_build_object('ok', coalesce(kuma_judge_eligible(p_kind, p_host, p_command), false));
+END $$;
+CREATE OR REPLACE FUNCTION lab_judge_record(p_token text, p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT lab_token_ok(p_token) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  RETURN kuma_judge_record(p);
+END $$;

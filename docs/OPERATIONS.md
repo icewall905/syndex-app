@@ -148,9 +148,18 @@ the first `site.domains` entry and `ssh.root_hosts`), then `SYNDEX_SSH_GATE=agen
 recreate the hub container. The hub image needs `openssh-client` (`hub/Dockerfile`). Rollback: remove the
 `syndex-hub-gate` line from the agent's `authorized_keys`.
 
-Not yet native: the safety judge for parser refusals (exit plan item 4) and approved fix runs (item 5) - `ssh_check`
-answers BLOCKED for both. Both guards run the shared cases (`n8n/guard_vectors.json`: `tools/ssh_guard_test.py`,
-`node n8n/wazuh_guard_test.js`); `tools/guard_shadow.py [--site corpus.json]` compares them on logged commands.
+**Safety judge.** When Settings > Repair approvals > Safety judge is on, a command the parser refused goes to
+`safety_judge` (the native `syndex-judge`): `lab_judge_eligible` (setting, hard rules, protected hosts, never-rules),
+one call to the hub's model gateway as role `judge` (same rules text and JSON verdict, temperature 0, 45 s) and
+`lab_judge_record`, which logs every decision in `kuma_judge_log` and lets only `allow` + `low` through (a model
+error is a deny). An allowed command goes to the gate with `"mode": "judged"`: there, as in n8n, the second check is
+lab-ssh-guard's safety filter (`ssh_guard.dangerous`, catastrophic patterns) and the hard rules. A command that
+filter flags is answered BLOCKED (n8n would ask a human; approvals are item 5). `tools/judge_shadow.py` asks the
+native judge again about logged n8n decisions without recording anything.
+
+Not yet native: approved fix runs (exit plan item 5) - `ssh_check` answers BLOCKED. Both guards and both safety
+filters run the shared cases (`n8n/guard_vectors.json`: `tools/ssh_guard_test.py`, `node n8n/wazuh_guard_test.js`);
+`tools/guard_shadow.py [--site corpus.json]` compares them on logged commands.
 
 ### Recovery after a shared network outage
 

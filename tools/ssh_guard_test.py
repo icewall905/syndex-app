@@ -42,5 +42,7 @@ checks = [
 r = run("echo x; docker exec c sh -c 'python3 -V'", judge_mode="readonly")
 checks.append((r["piece"] == "python3 -V" and r["judge"] == "yes", f"piece/judge: {r['piece']} {r['judge']}"))
 fail += [why for good, why in checks if not good]
-print("\n".join(fail) or f"all {len(V['allow']) + len(V['block']) + len(V['rule_cases']) + len(checks)} cases pass")
+fail += [f"SHOULD FLAG: {c}" for c in V["dangerous"] if not ssh_guard.dangerous(c)]
+fail += [f"SHOULD NOT FLAG: {c} -> {ssh_guard.dangerous(c)}" for c in V["not_dangerous"] if ssh_guard.dangerous(c)]
+print("\n".join(fail) or f"all {len(V['allow']) + len(V['block']) + len(V['rule_cases']) + len(checks) + len(V['dangerous']) + len(V['not_dangerous'])} cases pass")
 sys.exit(1 if fail else 0)
