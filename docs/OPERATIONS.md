@@ -126,6 +126,9 @@ path; no forward path = 404). At most eight forwards run at once (503 beyond tha
 Overseer. Wrong token, unknown secret or a missing body get 404/400 and nothing is forwarded. When an agent moves into
 Syndex its hook calls the native code instead; the sender keeps its address.
 
+Admins see both addresses, the Matrix one with its secret, under Settings → Operations → **Inbound webhooks**
+(`GET /api/hooks`, admin accounts only, never API tokens). The address uses `site.hub_url`.
+
 ### Recovery after a shared network outage
 
 Set `network.recovery_check` in the private site config to the ID of an enabled typed router or gateway probe.

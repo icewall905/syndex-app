@@ -177,3 +177,7 @@ main.settings { max-width: 1120px; }
 .command-scope { flex: 0 0 auto !important; }
 .command-rule { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; padding: .35rem 0; border-bottom: 1px solid var(--border); }
 .command-rule code { flex: 1 1 16rem; overflow-wrap: anywhere; }
+
+/* Inbound webhooks */
+.hookctl { display: grid !important; gap: 8px; justify-items: stretch !important; }
+.hookctl > input { font: 13px/1.4 var(--mono, ui-monospace, monospace); width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border); background: var(--page); color: var(--ink); }

@@ -104,6 +104,24 @@ assert hook("/hooks/matrix/" + "m" * 32, event, "DELETE") in (405, 501)
 time.sleep(0.2)
 assert len(sent) == count
 
+# Settings > Inbound webhooks: admins see the Matrix address with its secret; others do not.
+import base64  # noqa: E402
+
+
+def settings_hooks(auth):
+    req = urllib.request.Request(hub + "/api/hooks", headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+status, shown = settings_hooks("owner:test-password")
+assert status == 200 and shown["matrix"]["url"].endswith("/hooks/matrix/" + "m" * 32) and shown["matrix"]["method"] == "PUT"
+assert shown["wazuh"]["url"].endswith("/hooks/wazuh-alert") and "test-wazuh" not in json.dumps(shown)
+assert settings_hooks("owner:wrong")[0] == 401
+
 # Without SYNDEX_LAB_HUB the workers keep the n8n webhook base.
 del os.environ["SYNDEX_LAB_HUB"]
 os.environ["N8N_BASE"] = "https://n8n.example.net/webhook/"

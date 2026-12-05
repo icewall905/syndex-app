@@ -3412,6 +3412,16 @@ class Handler(SimpleHTTPRequestHandler):
             except (OSError, ValueError, TypeError):
                 return self.send_json(500, b'{"error":"Could not read ntfy settings."}')
             return self.send_json(200, json.dumps(out).encode())
+        if u.path == "/api/hooks":   # Settings > Inbound webhooks: the addresses to give the senders (admins only)
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"Admins only"}')
+            base = HUB_URL or f"https://{self.headers.get('Host', '')}"
+            matrix = {"method": "PUT", "forward": bool(HOOK_FORWARD["matrix"]), "configured": len(MATRIX_HOOK_SECRET) >= 24}
+            if matrix["configured"]:
+                matrix |= {"url": f"{base}/hooks/matrix/{MATRIX_HOOK_SECRET}", "secret": MATRIX_HOOK_SECRET}
+            out = {"matrix": matrix, "wazuh": {"method": "POST", "url": f"{base}/hooks/wazuh-alert", "header": "X-Wazuh-Token",
+                                               "forward": bool(HOOK_FORWARD["wazuh"]), "configured": bool(WAZUH_TOKEN)}}
+            return self.send_json(200, json.dumps(out).encode())
         if u.path == "/api/tokens":
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"Admins only"}')

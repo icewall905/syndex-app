@@ -1,7 +1,7 @@
 /* Settings: every agent knob (lab_syndex_setting, sql/scout.sql), accounts (hub/server.py /api/users) and your own
    account. Agent settings save on change. A search box filters everything; the side list jumps between sections. */
 shell('settings');
-let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null;
+let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null, hooks = null;
 
 const SECTIONS = {
   appearance: { group: 'You', title: 'Appearance', lede: 'Colors for this browser only. Pick a light and a dark theme; the ◐ button in the top bar switches between them.' },
@@ -13,6 +13,7 @@ const SECTIONS = {
   wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
   monitoring: { group: 'Operations', title: 'Monitoring pause', lede: 'Hold back new health alerts while you work on the lab, or resume them early.', admin: true },
   maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Use 24-hour time (HH:MM). The window can cross midnight.' },
+  hooks: { group: 'Operations', title: 'Inbound webhooks', lede: 'Where outside senders deliver to Syndex. Give these addresses to the Matrix bridge and the Wazuh manager; keep the secret private.', admin: true },
   ntfy: { group: 'Operations', title: 'ntfy notifications', lede: 'Get a summary when new approvals or Inbox items need your attention.', admin: true },
   accounts: { group: 'People', title: 'Accounts', lede: 'Who can sign in to Syndex and the Android app. Admins can do everything; view-only accounts can look but not approve, change or run anything.', admin: true },
   me: { group: 'You', title: 'My account', lede: '' },
@@ -24,6 +25,7 @@ const ICON_ME = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stro
 const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.7-.8 1.7-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/></svg>';
 const ICON_CHIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>';
 const ICON_MAINTENANCE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>';
+const ICON_HOOK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/></svg>';
 const ICON_MONITORING = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>';
 
 async function load(fresh) {
@@ -36,6 +38,7 @@ async function load(fresh) {
     if (me.role === 'admin') {
       try { ntfy = await api('/api/ntfy'); }
       catch (e) { ntfyError = e; } // keep the rest of Settings usable if ntfy's GET fails
+      hooks = await api('/api/hooks').catch(() => null);
       try { llm = await api('/api/llm'); llmError = null; }
       catch (e) { llm = null; llmError = e; }
     }
@@ -316,6 +319,29 @@ function wireLlm() {
   };
 }
 
+/* ---------------------------------------------------------------- inbound webhooks (/api/hooks, admins only) */
+function hooksBody() {
+  const m = hooks.matrix || {}, w = hooks.wazuh || {};
+  const fwd = h => h.forward ? 'Syndex passes each delivery on to the n8n agent until the agent runs in Syndex.' : 'Not forwarded anywhere yet: deliveries are refused.';
+  const matrix = m.configured
+    ? `<div class="lbl"><label for="hk-matrix">Matrix (hookshot outbound webhook)</label><p>Paste this URL as the room's outbound webhook. hookshot sends each message with ${esc(m.method)}; the last part of the address is the secret. ${fwd(m)}</p></div>
+       <div class="ctl hookctl"><input id="hk-matrix" type="password" value="${esc(m.url)}" readonly spellcheck="false">
+         <span class="accbtns"><button class="btn sm" type="button" data-hk-show>Show</button><button class="btn sm" type="button" data-hk-copy="url">Copy URL</button><button class="btn sm" type="button" data-hk-copy="secret">Copy secret</button></span></div>`
+    : `<div class="lbl"><label>Matrix (hookshot outbound webhook)</label><p>Not set up: set SYNDEX_MATRIX_HOOK_SECRET (24 or more characters) in the hub's .env and recreate the hub container.</p></div><div class="ctl"></div>`;
+  return `<div class="setrow hookrow" data-find="matrix hookshot webhook secret url inbound bridge chat">${matrix}</div>
+    <div class="setrow hookrow" data-find="wazuh manager webhook integration hook_url alert token inbound">
+      <div class="lbl"><label for="hk-wazuh">Wazuh manager (integration hook_url)</label><p>Set as hook_url of the custom integration; it must send the ${esc(w.header || 'X-Wazuh-Token')} header with the hub's Wazuh token. ${fwd(w)}</p></div>
+      <div class="ctl hookctl"><input id="hk-wazuh" type="text" value="${esc(w.url || '')}" readonly spellcheck="false">
+        <span class="accbtns"><button class="btn sm" type="button" data-hk-copy="wazuh">Copy URL</button></span></div></div>`;
+}
+function wireHooks() {
+  const box = $('#sec-hooks'); if (!box || !hooks) return;
+  const show = box.querySelector('[data-hk-show]'), input = $('#hk-matrix');
+  if (show) show.onclick = () => { const hidden = input.type === 'password'; input.type = hidden ? 'text' : 'password'; show.textContent = hidden ? 'Hide' : 'Show'; };
+  box.querySelectorAll('[data-hk-copy]').forEach(b => b.onclick = () => copyText(
+    { url: hooks.matrix.url, secret: hooks.matrix.secret, wazuh: hooks.wazuh.url }[b.dataset.hkCopy], b));
+}
+
 /* ---------------------------------------------------------------- ntfy notifications */
 function ntfyBody() {
   if (ntfyError || !ntfy) return `<div class="setrow" data-find="ntfy notification server topic token enabled">
@@ -538,7 +564,7 @@ function render(o) {
   const ro = me.role !== 'admin';
   const by = {};
   data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
-  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : by[k]));
+  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k]));
   const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
   const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
   $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
@@ -546,8 +572,8 @@ function render(o) {
   $('#sections').innerHTML = (ro ? '<div class="card roinfo">This is a view-only account: you can see every setting, but only an admin can change them.</div>' : '')
     + keys.map(k => {
       const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
-      const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'monitoring' ? ICON_MONITORING : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
-      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'monitoring' ? ICON_MONITORING : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'hooks' ? ICON_HOOK : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
+      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'hooks' ? hooksBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
       const review = k === 'kuma' && !ro ? `<div id="command-review" class="command-review" data-find="rejected commands allowlist">
         <h3>Rejected commands</h3>
         <label>Agent <select><option value="">All agents</option></select></label>
@@ -561,7 +587,7 @@ function render(o) {
       return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">
         <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}${review}</section>`;
     }).join('') + '<p class="setempty" id="noresult" hidden></p>';
-  wire(); wireNtfy(); wireMonitoring(); drawMonitoring();
+  wire(); wireNtfy(); wireHooks(); wireMonitoring(); drawMonitoring();
   wireCommandReview();
   updateMaintenanceClock();
   filter();
