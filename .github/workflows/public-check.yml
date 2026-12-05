@@ -17,6 +17,7 @@ jobs:
       - run: python3 tools/health.py validate --offline
       - run: node n8n/dispatcher_health_test.js
       - run: node n8n/run_cancel_test.js
+      - run: python3 tools/lab_worker_endpoint_test.py
   sql-fresh-install:
     runs-on: ubuntu-latest
     services:

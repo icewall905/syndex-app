@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import health_engine  # noqa: E402
 from collect_inventory import patch_state, proxmox, services  # noqa: E402
-from siteconf import get  # noqa: E402
+from siteconf import get, lab_base  # noqa: E402
 
 
 NETWORKS = tuple(map(ipaddress.ip_network, get("site.networks")))
@@ -617,7 +617,7 @@ def main():
                         help="probe: run check specs given as a JSON list on stdin, print JSON results (tools/health.py test --remote); "
                              "patches [HOST..]: pending updates per host (default: every primary server); certs: Traefik TLS expiry")
     parser.add_argument("hosts", nargs="*", help="patches: these hosts only")
-    parser.add_argument("--base", default=os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook")
+    parser.add_argument("--base", default=None, help="labagent-view/action base (default: siteconf.lab_base())")
     parser.add_argument("--health-hub", default=os.environ.get("SYNDEX_HEALTH_HUB"),
                         help="use this Syndex hub URL for health reads and writes")
     parser.add_argument("--token-file", type=Path)
@@ -654,7 +654,7 @@ def main():
                health_view("all" if args.all or args.only else ""), only=args.only, dry_run=args.dry_run,
                recovery_view=lambda: health_view("recovery"))
         return
-    base = args.base.rstrip("/")
+    base = (args.base or lab_base()).rstrip("/")
     def action(body):
         return call(base, token, "/labagent-action", {**body, "actor": "worker"})
     view = lambda v, slug="": call(base, token, "/labagent-view?" + urlencode({"view": v, "slug": slug}))

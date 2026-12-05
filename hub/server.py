@@ -55,6 +55,20 @@ N8N = N8N.rstrip("/")
 DB_DSN = os.environ.get("SYNDEX_DB_DSN")
 HEALTH_WORKER_IP = os.environ.get("SYNDEX_HEALTH_WORKER_IP")
 SCOUT_WORKER_IP = site("jumphost.scout_worker_ip", "") or urllib.parse.urlsplit("ssh://" + site("jumphost.ssh", "")).hostname
+# /internal/labagent-view|action: the CMDB worker, patch agent and topology timers (replaces the n8n webhooks).
+LAB_WORKER_IPS = frozenset(filter(None, (os.environ.get("SYNDEX_LAB_WORKER_IPS", "").replace(" ", "").split(",")
+                                         if os.environ.get("SYNDEX_LAB_WORKER_IPS") else (HEALTH_WORKER_IP, SCOUT_WORKER_IP))))
+LAB_WORKER_VIEWS = frozenset(("inventory", "health_due", "health_keys", "cmdb_cis", "cmdb_operations", "topology"))
+LAB_WORKER_ACTIONS = frozenset(("cmdb_claim", "cmdb_finish", "cmdb_discover", "cmdb_health_result", "health_results",
+                                "cmdb_refresh_start", "cmdb_rel_import", "cmdb_refresh_finish", "patch_status", "patch_tls",
+                                "patch_view", "patch_run", "patch_plan", "patch_poll"))
+LAB_WORKER_ACTORS = frozenset(("worker", "patch", "refresh"))
+# /hooks/*: inbound webhooks from the Wazuh manager and Matrix hookshot. Syndex is the address the senders use; until
+# the native agents take over, the hub hands each accepted request to the existing n8n webhook unchanged.
+MATRIX_HOOK_SECRET = os.environ.get("SYNDEX_MATRIX_HOOK_SECRET", "")
+HOOK_FORWARD = {"wazuh": os.environ.get("SYNDEX_WAZUH_HOOK_FORWARD", "wazuh-alert-agent"),
+                "matrix": os.environ.get("SYNDEX_MATRIX_HOOK_FORWARD", "")}
+_hook_slots = threading.BoundedSemaphore(8)
 if DB_DSN:
     import psycopg
 
@@ -3213,6 +3227,77 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(503, b'{"error":"Syndex database unavailable"}')
         return self.send_json(200, out, compress=True)
 
+    def worker_lab(self, view=None):
+        """labagent-view / labagent-action for the worker timers: lab token, allowed source IP, fixed views and actions."""
+        if not DB_DSN or self.client_address[0] not in LAB_WORKER_IPS:
+            return self.send_json(404, b'{"error":"not found"}')
+        token = self.headers.get("X-Lab-Token", "").encode()
+        if not hmac.compare_digest(token, LAB_TOKEN.encode()):
+            return self.send_json(403, b'{"error":"unauthorized"}')
+        try:
+            if view is None:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 16_777_216:
+                    return self.send_json(400, b'{"error":"bad body"}')
+                raw = self.rfile.read(size)
+                body = json.loads(raw)
+                if len(raw) != size or not isinstance(body, dict) or body.get("action") not in LAB_WORKER_ACTIONS:
+                    return self.send_json(400, b'{"error":"unsupported worker action"}')
+                if body.get("actor") not in LAB_WORKER_ACTORS:
+                    body["actor"] = "worker"
+                out = lab_action_reply(json.dumps(body).encode(), timeout=120)
+            else:
+                name, slug = view
+                if name not in LAB_WORKER_VIEWS:
+                    return self.send_json(400, b'{"error":"unsupported worker view"}')
+                out = lab_view_reply(urllib.parse.urlencode({"view": name, "slug": slug}), max(view_timeout(name), 60))
+        except ValueError:
+            return self.send_json(400, b'{"error":"bad body"}')
+        except TimeoutError:
+            return self.send_json(504, b'{"error":"Syndex database request timed out"}')
+        except OSError:
+            return self.send_json(503, b'{"error":"Syndex database unavailable"}')
+        return self.send_json(200, out, compress=True)
+
+    def inbound_hook(self, kind):
+        """Accept a sender's webhook, answer 202 at once and hand it to the n8n workflow that still runs the agent."""
+        if kind == "wazuh":
+            token = self.headers.get("X-Wazuh-Token", "").encode()
+            ok = bool(WAZUH_TOKEN) and hmac.compare_digest(token, WAZUH_TOKEN.encode())
+        else:
+            secret = self.path.rsplit("/", 1)[-1].encode()
+            ok = len(MATRIX_HOOK_SECRET) >= 24 and hmac.compare_digest(secret, MATRIX_HOOK_SECRET.encode())
+        target = HOOK_FORWARD[kind]
+        if not ok or not target:
+            return self.send_json(404, b'{"error":"not found"}')
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if not 0 < size <= 1_048_576:
+            return self.send_json(400, b'{"error":"bad body"}')
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            return self.send_json(400, b'{"error":"bad body"}')
+        if not _hook_slots.acquire(blocking=False):
+            return self.send_json(503, b'{"error":"busy"}')
+        method = self.command
+        headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
+        if kind == "wazuh":
+            headers["X-Wazuh-Token"] = WAZUH_TOKEN
+
+        def forward():
+            try:
+                n8n(target, method, raw, headers, timeout=300)
+            except urllib.error.HTTPError as e:
+                report_error("server", f"{kind} webhook: n8n answered HTTP {e.code}", {"hook": kind})
+            except (OSError, ValueError) as e:
+                report_error("server", f"{kind} webhook: n8n unreachable ({type(e).__name__})", {"hook": kind})
+            finally:
+                _hook_slots.release()
+        threading.Thread(target=forward, daemon=True, name=f"hook-{kind}").start()
+        return self.send_json(202, b'{"ok":true}')
+
     def worker_scout_watch(self):
         if not DB_DSN or not SCOUT_WORKER_IP or self.client_address[0] != SCOUT_WORKER_IP:
             return self.send_json(404, b'{"error":"not found"}')
@@ -3243,6 +3328,9 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/internal/health":
             return self.worker_health(urllib.parse.parse_qs(parsed.query).get("slug", [""])[0])
+        if parsed.path == "/internal/labagent-view":
+            q = urllib.parse.parse_qs(parsed.query)
+            return self.worker_lab((q.get("view", [""])[0], q.get("slug", [""])[0]))
         if parsed.path == "/api/lab/view":
             supplied = self.headers.get("X-Syndex-Request-Id", "")
             self.view_request_id = supplied if re.fullmatch(r"[a-f0-9]{32}", supplied) else secrets.token_hex(16)
@@ -3585,6 +3673,11 @@ class Handler(SimpleHTTPRequestHandler):
             report_error("server", f"AI gateway: every model for role {slug} failed", {"errors": "; ".join(errors)[:2000]})
         return fail(502, "Every model for role " + slug + " failed: " + "; ".join(errors))
 
+    def do_PUT(self):
+        if self.path.startswith("/hooks/matrix/"):   # hookshot outbound webhooks send PUT
+            return self.inbound_hook("matrix")
+        return self.send_json(405, b'{"error":"method not allowed"}')
+
     def do_POST(self):
         if self.path == "/login":
             return self.do_login()
@@ -3594,6 +3687,12 @@ class Handler(SimpleHTTPRequestHandler):
             return self.worker_health()
         if self.path == "/internal/scout-watch":
             return self.worker_scout_watch()
+        if self.path == "/internal/labagent-action":
+            return self.worker_lab()
+        if self.path == "/hooks/wazuh-alert":
+            return self.inbound_hook("wazuh")
+        if self.path.startswith("/hooks/matrix/"):
+            return self.inbound_hook("matrix")
         if not self.authorized():
             return
         routes = {"/api/lab/action": ("labagent-action", {"X-Lab-Token": LAB_TOKEN}),

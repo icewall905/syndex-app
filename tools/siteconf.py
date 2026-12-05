@@ -61,6 +61,14 @@ def get(key, default=_MISSING):
     return cur
 
 
+def lab_base():
+    """Base URL for labagent-view / labagent-action: the hub's /internal routes when SYNDEX_LAB_HUB is set, else n8n."""
+    hub = os.environ.get("SYNDEX_LAB_HUB", "").rstrip("/")
+    if hub:
+        return hub + "/internal"
+    return (os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook").rstrip("/")
+
+
 def host(key):
     """'root@192.0.2.1' -> '192.0.2.1'"""
     return get(key).rsplit("@", 1)[-1]

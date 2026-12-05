@@ -43,9 +43,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collect_inventory  # noqa: E402
-from siteconf import get  # noqa: E402
+from siteconf import get, lab_base  # noqa: E402
 
-BASE = (os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook").rstrip("/")
+BASE = lab_base()
 JUMP = os.environ["LAB_JUMP"] if "LAB_JUMP" in os.environ else get("jumphost.ssh")
 PVE_NODES = list(get("proxmox.nodes"))
 TRAEFIK = [(i["address"], i["role"]) for i in get("traefik.instances")]

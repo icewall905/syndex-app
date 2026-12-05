@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import health_engine  # noqa: E402
 from collect_inventory import KERNEL_PKG, patch_state, remote  # noqa: E402
 import cmdb_worker  # noqa: E402
-from siteconf import get  # noqa: E402
+from siteconf import get, lab_base  # noqa: E402
 
 SNAP_PREFIX = "syndex_patch_"
 SNAP_TYPES = {"lvmthin", "zfspool", "zfs", "rbd", "btrfs"}   # snapshot-capable storage; dir/nfs/cifs only for qcow2 VM disks
@@ -423,13 +423,13 @@ def main():
     ap.add_argument("--force-window", action="store_true", help="apply outside the maintenance window (manual runs only)")
     ap.add_argument("--host", nargs="*", default=[], help="only these hosts")
     ap.add_argument("--report", nargs="?", const="", metavar="RUN_ID", help="print a recorded run (default: the latest)")
-    ap.add_argument("--base", default=os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook")
+    ap.add_argument("--base", default=None, help="labagent-view/action base (default: siteconf.lab_base())")
     ap.add_argument("--token-file", type=Path)
     ap.add_argument("--jump", default=get("jumphost.ssh"))
     args = ap.parse_args()
     token = (os.environ.get("LAB_TOKEN") if args.token_file is None else None) or \
         (args.token_file or Path(__file__).resolve().parents[1] / ".secrets/lab_token").read_text().strip()
-    hub = Hub(args.base, token)
+    hub = Hub(args.base or lab_base(), token)
     if args.report is not None:
         report(hub, args.report)
         return 0

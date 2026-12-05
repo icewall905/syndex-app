@@ -82,7 +82,11 @@ Before the first deploy, create on the worker host (`deploy.sh worker` refuses t
 
 - `/etc/agents-cmdb/worker.env` (root, mode 600), `KEY=value` lines:
   - `LAB_TOKEN` (required): the hub's lab webhook token (`lab_settings.webhook_token`; `tools/deploy.sh init` prints it).
-  - `N8N_BASE` (optional): webhook base, default `n8n.url` + `/webhook`.
+  - `SYNDEX_LAB_HUB` (optional): the hub's private URL (e.g. `http://192.0.2.20:9457`). Discovery, the sweep and the
+    patch agent then read views and record results through the hub's `/internal/labagent-view` and
+    `/internal/labagent-action` instead of n8n (see [Worker transport](#worker-transport)).
+  - `SYNDEX_HEALTH_HUB` (optional): the same URL for the health timer (`/internal/health`).
+  - `N8N_BASE` (optional): webhook base when `SYNDEX_LAB_HUB` is unset, default `n8n.url` + `/webhook`.
   - `TRAEFIK_API` (optional): Traefik API, default `traefik.api`.
 - `/etc/agents-cmdb/ro_key` (+ `.pub`): the read-only probe key, e.g.
   `ssh-keygen -t ed25519 -N '' -f /etc/agents-cmdb/ro_key`. `tools/ro_probe.sh --apply <hosts>` installs
@@ -92,6 +96,35 @@ Before the first deploy, create on the worker host (`deploy.sh worker` refuses t
 
 The health service runs as a dynamic user and gets the key and `health.env` through `LoadCredential`; the others run
 as root. Logs: `journalctl -u agents-cmdb-health` on the worker host.
+
+### Worker transport
+
+`cmdb_worker.py` (discover, sweep), `patch_agent.py` and `topology_refresh.py` reach Syndex through
+`siteconf.lab_base()`: the hub's `/internal` routes when `SYNDEX_LAB_HUB` is set, otherwise the n8n webhooks. The hub
+answers `/internal/labagent-view` and `/internal/labagent-action` only with `SYNDEX_DB_DSN`, the lab token, a source
+address in `SYNDEX_LAB_WORKER_IPS` (comma-separated; default `SYNDEX_HEALTH_WORKER_IP` and the jumphost address) and the
+fixed views and actions the workers use (`LAB_WORKER_VIEWS`, `LAB_WORKER_ACTIONS` in `server.py`). Anything else gets
+400/403/404 without a database call. `tools/lab_worker_endpoint_test.py` covers the routes.
+
+Switch a host by adding `SYNDEX_LAB_HUB` to its environment file (`/etc/agents-cmdb/worker.env` on the worker host,
+`/etc/agents-cmdb.env` on the jumphost) and run one service by hand (`systemctl start agents-cmdb-discover.service`,
+then check its journal). Roll back by removing the line; the next run uses n8n again. `tools/health.py` (deploy-time
+check sync from a workstation) still uses `N8N_BASE`.
+
+### Inbound webhooks
+
+Senders outside Syndex post to the hub, not to n8n:
+
+| sender | hub address | check |
+|---|---|---|
+| Wazuh manager (`custom-n8n` integration, `hook_url`) | `POST /hooks/wazuh-alert` | `X-Wazuh-Token` = the hub's `WAZUH_AGENT_TOKEN` |
+| Matrix hookshot outbound webhook | `PUT /hooks/matrix/<secret>` | `<secret>` = `SYNDEX_MATRIX_HOOK_SECRET` (24+ characters) |
+
+The hub answers 202 at once and, while the agent still runs in n8n, hands the unchanged request to the n8n webhook
+(`SYNDEX_WAZUH_HOOK_FORWARD`, default `wazuh-alert-agent`; `SYNDEX_MATRIX_HOOK_FORWARD`, the Matrix agent's webhook
+path; no forward path = 404). At most eight forwards run at once (503 beyond that). A failed forward is reported to
+Overseer. Wrong token, unknown secret or a missing body get 404/400 and nothing is forwarded. When an agent moves into
+Syndex its hook calls the native code instead; the sender keeps its address.
 
 ### Recovery after a shared network outage
 
@@ -323,6 +356,8 @@ Workflow ids are per installation and live in `site/n8n/ids.json`; the repo refe
 | `syndex-scout-watch` (passive 5-min watch, legacy runtime) | `n8n/workflows/` |
 | `syndex-status` | `lab_build.py` |
 | `syndex-assistant` | `lab_build.py` |
+
+Moving every agent out of n8n: [N8N_EXIT_PLAN.md](N8N_EXIT_PLAN.md).
 
 `tools/push_workflow.py --register` points the `lab_agent` rows at the pushed workflows. Adding an agent = add a
 `lab_agent` row; the collector picks up its runs, no workflow edit. For a workflow without a builder, edit the live
