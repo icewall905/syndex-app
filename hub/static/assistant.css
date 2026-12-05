@@ -58,3 +58,5 @@ main.as { grid-template-columns: 240px minmax(0, 1fr); align-items: start; paddi
   .as-head, .as-log, .as-input { padding-left: 12px; padding-right: 12px; }
   .as-foot { display: none; }
 }
+.as-approval { margin-top: 8px; border: 1px solid var(--border); }
+.as-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }

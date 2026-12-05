@@ -2562,7 +2562,7 @@ def _assist_run(job, cid, text):
             previous = next((m for m in reversed(c["messages"]) if m.get("overview")), None)
             context = (f"Earlier monitoring summary ({previous['at']}):\n{previous['text']}" if previous
                        else "No monitoring summary is attached. Use the live tools for lab facts.")
-            body = {"chat_id": cid, "context": context, "text": text, "user": c.get("user"),
+            body = {"chat_id": cid, "assistant_turn": job["id"], "context": context, "text": text, "user": c.get("user"),
                     "now": time.strftime("%A %Y-%m-%d %H:%M %Z")}
             req = urllib.request.Request(f"{N8N}/syndex-assistant", json.dumps(body).encode(),
                                          {"Content-Type": "application/json", "X-Lab-Token": LAB_TOKEN})
@@ -2644,6 +2644,16 @@ def _assist_op(me, j):
         if state.get("status") != "canceled":
             return 409, {"error": "The turn has already finished"}
         with _alock:
+    if op == "approval":
+        with _alock:
+            job = _jobs.get(c.get("job"))
+        if not DB_DSN or not job or job["kind"] != "say" or job["status"] != "thinking":
+            return 409, {"error": "No approval turn is active"}
+        if j.get("decision") not in ("approve", "deny"):
+            return 400, {"error": "Choose approve or deny"}
+        result = lab_act({"action": "native_assistant_approval", "turn": job["id"],
+                          "id": j.get("request"), "decision": j["decision"], "by": me})
+        return (200 if result.get("ok") else 409), result
             job["status"] = "canceled"
         c.pop("job", None)
         c.pop("native_run_id", None)
@@ -3229,6 +3239,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(404, b'{"error":"no such chat"}')
             return self.send_json(200, json.dumps(out, ensure_ascii=False, default=str).encode())
         if u.path == "/api/users":
+                    if DB_DSN and out.get("kind") == "say" and out.get("status") == "thinking":
+                        out["approvals"] = lab_act({"action": "native_assistant_approval",
+                                                    "turn": out["id"]}).get("requests", [])
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"View-only account: ask an admin"}')
             return self.send_json(200, json.dumps({"users": user_list()}).encode())
@@ -3536,7 +3549,11 @@ class Handler(SimpleHTTPRequestHandler):
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"ok":false,"error":"The assistant is for admin accounts"}')
             try:
-                code, out = assist_op(me, json.loads(raw))
+                turn_request = json.loads(raw)
+                if isinstance(turn_request, dict) and turn_request.get("op") == "approval":
+                    if self.headers.get_content_type() != "application/json":
+                        return self.send_json(415, b'{"error":"Send an application/json body."}')
+                code, out = assist_op(me, turn_request)
             except (OSError, ValueError, AttributeError, TypeError) as e:
                 code, out = 400, {"error": f"bad request: {e}"}
             return self.send_json(code, json.dumps(out, ensure_ascii=False, default=str).encode())

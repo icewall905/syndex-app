@@ -65,3 +65,32 @@ BEGIN
     WHERE slug='assistant' AND exec_id=e;
   RETURN jsonb_build_object('ok',true,'status',terminal);
 END $$;
+
+-- The hub supplies the correlation from its authenticated, owner-scoped job.
+CREATE OR REPLACE FUNCTION lab_assistant_approval(a jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE turn_id text := a->>'turn'; decision text := a->>'decision'; row_id integer;
+BEGIN
+  IF coalesce(turn_id,'') !~ '^[0-9a-f]{12}$' THEN
+    RETURN jsonb_build_object('ok',false,'error','Invalid chat turn');
+  END IF;
+  IF decision IS NULL THEN
+    RETURN jsonb_build_object('requests',coalesce((
+      SELECT jsonb_agg(r ORDER BY r.id) FROM (
+        SELECT id,host,command,reason,requested_at FROM kuma_command
+        WHERE agent='assistant' AND assistant_turn=turn_id AND status='pending'
+          AND requested_at + make_interval(mins => coalesce(
+            (SELECT value::int FROM kuma_agent_settings WHERE key='approval_timeout_minutes'),15)) > now()
+      ) r),'[]'));
+  END IF;
+  IF decision NOT IN ('approve','deny') OR coalesce(a->>'id','') !~ '^[1-9][0-9]{0,8}$' THEN
+    RETURN jsonb_build_object('ok',false,'error','Invalid approval decision');
+  END IF;
+  SELECT id INTO row_id FROM kuma_command WHERE id=(a->>'id')::int AND agent='assistant'
+    AND assistant_turn=turn_id AND status='pending' AND class='dangerous' FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok',false,'error','This approval is no longer pending in this chat');
+  END IF;
+  RETURN kuma_action((SELECT value FROM kuma_agent_settings WHERE key='webhook_token'),
+    jsonb_build_object('action',decision,'command_id',row_id,'note','Assistant chat decision by ' || (a->>'by')));
+END $$;

@@ -33,6 +33,9 @@
             },
             {
               "name": "manual_only"
+            },
+            {
+              "name": "assistant_turn"
             }
           ]
         }
@@ -131,7 +134,7 @@
         "operation": "executeQuery",
         "query": "SELECT kuma_gate($1::jsonb) AS g;",
         "options": {
-          "queryReplacement": "={{ [ JSON.stringify({ exec: $('Start').first().json.parent_exec || '', agent: $('Start').first().json.agent || 'kuma', service: $('Start').first().json.service || '', host: $json.host, command: $json.command, manual_only: String($('Start').first().json.manual_only || '') === 'true', class: $json.invalid ? 'invalid' : String($('Start').first().json.force_approval || '').startsWith('Repair plan\\n') ? 'repair_plan' : 'dangerous', reason: $json.reason }) ] }}"
+          "queryReplacement": "={{ [ JSON.stringify({ exec: $('Start').first().json.parent_exec || '', agent: $('Start').first().json.agent || 'kuma', service: $('Start').first().json.service || '', host: $json.host, command: $json.command, assistant_turn: $('Start').first().json.assistant_turn || '', manual_only: String($('Start').first().json.manual_only || '') === 'true', class: $json.invalid ? 'invalid' : String($('Start').first().json.force_approval || '').startsWith('Repair plan\\n') ? 'repair_plan' : 'dangerous', reason: $json.reason }) ] }}"
         }
       },
       "credentials": {

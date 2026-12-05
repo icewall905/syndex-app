@@ -389,6 +389,8 @@ ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS agent text NOT NULL DEFAULT 'k
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 -- expired repair plans the Inbox offers to run later: NULL (available for approval) | running | ok | failed | dismissed
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_status text;
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS assistant_turn text;
+CREATE INDEX IF NOT EXISTS kuma_command_assistant_turn ON kuma_command (assistant_turn) WHERE assistant_turn IS NOT NULL;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_at timestamptz;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_output text;
 CREATE INDEX IF NOT EXISTS kuma_command_exec ON kuma_command (exec_id);
@@ -829,6 +831,9 @@ BEGIN
   st := CASE WHEN p->>'class' = 'invalid' OR mode = 'block' THEN 'blocked' ELSE 'pending' END;
   -- Robin approved this exact repair script in advance (Inbox "Approve and run" on a plan that expired
   -- unanswered): use that approval once. A different script falls through to a normal approval request.
+  IF p->>'agent' = 'assistant' AND p->>'assistant_turn' ~ '^[0-9a-f]{12}$' AND length(p->>'command') > 4000 THEN
+    RETURN jsonb_build_object('decision','deny','status','blocked');
+  END IF;
   IF st = 'pending' AND p->>'class' = 'repair_plan' AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb THEN
     UPDATE kuma_command SET status = 'expired', decided_at = now(), note = 'advance approval not used within 30 minutes'
      WHERE status = 'preapproved' AND requested_at < now() - interval '30 minutes';
@@ -895,9 +900,10 @@ BEGIN
         'timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
     END IF;
   END IF;
-  INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status)
+  INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, assistant_turn)
   VALUES (nullif(p->>'exec', '')::bigint, coalesce(nullif(p->>'agent', ''), 'kuma'), p->>'service', p->>'host',
-          lab_left(p->>'command', 4000), coalesce(p->>'class', 'dangerous'), p->>'reason', st)
+          lab_left(p->>'command', 4000), coalesce(p->>'class', 'dangerous'), p->>'reason', st,
+          CASE WHEN p->>'agent' = 'assistant' AND p->>'assistant_turn' ~ '^[0-9a-f]{12}$' THEN p->>'assistant_turn' END)
   RETURNING id INTO i;
   -- judge: lab-ssh-guard asks syndex-judge before waiting (Settings › Repair approvals › Safety judge = all)
   RETURN jsonb_build_object('decision', CASE st WHEN 'pending' THEN 'wait' ELSE 'deny' END, 'id', i, 'status', st,

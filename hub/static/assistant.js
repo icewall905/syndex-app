@@ -63,7 +63,7 @@ function asMsgHTML(m) {
 
 function asPendingHTML(job) {
   if (!job) return '';
-  return `<div class="msg bot" id="pending"><div class="bub"><span class="typing"><i></i><i></i><i></i></span> <span class="small" id="stage">${job.status === 'checking' ? 'Checking monitoring' : 'Working on your question'}</span></div>
+  return `<div class="msg bot" id="pending"><div class="bub"><span class="typing"><i></i><i></i><i></i></span> <span class="small" id="stage">${job.status === 'checking' ? 'Checking monitoring' : 'Working on your question'}</span></div><div id="chat-approvals"></div>
     </div>`;
 }
 
@@ -92,7 +92,41 @@ function asRender() {
 function asModeHint() {
   const readOnly = AS.chat?.native && $('#assistant-mode').value === 'read_only';
   $('#text').placeholder = readOnly ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
-  $('#mode-hint').textContent = readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Host changes require approval on your phone.';
+  $('#mode-hint').textContent = readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Review requested host changes here or on your phone.';
+}
+
+function asApprovals(requests) {
+  const panel = $('#chat-approvals');
+  if (!panel) return;
+  const signature = JSON.stringify(requests);
+  if (panel.dataset.requests === signature) return;
+  panel.dataset.requests = signature;
+  panel.innerHTML = requests.map(r => `<section class="bub as-approval" aria-label="Change approval">
+    <strong>Approval required</strong>
+    <div>${esc(r.host || 'Host change')}</div>
+    ${r.reason ? `<p>${esc(r.reason)}</p>` : ''}
+    <pre>${esc(r.command)}</pre>
+    <div class="actions">
+      <button class="btn primary" type="button" data-request="${r.id}" data-decision="approve">Approve</button>
+      <button class="btn" type="button" data-request="${r.id}" data-decision="deny">Deny</button>
+    </div>
+  </section>`).join('');
+  if (requests.length) panel.scrollIntoView({ block: 'nearest' });
+  panel.onclick = async e => {
+    const button = e.target.closest('button[data-decision]');
+    if (!button) return;
+    const chat = AS.chat;
+    const buttons = button.closest('section').querySelectorAll('button');
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      await api(AAPI, { op: 'approval', id: chat.id, request: Number(button.dataset.request),
+        decision: button.dataset.decision });
+      toast(button.dataset.decision === 'approve' ? 'Change approved' : 'Change denied');
+    } catch (err) {
+      toast(err.message, { err: true });
+      buttons.forEach(b => { b.disabled = false; });
+    }
+  };
 }
 
 function asWatch(job) {
@@ -112,6 +146,7 @@ function asWatch(job) {
       asLoadList().catch(() => {});
       return;
     }
+    asApprovals(j.approvals || []);
     const secs = Math.max(0, Date.now() / 1000 - j.started);
     const label = j.status === 'checking' ? 'Checking monitoring' : 'Working on your question';
     if ($('#stage')) $('#stage').textContent = `${label} · ${dur(secs)}`;

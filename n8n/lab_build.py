@@ -205,7 +205,7 @@ return [{ json: { result: `REJECTED: "${sc.command}" was flagged by the safety f
 guard_nodes = [
     node(G, "Start", "n8n-nodes-base.executeWorkflowTrigger", 1.1,
          {"workflowInputs": {"values": [{"name": "command"}, {"name": "host"}, {"name": "agent"}, {"name": "parent_exec"},
-                                        {"name": "service"}, {"name": "force_approval"}, {"name": "manual_only"}]}}, [0, 300]),
+                                        {"name": "service"}, {"name": "force_approval"}, {"name": "manual_only"}, {"name": "assistant_turn"}]}}, [0, 300]),
     code(G, "Safety Check", safety, [220, 300]),
     if_eq(G, "Flagged?", "={{ String($json.dangerous) }}", "true", [440, 300]),
     node(G, "Execute a command", "n8n-nodes-base.ssh", 1, SN["Execute a command"]["parameters"], [1980, 200],
@@ -214,6 +214,7 @@ guard_nodes = [
     pgq(G, "Gate", "SELECT kuma_gate($1::jsonb) AS g;",
         "={{ [ JSON.stringify({ exec: $('Start').first().json.parent_exec || '', agent: $('Start').first().json.agent || 'kuma', "
         "service: $('Start').first().json.service || '', host: $json.host, command: $json.command, "
+        "assistant_turn: $('Start').first().json.assistant_turn || '', "
         "manual_only: String($('Start').first().json.manual_only || '') === 'true', "
         "class: $json.invalid ? 'invalid' : String($('Start').first().json.force_approval || '').startsWith('Repair plan\\n') ? 'repair_plan' : 'dangerous', reason: $json.reason }) ] }}", [660, 420]),
     if_eq(G, "Ask Human?", "={{ $json.g.decision }}", "wait", [880, 420]),
@@ -1486,9 +1487,13 @@ def a_mcp(name, url, cred, pos, tools=None):
 a_change = a_clone(MXN["ssh_change"], "ssh_change", [1500, 520])
 a_change["parameters"]["workflowInputs"]["value"].update(
     agent="assistant",
+    assistant_turn="={{ String($('Turn').first().json.body.assistant_turn || '') }}",
     command="={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('command', `The shell command to run (required)`, 'string', '') }}",
     host="={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('host', `Target host IP or hostname (required)`, 'string', '') }}",
     force_approval="={{ 'Syndex Assistant: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}")
+a_change["parameters"]["workflowInputs"]["schema"].append(
+    dict(next(field for field in a_change["parameters"]["workflowInputs"]["schema"] if field["id"] == "parent_exec"),
+         id="assistant_turn", displayName="assistant_turn"))
 GATEWAY_TOOLS = ["search_searxng_web_search", "search_web_url_read", "fetch_fetch"]   # homelab docs moved to the Syndex wiki
 as_nodes = [
     node(A, "Turn", "n8n-nodes-base.webhook", 2.1, {"httpMethod": "POST", "path": "syndex-assistant", "responseMode": "lastNode", "options": {}},

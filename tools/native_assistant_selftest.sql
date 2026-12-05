@@ -32,3 +32,27 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key='webhook_token');
+  req jsonb; out jsonb;
+  turn_args jsonb := '{"action":"native_assistant_approval","turn":"0123456789ab"}';
+BEGIN
+  UPDATE kuma_agent_settings SET value='ask' WHERE key='approval_mode';
+  req := kuma_gate('{"agent":"assistant","assistant_turn":"0123456789ab","host":"fixture.example.net","command":"true","class":"dangerous","manual_only":true}');
+  out := lab_action(tok,turn_args);
+  IF req->>'status' IS DISTINCT FROM 'pending' OR out #>> '{requests,0,id}' IS DISTINCT FROM req->>'id' THEN
+    RAISE EXCEPTION 'A pending Assistant request must be listed only for its turn';
+  END IF;
+  out := lab_action(tok,turn_args || jsonb_build_object('turn','0123456789ac','id',req->'id','decision','approve'));
+  IF out->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'A different turn must not approve the request'; END IF;
+  out := lab_action(tok,turn_args || jsonb_build_object('id',req->'id','decision','deny','by','fixture'));
+  IF out->>'ok' IS DISTINCT FROM 'true' OR kuma_poll((req->>'id')::int)->>'status' IS DISTINCT FROM 'denied' THEN
+    RAISE EXCEPTION 'The existing guard must see the decision made in chat: %',out;
+  END IF;
+  out := lab_action(tok,turn_args || jsonb_build_object('id',req->'id','decision','approve'));
+  IF out->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'A decided request must not be approved again'; END IF;
+END $$;
+ROLLBACK;

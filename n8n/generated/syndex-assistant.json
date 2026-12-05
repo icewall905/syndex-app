@@ -367,7 +367,8 @@
             "agent": "assistant",
             "parent_exec": "={{ String($execution.id) }}",
             "service": "",
-            "force_approval": "={{ 'Syndex Assistant: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}"
+            "force_approval": "={{ 'Syndex Assistant: ' + /*n8n-auto-generated-fromAI-override*/ $fromAI('reason', `One sentence for Robin: what this changes and why`, 'string') }}",
+            "assistant_turn": "={{ String($('Turn').first().json.body.assistant_turn || '') }}"
           },
           "matchingColumns": [],
           "schema": [
@@ -424,6 +425,16 @@
             {
               "id": "force_approval",
               "displayName": "force_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "assistant_turn",
+              "displayName": "assistant_turn",
               "required": false,
               "defaultMatch": false,
               "display": true,
