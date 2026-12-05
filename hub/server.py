@@ -1339,7 +1339,9 @@ LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investi
 # set in Settings. Qwen templates have no "high": it is stored and sent as xhigh.
 LLM_EFFORTS = ("low", "medium", "xhigh")
 LLM_EFFORT_ALIASES = {"high": "xhigh"}
-LLM_EFFORT_DEFAULTS = {}
+# judge: one JSON verdict while an agent waits; at the model's default (xhigh) it reasoned 60-2,100 tokens and ran past
+# its 45 s budget (on a ~45 tok/s endpoint), and every timeout is a deny
+LLM_EFFORT_DEFAULTS = {"judge": "low"}
 LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
 _llm_last_done = {}               # role -> time.time() its last call finished (run lease)
@@ -3716,6 +3718,13 @@ class Handler(SimpleHTTPRequestHandler):
         trace = self.headers.get("X-Syndex-Trace", "")
         if re.fullmatch(r"(?:dispatch|n8n):[0-9]{1,18}", trace):
             timing["trace"] = trace
+        try:   # X-Syndex-Deadline: seconds the caller waits in all; queueing and the models share them
+            deadline = queued_at + min(3600.0, max(1.0, float(self.headers.get("X-Syndex-Deadline") or 0))) \
+                if self.headers.get("X-Syndex-Deadline") else None
+        except ValueError:
+            deadline = None
+        if deadline:
+            timing["deadline_ms"] = round((deadline - queued_at) * 1000)
         acquired = llm_acquire(cfg, slug)
         timing["role_wait_ms"] = llm_elapsed_ms(queued_at)
         if not acquired:
@@ -3723,19 +3732,28 @@ class Handler(SimpleHTTPRequestHandler):
             llm_stat("role:" + slug, 0, "queue full: waited for a free slot")
             return fail(503, f"Role {slug} waited too long for a free slot (Settings > AI models: concurrency).")
         try:
-            return self._llm_forward(body, slug, chain, fail, cfg, timing)
+            return self._llm_forward(body, slug, chain, fail, cfg, timing, deadline)
         finally:
             llm_release(slug)
 
-    def _llm_forward(self, body, slug, chain, fail, cfg, timing):
+    def _llm_forward(self, body, slug, chain, fail, cfg, timing, deadline=None):
         session = self.headers.get("X-OpenCode-Session") or ""
         if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session):
             session = "syndex-" + secrets.token_hex(16)
         errors = []
-        for i, m in enumerate(chain[:1] if slug == "status" else chain):
+        tried = chain[:1] if slug == "status" else chain
+        for i, m in enumerate(tried):
             t0 = time.monotonic()
             attempt = timing | {"model": m["id"], "attempt": i + 1}
-            if not llm_ep_acquire(cfg, m, (0 if slug == "status" else llm_limits(cfg, slug)[2])):
+            wait = 0 if slug == "status" else llm_limits(cfg, slug)[2]
+            if deadline:   # leave the later models a share: a busy single-slot primary must not use up the fallback's time
+                left = deadline - t0
+                if left <= 1:
+                    errors.append(f"{m['id']}: no time left before the caller's deadline")
+                    log_llm_timing(attempt, "deadline_passed")
+                    break
+                wait = min(wait, left / (len(tried) - i))
+            if not llm_ep_acquire(cfg, m, wait):
                 wait_ms = llm_elapsed_ms(t0)
                 errors.append(f"{m['id']}: endpoint busy (At once limit) for {wait_ms // 1000} s")
                 llm_stat("model:" + m["id"], wait_ms, errors[-1])
@@ -3749,8 +3767,10 @@ class Handler(SimpleHTTPRequestHandler):
                     attempt["effort"] = shaped["chat_template_kwargs"]["reasoning_effort"]
             upstream_at = time.monotonic()
             try:
+                # past the caller's deadline nobody reads the answer: give up so the endpoint slot frees for the next call
                 resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(),
-                                   timeout=15 if slug == "status" else None, session=session)
+                                   timeout=15 if slug == "status" else (max(1.0, deadline - time.monotonic()) if deadline else None),
+                                   session=session)
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 llm_ep_release(m)
                 ms = llm_elapsed_ms(t0)
@@ -3996,12 +4016,14 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def local_agent_completion(role, messages, timeout, tools=None, extra=None):
+    """One call through the hub's own gateway; the gateway gets `timeout` (less a margin) as its deadline."""
     port = int(site("hub.port", 9457))
     payload = json.dumps({"model": "syndex-" + role, "messages": messages, **({"tools": tools} if tools else {}),
                           **(extra or {})}).encode()
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
                                      headers={"Authorization": "Basic " + AUTH,
-                                              "Content-Type": "application/json"})
+                                              "Content-Type": "application/json",
+                                              "X-Syndex-Deadline": str(max(1, timeout - 2))})
     with urllib.request.urlopen(request, timeout=timeout) as reply:
         result = json.load(reply)
         if isinstance(result, dict):
