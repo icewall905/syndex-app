@@ -313,6 +313,10 @@ function shell(current, pickCI) {
   $('#theme').onclick = () => { setTheme(themeNow().mode === 'dark' ? 'light' : 'dark'); };
   bindMonitoringPause();
   $('#nrbtn').onclick = e => { e.stopPropagation(); const p = $('#nrpop'), open = p.hidden; p.hidden = !open; $('#nrbtn').setAttribute('aria-expanded', String(open)); };
+  $('#nrpop').onclick = e => {
+    const b = e.target.closest('[data-cancel-run]');
+    if (b) cancelAgentRun(b.dataset.slug, b.dataset.cancelRun);
+  };
   document.addEventListener('click', e => { if (!e.target.closest('#nowrun')) { $('#nrpop').hidden = true; $('#nrbtn').setAttribute('aria-expanded', 'false'); } });
   // who is signed in: view-only accounts get a badge; the server refuses their changes anyway
   LAB.meP = fetch('/api/me').then(r => r.ok ? r.json() : null).catch(() => null).then(m => {
@@ -323,6 +327,7 @@ function shell(current, pickCI) {
       if (m.role === 'viewer') $('.top-actions').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
     }
     showMonitoringPause();
+    nowRunning(LAB.runningSnapshot);
     return m;
   });
   if (current !== 'overview') setInterval(pollNow, 15000);
@@ -590,13 +595,15 @@ function labEvents() {
 }
 function nowRunning(o) {
   if (!o || !$('#nrbtn')) return;
+  LAB.runningSnapshot = o;
   showMonitoringPause(o.monitoring_pause);
   LAB.agents = o.agents || LAB.agents;
   const rows = [];
-  const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
-  (o.agents || []).forEach(a => ((a.meta || {}).running || []).filter(r => !(a.slug === 'dispatcher' && finished.has(String(r.id)))).forEach(r => rows.push({ slug: a.slug, since: r.started, what: `execution #${r.id} · watch live`, href: `${location.pathname}${location.search}#live=${a.slug}:${r.id}`, kind: 'run' })));
+  const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed', 'skipped'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
+  (o.agents || []).forEach(a => ((a.meta || {}).running || []).filter(r => !endedAgentRuns.has(String(r.id)) && !(a.slug === 'dispatcher' && finished.has(String(r.id)))).forEach(r => rows.push({ slug: a.slug, exec: String(r.id), since: r.started, what: `execution #${r.id} · watch live`, href: `${location.pathname}${location.search}#live=${a.slug}:${r.id}`, kind: 'run' })));
   (o.dispatches || []).filter(d => d.status === 'running').forEach(d => {
-    if (!rows.some(r => r.slug === 'dispatcher' && r.what.includes('#' + d.exec_id))) rows.push({ slug: 'dispatcher', since: d.at, what: 'working on: ' + (d.title || ''), href: d.exec_id ? `${location.pathname}${location.search}#live=dispatcher:${d.exec_id}` : '/#inbox', kind: 'run' });
+    const exec = d.exec_id ? String(d.exec_id) : '';
+    if (!endedAgentRuns.has(exec) && !rows.some(r => r.slug === 'dispatcher' && r.exec === exec)) rows.push({ slug: 'dispatcher', exec, since: d.at, what: 'working on: ' + (d.title || ''), href: exec ? `${location.pathname}${location.search}#live=dispatcher:${exec}` : '/#inbox', kind: 'run' });
   });
   (o.fix_queue || []).forEach(q => rows.push({ slug: q.slug, since: q.at, what: `queued #${q.position}: ${short(q.title, 70)}`, href: q.kind === 'wazuh' ? '/wazuh/#g' + q.ref : '/#inbox', kind: 'queue' }));
   const pend = o.pending || [];
@@ -607,9 +614,32 @@ function nowRunning(o) {
   btn.style.setProperty('--c', working.size === 1 ? `var(${agentBy([...working][0]).color})` : 'var(--s1)');
   const nq = (o.fix_queue || []).length;
   $('#nrtxt').textContent = (pend.length ? `${pend.length} waiting for you` : working.size ? `${working.size} agent${working.size > 1 ? 's' : ''} working` : 'all idle') + (nq ? ` · ${nq} queued` : '');
-  $('#nrpop').innerHTML = `<div class="nrh">Right now</div>` + (rows.length ? rows.map(r => `<a class="nrrow ${r.kind}" href="${r.href}">${badge(r.slug)}<span class="nrw">${esc(r.what)}</span>${r.since ? `<span class="mono small" data-run-since="${r.since}">${dur((Date.now() - new Date(r.since)) / 1000)}</span>` : ''}</a>`).join('')
+  $('#nrpop').innerHTML = `<div class="nrh">Right now</div>` + (rows.length ? rows.map(r => `<div class="nrentry"><a class="nrrow ${r.kind}" href="${esc(r.href)}">${badge(r.slug)}<span class="nrw">${esc(r.what)}</span>${r.since ? `<span class="mono small" data-run-since="${esc(r.since)}">${dur((Date.now() - new Date(r.since)) / 1000)}</span>` : ''}</a>
+    ${LAB.me?.role === 'admin' && r.exec ? `<button class="btn sm ghost" type="button" data-cancel-run="${esc(r.exec)}" data-slug="${esc(r.slug)}" aria-label="Cancel run ${esc(r.exec)}"${cancelingAgentRuns.has(r.exec) ? ' disabled' : ''}>${cancelingAgentRuns.has(r.exec) ? 'Canceling…' : 'Cancel'}</button>` : ''}</div>`).join('')
     : '<div class="empty" style="padding:6px 2px">No agent is running. Kuma and Wazuh wake on alerts, the chat agent on messages.</div>') +
     `<div class="nrf small">Running executions sync every 2 min; dispatches and approvals are live.</div>`;
+}
+
+const cancelingAgentRuns = new Set();
+const endedAgentRuns = new Set();
+async function cancelAgentRun(slug, id) {
+  if (cancelingAgentRuns.has(id) || endedAgentRuns.has(id)) return;
+  const confirm = await ask(`Cancel run #${id}?`, `Stop this ${agentBy(slug).name || slug} execution in n8n?`, '', 'Cancel run', false, '', true);
+  if (confirm === null || cancelingAgentRuns.has(id) || endedAgentRuns.has(id)) return;
+  cancelingAgentRuns.add(id);
+  nowRunning(LAB.runningSnapshot);
+  try {
+    const result = await act({ action: 'cancel_run', slug, id });
+    if (!result?.ok || !['canceled', 'finished'].includes(result.status)) throw new Error(result?.error || 'Syndex could not confirm the cancellation.');
+    endedAgentRuns.add(id);
+    toast(result.warning || (result.status === 'canceled' ? `Run #${id} canceled in n8n` : `Run #${id} had already ended`));
+    if (LAB.refresh) LAB.refresh(true);
+  } catch (e) {
+    toast(e.message, { err: true });
+  } finally {
+    cancelingAgentRuns.delete(id);
+    nowRunning(LAB.runningSnapshot);
+  }
 }
 
 function toast(msg, opt = {}) {
@@ -636,7 +666,8 @@ function ask(title, prompt, placeholder = '', okLabel = 'OK', needText = false, 
     al.onclick = () => { if (needText && !i.value.trim()) { i.focus(); return; } d.close(); res({ text: i.value.trim(), alt: true }); };
     $('#dlgo').onclick = () => { if (needText && !noText && !i.value.trim()) { i.focus(); return; } d.close(); res(i.value.trim()); };
     $('#dlgc').onclick = () => { d.close(); res(null); };
-    d.showModal(); setTimeout(() => i.focus(), 50);
+    d.oncancel = () => res(null);
+    d.showModal(); setTimeout(() => (noText ? $('#dlgc') : i).focus(), 50);
   });
 }
 function openDrawer(title, html) { $('#dtitle').innerHTML = title; $('#dbody').innerHTML = html; $('#drawer').classList.add('open'); $('#scrim').classList.add('open'); $('#drawer').setAttribute('aria-hidden', 'false'); $('#dbody').scrollTop = 0; }

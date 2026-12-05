@@ -89,9 +89,10 @@ function summarizeExecution(d, wf, kind) {
       if (v) { trigger = v; break; }
     }
   }
-  const err = rd.error ? (rd.error.message || String(rd.error)) : null;
+  const canceled = d.status === 'canceled' || d.status === 'cancelled';
+  const err = !canceled && rd.error ? (rd.error.message || String(rd.error)) : null;
   const row = {
-    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,
+    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: canceled ? 'canceled' : d.status,
     trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,
     tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,
     error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,

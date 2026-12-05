@@ -368,8 +368,39 @@ END $$;
 
 CREATE INDEX IF NOT EXISTS lab_dispatch_exec ON lab_dispatch (exec_id);
 
+-- n8n is authoritative. Only the authenticated stop workflow calls this after a terminal result.
+CREATE OR REPLACE FUNCTION lab_run_stop_sync(p_slug text, p_id text, p_status text) RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_id IS NULL OR p_id !~ '^[1-9][0-9]{0,17}$' OR coalesce(p_status, '') NOT IN ('canceled', 'finished') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Invalid execution outcome');
+  END IF;
+  UPDATE lab_agent SET meta = jsonb_set(meta, '{running}', (
+    SELECT coalesce(jsonb_agg(run), '[]'::jsonb) FROM jsonb_array_elements(meta->'running') run
+    WHERE run->>'id' IS DISTINCT FROM p_id))
+    WHERE slug = p_slug AND jsonb_typeof(meta->'running') = 'array';
+
+  IF p_status = 'canceled' AND p_slug = 'dispatcher' THEN
+    UPDATE lab_dispatch SET status = 'skipped', finished_at = now(),
+        report = coalesce(report, '{}') || '{"summary":"Execution canceled by an operator."}'::jsonb
+    WHERE exec_id = p_id::bigint AND status = 'running';
+  ELSIF p_status = 'canceled' AND p_slug = 'wazuh' THEN
+    WITH stopped_repairs AS (
+      UPDATE wazuh_remediation SET status = 'failed', finished_at = now(), summary = 'Execution canceled by an operator.'
+      WHERE exec_id = p_id AND status IN ('planning', 'running') RETURNING group_id
+    )
+    UPDATE wazuh_alert_group SET status = 'needs_action', analyzed_at = now(),
+      summary = lab_left('Execution canceled by an operator. ' || coalesce(summary, ''), 2000)
+    WHERE (exec_id = p_id AND status IN ('analyzing', 'remediating'))
+      OR (status = 'remediating' AND id IN (SELECT group_id FROM stopped_repairs));
+    UPDATE wazuh_group_activity SET status = 'failed', data = coalesce(data, '{}') || '{"answer":"Execution canceled by an operator."}'
+    WHERE exec_id = p_id AND kind = 'investigation' AND status = 'running';
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'status', p_status);
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_run_outcome(a lab_activity) RETURNS text LANGUAGE sql STABLE AS $$
   SELECT CASE
+    WHEN a.status = 'canceled' THEN 'canceled'
     WHEN a.status IN ('error', 'crashed') THEN 'failed'
     WHEN a.slug = 'dispatcher' AND EXISTS (
       SELECT 1 FROM kuma_command k WHERE k.exec_id = a.exec_id AND k.agent = a.slug AND k.status = 'pending'
@@ -946,7 +977,7 @@ BEGIN
         FROM (SELECT * FROM lab_activity WHERE started_at > now() - interval '7 days' AND tokens_in + tokens_out > 0
               ORDER BY tokens_in + tokens_out DESC LIMIT 10) q),
     'recent', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
-        SELECT * FROM lab_activity WHERE agent_ran OR status IN ('error', 'crashed') OR slug = 'kuma'
+        SELECT * FROM lab_activity WHERE agent_ran OR status IN ('error', 'crashed', 'canceled') OR slug = 'kuma'
         ORDER BY started_at DESC LIMIT 60) a)
   ) INTO out;
   RETURN out;
@@ -1009,7 +1040,7 @@ BEGIN
         SELECT coalesce(nullif(lab_tool_args(t->'input')->>'host', ''), '(default)') h, count(*) n FROM lab_activity a, jsonb_array_elements(a.tools) t
         WHERE a.slug = s AND lab_tool_args(t->'input') ? 'command' GROUP BY 1 ORDER BY 2 DESC LIMIT 10) q),
     'runs', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
-        SELECT * FROM lab_activity WHERE slug = s AND (agent_ran OR status IN ('error', 'crashed') OR s = 'kuma')
+        SELECT * FROM lab_activity WHERE slug = s AND (agent_ran OR status IN ('error', 'crashed', 'canceled') OR s = 'kuma')
         ORDER BY started_at DESC LIMIT 300) a)
   ) INTO out;
   RETURN out;

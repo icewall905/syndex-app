@@ -675,6 +675,7 @@ ACTION_VIEWS = {   # exact action name, or a prefix ending in "_"
     "health_": INBOX_VIEWS + ("cmdb_ci", "gaps"),
     "kuma_": INBOX_VIEWS,
     "scout_": SUMMARY_VIEWS + ("scout", "inventory", "cmdb"),
+    "cancel_run": SUMMARY_VIEWS + ("wazuh",),
     **{a: INBOX_VIEWS for a in ("ack", "unack", "snooze", "add_note", "delete_note", "reanalyze", "dispatch", "investigate",
                                 "resolve", "reopen", "mark_fp", "unfp", "mark_known", "bulk", "approve_plan", "approve_saved_plan",
                                 "reject_plan", "prepare_repair", "queue_recheck", "cancel_recheck")},
@@ -3358,12 +3359,24 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Only the CMDB worker writes patch records"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
+        cancel_run = self.path == "/api/lab/action" and a == "cancel_run"
+        if cancel_run:
+            if me.startswith("token:"):
+                return self.send_json(403, b'{"ok":false,"error":"Sign in as an admin to cancel an execution"}')
+            slug, execution = j.get("slug"), j.get("id")
+            if not isinstance(slug, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", slug) \
+                    or not isinstance(execution, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", execution):
+                return self.send_json(400, b'{"ok":false,"error":"Invalid agent or execution ID"}')
+            j = {"slug": slug, "id": execution}
+            raw = json.dumps(j).encode()
         try:
             if isinstance(j, dict) and isinstance(j.get("by"), str):   # who did it: the signed-in account, not what the page says
                 j["by"] = me
                 raw = json.dumps(j).encode()
             path, hdr = routes[self.path]
-            if self.path == "/api/lab/action" and isinstance(j, dict) and j.get("action") == "scout_run":
+            if cancel_run:
+                path = "labagent-cancel"
+            elif self.path == "/api/lab/action" and a == "scout_run":
                 path, raw = "syndex-scout", b"{}"   # "Run now": the Scout's webhook starts a run (it refuses if one is going)
             out = n8n(path, "POST", raw, hdr)
         except urllib.error.HTTPError as e:
@@ -3374,7 +3387,12 @@ class Handler(SimpleHTTPRequestHandler):
             report_error("server", f"{self.path}: {e}", {"path": self.path})
             return self.send_json(502, json.dumps({"ok": False, "error": str(e)}).encode())
         invalidate(self.path, a)
-        if me.startswith("token:") and a not in READ_ACTIONS.get(self.path, ()):
+        if cancel_run:
+            try:
+                audit(me, "cancel_run", j, json.loads(out))
+            except ValueError:
+                return self.send_json(502, b'{"ok":false,"error":"Syndex could not confirm the cancellation"}')
+        elif me.startswith("token:") and a not in READ_ACTIONS.get(self.path, ()):
             try:
                 audit(me + " (" + (self.headers.get("User-Agent") or "")[:60] + ")", "rest:" + self.path, j, json.loads(out))
             except ValueError:

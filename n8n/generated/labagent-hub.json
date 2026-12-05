@@ -119,7 +119,7 @@
         160
       ],
       "parameters": {
-        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nreturn $input.all().map((it, i) => ({ json: { slug: agents[i].slug,\n  meta: wfs[i] && wfs[i].nodes ? workflowMeta(wfs[i], (it.json || {}).data || []) : { error: 'could not read workflow' } } }));"
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const canceled = d.status === 'canceled' || d.status === 'cancelled';\n  const err = !canceled && rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: canceled ? 'canceled' : d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nreturn $input.all().map((it, i) => ({ json: { slug: agents[i].slug,\n  meta: wfs[i] && wfs[i].nodes ? workflowMeta(wfs[i], (it.json || {}).data || []) : { error: 'could not read workflow' } } }));"
       }
     },
     {
@@ -258,7 +258,7 @@
         380
       ],
       "parameters": {
-        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nconst split = $('Split IDs').all().map(i => i.json);\nconst plan = {}; $('Plan').all().forEach(p => { plan[p.json.slug] = p.json; });\nconst bySlug = {}, failed = {};\nconst noNul = o => JSON.parse(JSON.stringify(o, (k, v) => typeof v === 'string' ? v.replace(/\\0/g, '') : v));   // jsonb rejects \\u0000 (binary tool output)\n$input.all().forEach((it, i) => {\n  const d = it.json; const s = split[i] || {};\n  if (!d || !d.id || !d.data) {                                // fetch failed (n8n busy): hold the watermark so the next run retries it\n    const p = plan[s.slug] || {};   // gone (404), or still failing an hour after it finished: give up on it\n    if (!/404|not found/i.test(JSON.stringify((d || {}).error || '')) && !(p.stale || []).includes(String(s.id))) (failed[s.slug] = failed[s.slug] || []).push(Number(s.id));\n    return;\n  }\n  const ai = agents.findIndex(a => a.slug === s.slug);\n  const res = summarizeExecution(d, wfs[ai] || {}, s.kind);\n  const b = bySlug[s.slug] || (bySlug[s.slug] = { slug: s.slug, runs: [], kuma: [] });\n  b.runs.push(noNul(res.row)); b.kuma.push(...noNul(res.kuma));\n});\nObject.values(plan).forEach(p => { if ((p.ids || []).length && !bySlug[p.slug]) bySlug[p.slug] = { slug: p.slug, runs: [], kuma: [] }; });\nObject.values(bySlug).forEach(b => {\n  const wm = Number((plan[b.slug] || {}).watermark) || 0, f = failed[b.slug] || [];\n  b.watermark = f.length ? Math.min(wm, Math.min(...f) - 1) : wm;\n});\nreturn Object.values(bySlug).map(json => ({ json }));"
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const canceled = d.status === 'canceled' || d.status === 'cancelled';\n  const err = !canceled && rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: canceled ? 'canceled' : d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\nconst agents = $('Agents').all().map(i => i.json);\nconst wfs = $('Get Workflow').all().map(i => i.json);\nconst split = $('Split IDs').all().map(i => i.json);\nconst plan = {}; $('Plan').all().forEach(p => { plan[p.json.slug] = p.json; });\nconst bySlug = {}, failed = {};\nconst noNul = o => JSON.parse(JSON.stringify(o, (k, v) => typeof v === 'string' ? v.replace(/\\0/g, '') : v));   // jsonb rejects \\u0000 (binary tool output)\n$input.all().forEach((it, i) => {\n  const d = it.json; const s = split[i] || {};\n  if (!d || !d.id || !d.data) {                                // fetch failed (n8n busy): hold the watermark so the next run retries it\n    const p = plan[s.slug] || {};   // gone (404), or still failing an hour after it finished: give up on it\n    if (!/404|not found/i.test(JSON.stringify((d || {}).error || '')) && !(p.stale || []).includes(String(s.id))) (failed[s.slug] = failed[s.slug] || []).push(Number(s.id));\n    return;\n  }\n  const ai = agents.findIndex(a => a.slug === s.slug);\n  const res = summarizeExecution(d, wfs[ai] || {}, s.kind);\n  const b = bySlug[s.slug] || (bySlug[s.slug] = { slug: s.slug, runs: [], kuma: [] });\n  b.runs.push(noNul(res.row)); b.kuma.push(...noNul(res.kuma));\n});\nObject.values(plan).forEach(p => { if ((p.ids || []).length && !bySlug[p.slug]) bySlug[p.slug] = { slug: p.slug, runs: [], kuma: [] }; });\nObject.values(bySlug).forEach(b => {\n  const wm = Number((plan[b.slug] || {}).watermark) || 0, f = failed[b.slug] || [];\n  b.watermark = f.length ? Math.min(wm, Math.min(...f) - 1) : wm;\n});\nreturn Object.values(bySlug).map(json => ({ json }));"
       }
     },
     {
@@ -504,7 +504,7 @@
         1300
       ],
       "parameters": {
-        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const err = rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\n// Live view of one execution (running or finished) for Replay Theater: same summary the collector stores, built on demand.\nconst ag = $('Live Agent').first().json, q = $('Live API').first().json.query || {};\nconst d = $input.first().json || {};\nif (!ag.ok) return [{ json: { ok: false, error: 'unauthorized' } }];\nif (!d.id) return [{ json: { ok: false, error: 'execution not found' } }];\nif (String(d.workflowId) !== String(ag.workflow_id)) return [{ json: { ok: false, error: 'execution belongs to another workflow' } }];\nconst g = ag.graph || { nodes: [], edges: [] };\nconst wf = { nodes: (g.nodes || []).map(n => ({ name: n.name, type: 'n8n.' + n.type })), connections: {} };\n(g.edges || []).forEach(([s, t, k], i) => { if (k === 'ai_languageModel') { const c = wf.connections[s] = wf.connections[s] || {}; (c[k] = c[k] || [[]])[0].push({ node: t, index: 0 }); } });\nconst safe = Object.assign({ data: { resultData: { runData: {} } } }, d);\nif (!safe.data || !safe.data.resultData) safe.data = { resultData: { runData: {} } };\nconst { row } = summarizeExecution(safe, wf, 'generic');\nconst secs = ((row.stopped ? new Date(row.stopped) : new Date()) - new Date(row.started)) / 1000;\nreturn [{ json: { ok: true, live: ['running', 'new', 'waiting'].includes(d.status), graph: g, workflow_id: ag.workflow_id,\n  run: { ...row, slug: ag.slug, at: row.started, secs, ack: false } } }];"
+        "jsCode": "// Summarize n8n executions into lab_activity rows (+ kuma_log calls for the Uptime Kuma agent).\n// Shared by the n8n \"Summarize\" Code node and the local test harness: summarizeExecution(d, wf, kind)\nfunction summarizeExecution(d, wf, kind) {\n  const rd = (d.data && d.data.resultData) || {};\n  const r = rd.runData || {};\n  const nodes = {};\n  for (const n of (wf.nodes || [])) nodes[n.name] = n;\n  const out1 = name => { try { return r[name][0].data.main[0][0].json; } catch (e) { return null; } };\n  const clip = (v, n) => { if (v === undefined || v === null) return null; const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };\n\n  // fallback model nodes = those wired to an agent on ai_languageModel index 1\n  const fallbackNodes = new Set();\n  for (const [src, conns] of Object.entries(wf.connections || {})) {\n    const lm = conns.ai_languageModel || [];\n    for (const e of (lm[0] || [])) if (e.index === 1) fallbackNodes.add(src);\n  }\n  const tools = []; let llm = 0, fallback = false, agentRan = false, agentOut = null, agentStart = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    if (/\\.agent$|agentTool$/.test(t)) {\n      agentRan = true;\n      for (const run of runs) {\n        const o = run.data && run.data.main && run.data.main[0] && run.data.main[0][0] && run.data.main[0][0].json;\n        if (o && o.output !== undefined && (run.startTime || 0) >= agentStart) { agentOut = o.output; agentStart = run.startTime || 0; }\n      }\n    }\n    if (/lmChat/i.test(t)) { llm += runs.length; if (fallbackNodes.has(name) && runs.some(x => x.executionStatus === 'success')) fallback = true; }\n    const isTool = runs.some(x => (x.inputOverride && x.inputOverride.ai_tool) || (x.data && x.data.ai_tool));\n    if (!isTool) continue;\n    for (const run of runs) {\n      const inp = ((run.inputOverride || {}).ai_tool || [[]])[0];\n      const input = inp && inp[0] ? { ...inp[0].json } : {};\n      delete input.toolCallId; delete input.id;\n      const o = (((run.data || {}).ai_tool || [[]])[0] || [])[0];\n      const oj = o ? o.json : null;\n      let text = oj ? (oj.result !== undefined ? oj.result : oj.response !== undefined ? oj.response : oj) : (run.error && run.error.message);\n      if (Array.isArray(text)) text = text.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string') ? x.text : JSON.stringify(x)).join('\\n');\n      const errored = run.executionStatus === 'error' || !!(oj && oj.error) || /^(BLOCKED|REJECTED|Dangerous command rejected)/.test(String(text || ''));\n      tools.push({ tool: name, at: run.startTime, ms: run.executionTime, ok: !errored,\n        input: Object.keys(input).length ? Object.fromEntries(Object.entries(input).map(([k, v]) => [k, clip(v, 1500)])) : null,\n        output: clip(text, 1500) });\n    }\n  }\n  tools.sort((a, b) => (a.at || 0) - (b.at || 0));\n\n  // execution path (every node run in start order) and model calls with token usage, for Replay Theater\n  const path = [], models = []; let tin = 0, tout = 0, mms = 0;\n  for (const [name, runs] of Object.entries(r)) {\n    const t = (nodes[name] && nodes[name].type) || '';\n    for (const run of runs) {\n      path.push({ n: name, type: t.split('.').pop(), t: run.startTime || 0, ms: run.executionTime || 0, s: run.executionStatus || 'success' });\n      if (!/lmChat/i.test(t)) continue;\n      const j = ((((run.data || {}).ai_languageModel || [[]])[0] || [])[0] || {}).json || {};\n      const u = j.tokenUsage || j.tokenUsageEstimate || {};\n      const pi = Number(u.promptTokens || u.input_tokens || 0), co = Number(u.completionTokens || u.output_tokens || 0);\n      let text = null;\n      try {\n        const g = j.response.generations[0][0];\n        text = g.text || (g.message && g.message.kwargs && g.message.kwargs.tool_calls && g.message.kwargs.tool_calls.length\n          ? 'calls ' + g.message.kwargs.tool_calls.map(c => c.name).join(', ') : null);\n        if (!text && g.message && g.message.kwargs && g.message.kwargs.additional_kwargs && g.message.kwargs.additional_kwargs.tool_calls)\n          text = 'calls ' + g.message.kwargs.additional_kwargs.tool_calls.map(c => (c.function || {}).name).join(', ');\n        if (!text && g.generationInfo && g.generationInfo.finish_reason === 'tool_calls') text = '→ decided to call a tool';\n      } catch (e) {}\n      tin += pi; tout += co; mms += run.executionTime || 0;\n      models.push({ node: name, t: run.startTime || 0, ms: run.executionTime || 0, in: pi, out: co, ok: run.executionStatus !== 'error',\n        fallback: fallbackNodes.has(name), text: clip(text, 1200), error: run.error ? clip(run.error.message, 300) : undefined });\n    }\n  }\n  path.sort((a, b) => a.t - b.t || 0); models.sort((a, b) => a.t - b.t);\n\n  const fast = out1('Record fast assessment')?.fast;\n  if (fast?.plan) {\n    agentRan = true;\n    agentOut ??= out1('Parse Report')?.rep || fast.report;\n  }\n\n  // what started it\n  let trigger = null;\n  const pm = out1('Parse Matrix Event'); const sc = out1('Service Config'); const ing = out1('Ingest Alert');\n  if (pm && pm.query) trigger = pm.query;\n  else if (sc && sc.alertMsg) trigger = sc.alertMsg;\n  else if (ing && ing.r) trigger = [ing.r.agent, ing.r.description].filter(Boolean).join(' · ') || null;\n  else if (((out1('Webhook') || {}).body || {}).msg) trigger = out1('Webhook').body.msg;\n  else {\n    for (const [name, runs] of Object.entries(r)) {\n      const j = out1(name); if (!j) continue;\n      const v = [j.chatInput, j.query, j.prompt, j.body && j.body.msg, j.body && j.body.action, j.body && j.body.message].find(x => typeof x === 'string' && x.trim());\n      if (v) { trigger = v; break; }\n    }\n  }\n  const canceled = d.status === 'canceled' || d.status === 'cancelled';\n  const err = !canceled && rd.error ? (rd.error.message || String(rd.error)) : null;\n  const row = {\n    id: Number(d.id), started: d.startedAt, stopped: d.stoppedAt, status: canceled ? 'canceled' : d.status,\n    trigger: clip(trigger, 2000), output: clip(agentOut, 8000), tools, tool_count: tools.length,\n    tool_errors: tools.filter(t => !t.ok).length, llm_calls: llm, fallback, agent_ran: agentRan,\n    error: err ? clip(err, 2000) : null, error_node: err ? (rd.lastNodeExecuted || null) : null,\n    path: path.slice(0, 300), models: models.slice(0, 80), tokens_in: tin, tokens_out: tout, model_ms: mms,\n  };\n  return { row, kuma: kind === 'kuma' ? kumaCalls(d, r, out1) : [] };\n}\n\n// Port of the one-off backfill classifier: one 'received' + one outcome per Kuma execution.\nfunction kumaCalls(d, r, out1) {\n  const ex = String(d.id); const calls = [];\n  const b = (out1('Webhook') || {}).body || {};\n  const mon = b.monitor || {}; const hb = b.heartbeat || {};\n  const target = (mon.url && mon.url !== 'https://') ? mon.url : [mon.hostname, mon.port].filter(Boolean).join(':') || null;\n  calls.push([ex, { kind: 'received', at: d.startedAt, monitor: mon.name, monitor_type: mon.type, target, alert_status: hb.status, alert_msg: hb.msg || b.msg }]);\n  const svc = (out1('Service Config') || {}).serviceName || mon.name || '?';\n  const end = d.stoppedAt || d.startedAt; const rd = d.data.resultData; const last = rd.lastNodeExecuted;\n  const err = rd.error ? rd.error.message : null;\n  const note = (kind, src, extra) => { const n = (out1(src) || {}).notification || {}; calls.push([ex, { kind, at: end, title: n.title, message: n.message, priority: n.priority, ...(extra || {}) }]); };\n  const str = v => typeof v === 'string' ? v : undefined;\n  if (d.status === 'running' || d.status === 'waiting' || d.status === 'new') {\n    if (r['Agent Slot Available?'] && r['Preflight Probe']) calls.push([ex, { kind: 'investigating', at: end, title: `[${svc}] agent investigating` }]);\n  } else if (r['Parse Agent Output']) {\n    const j = out1('Parse Agent Output') || {};\n    note('agent_report', 'Parse Agent Output', { agent_status: str(j.status), verified: str(j.verified), root_cause: str(j.root_cause),\n      actions: Array.isArray(j.actions) ? j.actions.map(a => typeof a === 'string' ? a : JSON.stringify(a)) : undefined,\n      next_steps: str(j.next_steps), kb_note: str(j.kb_note) });\n  } else if (d.status === 'error' || d.status === 'crashed') {\n    calls.push([ex, { kind: 'agent_error', at: end, priority: 8, error: err, title: `[${svc}] Agent crashed in ${last} - no report, no Gotify`,\n      message: `The run stopped with an error in node \"${last}\": ${err}\\nNo notification was sent and the agent lease was not released.` }]);\n  } else if (r['Explain Not Admitted']) note('not_investigated', 'Explain Not Admitted');\n  else if (r['Describe Blip']) note('blip', 'Describe Blip');\n  else if (r['Gotify Reboot All Clear']) { const g = out1('Gotify Reboot All Clear') || {}; calls.push([ex, { kind: 'reboot_all_clear', at: end, title: g.title, message: g.message, priority: g.priority || 3 }]); }\n  else if (last === 'First For This Boot?') calls.push([ex, { kind: 'reboot_dup', at: end, priority: 1, title: `[${svc}] host rebooted - already reported for this boot`, message: 'Silent: the all-clear for this boot was already sent.' }]);\n  else if (r['Gotify External Outage']) note('external_outage', 'Classify External');\n  else if (r['Describe Back Up']) note('external_back_up', 'Describe Back Up');\n  else if (last === 'Outside Reboot Window?') calls.push([ex, { kind: 'reboot_window', at: end, priority: 2, title: `[${svc}] down right after a host reboot - up again, no agent`, message: 'Silent: recovered inside the reboot window.' }]);\n  else if (last === 'Agent Slot Available?') calls.push([ex, { kind: 'not_investigated', at: end, priority: 3, title: `[${svc}] down - not investigated (cooldown or agents busy)`, message: 'Silent: no notification was sent.' }]);\n  else if (last === 'Still Down?') calls.push([ex, { kind: 'blip', at: end, priority: 2, title: `[${svc}] short outage - up again before investigation`, message: 'Silent: no notification was sent.' }]);\n  for (const c of calls) for (const k of Object.keys(c[1])) if (c[1][k] === undefined || c[1][k] === null) delete c[1][k];\n  return calls;\n}\n\n// Workflow definition -> what it is set up to do (schedules, webhooks, models) for the \"will be doing\" view\nfunction workflowMeta(wf, running) {\n  const nodes = wf.nodes || [];\n  const schedules = [];\n  for (const n of nodes) {\n    if (!/scheduleTrigger|cron$/i.test(n.type) || n.disabled) continue;\n    for (const iv of ((n.parameters.rule || {}).interval || [{}])) {\n      const f = iv.field || 'days';\n      const every = iv[f + 'Interval'] || iv.minutesInterval || iv.hoursInterval || 1;\n      let label = f === 'cronExpression' ? `cron ${iv.expression}` : `every ${every > 1 ? every + ' ' : ''}${f.replace(/s$/, '')}${every > 1 ? 's' : ''}`;\n      if (f === 'hours' && iv.triggerAtMinute !== undefined) label += ` at :${String(iv.triggerAtMinute).padStart(2, '0')}`;\n      if (f === 'days' && iv.triggerAtHour !== undefined) label += ` at ${String(iv.triggerAtHour).padStart(2, '0')}:${String(iv.triggerAtMinute || 0).padStart(2, '0')}`;\n      schedules.push({ node: n.name, label, field: f, every, minute: iv.triggerAtMinute, hour: iv.triggerAtHour });\n    }\n  }\n  const webhooks = nodes.filter(n => /\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, method: n.parameters.httpMethod || 'GET', path: n.parameters.path }));\n  const models = [...new Set(nodes.filter(n => /lmChat/i.test(n.type)).map(n => {\n    const m = n.parameters.model; return typeof m === 'object' && m ? (m.value || m.cachedResultName) : m;\n  }).filter(Boolean))];\n  const tools = nodes.filter(n => /tool/i.test(n.type) && !/Trigger/.test(n.type)).map(n => n.name);\n  // what starts it and which other workflows it starts (sub-workflows, tool workflows, n8n webhooks)\n  const triggers = nodes.filter(n => /Trigger$|\\.webhook$/.test(n.type) && !n.disabled).map(n => ({ node: n.name, type: n.type.split('.').pop() }));\n  const calls = [];\n  for (const n of nodes) {\n    if (n.disabled) continue;\n    const w = (n.parameters || {}).workflowId;\n    if (/executeWorkflow$|toolWorkflow$/.test(n.type) && w) calls.push({ node: n.name, how: /tool/.test(n.type) ? 'tool' : 'sub', id: typeof w === 'object' ? w.value : w, name: typeof w === 'object' ? (w.cachedResultName || '') : '' });\n    const m = /httpRequest/.test(n.type) && String((n.parameters || {}).url || '').match(/\\/webhook\\/([\\w-]+)/);\n    if (m) calls.push({ node: n.name, how: 'webhook', path: m[1] });\n  }\n  const graph = { nodes: nodes.filter(n => !/stickyNote/.test(n.type)).map(n => ({ name: n.name, type: n.type.split('.').pop(), x: (n.position || [0, 0])[0], y: (n.position || [0, 0])[1], off: !!n.disabled })), edges: [] };\n  for (const [src, conns] of Object.entries(wf.connections || {}))\n    for (const [kind, outs] of Object.entries(conns || {}))\n      for (const out of (outs || [])) for (const e of (out || [])) if (e && e.node) graph.edges.push([src, e.node, kind]);\n  return { graph, active: !!wf.active, updated: wf.updatedAt, name: wf.name, node_count: nodes.length, agents: nodes.filter(n => /\\.agent$/.test(n.type)).map(n => n.name),\n    schedules, webhooks, models, tools, triggers, calls, error_workflow: (wf.settings || {}).errorWorkflow || null,\n    running: (running || []).map(e => ({ id: Number(e.id), started: e.startedAt, status: e.status })) };\n}\n\n// Live view of one execution (running or finished) for Replay Theater: same summary the collector stores, built on demand.\nconst ag = $('Live Agent').first().json, q = $('Live API').first().json.query || {};\nconst d = $input.first().json || {};\nif (!ag.ok) return [{ json: { ok: false, error: 'unauthorized' } }];\nif (!d.id) return [{ json: { ok: false, error: 'execution not found' } }];\nif (String(d.workflowId) !== String(ag.workflow_id)) return [{ json: { ok: false, error: 'execution belongs to another workflow' } }];\nconst g = ag.graph || { nodes: [], edges: [] };\nconst wf = { nodes: (g.nodes || []).map(n => ({ name: n.name, type: 'n8n.' + n.type })), connections: {} };\n(g.edges || []).forEach(([s, t, k], i) => { if (k === 'ai_languageModel') { const c = wf.connections[s] = wf.connections[s] || {}; (c[k] = c[k] || [[]])[0].push({ node: t, index: 0 }); } });\nconst safe = Object.assign({ data: { resultData: { runData: {} } } }, d);\nif (!safe.data || !safe.data.resultData) safe.data = { resultData: { runData: {} } };\nconst { row } = summarizeExecution(safe, wf, 'generic');\nconst secs = ((row.stopped ? new Date(row.stopped) : new Date()) - new Date(row.started)) / 1000;\nreturn [{ json: { ok: true, live: ['running', 'new', 'waiting'].includes(d.status), graph: g, workflow_id: ag.workflow_id,\n  run: { ...row, slug: ag.slug, at: row.started, secs, ack: false } } }];"
       }
     },
     {
@@ -519,6 +519,333 @@
       "parameters": {
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "fc3325cd-6c42-5c60-9288-6f59fecf70c9",
+      "name": "Cancel API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        1540
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "labagent-cancel",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "231eda31-0ea4-582f-9b0d-9faf88fd6e46"
+    },
+    {
+      "id": "b3b0973b-2371-5330-80d5-ceb2a0c63563",
+      "name": "Find Cancel Agent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        1540
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT $2::text AS slug, $3::text AS id, (SELECT workflow_id FROM lab_agent\n           WHERE slug = $2 AND enabled AND workflow_id NOT LIKE 'pending:%' AND lab_token_ok($1)\n             AND $3 ~ '^[1-9][0-9]{0,17}$') AS workflow_id;",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers['x-lab-token'] || ''), String($json.body?.slug || ''), String($json.body?.id || '') ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1e4a080d-defe-5a5b-948a-3a7151a8f01e",
+      "name": "Cancel Agent Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        1540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e1c2da5b-0165-579c-9e30-300323971408",
+              "leftValue": "={{ String(Boolean($json.workflow_id)) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "338d3a73-4dd3-5598-a715-bea181edf6f7",
+      "name": "Get Cancel Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        1540
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions/' + $('Find Cancel Agent').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 8000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "17b597cc-e780-5ec2-8951-58266146f9d8",
+      "name": "Check Cancel Execution",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        1540
+      ],
+      "parameters": {
+        "jsCode": "const target = $('Find Cancel Agent').first().json;\nconst observed = $input.first().json;\nconst afterStop = $('Stop Execution').isExecuted;\nconst stop = afterStop ? $('Stop Execution').first().json : null;\nconst status = observed.body?.status;\nconst owns = observed.statusCode === 200 && String(observed.body?.id) === target.id\n  && String(observed.body?.workflowId) === target.workflow_id;\nconst canceled = value => ['canceled', 'cancelled'].includes(value);\nconst result = json => [{ json }];\nif (afterStop && stop.statusCode === 200 && canceled(stop.body?.status)) {\n  return result({ ok: true, status: 'canceled' });\n}\nif (owns && canceled(status)) return result({ ok: true, status: 'canceled' });\nif (owns && ['success', 'error', 'crashed'].includes(status)) return result({ ok: true, status: 'finished' });\nif (owns && !afterStop && ['running', 'waiting', 'new'].includes(status)) return result({ stop: true });\nif (!afterStop && (observed.statusCode === 404 || observed.statusCode === 200)) {\n  return result({ ok: false, error: 'Execution is unavailable for this Syndex agent.' });\n}\nconst errorCode = stop?.statusCode ?? observed.statusCode;\nconst error = errorCode === 401 || errorCode === 403 ? 'Syndex needs n8n API permission to read and stop executions.'\n  : afterStop ? 'n8n did not confirm that the execution stopped. Check its status and try again.'\n  : 'Syndex could not read the execution from n8n.';\nreturn result({ ok: false, error });"
+      }
+    },
+    {
+      "id": "816ef7a5-3da7-5636-9bec-4047608a4498",
+      "name": "Execution Stoppable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        1540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fecee322-ef12-5f12-aedc-223b1aaf883c",
+              "leftValue": "={{ String($json.stop === true) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "63d922bf-3a18-5035-9830-4bc77df5f9e9",
+      "name": "Stop Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        1460
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions/' + $('Find Cancel Agent').first().json.id + '/stop' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        },
+        "method": "POST"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "443b04b8-b3a1-5e8a-8064-90aa1d934be4",
+      "name": "Read After Stop",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        1460
+      ],
+      "parameters": {
+        "url": "={{ 'http://n8n:5678/api/v1/executions/' + $('Find Cancel Agent').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 8000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "@@cred:n8n-api@@",
+          "name": "n8n API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "2b36fe16-b24a-5d1d-9a92-a2ca90097391",
+      "name": "Check Stop Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        1460
+      ],
+      "parameters": {
+        "jsCode": "const target = $('Find Cancel Agent').first().json;\nconst observed = $input.first().json;\nconst afterStop = $('Stop Execution').isExecuted;\nconst stop = afterStop ? $('Stop Execution').first().json : null;\nconst status = observed.body?.status;\nconst owns = observed.statusCode === 200 && String(observed.body?.id) === target.id\n  && String(observed.body?.workflowId) === target.workflow_id;\nconst canceled = value => ['canceled', 'cancelled'].includes(value);\nconst result = json => [{ json }];\nif (afterStop && stop.statusCode === 200 && canceled(stop.body?.status)) {\n  return result({ ok: true, status: 'canceled' });\n}\nif (owns && canceled(status)) return result({ ok: true, status: 'canceled' });\nif (owns && ['success', 'error', 'crashed'].includes(status)) return result({ ok: true, status: 'finished' });\nif (owns && !afterStop && ['running', 'waiting', 'new'].includes(status)) return result({ stop: true });\nif (!afterStop && (observed.statusCode === 404 || observed.statusCode === 200)) {\n  return result({ ok: false, error: 'Execution is unavailable for this Syndex agent.' });\n}\nconst errorCode = stop?.statusCode ?? observed.statusCode;\nconst error = errorCode === 401 || errorCode === 403 ? 'Syndex needs n8n API permission to read and stop executions.'\n  : afterStop ? 'n8n did not confirm that the execution stopped. Check its status and try again.'\n  : 'Syndex could not read the execution from n8n.';\nreturn result({ ok: false, error });"
+      }
+    },
+    {
+      "id": "9d57582c-e1cb-5856-b50d-5ee5b631166d",
+      "name": "Execution Ended?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        1540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e7e758ec-04b4-5296-a3a3-115ebd5ce214",
+              "leftValue": "={{ String($json.ok === true) }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c3d4e5cc-298e-5fd6-a2aa-5de9ad46937f",
+      "name": "Sync Stopped Execution",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2200,
+        1460
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_run_stop_sync($1, $2, $3) AS r;",
+        "options": {
+          "queryReplacement": "={{ [ $('Find Cancel Agent').first().json.slug, $('Find Cancel Agent').first().json.id, $json.status ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "843e772e-bc18-5695-a242-4bbdfb14f680",
+      "name": "Summarize Cancel Sync",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        1460
+      ],
+      "parameters": {
+        "jsCode": "const confirmed = $('Execution Ended?').first().json;\nreturn [{ json: $json.r || { ...confirmed, warning: 'The run ended in n8n. The Syndex status refresh failed.' } }];"
+      }
+    },
+    {
+      "id": "baf4db0f-5b55-5bc0-8fd5-72655b79c493",
+      "name": "Respond Cancel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2640,
+        1540
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "c5e0463c-6684-5e4c-a931-8f08067bb09d",
+      "name": "Reject Cancel",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        660,
+        1700
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'Invalid execution or unavailable Syndex agent.' }) }}",
         "options": {}
       }
     },
@@ -1108,6 +1435,159 @@
         [
           {
             "node": "Respond Live",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel API": {
+      "main": [
+        [
+          {
+            "node": "Find Cancel Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Cancel Agent": {
+      "main": [
+        [
+          {
+            "node": "Cancel Agent Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancel Agent Found?": {
+      "main": [
+        [
+          {
+            "node": "Get Cancel Execution",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject Cancel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Cancel Execution": {
+      "main": [
+        [
+          {
+            "node": "Check Cancel Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Cancel Execution": {
+      "main": [
+        [
+          {
+            "node": "Execution Stoppable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execution Stoppable?": {
+      "main": [
+        [
+          {
+            "node": "Stop Execution",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Execution Ended?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop Execution": {
+      "main": [
+        [
+          {
+            "node": "Read After Stop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read After Stop": {
+      "main": [
+        [
+          {
+            "node": "Check Stop Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Stop Result": {
+      "main": [
+        [
+          {
+            "node": "Execution Ended?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execution Ended?": {
+      "main": [
+        [
+          {
+            "node": "Sync Stopped Execution",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Cancel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Stopped Execution": {
+      "main": [
+        [
+          {
+            "node": "Summarize Cancel Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Cancel Sync": {
+      "main": [
+        [
+          {
+            "node": "Respond Cancel",
             "type": "main",
             "index": 0
           }

@@ -51,8 +51,12 @@ def code(ns, name, js, pos, **extra):
     return node(ns, name, "n8n-nodes-base.code", 2, {"jsCode": js.strip()}, pos, **extra)
 
 
-def http(ns, name, url, pos, query=None):
-    p = {"url": url, "authentication": "genericCredentialType", "genericAuthType": "httpHeaderAuth", "options": {"timeout": 60000}}
+def http(ns, name, url, pos, query=None, method=None, response=False, timeout=60000):
+    p = {"url": url, "authentication": "genericCredentialType", "genericAuthType": "httpHeaderAuth", "options": {"timeout": timeout}}
+    if method:
+        p["method"] = method
+    if response:
+        p["options"]["response"] = {"response": {"fullResponse": True, "neverError": True}}
     if query:
         p["sendQuery"] = True
         p["queryParameters"] = {"parameters": [{"name": k, "value": v} for k, v in query.items()]}
@@ -334,6 +338,34 @@ return $input.all().map((it, i) => ({ json: { slug: agents[i].slug,
   meta: wfs[i] && wfs[i].nodes ? workflowMeta(wfs[i], (it.json || {}).data || []) : { error: 'could not read workflow' } } }));
 """
 
+CANCEL_STATUS_JS = r"""
+const target = $('Find Cancel Agent').first().json;
+const observed = $input.first().json;
+const afterStop = $('Stop Execution').isExecuted;
+const stop = afterStop ? $('Stop Execution').first().json : null;
+const status = observed.body?.status;
+const owns = observed.statusCode === 200 && String(observed.body?.id) === target.id
+  && String(observed.body?.workflowId) === target.workflow_id;
+const canceled = value => ['canceled', 'cancelled'].includes(value);
+const result = json => [{ json }];
+if (afterStop && stop.statusCode === 200 && canceled(stop.body?.status)) {
+  return result({ ok: true, status: 'canceled' });
+}
+if (owns && canceled(status)) return result({ ok: true, status: 'canceled' });
+if (owns && ['success', 'error', 'crashed'].includes(status)) return result({ ok: true, status: 'finished' });
+if (owns && !afterStop && ['running', 'waiting', 'new'].includes(status)) return result({ stop: true });
+if (!afterStop && (observed.statusCode === 404 || observed.statusCode === 200)) {
+  return result({ ok: false, error: 'Execution is unavailable for this Syndex agent.' });
+}
+const errorCode = stop?.statusCode ?? observed.statusCode;
+const error = errorCode === 401 || errorCode === 403 ? 'Syndex needs n8n API permission to read and stop executions.'
+  : afterStop ? 'n8n did not confirm that the execution stopped. Check its status and try again.'
+  : 'Syndex could not read the execution from n8n.';
+return result({ ok: false, error });
+"""
+
+cancel_url = "'" + API + "/executions/' + $('Find Cancel Agent').first().json.id"
+
 hub_nodes = [
     node(H, "Every 2 min", "n8n-nodes-base.scheduleTrigger", 1.2,
          {"rule": {"interval": [{"field": "minutes", "minutesInterval": 2}]}}, [0, 300]),
@@ -372,6 +404,31 @@ hub_nodes = [
     http(H, "Get Live Execution", "={{ '" + API + "/executions/' + String(Number($('Live API').first().json.query.id) || 0) }}", [440, 1300], query={"includeData": "true"}),
     code(H, "Summarize Live", LIVE_JS, [660, 1300]),
     node(H, "Respond Live", "n8n-nodes-base.respondToWebhook", 1.5, {"respondWith": "json", "responseBody": "={{ JSON.stringify($json) }}", "options": {}}, [880, 1300]),
+    node(H, "Cancel API", "n8n-nodes-base.webhook", 2.1, {"httpMethod": "POST", "path": "labagent-cancel", "responseMode": "responseNode", "options": {}},
+         [0, 1540], webhookId=str(uuid.uuid5(uuid.NAMESPACE_URL, H + "/cancel"))),
+    pgq(H, "Find Cancel Agent", """SELECT $2::text AS slug, $3::text AS id, (SELECT workflow_id FROM lab_agent
+           WHERE slug = $2 AND enabled AND workflow_id NOT LIKE 'pending:%' AND lab_token_ok($1)
+             AND $3 ~ '^[1-9][0-9]{0,17}$') AS workflow_id;""",
+        "={{ [ String($json.headers['x-lab-token'] || ''), String($json.body?.slug || ''), String($json.body?.id || '') ] }}",
+        [220, 1540], onError="continueRegularOutput"),
+    if_eq(H, "Cancel Agent Found?", "={{ String(Boolean($json.workflow_id)) }}", "true", [440, 1540]),
+    http(H, "Get Cancel Execution", "={{ " + cancel_url + " }}", [660, 1540], response=True, timeout=8000),
+    code(H, "Check Cancel Execution", CANCEL_STATUS_JS, [880, 1540]),
+    if_eq(H, "Execution Stoppable?", "={{ String($json.stop === true) }}", "true", [1100, 1540]),
+    http(H, "Stop Execution", "={{ " + cancel_url + " + '/stop' }}", [1320, 1460], method="POST", response=True, timeout=12000),
+    http(H, "Read After Stop", "={{ " + cancel_url + " }}", [1540, 1460], response=True, timeout=8000),
+    code(H, "Check Stop Result", CANCEL_STATUS_JS, [1760, 1460]),
+    if_eq(H, "Execution Ended?", "={{ String($json.ok === true) }}", "true", [1980, 1540]),
+    pgq(H, "Sync Stopped Execution", "SELECT lab_run_stop_sync($1, $2, $3) AS r;",
+        "={{ [ $('Find Cancel Agent').first().json.slug, $('Find Cancel Agent').first().json.id, $json.status ] }}",
+        [2200, 1460], onError="continueRegularOutput"),
+    code(H, "Summarize Cancel Sync", """
+const confirmed = $('Execution Ended?').first().json;
+return [{ json: $json.r || { ...confirmed, warning: 'The run ended in n8n. The Syndex status refresh failed.' } }];
+""", [2420, 1460]),
+    node(H, "Respond Cancel", "n8n-nodes-base.respondToWebhook", 1.5, {"respondWith": "json", "responseBody": "={{ JSON.stringify($json) }}", "options": {}}, [2640, 1540]),
+    node(H, "Reject Cancel", "n8n-nodes-base.respondToWebhook", 1.5, {"respondWith": "json",
+         "responseBody": "={{ JSON.stringify({ ok: false, error: 'Invalid execution or unavailable Syndex agent.' }) }}", "options": {}}, [660, 1700]),
     node(H, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## labagent-hub\nCollector + API behind " + HUB + " (192.0.2.164:9457, /opt/syndex).\n\n- Every 2 min: for each `lab_agent` row (syndex) read the workflow definition, running executions and new finished executions over the n8n REST API (credential `labagent n8n API`), summarize them into `lab_activity` (tools called, inputs/outputs, model fallback, errors). Kuma runs also feed `kuma_agent_run`.\n- Add an agent to the hub: INSERT INTO lab_agent (slug, workflow_id, name, ...). No change to the agent workflow needed.\n- GET /webhook/labagent-view?view=overview|agent|kuma&slug=, POST /webhook/labagent-action - header X-Lab-Token (lab_settings.webhook_token).", "height": 320, "width": 520}, [0, -60]),
 ]
 hub = {"name": "labagent-hub", "nodes": hub_nodes, "connections": {
@@ -390,6 +447,13 @@ hub = {"name": "labagent-hub", "nodes": hub_nodes, "connections": {
     "Action API": conn("Run Action"),
     "Run Action": conn("Respond Action"),
     "Live API": conn("Live Agent"), "Live Agent": conn("Get Live Execution"), "Get Live Execution": conn("Summarize Live"), "Summarize Live": conn("Respond Live"),
+    "Cancel API": conn("Find Cancel Agent"), "Find Cancel Agent": conn("Cancel Agent Found?"),
+    "Cancel Agent Found?": conn(out=[["Get Cancel Execution"], ["Reject Cancel"]]),
+    "Get Cancel Execution": conn("Check Cancel Execution"), "Check Cancel Execution": conn("Execution Stoppable?"),
+    "Execution Stoppable?": conn(out=[["Stop Execution"], ["Execution Ended?"]]),
+    "Stop Execution": conn("Read After Stop"), "Read After Stop": conn("Check Stop Result"),
+    "Check Stop Result": conn("Execution Ended?"), "Execution Ended?": conn(out=[["Sync Stopped Execution"], ["Respond Cancel"]]),
+    "Sync Stopped Execution": conn("Summarize Cancel Sync"), "Summarize Cancel Sync": conn("Respond Cancel"),
 }, "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "none", "saveManualExecutions": True}}
 
 

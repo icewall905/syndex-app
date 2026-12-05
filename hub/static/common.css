@@ -429,6 +429,8 @@ html.thopen { overflow: hidden; }
 @keyframes nrpulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--c) 60%, transparent); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 .nrpop { position: absolute; right: 0; top: calc(100% + 8px); width: min(380px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); padding: 10px; z-index: 50; display: grid; gap: 4px; }
 .nrh { font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding: 2px 4px 4px; }
+.nrentry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+.nrentry > button { color: var(--critical); }
 .nrrow { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; padding: 7px 6px; border-radius: 8px; text-decoration: none; color: var(--ink); font-size: 12.5px; }
 .nrrow:hover { background: var(--surface-2); }
 .nrrow.wait .nrw { color: var(--ink); font-weight: 600; }

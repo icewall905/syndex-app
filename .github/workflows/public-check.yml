@@ -16,6 +16,7 @@ jobs:
       - run: node n8n/wazuh_mitigation_selftest.js
       - run: python3 tools/health.py validate --offline
       - run: node n8n/dispatcher_health_test.js
+      - run: node n8n/run_cancel_test.js
   sql-fresh-install:
     runs-on: ubuntu-latest
     services:

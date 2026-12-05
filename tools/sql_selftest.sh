@@ -18,6 +18,7 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_suspension_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_monitoring_pause_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatcher_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatch_grouping_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/run_stop_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/agent_waste_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_dedupe_selftest.sql
