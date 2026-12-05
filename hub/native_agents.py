@@ -337,6 +337,15 @@ def run_wiki_shadow(action, view, complete, slug, revision):
                 completion = complete(messages)
                 report["model"] = {"id": trace_text(completion.get("_syndex_model") or completion.get("model"), 200),
                                    "ms": round((time.monotonic() - started) * 1000)}
+                choices = completion.get("choices")
+                choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                report["model"]["finish"] = trace_text(choice.get("finish_reason"), 40) or None
+                usage = completion.get("usage") if isinstance(completion.get("usage"), dict) else {}
+                details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+                for field, value in (("tokens_in", usage.get("prompt_tokens")), ("tokens_out", usage.get("completion_tokens")),
+                                     ("reasoning_tokens", details.get("reasoning_tokens"))):
+                    if type(value) is int:
+                        report["model"][field] = value
                 verdict, proposal = wiki_shadow_verdict(body, report["evidence"], completion)
                 report.update(proposal)
     except (OSError, ValueError, http.client.HTTPException, KeyError, TypeError, AttributeError) as error:
