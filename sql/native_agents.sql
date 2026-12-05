@@ -2,7 +2,11 @@
 CREATE SEQUENCE IF NOT EXISTS lab_native_run_seq MINVALUE 8000000000000000 MAXVALUE 9007199254740991;
 
 CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE WHEN s = 'status' THEN '{
+  SELECT CASE WHEN s = 'assistant' THEN '{
+    "nodes":[{"name":"Answer question","type":"lmChatOpenAi","x":0,"y":0},
+             {"name":"Read Syndex data","type":"postgres","x":240,"y":0}],
+    "edges":[["Answer question","Read Syndex data","main"]]
+  }'::jsonb WHEN s = 'status' THEN '{
     "nodes":[{"name":"Status tick","type":"postgres","x":0,"y":0},
              {"name":"Public wording","type":"lmChatOpenAi","x":240,"y":0},
              {"name":"Publish wording","type":"postgres","x":480,"y":0}],

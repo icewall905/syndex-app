@@ -19,6 +19,7 @@
     <header class="as-head">
       <h1 id="title">Assistant</h1>
       <div class="as-tools">
+        <button class="iconbtn" id="native-stop" type="button" hidden>Cancel turn</button>
         <button class="iconbtn" id="overview" type="button" hidden>Lab status</button>
         <button class="iconbtn" id="rename" type="button" title="Rename chat" hidden>✎</button>
         <button class="iconbtn" id="del" type="button" title="Delete chat" hidden>🗑</button>
@@ -30,7 +31,14 @@
       <textarea id="text" rows="2" placeholder="Ask about anything in the lab, or ask it to fix something…" aria-label="Message" disabled></textarea>
       <button class="btn primary" id="send" type="submit" disabled>Send</button>
     </form>
-    <p class="small as-foot">Host changes require approval on your phone.</p>
+    <div class="as-mode" id="mode-row" hidden>
+      <label for="assistant-mode">Mode</label>
+      <select id="assistant-mode">
+        <option value="read_only">Read-only</option>
+        <option value="approvals">With approvals</option>
+      </select>
+    </div>
+    <p class="small as-foot" id="mode-hint">Host changes require approval on your phone.</p>
   </section>
 </main>
 <script src="/common.js"></script>

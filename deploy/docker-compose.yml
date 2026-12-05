@@ -95,6 +95,7 @@ services:
       N8N_BASE: http://n8n:5678/webhook
       SYNDEX_DB_DSN: host=postgres
       SYNDEX_NATIVE_AGENTS: ${SYNDEX_NATIVE_AGENTS:-0}
+      SYNDEX_NATIVE_ASSISTANT: ${SYNDEX_NATIVE_ASSISTANT:-0}
       PGUSER: ${POSTGRES_USER:-syndex}
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${SYNDEX_DB:-syndex}

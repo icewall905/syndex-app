@@ -2355,6 +2355,8 @@ ASSIST_TIMEOUT = 1200       # ssh_change may wait up to 15 min for phone approva
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")
 GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").removeprefix("Bearer ").strip()
 _jobs, _alock = {}, threading.Lock()
+_assistant_mutations = threading.RLock()
+ASSIST_NATIVE = bool(DB_DSN) and os.environ.get("SYNDEX_NATIVE_ASSISTANT") == "1"
 STATUS_PUBLIC = ("/status.html", "/status.css", "/status.js", "/api/status", "/syndex.svg")
 _CID = re.compile(r"^[a-z0-9]{12}$")
 _ASSIST_OVERVIEW = re.compile(
@@ -2465,19 +2467,32 @@ def chat_public(c):
     """the chat for the page: no snapshot text; a job lost to a hub restart becomes an error"""
     jid = c.get("job")
     with _alock:
-        job = dict(_jobs[jid]) if jid in _jobs else None
+        job = {k: v for k, v in _jobs[jid].items() if k != "owner"} if jid in _jobs else None
     if jid and not job:
-        c.pop("job", None)
-        c["messages"].append({"role": "error", "text": "This turn was interrupted (the hub restarted). Ask again.", "at": _now_iso()})
-        chat_save(c)
-    return {k: v for k, v in c.items() if k not in ("context", "meta")} | {"job": job}
+        with _assistant_mutations:
+            c = chat_load(c["id"])
+            if c.get("job") != jid:
+                return chat_public(c)
+            rid = c.pop("native_run_id", None)
+            if rid:
+                try:
+                    lab_act({"action": "native_assistant_finish", "slug": "assistant", "id": rid, "error": True})
+                except (OSError, ValueError):
+                    pass  # The expired run is also recovered before the next native turn.
+            c.pop("job", None)
+            c["messages"].append({"role": "error", "text": "This turn was interrupted (the hub restarted). Ask again.", "at": _now_iso()})
+            chat_save(c)
+    return {k: v for k, v in c.items() if k not in ("context", "meta", "native_run_id")} | {"job": job, "native": ASSIST_NATIVE}
 
 
-def assist_start_job(c, kind, text=None):
+def assist_start_job(c, kind, text=None, run_id=None):
     jid = secrets.token_hex(6)
-    job = {"id": jid, "chat": c["id"], "kind": kind, "status": "checking" if kind == "overview" else "thinking", "started": time.time()}
+    job = {"id": jid, "chat": c["id"], "owner": c["user"], "kind": kind,
+           "status": "checking" if kind == "overview" else "thinking", "started": time.time()}
+    if run_id:
+        job["run_id"] = c["native_run_id"] = run_id
     with _alock:
-        for k in [k for k, j in _jobs.items() if j["status"] in ("done", "error") and time.time() - j["started"] > 3600]:
+        for k in [k for k, j in _jobs.items() if j["status"] in ("done", "error", "canceled") and time.time() - j["started"] > 3600]:
             del _jobs[k]
         _jobs[jid] = job
     c["job"] = jid
@@ -2486,16 +2501,63 @@ def assist_start_job(c, kind, text=None):
     return job
 
 
+class AssistantCanceled(Exception):
+    pass
+
+
+def assist_native_call(job, action, **data):
+    return lab_act({"action": action, "slug": "assistant", "id": job["run_id"], **data})
+
+
+def assist_native_reply(job, messages, text):
+    from native_agents import assistant_readonly
+
+    def step(entry=None):
+        state = (assist_native_call(job, "native_assistant_check") if entry is None
+                 else assist_native_call(job, "native_assistant_step", step=entry))
+        if state.get("status") == "canceled":
+            raise AssistantCanceled()
+        if not state.get("ok"):
+            raise ValueError("The read-only run is no longer active")
+
+    def read(view, slug):
+        query = urllib.parse.urlencode({"view": view, "slug": slug})
+        return json.loads(lab_view_reply(query, 8))
+
+    history = [{"role": m["role"], "content": m["text"][:3000]}
+               for m in messages[:-1] if m["role"] in ("user", "assistant") and not m.get("hidden")][-9:]
+    history.append({"role": "user", "content": text})
+    return assistant_readonly(history, lambda msgs, tools: local_agent_completion("assistant", msgs, 45, tools),
+                              read, step)
+
+
 def _assist_run(job, cid, text):
     def set_(**kw):
         with _alock:
             job.update(kw)
+
+    def canceled():
+        with _assistant_mutations:
+            set_(status="canceled")
+            try:
+                c = chat_load(cid)
+            except FileNotFoundError:
+                return
+            if c.get("job") == job["id"]:
+                c["messages"].append({"role": "event", "text": "Read-only turn canceled", "at": _now_iso(),
+                                      "run_id": job["run_id"]})
+                c.pop("job", None)
+                c.pop("native_run_id", None)
+                chat_save(c)
+
     try:
         c = chat_load(cid)
         t0 = time.monotonic()
         overview = job["kind"] == "overview"
         if overview:
             reply, steps = assistant_overview(), []
+        elif job["kind"] == "native":
+            reply, steps = assist_native_reply(job, c["messages"], text)
         else:
             previous = next((m for m in reversed(c["messages"]) if m.get("overview")), None)
             context = (f"Earlier monitoring summary ({previous['at']}):\n{previous['text']}" if previous
@@ -2511,27 +2573,59 @@ def _assist_run(job, cid, text):
             if not reply:
                 raise ValueError(out.get("error") or "the agent returned no reply")
             steps = out.get("steps") or []
-        c = chat_load(cid)
-        c["messages"].append({"role": "assistant", "text": reply, "steps": steps, "ms": int((time.monotonic() - t0) * 1000),
-                              "at": _now_iso(), **({"overview": True} if overview else {})})
-        c.pop("job", None)
-        c["updated"] = _now_iso()
-        chat_save(c)
-        set_(status="done")
+        with _assistant_mutations:
+            c = chat_load(cid)
+            if c.get("job") != job["id"]:
+                return
+            if job.get("run_id"):
+                state = assist_native_call(job, "native_assistant_finish")
+                if state.get("status") == "canceled":
+                    raise AssistantCanceled()
+                if not state.get("ok"):
+                    raise ValueError("The read-only run could not be completed")
+            c["messages"].append({"role": "assistant", "text": reply, "steps": steps, "ms": int((time.monotonic() - t0) * 1000),
+                                  "at": _now_iso(), **({"overview": True} if overview else {}),
+                                  **({"run_id": job["run_id"]} if job.get("run_id") else {})})
+            c.pop("job", None)
+            c.pop("native_run_id", None)
+            c["updated"] = _now_iso()
+            chat_save(c)
+            set_(status="done")
+    except AssistantCanceled:
+        canceled()
     except Exception as e:
-        err = json.loads(http_error(e))["error"] if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"
+        if job.get("run_id"):
+            err = "The read-only Assistant could not complete this turn."
+            try:
+                if assist_native_call(job, "native_assistant_finish", error=True).get("status") == "canceled":
+                    canceled()
+                    return
+            except (OSError, ValueError):
+                pass
+        else:
+            err = json.loads(http_error(e))["error"] if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"
         report_error("server", f"assistant: {err[:200]}", {"chat": cid, "kind": job["kind"]})
         try:
-            c = chat_load(cid)
-            c["messages"].append({"role": "error", "text": err, "at": _now_iso()})
-            c.pop("job", None)
-            chat_save(c)
+            with _assistant_mutations:
+                c = chat_load(cid)
+                if c.get("job") == job["id"]:
+                    c["messages"].append({"role": "error", "text": err, "at": _now_iso()})
+                    if job.get("run_id"):
+                        c["messages"][-1]["run_id"] = job["run_id"]
+                    c.pop("job", None)
+                    c.pop("native_run_id", None)
+                    chat_save(c)
         except (OSError, ValueError):
             pass
         set_(status="error", error=err)
 
 
 def assist_op(me, j):
+    with _assistant_mutations:
+        return _assist_op(me, j)
+
+
+def _assist_op(me, j):
     op = j.get("op")
     if op == "start":
         c = {"id": "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(12)), "user": me, "title": "New chat",
@@ -2541,7 +2635,25 @@ def assist_op(me, j):
     c = chat_load(j.get("id"))
     if c.get("user") != me:
         return 404, {"error": "no such chat"}
+    if op == "cancel":
+        with _alock:
+            job = _jobs.get(c.get("job"))
+        if not job or not job.get("run_id"):
+            return 409, {"error": "No read-only turn is active"}
+        state = assist_native_call(job, "native_cancel")
+        if state.get("status") != "canceled":
+            return 409, {"error": "The turn has already finished"}
+        with _alock:
+            job["status"] = "canceled"
+        c.pop("job", None)
+        c.pop("native_run_id", None)
+        c["messages"].append({"role": "event", "text": "Read-only turn canceled", "at": _now_iso(),
+                              "run_id": job["run_id"]})
+        chat_save(c)
+        return 200, chat_public(c)
     if op == "delete":
+        if c.get("job"):
+            return 409, {"error": "Wait for the current turn or cancel it first"}
         os.remove(os.path.join(ASSIST_DIR, c["id"] + ".json"))
         return 200, {"ok": True}
     if op == "rename":
@@ -2549,18 +2661,34 @@ def assist_op(me, j):
         chat_save(c)
         return 200, chat_public(c)
     if op in ("say", "refresh"):
-        if c.get("job") and chat_public(c)["job"]:
-            return 409, {"error": "The assistant is still working on the last message"}
+        if c.get("job"):
+            if chat_public(c)["job"]:
+                return 409, {"error": "The assistant is still working on the last message"}
+            c = chat_load(c["id"])
         text = str(j.get("text") or "").strip()[:8000] if op == "say" else "How is my homelab doing?"
         if not text:
             return 400, {"error": "empty message"}
+        kind = "overview" if assistant_is_overview(text) else "say"
+        run_id = None
+        if op == "say" and j.get("mode") == "read_only":
+            if not ASSIST_NATIVE:
+                return 409, {"error": "Read-only Assistant is unavailable"}
+            run = lab_act({"action": "native_assistant_start", "slug": "assistant"})
+            if not run.get("ok"):
+                return 409, {"error": run.get("error", "The read-only Assistant is unavailable")}
+            run_id, kind = run["id"], "native"
         c["messages"].append({"role": "user", "text": text, "at": _now_iso()})
         if c.get("title") == "New chat":
             c["title"] = re.sub(r"\s+", " ", text)[:60]
         c["updated"] = _now_iso()
         c.pop("context", None)
         c.pop("meta", None)
-        assist_start_job(c, "overview" if assistant_is_overview(text) else "say", text)
+        try:
+            assist_start_job(c, kind, text, run_id)
+        except OSError:
+            if run_id:
+                assist_native_call({"run_id": run_id}, "native_assistant_finish", error=True)
+            raise
         return 200, chat_public(c)
     return 400, {"error": "unknown op"}
 
@@ -3090,7 +3218,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if q.get("job"):
                     with _alock:
                         job = _jobs.get(q["job"][0])
-                        out = dict(job) if job else {"status": "gone"}
+                        out = ({k: v for k, v in job.items() if k != "owner"}
+                               if job and job["owner"] == me else {"status": "gone"})
                 elif q.get("id"):
                     c = chat_load(q["id"][0])
                     out = chat_public(c) if c.get("user") == me else {"error": "no such chat"}
@@ -3487,9 +3616,9 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(200, out)
 
 
-def local_agent_completion(role, messages, timeout):
+def local_agent_completion(role, messages, timeout, tools=None):
     port = int(site("hub.port", 9457))
-    payload = json.dumps({"model": "syndex-" + role, "messages": messages}).encode()
+    payload = json.dumps({"model": "syndex-" + role, "messages": messages, **({"tools": tools} if tools else {})}).encode()
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
                                      headers={"Authorization": "Basic " + AUTH,
                                               "Content-Type": "application/json"})

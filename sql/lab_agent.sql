@@ -1107,6 +1107,8 @@ BEGIN
     RETURN lab_history(a);
   ELSIF act IN ('native_wiki_shadow_begin', 'native_wiki_shadow_finish', 'native_wiki_shadow_report') THEN
     RETURN lab_wiki_shadow_action(act, a);
+  ELSIF left(act, 17) = 'native_assistant_' OR (act = 'native_cancel' AND s = 'assistant') THEN
+    RETURN lab_assistant_native_action(act, a);
   ELSIF left(act, 7) = 'native_' THEN
     RETURN lab_native_action(act, s, e, a);
   ELSIF act = 'run' THEN
@@ -1114,7 +1116,7 @@ BEGIN
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
     RETURN jsonb_build_object('ok', true, 'live', r.status = 'running', 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
       'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models, 'trace', r.native_trace),
-      'graph', CASE WHEN r.runtime = 'native' THEN lab_native_graph(s)
+      'graph', CASE WHEN r.runtime = 'native' THEN coalesce(r.native_graph, lab_native_graph(s))
                     ELSE (SELECT meta->'graph' FROM lab_agent WHERE slug = s) END,
       'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
   ELSIF act = 'dispatch' THEN

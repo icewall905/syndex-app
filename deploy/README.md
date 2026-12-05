@@ -77,6 +77,17 @@ In **Agents**, Status should show **Runs in Syndex**. **History** and **Replay T
 To switch back, let the native run finish, remove the `status` row from `lab_native_schedule`, and reactivate
 the Status workflow. Other agents continue to use their existing execution paths.
 
+### Native Assistant read-only pilot
+
+Apply the current schema, set `SYNDEX_NATIVE_ASSISTANT=1` in the hub environment, and recreate the hub.
+The pilot requires `SYNDEX_DB_DSN` and a tool-capable model configured for the Assistant role. In **Assistant**,
+open a chat and select **Read-only** to ask about health, incidents, CMDB entries, or the wiki. **With approvals**
+uses the existing n8n workflow. Existing API clients can opt in by adding `"mode":"read_only"` to a chat turn.
+
+The chat keeps its conversation and tool details. **History** and **Replay Theater** show native timing, usage,
+and run state. **Cancel turn** prevents an in-flight reply from being added to the chat. The model provider may
+still finish its request. To turn off the pilot, let active turns finish, then remove the flag and recreate the hub.
+
 ### Wiki shadow reviews
 
 After applying the schema, use the running hub with its Wiki model role configured in **Settings → AI models**.

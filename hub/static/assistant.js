@@ -48,16 +48,17 @@ async function asNew() {
   finally { $('#newchat').disabled = false; }
 }
 
-function asBusy() { const j = AS.chat && AS.chat.job; return !!(j && !['done', 'error', 'gone'].includes(j.status)); }
+function asBusy() { const j = AS.chat && AS.chat.job; return !!(j && !['done', 'error', 'gone', 'canceled'].includes(j.status)); }
 
 function asMsgHTML(m) {
+  const replay = m.run_id ? ` · <a href="/history.html#replay=assistant:${esc(m.run_id)}">Replay</a>` : '';
   if (m.role === 'user') return m.hidden ? '' : `<div class="msg user">${esc(m.text)}<div class="meta">${clock(m.at)}</div></div>`;
-  if (m.role === 'event') return `<div class="msg event">— ${esc(m.text)} —</div>`;
-  if (m.role === 'error') return `<div class="msg bot err"><div class="bub md"><p><b>Something went wrong.</b> ${esc(m.text)}</p></div><div class="meta">${clock(m.at)}</div></div>`;
+  if (m.role === 'event') return `<div class="msg event">${esc(m.text)}${replay}</div>`;
+  if (m.role === 'error') return `<div class="msg bot err"><div class="bub md"><p><b>Something went wrong.</b> ${esc(m.text)}</p></div><div class="meta">${clock(m.at)}${replay}</div></div>`;
   const steps = m.steps || [];
   return `<div class="msg bot">${m.greeting ? '<span class="greet">Expert ready</span>' : ''}<div class="bub md">${md(m.text)}</div>
     ${steps.length ? `<details class="steps"><summary>${steps.length} tool call${steps.length > 1 ? 's' : ''}: ${esc([...new Set(steps.map(s => s.tool))].slice(0, 5).join(', '))}</summary>${steps.map((s, i) => stepHTML(s, i, 0, false)).join('')}</details>` : ''}
-    <div class="meta">${clock(m.at)}${m.ms ? ` · ${decimal(m.ms / 1000, 1)} s` : ''}</div></div>`;
+    <div class="meta">${clock(m.at)}${m.ms ? ` · ${decimal(m.ms / 1000, 1)} s` : ''}${replay}</div></div>`;
 }
 
 function asPendingHTML(job) {
@@ -72,6 +73,10 @@ function asRender() {
   tools.forEach(s => $(s).hidden = !c);
   $('#title').textContent = c ? c.title || 'New chat' : 'Assistant';
   $('#overview').disabled = busy;
+  $('#mode-row').hidden = !c?.native;
+  asModeHint();
+  $('#assistant-mode').disabled = busy;
+  $('#native-stop').hidden = !(busy && c.job?.run_id);
   if (!c) {
     $('#log').innerHTML = '<div class="as-empty"><button class="btn primary" type="button" onclick="asNew()">Start a chat</button></div>';
   } else {
@@ -82,6 +87,12 @@ function asRender() {
   $('#send').disabled = $('#text').disabled;
   if (c && !busy && !$('#text').disabled) $('#text').focus({ preventScroll: true });
   const log = $('#log'); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
+}
+
+function asModeHint() {
+  const readOnly = AS.chat?.native && $('#assistant-mode').value === 'read_only';
+  $('#text').placeholder = readOnly ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
+  $('#mode-hint').textContent = readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Host changes require approval on your phone.';
 }
 
 function asWatch(job) {
@@ -95,7 +106,7 @@ function asWatch(job) {
     try { j = await api(`${AAPI}?job=${job.id}`); } catch (e) { return; }
     finally { fetching = false; }
     if (!AS.chat || AS.chat.job?.id !== job.id) return;
-    if (['done', 'error', 'gone'].includes(j.status)) {
+    if (['done', 'error', 'gone', 'canceled'].includes(j.status)) {
       clearInterval(AS.poll);
       await asOpen(job.chat);
       asLoadList().catch(() => {});
@@ -115,7 +126,8 @@ async function asSend(e) {
   if (!t || !AS.chat || asBusy()) return;
   $('#send').disabled = true;
   try {
-    AS.chat = await api(AAPI, { op: 'say', id: AS.chat.id, text: t });
+    AS.chat = await api(AAPI, { op: 'say', id: AS.chat.id, text: t,
+      ...(AS.chat.native ? { mode: $('#assistant-mode').value } : {}) });
     $('#text').value = ''; asGrow();
     asRender(); asWatch(AS.chat.job);
   } catch (err) { toast(err.message, { err: true }); $('#send').disabled = false; }
@@ -124,6 +136,17 @@ async function asSend(e) {
 function asGrow() { const t = $('#text'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 220) + 'px'; }
 
 $('#form').onsubmit = asSend;
+$('#assistant-mode').onchange = asModeHint;
+$('#native-stop').onclick = async () => {
+  const c = AS.chat;
+  if (!c?.job?.run_id) return;
+  $('#native-stop').disabled = true;
+  try {
+    const updated = await api(AAPI, { op: 'cancel', id: c.id });
+    if (AS.chat?.id === c.id) { clearInterval(AS.poll); AS.chat = updated; asRender(); }
+  } catch (e) { toast(e.message, { err: true }); }
+  finally { $('#native-stop').disabled = false; }
+};
 $('#text').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) asSend(e); });
 $('#text').addEventListener('input', asGrow);
 $('#newchat').onclick = asNew;

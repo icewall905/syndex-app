@@ -40,6 +40,9 @@ main.as { grid-template-columns: 240px minmax(0, 1fr); align-items: start; paddi
 .as-input textarea { flex: 1; resize: none; min-height: 44px; max-height: 220px; font-size: 14px; line-height: 1.45; }
 .as-input .btn { height: 44px; }
 .as-foot { margin: 0; padding: 0 18px 10px; color: var(--muted); }
+.as-mode { display: flex; padding: 0 18px 8px; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.as-mode[hidden] { display: none; }
+.as-mode select { width: auto; }
 .as-empty { margin: auto; text-align: center; color: var(--muted); display: grid; gap: 12px; justify-items: center; }
 
 @media (max-width: 900px) {
