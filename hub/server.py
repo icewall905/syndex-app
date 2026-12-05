@@ -3487,7 +3487,52 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(200, out)
 
 
+def local_agent_completion(role, messages, timeout):
+    port = int(site("hub.port", 9457))
+    payload = json.dumps({"model": "syndex-" + role, "messages": messages}).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
+                                     headers={"Authorization": "Basic " + AUTH,
+                                              "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as reply:
+        result = json.load(reply)
+        if isinstance(result, dict):
+            result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
+        return result
+
+
+def wiki_shadow_cli(args):
+    import argparse
+    from native_agents import run_wiki_shadow
+
+    parser = argparse.ArgumentParser(prog="server.py wiki-shadow")
+    parser.add_argument("pages", metavar="slug@revision", nargs="*")
+    parser.add_argument("--report", metavar="ID", help="read a stored shadow review")
+    options = parser.parse_args(args)
+    if not DB_DSN:
+        parser.error("Wiki shadow requires SYNDEX_DB_DSN")
+    if options.report:
+        if options.pages or not re.fullmatch(r"[1-9][0-9]{0,17}", options.report):
+            parser.error("--report requires a positive ID and no page arguments")
+        result = lab_act({"action": "native_wiki_shadow_report", "id": options.report})
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return int("error" in result)
+    if not 1 <= len(options.pages) <= 5 or any(
+            not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}@[1-9][0-9]{0,8}", page) for page in options.pages):
+        parser.error("pass one to five page revisions as slug@revision")
+
+    failures = False
+    for spec in dict.fromkeys(options.pages):
+        slug, rev = spec.split("@")
+        result = run_wiki_shadow(lab_act, lab_view, lambda messages: local_agent_completion("wiki", messages, 120),
+                                 slug, int(rev))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        failures |= "error" in result or result.get("state") not in ("ok", "flagged", "proposed")
+    return int(failures)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["wiki-shadow"]:
+        sys.exit(wiki_shadow_cli(sys.argv[2:]))
     load_operator_snapshot()
     if sys.argv[1:2] == ["token"]:   # docker exec syndex-hub python server.py token create|list|revoke ...
         args = sys.argv[2:]
@@ -3511,16 +3556,6 @@ if __name__ == "__main__":
             raise SystemExit("Native agents require SYNDEX_DB_DSN")
         from native_agents import run_agents
 
-        def complete_status(messages):
-            payload = json.dumps({"model": "syndex-status", "messages": messages}).encode()
-            request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
-                                             headers={"Authorization": "Basic " + AUTH,
-                                                      "Content-Type": "application/json"})
-            with urllib.request.urlopen(request, timeout=20) as reply:
-                result = json.load(reply)
-                if isinstance(result, dict):
-                    result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
-                return result
-
-        threading.Thread(target=run_agents, args=(lab_act, complete_status), daemon=True, name="native-agents").start()
+        threading.Thread(target=run_agents, args=(lab_act, lambda messages: local_agent_completion("status", messages, 20)),
+                         daemon=True, name="native-agents").start()
     httpd.serve_forever()

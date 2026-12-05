@@ -262,7 +262,9 @@ END $$;
 -- other agents busy? (the hub's LLM gateway also queues the wiki role behind everyone else: hub/server.py do_llm)
 CREATE OR REPLACE FUNCTION lab_wiki_busy(mins int) RETURNS text LANGUAGE sql STABLE AS $$
   SELECT CASE
-    WHEN EXISTS (SELECT 1 FROM lab_activity WHERE slug <> 'wiki' AND (stopped_at IS NULL AND started_at > now() - interval '3 hours'
+    WHEN EXISTS (SELECT 1 FROM lab_activity WHERE slug <> 'wiki'
+                   AND NOT (runtime = 'native' AND status = 'success' AND NOT agent_ran)
+                   AND (stopped_at IS NULL AND started_at > now() - interval '3 hours'
                                                                    OR coalesce(stopped_at, started_at) > now() - make_interval(mins => mins)))
       THEN 'another agent ran in the last ' || mins || ' minutes'
     WHEN EXISTS (SELECT 1 FROM lab_dispatch WHERE status IN ('queued', 'running') AND created_at > now() - interval '3 hours')

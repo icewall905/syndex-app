@@ -77,6 +77,21 @@ In **Agents**, Status should show **Runs in Syndex**. **History** and **Replay T
 To switch back, let the native run finish, remove the `status` row from `lab_native_schedule`, and reactivate
 the Status workflow. Other agents continue to use their existing execution paths.
 
+### Wiki shadow reviews
+
+After applying the schema, use the running hub with its Wiki model role configured in **Settings → AI models**.
+Pass one to five explicit page revisions. The command records proposals and linked CMDB evidence separately from
+the wiki and the existing n8n review history. It also compares the verdict with an eligible historical n8n verdict
+recorded against the same revision when one is available.
+
+```bash
+docker compose exec -T hub python server.py wiki-shadow network-inventory@4 backup-policy@2
+docker compose exec -T hub python server.py wiki-shadow --report 1
+```
+
+Replace the example page slugs, revision numbers, and report ID with the desired values. A locked, missing, or
+changed revision is reported as such, with a nonzero exit status.
+
 ## Add a check and verify readiness
 
 - The Overview lists the core agents. Allow a few minutes for collector history to appear. Check that the

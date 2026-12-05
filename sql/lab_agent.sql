@@ -1105,6 +1105,8 @@ BEGIN
                           coalesce(a->>'who', a->>'by', 'operator'));
   ELSIF act = 'history' THEN
     RETURN lab_history(a);
+  ELSIF act IN ('native_wiki_shadow_begin', 'native_wiki_shadow_finish', 'native_wiki_shadow_report') THEN
+    RETURN lab_wiki_shadow_action(act, a);
   ELSIF left(act, 7) = 'native_' THEN
     RETURN lab_native_action(act, s, e, a);
   ELSIF act = 'run' THEN
