@@ -6,6 +6,16 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
     "nodes":[{"name":"Answer question","type":"lmChatOpenAi","x":0,"y":0},
              {"name":"Read Syndex data","type":"postgres","x":240,"y":0}],
     "edges":[["Answer question","Read Syndex data","main"]]
+  }'::jsonb WHEN s = 'wiki' THEN '{
+    "nodes":[{"name":"Select Wiki pages","type":"postgres","x":0,"y":0},
+             {"name":"Review page","type":"lmChatOpenAi","x":230,"y":0},
+             {"name":"Record verdict","type":"postgres","x":460,"y":0}],
+    "edges":[["Select Wiki pages","Review page","main"],["Review page","Record verdict","main"]]
+  }'::jsonb WHEN s = 'overseer' THEN '{
+    "nodes":[{"name":"Claim case","type":"postgres","x":0,"y":0},
+             {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},
+             {"name":"Store report","type":"postgres","x":480,"y":0}],
+    "edges":[["Claim case","Investigate","main"],["Investigate","Store report","main"]]
   }'::jsonb WHEN s = 'status' THEN '{
     "nodes":[{"name":"Status tick","type":"postgres","x":0,"y":0},
              {"name":"Public wording","type":"lmChatOpenAi","x":240,"y":0},
@@ -14,44 +24,100 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
   }'::jsonb END
 $$;
 
+-- Callers own their scheduling policy and claim their domain item in the same transaction.
+CREATE OR REPLACE FUNCTION lab_native_lock(s text) RETURNS lab_native_schedule LANGUAGE sql AS $$
+  SELECT n FROM lab_native_schedule n WHERE n.slug = s
+    AND EXISTS (SELECT FROM lab_agent g WHERE g.slug = s AND g.enabled) FOR UPDATE
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_due(job lab_native_schedule, t timestamptz) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT job.slug IS NOT NULL AND job.next_at <= t AND (job.lease_until IS NULL OR job.lease_until <= t)
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_owns(job lab_native_schedule, e bigint, t timestamptz) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce(e = job.run_id AND job.lease_until > t, false)
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_publish(s text, t timestamptz, next_at timestamptz,
+  e bigint DEFAULT NULL, schedules jsonb DEFAULT NULL, reason text DEFAULT NULL) RETURNS void LANGUAGE sql AS $$
+  UPDATE lab_agent SET last_sync = t,
+    meta = (meta - ARRAY['error','error_workflow','calls','webhooks','native_skip']) || jsonb_build_object(
+      'active', true, 'runtime', 'native', 'native_next', next_at,
+      'schedules', coalesce(schedules, meta->'schedules', '[]'),
+      'running', CASE WHEN e IS NULL THEN '[]'::jsonb
+                     ELSE jsonb_build_array(jsonb_build_object('id', e::text, 'started', t)) END)
+      || CASE WHEN reason IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('native_skip', reason) END
+    WHERE slug = s;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_start(s text, e bigint, t timestamptz, next_at timestamptz,
+  lease interval, trigger_text text, initial_path jsonb, trace jsonb, schedules jsonb) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_trace, native_graph)
+    VALUES (s, e, t, 'running', 'native', trigger_text, initial_path, trace, lab_native_graph(s));
+  UPDATE lab_native_schedule n SET run_id = e, lease_until = t + lease, next_at = lab_native_start.next_at WHERE n.slug = s;
+  SELECT lab_native_publish(s, t, next_at, e, schedules);
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_terminal_path(path jsonb, state text, t timestamptz)
+RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN path->-1->>'s' = 'running' THEN jsonb_set(path, '{-1}', path->-1 || jsonb_build_object(
+    's', state, 'ms', greatest(0, round(extract(epoch FROM t) * 1000) - coalesce((path->-1->>'t')::numeric,
+      round(extract(epoch FROM t) * 1000))))) ELSE path END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_terminal_trace(trace jsonb, state text, reason text) RETURNS jsonb
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN trace #>> '{model,state}' = 'running' THEN
+      jsonb_set(trace, '{model,state}', to_jsonb(state)) ELSE coalesce(trace, '{}') END
+    || CASE WHEN reason IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('end', reason) END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_expire(s text, e bigint, t timestamptz) RETURNS lab_activity
+LANGUAGE sql AS $$
+  UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = 'Worker lease expired',
+    path = lab_native_terminal_path(path, 'crashed', t),
+    native_trace = lab_native_terminal_trace(native_trace, 'crashed', 'Worker lease expired')
+    WHERE slug = s AND exec_id = e AND status = 'running' RETURNING lab_activity
+$$;
+
+CREATE OR REPLACE FUNCTION lab_native_release(s text, t timestamptz, next_at timestamptz, reason text DEFAULT NULL)
+RETURNS void LANGUAGE sql AS $$
+  UPDATE lab_native_schedule n SET run_id = NULL, lease_until = NULL, next_at = lab_native_release.next_at WHERE n.slug = s;
+  SELECT lab_native_publish(s, t, next_at, reason => reason);
+$$;
+
 CREATE OR REPLACE FUNCTION lab_native_action(act text, s text, e bigint, a jsonb)
 RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE job lab_native_schedule; run lab_activity; tick jsonb; publication jsonb; written int := 0;
         terminal text; started timestamptz;
 BEGIN
+  IF s = 'overseer' THEN RETURN lab_overseer_native(act, e, a); END IF;
   IF s IS DISTINCT FROM 'status' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'Unsupported native agent');
   END IF;
-  SELECT n.* INTO job FROM lab_native_schedule n WHERE n.slug = s
-    AND EXISTS (SELECT FROM lab_agent g WHERE g.slug = s AND g.enabled) FOR UPDATE;
-  IF NOT FOUND THEN
+  job := lab_native_lock(s);
+  IF job.slug IS NULL THEN
     RETURN CASE WHEN act = 'native_claim' THEN jsonb_build_object('ok', true, 'claimed', false)
       ELSE jsonb_build_object('ok', false, 'error', 'Native agent is disabled') END;
   END IF;
   started := clock_timestamp();
   IF act = 'native_claim' THEN
-    IF job.lease_until > started OR job.next_at > started THEN
+    IF NOT lab_native_due(job, started) THEN
       RETURN jsonb_build_object('ok', true, 'claimed', false);
     END IF;
     IF job.run_id IS NOT NULL THEN
-      UPDATE lab_activity SET status = 'crashed', stopped_at = started, error = 'Worker lease expired',
-        native_trace = coalesce(native_trace, '{}') || '{"end":"Worker lease expired"}'
-        WHERE slug = s AND exec_id = job.run_id AND status = 'running';
+      PERFORM lab_native_expire(s, job.run_id, started);
     END IF;
     e := nextval('lab_native_run_seq');
-    INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path)
-      VALUES (s, e, started, 'running', 'native', 'Scheduled status update', '[]');
-    UPDATE lab_native_schedule SET run_id = e, lease_until = started + interval '90 seconds' WHERE slug = s;
-    UPDATE lab_agent SET last_sync = started,
-      meta = (meta - 'error') || jsonb_build_object('active', true, 'runtime', 'native',
-        'schedules', '[{"node":"Syndex","label":"Every 2 minutes","field":"minutes","every":2}]'::jsonb,
-        'running', jsonb_build_array(jsonb_build_object('id', e::text, 'started', started)))
-      WHERE slug = s;
+    PERFORM lab_native_start(s, e, started, job.next_at, interval '90 seconds', 'Scheduled status update', '[]', '{}',
+      '[{"node":"Syndex","label":"Every 2 minutes","field":"minutes","every":2}]');
     DELETE FROM lab_activity WHERE slug = s AND runtime = 'native' AND started_at < started - interval '180 days';
     RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', e::text);
   END IF;
 
-  IF e IS NULL OR job.run_id IS DISTINCT FROM e OR job.lease_until <= started THEN
+  IF NOT lab_native_owns(job, e, started) THEN
     RETURN jsonb_build_object('ok', false, 'error', 'Native run is no longer active');
   END IF;
   SELECT * INTO STRICT run FROM lab_activity WHERE slug = s AND exec_id = e;
@@ -104,15 +170,8 @@ BEGIN
         'ms', round(extract(epoch FROM clock_timestamp() - started) * 1000), 's', 'success'));
   END IF;
   IF terminal <> 'success' THEN
-    -- A model step that was still running ends with the run.
-    IF run.path->-1->>'s' = 'running' THEN
-      run.path := jsonb_set(run.path, '{-1}', (run.path->-1) || jsonb_build_object('s', 'error',
-        'ms', greatest(0, round(extract(epoch FROM started) * 1000) - coalesce((run.path->-1->>'t')::numeric,
-          round(extract(epoch FROM started) * 1000)))));
-      run.native_trace := jsonb_set(coalesce(run.native_trace, '{}'), '{model,state}',
-        to_jsonb(CASE WHEN terminal = 'canceled' THEN 'canceled' ELSE 'error' END));
-    END IF;
-    run.native_trace := coalesce(run.native_trace, '{}') || jsonb_build_object('end',
+    run.path := lab_native_terminal_path(run.path, terminal, started);
+    run.native_trace := lab_native_terminal_trace(run.native_trace, terminal,
       CASE WHEN terminal = 'canceled' THEN 'Canceled by an operator' ELSE a->>'error' END);
   END IF;
   UPDATE lab_activity SET status = terminal, stopped_at = clock_timestamp(), path = run.path,
@@ -128,9 +187,6 @@ BEGIN
       'in', coalesce(a->'tokens_in', '0'), 'out', coalesce(a->'tokens_out', '0'),
       'text', a->'model'->'response', 'error', a->'model'->'error')) END
     WHERE slug = s AND exec_id = e;
-  UPDATE lab_native_schedule SET run_id = NULL, lease_until = NULL, next_at = run.started_at + interval '2 minutes'
-    WHERE slug = s;
-  UPDATE lab_agent SET last_sync = clock_timestamp(), meta = meta || jsonb_build_object(
-    'running', '[]'::jsonb, 'native_next', run.started_at + interval '2 minutes') WHERE slug = s;
+  PERFORM lab_native_release(s, clock_timestamp(), run.started_at + interval '2 minutes');
   RETURN jsonb_build_object('ok', true, 'status', terminal, 'written', written);
 END $$;

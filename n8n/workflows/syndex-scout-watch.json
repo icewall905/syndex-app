@@ -414,9 +414,9 @@
   "settings": {
     "saveExecutionProgress": false,
     "saveDataSuccessExecution": "none",
-    "errorWorkflow": "@@wf:syndex-overseer@@",
     "executionOrder": "v1",
-    "callerPolicy": "workflowsFromSameOwner"
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
   },
   "id": "@@wf:syndex-scout-watch@@"
 }

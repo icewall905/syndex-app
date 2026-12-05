@@ -560,7 +560,7 @@
         -140
       ],
       "parameters": {
-        "content": "## syndex-scout\nNightly grunt for https://agents.example.net (sql/scout.sql). Settings page = lab_syndex_setting.\n\n- Every 15 min: `lab_scout_start` decides (enabled, `scout.run_at`, once per night). POST /webhook/syndex-scout (X-Lab-Token) = Run now.\n- Sweep: `nmap -sn` per network on the jumphost via **wazuh-ssh-guard** (read-only allowlist).\n- `lab_scout_ingest`: new devices (auto-added), missing (Inbox), removal proposals (Inbox → approve = soft retire), restores.\n- AI polish: read-only tools only (cmdb_lookup, ssh_check, Syndex wiki read). It returns JSON; `lab_scout_apply` validates and writes as actor `scout` (names/descriptions only, never over text a person wrote).\n- errorWorkflow = syndex-overseer.",
+        "content": "## syndex-scout\nNightly grunt for https://agents.example.net (sql/scout.sql). Settings page = lab_syndex_setting.\n\n- Every 15 min: `lab_scout_start` decides (enabled, `scout.run_at`, once per night). POST /webhook/syndex-scout (X-Lab-Token) = Run now.\n- Sweep: `nmap -sn` per network on the jumphost via **wazuh-ssh-guard** (read-only allowlist).\n- `lab_scout_ingest`: new devices (auto-added), missing (Inbox), removal proposals (Inbox → approve = soft retire), restores.\n- AI polish: read-only tools only (cmdb_lookup, ssh_check, Syndex wiki read). It returns JSON; `lab_scout_apply` validates and writes as actor `scout` (names/descriptions only, never over text a person wrote).",
         "height": 300,
         "width": 460
       }
@@ -800,7 +800,7 @@
     "executionOrder": "v1",
     "callerPolicy": "workflowsFromSameOwner",
     "saveExecutionProgress": true,
-    "errorWorkflow": "@@wf:syndex-overseer@@"
+    "errorWorkflow": ""
   },
   "id": "@@wf:syndex-scout@@"
 }

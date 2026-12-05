@@ -27,12 +27,14 @@ function thBuildSteps(run, graph) {
         let mi = models.findIndex((m, j) => !usedM.has(j) && m.node === p.n && m.t === p.t);
         if (mi < 0) mi = models.findIndex((m, j) => !usedM.has(j) && m.node === p.n);
         if (mi >= 0) usedM.add(mi);
-        return steps.push({ kind: 'model', node: p.n, t: p.t, ms: p.ms, ok: p.s !== 'error', m: models[mi] || { node: p.n, ms: p.ms } });
+        return steps.push({ kind: 'model', node: p.n, t: p.t, ms: p.ms, state: p.s, target: p.target,
+          ok: !['error', 'crashed'].includes(p.s), m: models[mi] || { node: p.n, ms: p.ms } });
       }
       let ti = tools.findIndex((x, j) => !usedT.has(j) && x.tool === p.n && x.at === p.t);
       if (ti < 0 && r.role === 'tool') ti = tools.findIndex((x, j) => !usedT.has(j) && x.tool === p.n);
       if (ti >= 0) { usedT.add(ti); return steps.push({ kind: 'tool', node: p.n, t: p.t, ms: p.ms, ok: tools[ti].ok, tool: tools[ti] }); }
-      steps.push({ kind: 'node', node: p.n, type: p.type, t: p.t, ms: p.ms, ok: p.s !== 'error' });
+      steps.push({ kind: 'node', node: p.n, type: p.type, t: p.t, ms: p.ms, state: p.s, target: p.target,
+        ok: !['error', 'crashed'].includes(p.s) });
     });
   } else {
     const trig = ((graph || {}).nodes || []).find(n => roleOf(n.type).role === 'trigger');
@@ -56,6 +58,7 @@ function thBuildSteps(run, graph) {
   const end = run.stopped ? new Date(run.stopped).getTime() : (steps[steps.length - 1].t || t0) + (steps[steps.length - 1].ms || 0);
   if (run.output) steps.push({ kind: 'answer', node: agent && (agent.n || agent.name), t: end });
   if (run.error) steps.push({ kind: 'error', node: run.error_node, t: end, ok: false });
+  if (run.status === 'canceled') steps.push({ kind: 'canceled', t: end });
   steps.forEach(s => { s.type = s.type || gtype[s.node] || ''; });
   return { steps, t0 };
 }
@@ -156,6 +159,10 @@ const TH_WAKE = { kuma: ['Uptime Kuma reported a monitor change', 'The monitorin
 // plain-language caption for one step: [what is happening, why it matters]
 function thNarrate(s, i) {
   const S = TH.steps, lastModel = S.map(x => x.kind).lastIndexOf('model');
+  if (s.kind === 'canceled') return ['The operator canceled this run', 'Syndex no longer accepts new results from this run.'];
+  if (TH.run.runtime === 'native' && s.kind === 'trigger') return ['Syndex claimed the work', 'The database recorded who owns this run.'];
+  if (TH.run.runtime === 'native' && s.kind === 'model')
+    return [s.state === 'running' ? 'Model request in progress' : 'Model request recorded', s.target || s.node];
   if (s.kind === 'trigger') return TH_WAKE[TH.slug] || ['The workflow was triggered', 'n8n starts every run at its trigger node.'];
   if (s.kind === 'model') {
     const m = s.m || {}, tool = /decided to call a tool/.test(m.text || ''), next = S.slice(i + 1).find(x => x.kind === 'tool');
@@ -185,12 +192,15 @@ function thNarrate(s, i) {
   return [`Workflow step: ${n}`, 'Ordinary automation around the AI part.'];
 }
 function thStepTitle(s) {
-  return { trigger: 'Triggered', node: s.node, model: 'Model call', tool: s.node, answer: "Agent's answer", error: 'Failed' }[s.kind] || s.node;
+  return { trigger: 'Triggered', node: s.node, model: 'Model call', tool: s.node, answer: "Agent's answer",
+    error: 'Failed', canceled: 'Canceled' }[s.kind] || s.node;
 }
-function thStepIcon(s) { return { trigger: '⚡', node: '◆', model: '🧠', tool: '⚙', answer: '✔', error: '✕' }[s.kind] || '•'; }
+function thStepIcon(s) { return { trigger: '⚡', node: '◆', model: '🧠', tool: '⚙', answer: '✔', error: '✕', canceled: '■' }[s.kind] || '•'; }
 function thStepPanel(s, k, animate) {
   const run = TH.run, off = s.t && TH.t0 ? '+' + dur((s.t - TH.t0) / 1000) : '';
   const head = (sub) => `<div class="sh"><span class="si k-${s.kind}">${thStepIcon(s)}</span><div><div class="st1">${esc(thStepTitle(s))}</div><div class="st2">${sub}</div></div><span class="mono small">${off}</span></div>`;
+  if (s.kind === 'canceled') return head(esc(run.trace?.end || 'Canceled by an operator'));
+  if (['canceled', 'crashed'].includes(s.state)) return head(s.state === 'canceled' ? 'Canceled' : 'Worker interrupted');
   if (run.runtime === 'native' && run.slug === 'status') {
     const section = { 'Status tick': 'tick', 'Public wording': 'model', 'Publish wording': 'publication' }[s.node];
     const details = section && nativeStatusTrace(run, section);
@@ -200,10 +210,14 @@ function thStepPanel(s, k, animate) {
     }
   }
   if (s.kind === 'trigger') return head(esc(s.node || 'start') + ' · ' + clock(run.at)) + (run.trigger ? `<div class="md big">${md(run.trigger)}</div>` : '<div class="small">No request text was captured.</div>');
+  if (run.runtime === 'native' && s.kind === 'node' && (s.target || s.node === 'Store report')) {
+    const trace = nativeAgentTrace(run, s.target);
+    if (trace) return head(esc(s.target || s.node)) + trace;
+  }
   if (s.kind === 'node') { const r = roleOf(s.type); return head(`${esc(r.label)} · <span class="mono">${esc(s.type)}</span>`) + `<div class="nodeinfo"><span class="pill">${s.ms != null ? decimal(s.ms / 1000, 2) + ' s' : ''}</span>${s.ok === false ? '<span class="tag crit">error</span>' : '<span class="tag up">ok</span>'}</div>`; }
   if (s.kind === 'model') {
     const m = s.m || {}, tps = m.out && m.ms ? decimal(m.out / (m.ms / 1000), 0) : null;
-    return head(`<span class="mono">${esc(s.node)}</span>${m.fallback ? ' · <b>fallback model</b>' : ''}`) +
+    return head(`<span class="mono">${esc(s.target || m.model || s.node)}</span>${m.fallback ? ' · <b>fallback model</b>' : ''}`) +
       `<div class="think ${animate ? 'on' : ''}"><span></span><span></span><span></span> thinking on the local GPU…</div>
        <div class="mstats ${animate ? 'hide' : ''}"><div><b>${num(m.in)}</b><span>tokens read</span></div><div><b>${num(m.out)}</b><span>tokens written</span></div><div><b>${m.ms ? decimal(m.ms / 1000, 1) + ' s' : '–'}</b><span>${tps ? tps + ' tok/s' : 'time'}</span></div></div>
        ${m.text ? `<div class="mtext ${animate ? 'hide' : ''}">${esc(m.text)}</div>` : ''}${m.error ? `<div class="err small">${esc(m.error)}</div>` : ''}`;
@@ -388,7 +402,10 @@ async function thPoll() {
       if (grew) { thScrub(); const w = $('#thwait'); if (w && (r.run.path || []).length) w.remove(); }
       $('#thtot').textContent = dur(r.run.secs);
       if (grew && TH.liveFollow && atEnd && !TH.playing) { TH.playing = true; thCtlState(); thGo(TH.i + 1, true); }
-      if (!r.live) return thLiveDone();
+      if (!r.live) {
+        if (!grew && !TH.playing) thGo(TH.i, false);
+        return thLiveDone();
+      }
     }
   } catch (e) {}
   if (theater.isConnected) TH.poll = setTimeout(thPoll, 3000);

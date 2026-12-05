@@ -677,6 +677,7 @@ function approvalsHTML(pending, timeoutMin, late = []) {
   if (!pending.length && !late.length) return `<div class="noappr">Nothing waiting for approval.</div>`;
   return `<div class="approvals">${late.map(latePlanHTML).join('')}${pending.map(c => {
     const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
+    const cmdb = c.class === 'cmdb_change';
     const plan = c.reason?.startsWith('Repair plan\n');
     const saved = plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
     const actionLabel = c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
@@ -686,9 +687,9 @@ function approvalsHTML(pending, timeoutMin, late = []) {
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
     return `<div class="appr" data-id="${c.id}">
-      <div class="row1">${badge(c.agent || 'kuma')}<b>${plan ? 'Repair plan for' : 'Command for'} ${esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
-      <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div>
+      <div class="term">${cmdb ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
       <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
       <div class="btns"><button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button><button class="btn big no" data-a="deny">✕ Deny</button>${snoozeBtns(c)}
         ${context}</div>
@@ -802,6 +803,28 @@ function nativeStatusTrace(run, section) {
   if (trace.end && !section) parts.push(`<p class="status-trace-end">${esc(trace.end)}</p>`);
   return parts.length ? `<div class="status-trace">${parts.join('')}</div>` : '';
 }
+function nativeAgentTrace(run, target) {
+  const trace = run.trace || {};
+  if (run.slug === 'wiki') {
+    const results = new Map((trace.results || []).map(item => [item.slug, item]));
+    const pages = (trace.targets || []).filter(item => !target || target === item.slug)
+      .map(item => results.get(item.slug) || item);
+    if (!pages.length) return '';
+    return `<section class="status-trace-section"><h3>${trace.shadow ? 'Proposal-only Wiki review' : 'Wiki review'}</h3>
+      <ul class="status-trace-list">${pages.map(p => `<li><a href="/cmdb.html#/wiki?p=${encodeURIComponent(p.slug)}">${esc(p.slug)}</a>
+        · revision ${esc(p.rev)}${p.status ? ' · ' + esc(p.status) : ''}${p.report_id ? ' · report #' + esc(p.report_id) : ''}
+        ${p.note ? `<p>${esc(p.note)}</p>` : ''}</li>`).join('')}</ul></section>`;
+  }
+  if (run.slug === 'overseer' && trace.case) {
+    const ticket = 'INC-O-' + trace.case;
+    const review = trace.cmdb_review || trace.report?.cmdb_review;
+    return `<section class="status-trace-section"><h3><a href="/cmdb.html#/incident?t=${encodeURIComponent(ticket)}">${esc(ticket)}</a></h3>
+      ${trace.report?.summary ? `<p>${esc(trace.report.summary)}</p>` : ''}
+      ${review ? `<p>CMDB review · ${esc(review)}</p>` : ''}
+      ${trace.cmdb_result ? `<pre>${esc(trace.cmdb_result)}</pre>` : ''}</section>`;
+  }
+  return '';
+}
 function runHTML(run, extraTop = '') {
   const tools = run.tools || [];
   const t0 = run.at ? new Date(run.at).getTime() : (tools[0] && tools[0].at);
@@ -814,6 +837,7 @@ function runHTML(run, extraTop = '') {
     ${run.trigger ? `<div class="card"><h2>Trigger</h2><div class="md">${md(run.trigger)}</div></div>` : ''}
     <div class="theaterbtn"><button class="btn primary big" id="play">▶ Open Replay Theater</button><span class="small">${nativeStatus ? 'Step through the incident check, model request, and publication.' : 'Watch the run move through its workflow: every node, model call (with tokens) and command. Step through or play at 0.5–8×.'}</span></div>
     ${nativeStatus ? nativeStatusTrace(run) : ''}
+    ${run.runtime === 'native' && !nativeStatus ? nativeAgentTrace(run) : ''}
     ${tools.length ? `<div class="card"><h2>Tool calls</h2>
       <p class="sub">Every tool call the agent made, in order, with what came back.</p>
       <div class="replay" id="replay">${tools.map((t, i) => stepHTML(t, i, t0, false)).join('')}</div></div>` : ''}

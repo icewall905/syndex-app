@@ -536,7 +536,7 @@ def http_error(e):
     return json.dumps({"ok": False, "error": f"n8n HTTP {e.code}" + (f": {msg}" if msg else "")}).encode()
 
 
-# ---- overseer: Syndex errors -> n8n syndex-overseer (dedupe + rate limit here, the real dedupe is in SQL)
+# ---- overseer: persist Syndex errors directly when the local database is configured
 _seen, _sent = {}, []
 
 
@@ -553,13 +553,22 @@ def report_error(source, title, detail=None):
             return
         _seen[title] = now
         _sent.append(now)
-    body = json.dumps({"source": source, "title": title, "detail": detail or {}}).encode()
+    event = {"source": source, "title": title, "detail": detail or {}}
 
     def send():
         try:
-            n8n("syndex-overseer", "POST", body, {"X-Lab-Token": LAB_TOKEN})
-        except Exception:
-            pass   # n8n down: nothing to tell it with
+            if DB_DSN:
+                body = json.dumps({"action": "native_overseer_enqueue", "event": event}).encode()
+                reply = json.loads(lab_action_reply(body, timeout=5))
+                if reply.get("error"):
+                    raise ValueError("Overseer intake rejected the report")
+            else:
+                n8n("syndex-overseer", "POST", json.dumps(event).encode(), {"X-Lab-Token": LAB_TOKEN}, timeout=5)
+        except (OSError, ValueError):
+            with _lock:
+                if _seen.get(title) == now:
+                    del _seen[title]
+            print("Syndex could not record an Overseer error", file=sys.stderr, flush=True)
     threading.Thread(target=send, daemon=True).start()
 
 
@@ -3572,7 +3581,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.close_connection = True
             return
         llm_stat("role:" + slug, 0, "; ".join(errors))
-        if slug != "status":
+        if slug not in ("status", "overseer"):
             report_error("server", f"AI gateway: every model for role {slug} failed", {"errors": "; ".join(errors)[:2000]})
         return fail(502, "Every model for role " + slug + " failed: " + "; ".join(errors))
 
@@ -3748,18 +3757,34 @@ def local_agent_completion(role, messages, timeout, tools=None):
         return result
 
 
+def local_overseer_health():
+    port = int(site("hub.port", 9457))
+    checks = {}
+    for path in ("/healthz", "/readyz"):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=4) as reply:
+                checks[path] = reply.status
+        except urllib.error.HTTPError as error:
+            checks[path] = error.code
+            error.close()
+        except OSError:
+            checks[path] = "unreachable"
+    return checks
+
+
 def wiki_shadow_cli(args):
     import argparse
-    from native_agents import run_wiki_shadow
+    from native_agents import run_wiki_native, run_wiki_shadow
 
     parser = argparse.ArgumentParser(prog="server.py wiki-shadow")
     parser.add_argument("pages", metavar="slug@revision", nargs="*")
     parser.add_argument("--report", metavar="ID", help="read a stored shadow review")
+    parser.add_argument("--shared", action="store_true", help="record a proposal-only batch in native run history")
     options = parser.parse_args(args)
     if not DB_DSN:
         parser.error("Wiki shadow requires SYNDEX_DB_DSN")
     if options.report:
-        if options.pages or not re.fullmatch(r"[1-9][0-9]{0,17}", options.report):
+        if options.pages or options.shared or not re.fullmatch(r"[1-9][0-9]{0,17}", options.report):
             parser.error("--report requires a positive ID and no page arguments")
         result = lab_act({"action": "native_wiki_shadow_report", "id": options.report})
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -3768,11 +3793,21 @@ def wiki_shadow_cli(args):
             not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}@[1-9][0-9]{0,8}", page) for page in options.pages):
         parser.error("pass one to five page revisions as slug@revision")
 
+    def complete(messages):
+        return local_agent_completion("wiki", messages, 300)
+
+    if options.shared:
+        targets = [{"slug": slug, "rev": int(rev)}
+                   for slug, rev in (spec.split("@") for spec in dict.fromkeys(options.pages))]
+        result = run_wiki_native(lab_act, lab_view, complete, mode="shadow", targets=targets)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return int(result.get("status") != "success" or any(
+            item.get("status") not in ("ok", "flagged", "proposed") for item in result.get("results", [])))
+
     failures = False
     for spec in dict.fromkeys(options.pages):
         slug, rev = spec.split("@")
-        result = run_wiki_shadow(lab_act, lab_view, lambda messages: local_agent_completion("wiki", messages, 300),
-                                 slug, int(rev))
+        result = run_wiki_shadow(lab_act, lab_view, complete, slug, int(rev))
         print(json.dumps(result, ensure_ascii=False), flush=True)
         failures |= "error" in result or result.get("state") not in ("ok", "flagged", "proposed")
     return int(failures)
@@ -3802,8 +3837,14 @@ if __name__ == "__main__":
     if os.environ.get("SYNDEX_NATIVE_AGENTS") == "1":
         if not DB_DSN:
             raise SystemExit("Native agents require SYNDEX_DB_DSN")
-        from native_agents import run_agents
+        from native_agents import run_agent_loop, run_overseer, run_status, run_wiki_native
 
-        threading.Thread(target=run_agents, args=(lab_act, lambda messages: local_agent_completion("status", messages, 20)),
-                         daemon=True, name="native-agents").start()
+        native_workers = {
+            "status": lambda: run_status(lab_act, lambda messages: local_agent_completion("status", messages, 20)),
+            "overseer": lambda: run_overseer(lab_act, lab_view, local_overseer_health,
+                                             lambda messages: local_agent_completion("overseer", messages, 90)),
+            "wiki": lambda: run_wiki_native(lab_act, lab_view, lambda messages: local_agent_completion("wiki", messages, 300)),
+        }
+        for name, run in native_workers.items():
+            threading.Thread(target=run_agent_loop, args=(name, run), daemon=True, name=f"native-{name}").start()
     httpd.serve_forever()

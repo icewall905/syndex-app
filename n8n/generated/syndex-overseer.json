@@ -76,9 +76,9 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT lab_overseer_report((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::jsonb, $2) AS o;",
+        "query": "SELECT lab_overseer_report((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::jsonb, NULL) AS o;",
         "options": {
-          "queryReplacement": "={{ [ JSON.stringify($json.p), String($execution.id) ] }}"
+          "queryReplacement": "={{ [ JSON.stringify($json.p) ] }}"
         }
       },
       "credentials": {
@@ -121,6 +121,49 @@
       "parameters": {
         "operation": "executeQuery",
         "query": "SELECT lab_overseer_cmdb_next($1) AS o;",
+        "options": {
+          "queryReplacement": "={{ [ String($execution.id) ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "@@cred:db@@",
+          "name": "Syndex DB"
+        }
+      }
+    },
+    {
+      "id": "141cf77e-87e4-51f7-808e-34a1a0201e2d",
+      "name": "Error queue",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        860
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bf4593df-8034-53da-ac7f-d423e25967d5",
+      "name": "Claim error case",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        860
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT lab_overseer_error_next($1::bigint) AS o;",
         "options": {
           "queryReplacement": "={{ [ String($execution.id) ] }}"
         }
@@ -839,7 +882,7 @@
         -120
       ],
       "parameters": {
-        "content": "## syndex-overseer\nCMDB steward + self-repair for https://agents.example.net.\n\n- Every 2 h (CMDB patrol): `lab_overseer_cmdb_next` picks ONE CI with open gaps / unverified connections (not handled in 7 days). The agent checks it with `cmdb_lookup` + `ssh_check` and returns `cmdb_changes`; Build plan turns them into a repair plan on 192.0.2.150 that runs `lab_overseer_cmdb_apply` (pre-check → apply as actor overseer → verify → PLAN_OK, one transaction).\n- POST /webhook/syndex-overseer (X-Lab-Token) from server.py: browser errors, failed API calls, proxy errors.\n- Error Trigger: failed executions of labagent-hub and labagent-dispatcher (their settings.errorWorkflow).\n- `lab_overseer_report` (sql/overseer.sql) dedupes: same error once per 6 h, one run at a time, max 12/day.\n- Investigates read-only (`ssh_check`), then ONE fix plan via `lab-ssh-guard` (agent `overseer`) → Android notification → approve. One retry after a failed run.\n- Report → `lab_overseer_done`. Code bugs: recommendation for the repo, no host edit.\n- No errorWorkflow on this workflow itself (no loops).",
+        "content": "## syndex-overseer\nCMDB steward + self-repair for https://agents.example.net.\n\n- Every 2 h (CMDB patrol): `lab_overseer_cmdb_next` picks ONE CI with open gaps / unverified connections (not handled in 7 days). The agent checks it with `cmdb_lookup` + `ssh_check` and returns `cmdb_changes`; Build plan turns them into a repair plan on 192.0.2.150 that runs `lab_overseer_cmdb_apply` (pre-check → apply as actor overseer → verify → PLAN_OK, one transaction).\n- Syndex records browser and server errors directly in PostgreSQL. The error hook queues n8n failures there too.\n- Every 2 min the workflow claims one queued error if no investigation is running (max 12 error investigations per 24 h).\n- POST /webhook/syndex-overseer (X-Lab-Token) remains available for hubs without a direct database.\n- Investigates read-only (`ssh_check`), then ONE fix plan via `lab-ssh-guard` (agent `overseer`) → Android notification → approve. One retry after a failed run.\n- Report → `lab_overseer_done`. Code bugs: recommendation for the repo, no host edit.\n- No errorWorkflow on this workflow itself (no loops).",
         "height": 320,
         "width": 480
       }
@@ -890,7 +933,18 @@
         ]
       ]
     },
-    "Report (n8n)": {
+    "Error queue": {
+      "main": [
+        [
+          {
+            "node": "Claim error case",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim error case": {
       "main": [
         [
           {

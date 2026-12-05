@@ -346,7 +346,7 @@
     "executionOrder": "v1",
     "callerPolicy": "workflowsFromSameOwner",
     "saveExecutionProgress": true,
-    "errorWorkflow": "@@wf:syndex-overseer@@"
+    "errorWorkflow": ""
   },
   "id": "@@wf:syndex-wiki@@"
 }

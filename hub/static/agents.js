@@ -155,7 +155,19 @@ function callsOf(a) {  // de-duplicated by target
 }
 
 function agentCard(a) {
-  const m = a.meta || {}, d = DOCS[a.slug] || { does: a.description || '', steps: [] };
+  const m = a.meta || {};
+  const d = a.slug === 'overseer' && m.runtime === 'native' ? {
+    does: 'Investigates Syndex errors and reviews gaps and unconfirmed CMDB relationships.',
+    steps: ['Browser and server reports enter the Syndex database queue',
+      'Every two hours, select one CI with gaps or unconfirmed links',
+      'Review health checks, observations and related records',
+      'Approve a proposed change set in the Inbox to apply it directly in Syndex'],
+  } : a.slug === 'wiki' && m.runtime === 'native' ? {
+    does: 'Reviews Wiki revisions against their linked CMDB evidence.',
+    steps: ['Select due pages within the configured hours and daily cap',
+      'Review each pinned revision and record the evidence and verdict',
+      'Apply a supported correction only while the page and its claim are current'],
+  } : DOCS[a.slug] || { does: a.description || '', steps: [] };
   const calls = callsOf(a).map(c => {
     if (c.how === 'webhook') { const h = HOOK[c.path]; return `<li><span class="how">webhook</span><b>${esc(h ? h[0] : c.path)}</b><span class="why">${h ? esc(h[1]) + ' · ' : ''}via ${esc(c.nodes.join(', '))}</span></li>`; }
     const tgt = agentByWf(c.id), role = (WF[c.id] || [])[1] || (tgt ? tgt.description : '');
@@ -172,6 +184,7 @@ function agentCard(a) {
     <p class="does">${esc(d.does)}</p>
     <div class="cols">
       <div><h4>Starts on</h4><ul class="trig">${triggersOf(a).map(t => `<li>${t.text}</li>`).join('') || '<li class="muted">nothing (manual)</li>'}</ul>
+        ${m.native_skip ? `<p class="small muted">${esc(m.native_skip)}</p>` : ''}
         ${d.steps.length ? `<h4>What happens</h4><ol class="steps">${d.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}</div>
       <div><h4>Workflows it triggers</h4><ul class="calls">${calls.join('') || '<li class="muted">none</li>'}</ul>
         <h4>Tools and models</h4><div class="pills">${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}${toolNames.map(x => `<span class="pill">${esc(x)}</span>`).join('')}</div></div>
@@ -179,7 +192,7 @@ function agentCard(a) {
   </article>`;
 }
 
-const OST = { running: '--s1', done: '--good', failed: '--critical', skipped: '--neutral' };
+const OST = { running: '--s1', done: '--good', failed: '--critical', skipped: '--neutral', canceled: '--neutral' };
 function renderOverseer() {
   renderScout();
   const ev = os.events || [], c = os.counts || {};

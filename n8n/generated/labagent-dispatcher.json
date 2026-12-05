@@ -1927,6 +1927,6 @@
     "executionOrder": "v1",
     "callerPolicy": "workflowsFromSameOwner",
     "saveExecutionProgress": true,
-    "errorWorkflow": "@@wf:syndex-overseer@@"
+    "errorWorkflow": ""
   }
 }

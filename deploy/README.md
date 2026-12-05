@@ -77,6 +77,19 @@ In **Agents**, Status should show **Runs in Syndex**. **History** and **Replay T
 To switch back, let the native run finish, remove the `status` row from `lab_native_schedule`, and reactivate
 the Status workflow. Other agents continue to use their existing execution paths.
 
+### Native Overseer
+
+Apply the current schema and deploy the hub with `SYNDEX_NATIVE_AGENTS=1` and `SYNDEX_DB_DSN`.
+Let the legacy workflow's investigations and approvals finish, then enable the native schedule:
+
+```sql
+INSERT INTO lab_native_schedule (slug) VALUES ('overseer') ON CONFLICT DO NOTHING;
+```
+
+In **Agents**, verify that Overseer shows **Runs in Syndex**. Check a browser error case through
+completion and confirm that **Replay Theater** shows a native run. Remove the legacy workflow from
+other workflows' error-handler settings before deactivating it.
+
 ### Native Assistant read-only pilot
 
 Apply the current schema, set `SYNDEX_NATIVE_ASSISTANT=1` in the hub environment, and recreate the hub.
@@ -88,7 +101,14 @@ The chat keeps its conversation and tool details. **History** and **Replay Theat
 and run state. **Cancel turn** prevents an in-flight reply from being added to the chat. The model provider may
 still finish its request. To turn off the pilot, let active turns finish, then remove the flag and recreate the hub.
 
-### Wiki shadow reviews
+### Native Wiki and proposal-only replay
+
+Apply the current schema and deploy the hub with `SYNDEX_NATIVE_AGENTS=1` and `SYNDEX_DB_DSN`.
+After the legacy Wiki workflow has drained, deactivate it and enable the native schedule:
+
+```sql
+INSERT INTO lab_native_schedule (slug) VALUES ('wiki') ON CONFLICT DO NOTHING;
+```
 
 After applying the schema, use the running hub with its Wiki model role configured in **Settings → AI models**.
 Pass one to five explicit page revisions. The command records proposals and linked CMDB evidence separately from
@@ -104,11 +124,14 @@ as a time zone difference and listed under `dropped` in the report.
 
 ```bash
 docker compose exec -T hub python server.py wiki-shadow network-inventory@4 backup-policy@2
+docker compose exec -T hub python server.py wiki-shadow --shared network-inventory@4 backup-policy@2
 docker compose exec -T hub python server.py wiki-shadow --report 1
 ```
 
 Replace the example page slugs, revision numbers, and report ID with the desired values. A locked, missing, or
 changed revision is reported as such, with a nonzero exit status.
+Use `--shared` for a proposal-only batch in History and Replay Theater. It takes the native Wiki lease and
+preserves the next scheduled check and live page content.
 
 ## Add a check and verify readiness
 

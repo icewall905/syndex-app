@@ -803,21 +803,25 @@ zfs, kernel modules), `systemctl mask` it rather than listing it. To re-check no
 
 ## Syndex Overseer
 
-Main job: CMDB steward. Every 2 h (`CMDB patrol`) `lab_overseer_cmdb_next` picks ONE configuration item with open
-gaps or unverified relations (heaviest first, each CI at most once a week, max 12 a day). The agent reads it with
-`cmdb_lookup` (Postgres tool → `lab_overseer_cmdb_lookup`), checks the hosts read-only (`ssh_check`: `qm/pct config`,
-MACs, ARP, ports) and answers with `cmdb_changes` (approve / reject / add / retire relations, resolve / dismiss /
-re-discover gaps). Build plan turns them into one repair plan on the database host that runs
-`lab_overseer_cmdb_apply`: pre-check (`PLAN_STALE`), apply via `lab_cmdb_operation` as actor `overseer`, re-read,
-`PLAN_OK`, all in one transaction. Host-side fixes (cloned guests sharing a MAC) come back as exact commands for the
-owner.
+Overseer investigates Syndex errors and patrols the CMDB in the native hub worker. Every two hours the patrol
+selects one CI with open gaps or unverified relationships, at most once per CI per week. It uses health checks,
+CMDB observations and related records as evidence. It can propose approving or rejecting an existing
+unverified relationship, resolving or dismissing a gap, or asking discovery to recheck a gap.
 
-Second job: errors in Syndex itself also go to `syndex-overseer`: page crashes and swallowed load errors
-(`common.js` `reportError`/`oops` → `POST /api/error`), failed or error-carrying API replies (`server.py`
-`report_error`), and failed `labagent-hub` / `labagent-dispatcher` runs (n8n Error Trigger). The server rate-limits
-(same message once per 10 min, 30/h); `lab_overseer_report` dedupes (same error once per 6 h, one run at a time, 12 a
-day). The agent investigates read-only and sends one plan through `lab-ssh-guard` (agent `overseer`), so it reaches
-the phone like every other plan. Code bugs come back as repo recommendations. `tools/preview.py` sets `OVERSEER_OFF`.
+Approve a CMDB change set in the Inbox to apply it directly in PostgreSQL. Approval locks and rechecks the
+recorded rows before applying the changes in one transaction as `overseer`. A stale review is recorded on the
+case for follow-up. Host repairs and software changes are recommendations for the operator.
+
+The hub records browser errors (`POST /api/error`) and server errors (`report_error`) through the local PostgreSQL
+connection when `SYNDEX_DB_DSN` is set. This works during an n8n outage. With no direct connection configured, the hub
+uses the legacy Overseer webhook. The hub rate-limits the same title to once per 10 minutes and caps reports at 30/h.
+The existing collector can also submit recent failures from supported n8n agents as optional telemetry. PostgreSQL
+groups matching errors for six hours and records reports during maintenance without starting investigations.
+
+The native worker claims the oldest eligible case every 15 seconds, shares the single-investigation limit with
+CMDB patrol, and starts at most 12 error investigations per 24 hours. An error investigation uses the hub’s live
+health and readiness endpoints and collector state. Queued cases expire after six hours without another report.
+The Overseer log lists cases and links to native replay. `tools/preview.py` sets `OVERSEER_OFF`.
 Log: Agents page → Overseer log.
 
 ## Syndex Scout
@@ -872,11 +876,11 @@ links a CI; the CI inspector lists the pages that link it and Ctrl K searches th
 overwriting a newer edit; delete is soft (filter "Deleted", Revert restores). MCP: `wiki_search`, `wiki_get` (read),
 `wiki_save` (write token).
 
-The wiki agent (`syndex-wiki`, built by `n8n/lab_build.py`) ticks every 15 min. `lab_wiki_next()` runs it only when
-Settings > Wiki agent allows (on/off, hours, interval, pages per run, daily cap) and no other agent ran or dispatch was
-active in the last `wiki.idle_minutes`. It checks each page with read-only Syndex MCP tools and `lab_wiki_review()` stores
-`ok`, `updated` (a revision by `wiki-agent`, revertible) or `flagged` (note on the page). Pages marked "Lock from agent"
-are never edited, and a proposed body under a third of the old length is refused. Its model is the `wiki` role under
+The native Wiki worker shares PostgreSQL run leases, cancellation, and replay with Overseer. `lab_wiki_next()` checks
+every 15 minutes whether Settings > Wiki agent permits work, including quiet time, review hours, batch size, and
+the daily cap. Skipped polls show their reason in Agents. The worker checks pinned revisions against linked CMDB
+evidence. The writer records `ok`, `updated` (a revertible revision by `wiki-agent`) or `flagged`. Cancellation releases
+unfinished page claims, and a newer revision or CMDB change leaves the page queued for another review. The Wiki model is the `wiki` role under
 Settings > AI models; the hub gateway (`llm_acquire` in server.py) runs that role one call at a time and, being low
 priority, makes it wait while any normal-priority role has a call in flight (`max_concurrent`, `low_priority`,
 `queue_seconds` per role, editable there for every role).

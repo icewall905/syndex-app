@@ -2,11 +2,19 @@
 -- distinct error, with a fix plan Robin approves on the phone. Idempotent. Apply after lab_agent.sql.
 
 -- The lab_overseer table lives in lab_agent.sql: the incident view (incidents.sql) reads it and is applied first.
+ALTER TABLE lab_overseer ADD COLUMN IF NOT EXISTS started_at timestamptz;
+ALTER TABLE lab_overseer ADD COLUMN IF NOT EXISTS native_approval_id int;
+ALTER TABLE lab_native_schedule ADD COLUMN IF NOT EXISTS next_patrol_at timestamptz;
+CREATE INDEX IF NOT EXISTS lab_overseer_queue ON lab_overseer (id) WHERE status = 'queued';
+CREATE UNIQUE INDEX IF NOT EXISTS lab_overseer_native_approval ON lab_overseer(native_approval_id)
+  WHERE native_approval_id IS NOT NULL;
 
 -- runs that never reported back (approval waits can take up to the approval timeout)
 CREATE OR REPLACE FUNCTION lab_overseer_sweep() RETURNS void LANGUAGE sql AS $$
   UPDATE lab_overseer SET status = 'failed', finished_at = now(), report = jsonb_build_object('summary', 'never finished (timed out after 3 h)')
-  WHERE status = 'running' AND first_at < now() - interval '3 hours';
+  WHERE status = 'running' AND coalesce(started_at, first_at) < now() - interval '3 hours';
+  UPDATE lab_overseer SET status = 'skipped', finished_at = now(), why = 'investigation queue expired'
+  WHERE status = 'queued' AND last_at < now() - interval '6 hours';
 $$;
 
 -- same error = same source + message with numbers, ids and hex collapsed
@@ -15,21 +23,38 @@ CREATE OR REPLACE FUNCTION lab_overseer_fp(src text, msg text) RETURNS text LANG
          '[0-9a-f]{8,}', 'H', 'g'), '[0-9]+', 'N', 'g'));
 $$;
 
--- One report. Starts an investigation unless the same error is open or was handled in the last 6 h,
--- another investigation is running, or 12 already ran today. p = {source, title, detail}
+CREATE OR REPLACE FUNCTION lab_overseer_error_case(r lab_overseer) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('start', true, 'id', r.id, 'event', to_jsonb(r),
+    'recent', (SELECT coalesce(jsonb_agg(jsonb_build_object('title', title, 'source', source, 'hits', hits, 'status', status, 'at', last_at,
+                 'summary', report->>'summary') ORDER BY id DESC), '[]') FROM (
+                 SELECT * FROM lab_overseer WHERE id <> r.id ORDER BY id DESC LIMIT 8) x));
+$$;
+
+CREATE OR REPLACE FUNCTION lab_overseer_error_cap() RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT count(*) >= 12 FROM lab_overseer WHERE status IN ('running', 'done', 'failed', 'canceled')
+    AND source <> 'cmdb' AND coalesce(started_at, first_at) > now() - interval '24 hours';
+$$;
+
+-- A NULL execution ID queues the report. An execution ID retains the legacy webhook's immediate claim.
+-- p = {source, title, detail}
 CREATE OR REPLACE FUNCTION lab_overseer_report(tok text, p jsonb, exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE fp text; t text; r lab_overseer; why text; maintenance boolean;
+DECLARE fp text; t text; r lab_overseer; why text; maintenance boolean; src text := coalesce(p->>'source', 'browser');
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('start', false, 'error', 'unauthorized'); END IF;
+  IF jsonb_typeof(p) IS DISTINCT FROM 'object' OR src NOT IN ('browser', 'server', 'n8n') THEN
+    RETURN jsonb_build_object('start', false, 'error', 'invalid Overseer event');
+  END IF;
   t := lab_left(coalesce(nullif(trim(p->>'title'), ''), 'unknown error'), 300);
-  fp := lab_overseer_fp(coalesce(p->>'source', 'browser'), t ||
-    CASE WHEN coalesce(p->>'source', 'browser') = 'browser'
+  fp := lab_overseer_fp(src, t ||
+    CASE WHEN src = 'browser'
          THEN ' | ' || split_part(split_part(coalesce(p #>> '{detail,page}', ''), '#', 1), '?', 1)
                   || ' | ' || left(coalesce(p #>> '{detail,view}', ''), 60)
          ELSE '' END);
   -- Browser noise that is never a Syndex fault: layout notices and a page losing its connection (the report itself
   -- arrived through the hub, so the hub was reachable). Counted, not investigated. Extra regex: overseer.ignore_regex.
-  IF coalesce(p->>'source', 'browser') = 'browser' AND (t ~* '(ResizeObserver loop|^(TypeError: )?(Failed to fetch|Load failed|NetworkError when attempting to fetch)|AbortError|operation was aborted|^Script error\.?$)'
+  PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
+  IF EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'overseer') THEN exec := NULL; END IF;
+  IF src = 'browser' AND (t ~* '(ResizeObserver loop|^(TypeError: )?(Failed to fetch|Load failed|NetworkError when attempting to fetch)|AbortError|operation was aborted|^Script error\.?$)'
      OR (nullif(lab_setting('overseer.ignore_regex'), '') IS NOT NULL AND t ~* lab_setting('overseer.ignore_regex'))) THEN
     UPDATE lab_overseer SET hits = hits + 1, last_at = now() WHERE id = (
       SELECT id FROM lab_overseer WHERE fingerprint = fp AND status = 'skipped' ORDER BY id DESC LIMIT 1);
@@ -39,29 +64,113 @@ BEGIN
     END IF;
     RETURN jsonb_build_object('start', false, 'why', 'browser noise (ignored)');
   END IF;
-  PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
   PERFORM lab_overseer_sweep();
   maintenance := lab_maintenance_active();
   SELECT * INTO r FROM lab_overseer WHERE fingerprint = fp
     AND (maintenance OR lab_overseer.why IS DISTINCT FROM 'maintenance window')
-    AND (status = 'running' OR coalesce(finished_at, last_at) > now() - interval '6 hours') ORDER BY id DESC LIMIT 1;
+    AND lab_overseer.why IS DISTINCT FROM 'investigation queue expired'
+    AND (status IN ('queued', 'running') OR coalesce(finished_at, last_at) > now() - interval '6 hours') ORDER BY id DESC LIMIT 1;
   IF FOUND THEN
     UPDATE lab_overseer SET hits = hits + 1, last_at = now() WHERE id = r.id;
     RETURN jsonb_build_object('start', false, 'id', r.id, 'why', 'seen');
   END IF;
   why := CASE WHEN maintenance THEN 'maintenance window'
+              WHEN exec IS NULL THEN NULL
               WHEN EXISTS (SELECT 1 FROM lab_overseer WHERE status = 'running') THEN 'another investigation is running'
-              WHEN (SELECT count(*) FROM lab_overseer WHERE status <> 'skipped' AND source <> 'cmdb' AND first_at > now() - interval '24 hours') >= 12 THEN 'daily cap (12) reached'
+              WHEN lab_overseer_error_cap() THEN 'daily cap (12) reached'
          END;
-  INSERT INTO lab_overseer (fingerprint, source, title, detail, status, why, exec_id, finished_at)
-    VALUES (fp, coalesce(p->>'source', 'browser'), t, coalesce(p->'detail', '{}'),
-            CASE WHEN why IS NULL THEN 'running' ELSE 'skipped' END, why,
-            CASE WHEN why IS NULL THEN nullif(exec, '')::bigint END, CASE WHEN why IS NOT NULL THEN now() END)
+  INSERT INTO lab_overseer (fingerprint, source, title, detail, status, why, exec_id, finished_at, started_at)
+    VALUES (fp, src, t, coalesce(p->'detail', '{}'),
+            CASE WHEN why IS NOT NULL THEN 'skipped' WHEN exec IS NULL THEN 'queued' ELSE 'running' END, why,
+            CASE WHEN why IS NULL THEN nullif(exec, '')::bigint END, CASE WHEN why IS NOT NULL THEN now() END,
+            CASE WHEN why IS NULL AND exec IS NOT NULL THEN now() END)
     RETURNING * INTO r;
-  RETURN jsonb_build_object('start', why IS NULL, 'id', r.id, 'why', why, 'event', to_jsonb(r),
-    'recent', (SELECT coalesce(jsonb_agg(jsonb_build_object('title', title, 'source', source, 'hits', hits, 'status', status, 'at', last_at,
-                 'summary', report->>'summary') ORDER BY id DESC), '[]') FROM (
-                 SELECT * FROM lab_overseer WHERE id <> r.id ORDER BY id DESC LIMIT 8) x));
+  IF r.status = 'running' THEN RETURN lab_overseer_error_case(r); END IF;
+  RETURN jsonb_build_object('start', false, 'id', r.id, 'queued', r.status = 'queued', 'why', why);
+END $$;
+
+-- This uses Inbox approval as the authorization to apply precisely the recorded CMDB changes.
+-- It never sends a shell command or hands the approval to the n8n late-plan runner.
+CREATE OR REPLACE FUNCTION lab_overseer_decide(cid int, decision text, note text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE c kuma_command; o lab_overseer; plan jsonb; item jsonb; expected jsonb; actual jsonb;
+        ops jsonb := '[]'; outcome text; outcome_detail text;
+BEGIN
+  SELECT * INTO o FROM lab_overseer WHERE native_approval_id = cid FOR UPDATE;
+  SELECT * INTO c FROM kuma_command WHERE id = cid AND class = 'cmdb_change' AND agent = 'overseer' FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF decision NOT IN ('approve', 'deny') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Unsupported CMDB decision');
+  END IF;
+  IF c.status <> 'pending' OR o.id IS NULL OR o.exec_id IS DISTINCT FROM c.exec_id
+     OR o.report->>'cmdb_review' IS DISTINCT FROM 'pending'
+     OR o.report ? 'operator_close' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'This CMDB review is no longer pending');
+  END IF;
+  IF decision = 'deny' THEN
+    UPDATE kuma_command SET status = 'denied', decided_at = now(), note = lab_left(lab_overseer_decide.note, 1000) WHERE id = cid;
+    UPDATE lab_overseer SET report = report || '{"cmdb_review":"denied"}'::jsonb WHERE id = o.id;
+    RETURN jsonb_build_object('ok', true, 'changed', 1);
+  END IF;
+  IF lab_maintenance_active() THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'CMDB changes are paused during maintenance');
+  END IF;
+  SELECT native_trace->'cmdb_plan' INTO plan FROM lab_activity
+    WHERE slug = 'overseer' AND exec_id = o.exec_id AND runtime = 'native';
+  IF jsonb_typeof(plan) IS DISTINCT FROM 'array' OR jsonb_array_length(plan) NOT BETWEEN 1 AND 3 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'This CMDB review has no valid change set');
+  END IF;
+  BEGIN
+    IF lab_cmdb_is_parked(o.detail->>'subject') OR EXISTS (
+      SELECT FROM lab_cmdb_retired WHERE entity = o.detail->>'subject') THEN
+      RAISE EXCEPTION 'PLAN_STALE: CI is parked or retired';
+    END IF;
+    FOR item IN SELECT * FROM jsonb_array_elements(plan) ORDER BY value->>'label' LOOP
+      expected := item->'expected';
+      IF expected ? 'rel_id' THEN
+        SELECT to_jsonb(r) - ARRAY['first_seen','last_seen'] INTO actual FROM lab_cmdb_relation r
+          WHERE rel_id = (expected->>'rel_id')::bigint FOR UPDATE;
+      ELSE
+        SELECT to_jsonb(g) - 'at' INTO actual FROM lab_cmdb_relation_gap g
+          WHERE gap_id = (expected->>'gap_id')::bigint FOR UPDATE;
+      END IF;
+      IF actual IS DISTINCT FROM expected THEN RAISE EXCEPTION 'PLAN_STALE: the CMDB item changed'; END IF;
+      ops := ops || jsonb_build_array(item->'operation' || jsonb_build_object('notes', item->>'reason'));
+    END LOOP;
+    outcome_detail := lab_overseer_cmdb_apply(ops);
+    outcome := 'applied';
+  EXCEPTION WHEN raise_exception THEN
+    outcome := CASE WHEN SQLERRM LIKE 'PLAN_STALE:%' THEN 'stale' ELSE 'failed' END;
+    outcome_detail := lab_left(SQLERRM, 1200);
+  END;
+  UPDATE kuma_command SET status = 'approved', decided_at = now(), claimed_at = now(),
+    note = lab_left(concat_ws(E'\n', nullif(lab_overseer_decide.note, ''), outcome_detail), 1000) WHERE id = cid;
+  UPDATE lab_overseer SET report = report || jsonb_build_object('cmdb_review', outcome, 'cmdb_result', outcome_detail,
+    'fix_status', CASE WHEN outcome = 'applied' AND NOT ops @> '[{"action":"cmdb_discover_gap"}]'
+      THEN 'fixed' ELSE 'needs_human' END) WHERE id = o.id;
+  UPDATE lab_activity SET native_trace = native_trace || jsonb_build_object('cmdb_review', outcome, 'cmdb_result', outcome_detail)
+    WHERE slug = 'overseer' AND exec_id = o.exec_id;
+  RETURN jsonb_build_object('ok', outcome = 'applied', 'changed', 1, 'status', outcome,
+    'error', CASE WHEN outcome <> 'applied' THEN outcome_detail END);
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_overseer_error_next(exec bigint) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r lab_overseer;
+BEGIN
+  IF exec IS NULL OR exec <= 0 THEN RETURN jsonb_build_object('start', false, 'error', 'invalid execution'); END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
+  IF exec < 8000000000000000 AND EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'overseer') THEN
+    RETURN jsonb_build_object('start', false);
+  END IF;
+  PERFORM lab_overseer_sweep();
+  IF lab_maintenance_active() OR lab_overseer_error_cap()
+     OR EXISTS (SELECT FROM lab_overseer WHERE status = 'running') THEN
+    RETURN jsonb_build_object('start', false);
+  END IF;
+  SELECT * INTO r FROM lab_overseer WHERE status = 'queued' ORDER BY id LIMIT 1 FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('start', false); END IF;
+  UPDATE lab_overseer SET status = 'running', exec_id = exec, started_at = now()
+  WHERE id = r.id RETURNING * INTO r;
+  RETURN lab_overseer_error_case(r);
 END $$;
 
 CREATE OR REPLACE FUNCTION lab_overseer_done(oid int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE sql AS $$
@@ -78,7 +187,7 @@ CREATE OR REPLACE FUNCTION lab_overseer_view() RETURNS jsonb LANGUAGE sql STABLE
       FROM (SELECT * FROM lab_overseer ORDER BY id DESC LIMIT 40) x), '[]'),
     'counts', (SELECT jsonb_build_object('errors_24h', coalesce(sum(hits) FILTER (WHERE source <> 'cmdb' AND last_at > now() - interval '24 hours'), 0),
         'cmdb_7d', count(*) FILTER (WHERE source = 'cmdb' AND first_at > now() - interval '7 days'),
-        'investigated_7d', count(*) FILTER (WHERE status <> 'skipped' AND first_at > now() - interval '7 days'),
+        'investigated_7d', count(*) FILTER (WHERE status IN ('running', 'done', 'failed', 'canceled') AND first_at > now() - interval '7 days'),
         'fixed_7d', count(*) FILTER (WHERE report->>'fix_status' = 'fixed' AND first_at > now() - interval '7 days'))
       FROM lab_overseer));
 $$;
@@ -99,6 +208,10 @@ CREATE OR REPLACE FUNCTION lab_overseer_cmdb_next(exec text) RETURNS jsonb LANGU
 DECLARE subj text; w int; r lab_overseer; gaps jsonb; rels jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
+  IF EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'overseer')
+      AND coalesce(nullif(exec, '')::bigint, 0) < 8000000000000000 THEN
+    RETURN jsonb_build_object('start', false, 'why', 'Overseer runs in Syndex');
+  END IF;
   PERFORM lab_overseer_sweep();
   IF lab_maintenance_active() THEN RETURN jsonb_build_object('start', false, 'why', 'maintenance window'); END IF;
   IF EXISTS (SELECT 1 FROM lab_overseer WHERE status = 'running') THEN RETURN jsonb_build_object('start', false, 'why', 'another investigation is running'); END IF;
@@ -194,3 +307,128 @@ END $$;
 
 UPDATE lab_agent SET description = 'CMDB steward: checks gaps and unverified connections on the hosts and proposes fixes; also investigates Syndex errors'
  WHERE slug = 'overseer';
+
+-- Each option identifies an exact pending relation or open gap. The model selects options by index.
+CREATE OR REPLACE FUNCTION lab_overseer_options(subject text) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(option ORDER BY ordinal, id, label), '[]'::jsonb) FROM (
+    SELECT 0 AS ordinal, r.rel_id AS id, d.label, jsonb_build_object(
+      'label', d.label || ' ' || r.kind || ' ' || r.child || ' → ' || r.parent,
+      'expected', to_jsonb(r) - ARRAY['first_seen','last_seen'],
+      'operation', jsonb_build_object('action','cmdb_rel_review','decision',d.decision,
+        'child',r.child,'parent',r.parent,'kind',r.kind)) AS option
+    FROM (SELECT * FROM lab_cmdb_relation WHERE child = subject
+          AND (state = 'proposed' OR state = 'current' AND confidence <> 'verified') ORDER BY rel_id LIMIT 8) r
+    CROSS JOIN (VALUES ('Approve', 'approve'), ('Reject', 'reject')) d(label, decision)
+    UNION ALL
+    SELECT 1, g.gap_id, d.label, jsonb_build_object('label', d.label || ' gap ' || g.gap_id || ' (' || g.kind || ')',
+      'expected', to_jsonb(g) - 'at', 'operation', jsonb_build_object('action', d.action, 'gap_id', g.gap_id))
+    FROM (SELECT * FROM lab_cmdb_relation_gap WHERE lab_cmdb_relation_gap.subject = lab_overseer_options.subject
+          AND status = 'open' ORDER BY weight DESC, gap_id LIMIT 8) g
+    CROSS JOIN (VALUES ('Resolve', 'cmdb_gap_resolve'), ('Dismiss', 'cmdb_gap_dismiss'),
+                       ('Re-discover', 'cmdb_discover_gap')) d(label, action)
+  ) q;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_overseer_native(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE job lab_native_schedule; t timestamptz; c jsonb; run lab_activity;
+        case_id int; opts jsonb; plan jsonb; report jsonb; gate jsonb;
+        state text; stamp numeric; schedule jsonb :=
+          '[{"node":"CMDB patrol","label":"Every 2 hours","field":"hours","every":2}]';
+BEGIN
+  job := lab_native_lock('overseer');
+  t := clock_timestamp();
+  stamp := round(extract(epoch FROM t) * 1000);
+  IF job.slug IS NULL THEN
+    RETURN jsonb_build_object('ok', act = 'native_claim', 'claimed', false);
+  END IF;
+  IF act = 'native_claim' THEN
+    IF NOT lab_native_due(job, t) THEN RETURN jsonb_build_object('ok', true, 'claimed', false); END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
+    IF job.run_id IS NOT NULL THEN
+      PERFORM lab_native_expire('overseer', job.run_id, t);
+      UPDATE lab_overseer SET status = 'failed', finished_at = t, report = '{"summary":"Native worker lease expired"}'
+        WHERE exec_id = job.run_id AND status = 'running';
+    END IF;
+    e := nextval('lab_native_run_seq');
+    c := lab_overseer_error_next(e);
+    IF c->>'start' IS DISTINCT FROM 'true' AND coalesce(job.next_patrol_at, t) <= t
+       AND NOT lab_maintenance_active() AND NOT EXISTS (SELECT FROM lab_overseer WHERE status = 'running') THEN
+      c := lab_overseer_cmdb_next(e::text);
+      UPDATE lab_native_schedule SET next_patrol_at = t + interval '2 hours' WHERE slug = 'overseer';
+    END IF;
+    IF c->>'start' IS DISTINCT FROM 'true' THEN
+      UPDATE lab_native_schedule SET run_id = NULL, lease_until = NULL, next_at = t + interval '15 seconds'
+        WHERE slug = 'overseer';
+      PERFORM lab_native_publish('overseer', t, t + interval '15 seconds', schedules => schedule,
+        reason => coalesce(c->>'why', 'No eligible case'));
+      RETURN jsonb_build_object('ok', true, 'claimed', false);
+    END IF;
+    opts := CASE WHEN c #>> '{event,source}' = 'cmdb'
+      THEN lab_overseer_options(c #>> '{event,detail,subject}') ELSE '[]'::jsonb END;
+    PERFORM lab_native_start('overseer', e, t, job.next_at, interval '3 minutes', c #>> '{event,title}',
+      jsonb_build_array(jsonb_build_object('n','Claim case','type','postgres','t',stamp,'s','success')),
+      jsonb_build_object('case', c->'id', 'options', opts), schedule);
+    RETURN c || jsonb_build_object('ok', true, 'claimed', true, 'id', e::text, 'options', opts);
+  END IF;
+
+  IF NOT lab_native_owns(job, e, t) THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Native run is no longer active');
+  END IF;
+  SELECT * INTO STRICT run FROM lab_activity WHERE slug = 'overseer' AND exec_id = e;
+  case_id := (run.native_trace->>'case')::int;
+  IF act = 'native_model_start' AND jsonb_array_length(run.path) = 1 THEN
+    UPDATE lab_activity SET native_trace = native_trace || jsonb_build_object('model', a->'model'),
+      path = path || jsonb_build_array(jsonb_build_object('n','Investigate','type','lmChatOpenAi','t',stamp,'s','running'))
+      WHERE slug = 'overseer' AND exec_id = e;
+    RETURN jsonb_build_object('ok', true);
+  END IF;
+  IF act NOT IN ('native_finish', 'native_cancel') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Unsupported Overseer action');
+  END IF;
+  state := CASE WHEN act = 'native_cancel' THEN 'canceled' WHEN a ? 'error' THEN 'error' ELSE 'success' END;
+  report := CASE WHEN state = 'success' THEN a->'report'
+    ELSE jsonb_build_object('summary', coalesce(a->>'error', 'Canceled by an operator')) END;
+  IF state = 'success' AND (nullif(report->>'summary', '') IS NULL OR jsonb_array_length(run.path) <> 2) THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'An investigation report is required');
+  END IF;
+  IF state = 'success' AND jsonb_typeof(a->'choices') = 'array'
+     AND jsonb_array_length(a->'choices') BETWEEN 1 AND 3 THEN
+    opts := run.native_trace->'options';
+    SELECT jsonb_agg(option || jsonb_build_object('reason', lab_left(choice->>'reason', 400))) INTO plan
+      FROM jsonb_array_elements(a->'choices') choice
+      CROSS JOIN LATERAL (SELECT opts->(CASE WHEN choice->>'option' ~ '^[0-9]{1,2}$' THEN (choice->>'option')::int END) AS option) o
+      WHERE option IS NOT NULL AND nullif(btrim(choice->>'reason'), '') IS NOT NULL;
+    IF jsonb_array_length(plan) = jsonb_array_length(a->'choices')
+       AND (SELECT count(DISTINCT option->'expected') FROM jsonb_array_elements(plan) option) = jsonb_array_length(plan) THEN
+      gate := kuma_gate(jsonb_build_object('exec', e::text, 'agent', 'overseer', 'service', 'INC-O-' || case_id,
+        'host', 'CMDB', 'class', 'cmdb_change', 'reason', E'Repair plan\nReview the proposed CMDB changes',
+        'manual_only', true, 'command', E'PLAN_STALE: the review stops if the evidence changed.\n\n' ||
+          (SELECT string_agg((option->>'label') || E'\n' ||
+          (option->>'reason'), E'\n\n' ORDER BY n) FROM jsonb_array_elements(plan) WITH ORDINALITY p(option,n))));
+      report := report || jsonb_build_object('fix_status','needs_human','cmdb_review',
+        CASE WHEN gate->>'status' = 'pending' THEN 'pending' ELSE 'blocked' END);
+      UPDATE lab_overseer SET native_approval_id = (gate->>'id')::int WHERE id = case_id;
+    ELSE plan := NULL;
+    END IF;
+  END IF;
+  IF state = 'canceled' THEN
+    UPDATE lab_overseer SET status = 'canceled', finished_at = t,
+      report = '{"summary":"Canceled by an operator"}' WHERE id = case_id;
+  ELSE
+    PERFORM lab_overseer_done(case_id, report, state <> 'success');
+  END IF;
+  UPDATE lab_activity SET status = state, stopped_at = t, error = a->>'error', error_node = a->>'stage',
+    output = CASE WHEN state = 'success' THEN report->>'summary' END,
+    agent_ran = jsonb_array_length(run.path) > 1, llm_calls = CASE WHEN a ? 'model' THEN 1 ELSE 0 END,
+    model_ms = coalesce((a #>> '{model,ms}')::bigint, 0), tokens_in = coalesce((a #>> '{model,in}')::int,0),
+    tokens_out = coalesce((a #>> '{model,out}')::int,0),
+    models = CASE WHEN a ? 'model' THEN jsonb_build_array(a->'model' || jsonb_build_object('node','Investigate')) END,
+    path = lab_native_terminal_path(run.path, state, t) || CASE WHEN state = 'success' THEN
+      jsonb_build_array(jsonb_build_object('n','Store report','type','postgres','t',stamp,'s','success')) ELSE '[]' END,
+    native_trace = lab_native_terminal_trace(run.native_trace, state,
+      CASE WHEN state <> 'success' THEN report->>'summary' END)
+      || jsonb_build_object('report', report, 'cmdb_plan', plan)
+      WHERE slug = 'overseer' AND exec_id = e;
+  PERFORM lab_native_release('overseer', t, t + interval '15 seconds');
+  RETURN jsonb_build_object('ok', true, 'status', state);
+END $$;

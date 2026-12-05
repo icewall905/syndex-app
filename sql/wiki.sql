@@ -278,6 +278,10 @@ CREATE OR REPLACE FUNCTION lab_wiki_next(exec text, force boolean DEFAULT false)
 DECLARE busy text; n int; lt time := (now() AT TIME ZONE 'UTC')::time; f time; t time; pages jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-wiki'));
+  IF EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'wiki')
+     AND coalesce(exec, '') !~ '^[89][0-9]{15}$' THEN
+    RETURN jsonb_build_object('start', false, 'why', 'Wiki runs in Syndex');
+  END IF;
   -- a run that died leaves pages in 'checking': release them after an hour
   UPDATE lab_wiki_page SET review_status = NULL WHERE review_status = 'checking' AND reviewed_at < now() - interval '1 hour';
   IF NOT force THEN
@@ -301,14 +305,16 @@ BEGIN
   IF force THEN n := greatest(n, 1); END IF;
   IF n <= 0 THEN RETURN jsonb_build_object('start', false, 'why', 'daily cap reached'); END IF;
   WITH pick AS (
-    SELECT slug, reviewed_at AS previous_reviewed_at FROM lab_wiki_page
+    SELECT slug, reviewed_at AS previous_reviewed_at, review_status AS previous_review_status FROM lab_wiki_page
      WHERE deleted_at IS NULL AND NOT agent_locked AND length(body) > 0
        AND (reviewed_at IS NULL OR updated_at > reviewed_at OR due_at IS NOT NULL
             OR reviewed_at < now() - make_interval(days => coalesce(lab_setting('wiki.review_after_days')::int, 14)))
      ORDER BY due_at NULLS LAST, reviewed_at NULLS FIRST, updated_at DESC LIMIT n),
-  upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug RETURNING x.*, pick.previous_reviewed_at)
+  upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug
+    RETURNING x.*, pick.previous_reviewed_at, pick.previous_review_status)
   SELECT jsonb_agg(jsonb_build_object('slug', u.slug, 'title', u.title, 'rev', u.rev, 'tags', to_jsonb(u.tags), 'body', u.body,
-           'updated_by', u.updated_by, 'updated_at', u.updated_at, 'due_reason', u.due_reason,
+           'updated_by', u.updated_by, 'updated_at', u.updated_at, 'due_reason', u.due_reason, 'due_change_id', u.due_change_id,
+           'previous_reviewed_at', u.previous_reviewed_at, 'previous_review_status', u.previous_review_status,
            'changed_cis', CASE WHEN u.due_at IS NOT NULL AND u.previous_reviewed_at IS NOT NULL
                                     AND u.updated_at <= u.previous_reviewed_at AND NOT 'stub' = ANY(u.tags)
              THEN (SELECT jsonb_agg(jsonb_build_object('key', h.entity, 'kind', h.kind, 'at', h.at,
@@ -369,10 +375,12 @@ BEGIN
   why := lab_left(format('%s %s%s by %s', NEW.kind, NEW.entity,
            CASE WHEN NEW.kind = 'relation' THEN format(' (%s %s %s)', NEW.evidence->>'change', NEW.evidence->>'kind', NEW.evidence->>'parent') ELSE '' END,
            coalesce(nullif(NEW.actor, ''), 'discovery')), 300);
-  UPDATE lab_wiki_page p SET due_at = coalesce(p.due_at, now()), due_reason = coalesce(p.due_reason, why), due_change_id = coalesce(p.due_change_id, NEW.id)
+  UPDATE lab_wiki_page p SET due_at = coalesce(p.due_at, now()), due_reason = coalesce(p.due_reason, why),
+    due_change_id = CASE WHEN p.review_status = 'checking' THEN NEW.id ELSE coalesce(p.due_change_id, NEW.id) END
     FROM lab_wiki_link l
    WHERE l.from_slug = p.slug AND l.target IN ('ci:' || NEW.entity, 'ci:' || coalesce(NEW.evidence->>'parent', ''))
-     AND p.deleted_at IS NULL AND (p.reviewed_at IS NULL OR p.reviewed_at < now() - interval '1 day');
+     AND p.deleted_at IS NULL AND (p.review_status = 'checking' OR p.reviewed_at IS NULL
+                                  OR p.reviewed_at < now() - interval '1 day');
   -- first time the CMDB sees a device: stub page
   IF (NEW.entity LIKE 'server:%' OR NEW.entity LIKE 'guest:%') AND NEW.kind <> 'retired'
      AND NOT EXISTS (SELECT 1 FROM lab_cmdb_history h WHERE h.entity = NEW.entity AND h.id <> NEW.id)

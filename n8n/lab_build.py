@@ -15,7 +15,7 @@ S = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.a
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "generated")
 DISPATCHER_ID = wf_ref("labagent-dispatcher")
-OVERSEER_ID = wf_ref("syndex-overseer")  # errorWorkflow of hub + dispatcher
+OVERSEER_ID = wf_ref("syndex-overseer")  # legacy workflow retained for rollback
 PRIMARY_MODEL = cred("llm")["openAiApi"]
 FALLBACK_MODEL = cred("llm-direct")["openAiApi"]
 PG = cred("db")
@@ -159,7 +159,7 @@ judge_wf = {"name": J, "nodes": j_nodes, "connections": {
     "Start": conn("Eligible"), "Eligible": conn("Eligible?"), "Eligible?": conn(out=[["Build Prompt"], ["Not eligible"]]),
     "Build Prompt": conn("Judge"), "Judge": conn("Parse"), "Parse": conn("Record"),
     "syndex-judge": {"ai_languageModel": [[{"node": "Judge", "type": "ai_languageModel", "index": 0}]]},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": False, "errorWorkflow": OVERSEER_ID}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": False, "errorWorkflow": ""}}
 if JUDGE_ID:
     judge_wf["id"] = JUDGE_ID
 
@@ -455,7 +455,7 @@ hub = {"name": "labagent-hub", "nodes": hub_nodes, "connections": {
     "Stop Execution": conn("Read After Stop"), "Read After Stop": conn("Check Stop Result"),
     "Check Stop Result": conn("Execution Ended?"), "Execution Ended?": conn(out=[["Sync Stopped Execution"], ["Respond Cancel"]]),
     "Sync Stopped Execution": conn("Summarize Cancel Sync"), "Summarize Cancel Sync": conn("Respond Cancel"),
-}, "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "none", "saveManualExecutions": True}}
+}, "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "none", "saveManualExecutions": True, "errorWorkflow": ""}}
 
 
 # ================================================================ labagent-dispatcher
@@ -877,7 +877,7 @@ disp = {"name": D, "nodes": disp_nodes, "connections": {
     "ssh_check": {"ai_tool": [[{"node": "Dispatcher", "type": "ai_tool", "index": 0}]]},
     "ssh_check (retry)": {"ai_tool": [[{"node": "Dispatcher Retry", "type": "ai_tool", "index": 0}]]},
     "web_search": {"ai_tool": both("ai_tool")},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": ""}}
 if DISPATCHER_ID:
     nn, nc = next_fix(D, 1440, 520, "={{ $workflow.id }}")
     disp["nodes"] += nn; disp["connections"].update(nc)
@@ -923,9 +923,8 @@ if DISPATCHER_ID:
 
 # ================================================================ syndex-overseer
 # Errors in Syndex itself -> one investigation per distinct error -> one fix plan Robin approves on the phone.
-# Sources: browser + hub server (POST /webhook/syndex-overseer, X-Lab-Token, sent by server.py) and failed
-# executions of labagent-hub / labagent-dispatcher (their settings.errorWorkflow points here).
-# lab_overseer_report (sql/overseer.sql) dedupes: same error at most once per 6 h, one run at a time, 12 a day.
+# The hub writes browser/server reports directly to PostgreSQL. The n8n error hook adds reports to the same queue.
+# The legacy webhook is kept for hubs without a direct database connection.
 O = "syndex-overseer"
 
 O_PROMPT_JS = r"""
@@ -1098,10 +1097,13 @@ ov_nodes = [
         [220, 200]),
     node(O, "Workflow Error", "n8n-nodes-base.errorTrigger", 1, {}, [0, 420]),
     code(O, "Shape n8n error", O_SHAPE_JS, [220, 420]),
-    pgq(O, "Report (n8n)", PG_REPORT.format(tok="(SELECT value FROM lab_settings WHERE key = 'webhook_token')"),
-        "={{ [ JSON.stringify($json.p), String($execution.id) ] }}", [440, 420]),
+    pgq(O, "Report (n8n)", "SELECT lab_overseer_report((SELECT value FROM lab_settings WHERE key = 'webhook_token'), $1::jsonb, NULL) AS o;",
+        "={{ [ JSON.stringify($json.p) ] }}", [440, 420]),
     node(O, "CMDB patrol", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"field": "hours", "hoursInterval": 2, "triggerAtMinute": 17}]}}, [0, 640]),
     pgq(O, "Pick CMDB case", "SELECT lab_overseer_cmdb_next($1) AS o;", "={{ [ String($execution.id) ] }}", [440, 640]),
+    node(O, "Error queue", "n8n-nodes-base.scheduleTrigger", 1.2,
+         {"rule": {"interval": [{"field": "minutes", "minutesInterval": 2}]}}, [0, 860]),
+    pgq(O, "Claim error case", "SELECT lab_overseer_error_next($1::bigint) AS o;", "={{ [ String($execution.id) ] }}", [440, 860]),
     node(O, "cmdb_lookup", "n8n-nodes-base.postgresTool", 2.6, {
         "descriptionType": "manual",
         "toolDescription": "Read the CMDB (read-only). Pass a CI key like guest:192.0.2.12:538 or server:192.0.2.7 to get its record: upstream and downstream connections, open gaps, recent history. Pass any other text (name, IP, VM ID) to search.",
@@ -1129,12 +1131,13 @@ ov_nodes = [
     code(O, "Parse Report", O_PARSE_JS, [3320, 300]),
     pgq(O, "Store Report", "SELECT lab_overseer_done($1::int, $2::jsonb, $3::boolean) AS r;",
         "={{ [ String($json.id), JSON.stringify($json.rep), String($json.failed) ] }}", [3540, 300]),
-    node(O, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## syndex-overseer\nCMDB steward + self-repair for " + HUB + ".\n\n- Every 2 h (CMDB patrol): `lab_overseer_cmdb_next` picks ONE CI with open gaps / unverified connections (not handled in 7 days). The agent checks it with `cmdb_lookup` + `ssh_check` and returns `cmdb_changes`; Build plan turns them into a repair plan on 192.0.2.150 that runs `lab_overseer_cmdb_apply` (pre-check → apply as actor overseer → verify → PLAN_OK, one transaction).\n- POST /webhook/syndex-overseer (X-Lab-Token) from server.py: browser errors, failed API calls, proxy errors.\n- Error Trigger: failed executions of labagent-hub and labagent-dispatcher (their settings.errorWorkflow).\n- `lab_overseer_report` (sql/overseer.sql) dedupes: same error once per 6 h, one run at a time, max 12/day.\n- Investigates read-only (`ssh_check`), then ONE fix plan via `lab-ssh-guard` (agent `overseer`) → Android notification → approve. One retry after a failed run.\n- Report → `lab_overseer_done`. Code bugs: recommendation for the repo, no host edit.\n- No errorWorkflow on this workflow itself (no loops).", "height": 320, "width": 480}, [0, -120]),
+    node(O, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## syndex-overseer\nCMDB steward + self-repair for " + HUB + ".\n\n- Every 2 h (CMDB patrol): `lab_overseer_cmdb_next` picks ONE CI with open gaps / unverified connections (not handled in 7 days). The agent checks it with `cmdb_lookup` + `ssh_check` and returns `cmdb_changes`; Build plan turns them into a repair plan on 192.0.2.150 that runs `lab_overseer_cmdb_apply` (pre-check → apply as actor overseer → verify → PLAN_OK, one transaction).\n- Syndex records browser and server errors directly in PostgreSQL. The error hook queues n8n failures there too.\n- Every 2 min the workflow claims one queued error if no investigation is running (max 12 error investigations per 24 h).\n- POST /webhook/syndex-overseer (X-Lab-Token) remains available for hubs without a direct database.\n- Investigates read-only (`ssh_check`), then ONE fix plan via `lab-ssh-guard` (agent `overseer`) → Android notification → approve. One retry after a failed run.\n- Report → `lab_overseer_done`. Code bugs: recommendation for the repo, no host edit.\n- No errorWorkflow on this workflow itself (no loops).", "height": 320, "width": 480}, [0, -120]),
 ]
 OB = lambda kind, i=0: [[{"node": "Overseer", "type": kind, "index": i}, {"node": "Overseer Retry", "type": kind, "index": i}]]
 overseer = {"name": O, "nodes": ov_nodes, "connections": {
     "Syndex Error": conn("Report (Syndex)"), "Report (Syndex)": conn("Investigate?"),
-    "Workflow Error": conn("Shape n8n error"), "Shape n8n error": conn("Report (n8n)"), "Report (n8n)": conn("Investigate?"),
+    "Workflow Error": conn("Shape n8n error"), "Shape n8n error": conn("Report (n8n)"),
+    "Error queue": conn("Claim error case"), "Claim error case": conn("Investigate?"),
     "CMDB patrol": conn("Pick CMDB case"), "Pick CMDB case": conn("Investigate?"),
     "cmdb_lookup": {"ai_tool": OB("ai_tool")},
     "Investigate?": conn(out=[["Build Prompt"], []]),
@@ -1155,9 +1158,6 @@ overseer = {"name": O, "nodes": ov_nodes, "connections": {
 }, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True}}
 if OVERSEER_ID:
     overseer["id"] = OVERSEER_ID
-    for wf in (hub, disp):
-        wf["settings"]["errorWorkflow"] = OVERSEER_ID
-    json.dump(disp, open(os.path.join(OUT, "labagent-dispatcher.json"), "w"), indent=2, ensure_ascii=False)  # written above already
 json.dump(overseer, open(os.path.join(OUT, "syndex-overseer.json"), "w"), indent=2, ensure_ascii=False)
 
 
@@ -1301,7 +1301,7 @@ sc_nodes = [
     code(SC, "Report", SC_REPORT_JS, [2640, 300]),
     pgq(SC, "Finish", f"SELECT lab_scout_finish({SC_TOK}, $1::int, $2::jsonb, $3::boolean) AS r;",
         "={{ [ String($json.run_id), JSON.stringify($json.rep), String($json.failed) ] }}", [2860, 300]),
-    node(SC, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## syndex-scout\nNightly grunt for " + HUB + " (sql/scout.sql). Settings page = lab_syndex_setting.\n\n- Every 15 min: `lab_scout_start` decides (enabled, `scout.run_at`, once per night). POST /webhook/syndex-scout (X-Lab-Token) = Run now.\n- Sweep: `nmap -sn` per network on the jumphost via **wazuh-ssh-guard** (read-only allowlist).\n- `lab_scout_ingest`: new devices (auto-added), missing (Inbox), removal proposals (Inbox → approve = soft retire), restores.\n- AI polish: read-only tools only (cmdb_lookup, ssh_check, Syndex wiki read). It returns JSON; `lab_scout_apply` validates and writes as actor `scout` (names/descriptions only, never over text a person wrote).\n- errorWorkflow = syndex-overseer.", "height": 300, "width": 460}, [0, -140]),
+    node(SC, "About", "n8n-nodes-base.stickyNote", 1, {"content": "## syndex-scout\nNightly grunt for " + HUB + " (sql/scout.sql). Settings page = lab_syndex_setting.\n\n- Every 15 min: `lab_scout_start` decides (enabled, `scout.run_at`, once per night). POST /webhook/syndex-scout (X-Lab-Token) = Run now.\n- Sweep: `nmap -sn` per network on the jumphost via **wazuh-ssh-guard** (read-only allowlist).\n- `lab_scout_ingest`: new devices (auto-added), missing (Inbox), removal proposals (Inbox → approve = soft retire), restores.\n- AI polish: read-only tools only (cmdb_lookup, ssh_check, Syndex wiki read). It returns JSON; `lab_scout_apply` validates and writes as actor `scout` (names/descriptions only, never over text a person wrote).", "height": 300, "width": 460}, [0, -140]),
 ]
 SA = lambda kind, i=0: [[{"node": "Scout", "type": kind, "index": i}]]
 scout = {"name": SC, "nodes": sc_nodes, "connections": {
@@ -1316,7 +1316,7 @@ scout = {"name": SC, "nodes": sc_nodes, "connections": {
     "Fallback LLM": {"ai_languageModel": SA("ai_languageModel", 1)},
     "Syndex wiki": {"ai_tool": SA("ai_tool")},
     "ssh_check": {"ai_tool": SA("ai_tool")}, "cmdb_lookup": {"ai_tool": SA("ai_tool")},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": OVERSEER_ID}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": ""}}
 if SCOUT_ID:
     scout["id"] = SCOUT_ID
 json.dump(scout, open(os.path.join(OUT, "syndex-scout.json"), "w"), indent=2, ensure_ascii=False)
@@ -1382,7 +1382,7 @@ status_wf = {"name": ST, "nodes": st_nodes, "connections": {
     "Every 2 min": conn("Tick"), "Tick": conn("Anything to write?"), "Anything to write?": conn(out=[["Build Prompt"], []]),
     "Build Prompt": conn("Status writer"), "Status writer": conn("Parse"), "Parse": conn("Write"),
     "currentmodel (status)": {"ai_languageModel": SS("ai_languageModel", 0)},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": False, "errorWorkflow": OVERSEER_ID}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": False, "errorWorkflow": ""}}
 if STATUS_ID:
     status_wf["id"] = STATUS_ID
 json.dump(status_wf, open(os.path.join(OUT, "syndex-status.json"), "w"), indent=2, ensure_ascii=False)
@@ -1528,7 +1528,7 @@ assistant = {"name": A, "id": ASSISTANT_ID, "nodes": as_nodes, "connections": {
     "Fallback LLM": {"ai_languageModel": AA("ai_languageModel", 1)},
     "Chat memory": {"ai_memory": AA("ai_memory")},
     **{t: {"ai_tool": AA("ai_tool")} for t in ("Syndex MCP", "Gateway web", "ssh_check", "ssh_change", "Think", "web_search")},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": OVERSEER_ID}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": ""}}
 json.dump(assistant, open(os.path.join(OUT, "syndex-assistant.json"), "w"), indent=2, ensure_ascii=False)
 
 # ================================================================ syndex-wiki
@@ -1654,7 +1654,7 @@ wiki_wf = {"name": W, "nodes": w_nodes, "connections": {
     "Split pages": conn("Wiki agent"), "Wiki agent": conn("Parse verdicts"), "Parse verdicts": conn("Review"),
     "syndex-wiki": {"ai_languageModel": WA("ai_languageModel", 0)},
     "Syndex MCP (read)": {"ai_tool": WA("ai_tool")}, "Think": {"ai_tool": WA("ai_tool")},
-}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": OVERSEER_ID}}
+}, "settings": {"executionOrder": "v1", "callerPolicy": "workflowsFromSameOwner", "saveExecutionProgress": True, "errorWorkflow": ""}}
 if WIKI_ID:
     wiki_wf["id"] = WIKI_ID
 json.dump(wiki_wf, open(os.path.join(OUT, "syndex-wiki.json"), "w"), indent=2, ensure_ascii=False)

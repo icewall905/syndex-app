@@ -68,8 +68,8 @@ ORDER BY n.alias, d.name);
 -- Incident status of an agent case (Overseer case, stand-alone dispatch) from its run status and the agent's fix_status.
 CREATE OR REPLACE FUNCTION lab_case_status(run_status text, fix_status text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE
-    WHEN run_status = 'running' THEN 'analyzing'
-    WHEN run_status = 'skipped' THEN 'not_investigated'
+    WHEN run_status IN ('queued', 'running') THEN 'analyzing'
+    WHEN run_status IN ('skipped', 'canceled') THEN 'not_investigated'
     WHEN run_status = 'failed' THEN 'agent_error'
     WHEN fix_status IN ('fixed', 'not_needed', 'resolved') THEN 'resolved'
     WHEN fix_status IN ('needs_human', 'failed') THEN 'needs_action'

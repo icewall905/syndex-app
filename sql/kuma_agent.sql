@@ -226,6 +226,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION kuma_action(tok text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE lc kuma_command;
+  native_decision jsonb;
   tgt jsonb; snooze_until timestamptz;
   act text := a->>'action';
   e bigint := nullif(a->>'id', '')::bigint;
@@ -287,6 +288,8 @@ BEGIN
     UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL WHERE monitor = mon AND ack_note LIKE 'muted:%';
     GET DIAGNOSTICS n = ROW_COUNT;
   ELSIF act IN ('approve', 'deny') THEN
+    native_decision := lab_overseer_decide((a->>'command_id')::int, act, a->>'note');
+    IF native_decision IS NOT NULL THEN RETURN native_decision; END IF;
     UPDATE kuma_command SET status = CASE act WHEN 'approve' THEN 'approved' ELSE 'denied' END, decided_at = now(),
       note = nullif(lab_left(a->>'note', 1000), '')
     WHERE id = (a->>'command_id')::int AND status = 'pending'

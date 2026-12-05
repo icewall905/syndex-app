@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS lab_wiki_shadow (
   baseline jsonb,
   report jsonb
 );
+ALTER TABLE lab_wiki_shadow ADD COLUMN IF NOT EXISTS native_run_id bigint;
+ALTER TABLE lab_wiki_shadow DROP CONSTRAINT IF EXISTS lab_wiki_shadow_state_check;
+ALTER TABLE lab_wiki_shadow ADD CONSTRAINT lab_wiki_shadow_state_check
+  CHECK (state IN ('reviewing','missing','locked','stale','ok','proposed','flagged','error','canceled'));
+CREATE UNIQUE INDEX IF NOT EXISTS lab_wiki_shadow_native_page
+  ON lab_wiki_shadow(native_run_id, slug) WHERE native_run_id IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION lab_wiki_shadow_action(act text, a jsonb) RETURNS jsonb
 LANGUAGE plpgsql AS $$

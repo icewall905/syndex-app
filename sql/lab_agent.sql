@@ -76,6 +76,7 @@ CREATE INDEX IF NOT EXISTS lab_activity_started ON lab_activity (started_at DESC
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS path jsonb;            -- [{n, type, t, ms, s}] node execution order
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS runtime text NOT NULL DEFAULT 'n8n';
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS native_trace jsonb;
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS native_graph jsonb;
 CREATE OR REPLACE FUNCTION lab_run_recovered(a lab_activity) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT a.error_node IS NOT NULL AND (
     EXISTS (SELECT 1 FROM lab_activity b
@@ -340,9 +341,19 @@ $$;
 
 -- Collector: store one agent's batch. p = {slug, watermark, runs:[...], kuma:[[exec, payload], ...]}
 CREATE OR REPLACE FUNCTION lab_ingest(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE r jsonb; k jsonb; n int := 0; s text := p->>'slug';
+DECLARE r jsonb; k jsonb; n int := 0; s text := p->>'slug'; report_workflow_errors boolean;
 BEGIN
+  report_workflow_errors := s IN ('dispatcher', 'scout', 'assistant', 'status', 'wiki')
+    AND EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'overseer');
   FOR r IN SELECT * FROM jsonb_array_elements(coalesce(p->'runs', '[]')) LOOP
+    IF report_workflow_errors AND r->>'status' IN ('error', 'crashed')
+      AND (r->>'stopped')::timestamptz > now() - interval '1 hour' AND NOT EXISTS (
+        SELECT FROM lab_activity WHERE slug = s AND exec_id = (r->>'id')::bigint AND status IN ('error', 'crashed')) THEN
+      PERFORM lab_overseer_report((SELECT value FROM lab_settings WHERE key = 'webhook_token'),
+        jsonb_build_object('source','n8n','title',format('%s · %s: %s', s, coalesce(r->>'error_node','unknown step'),
+          coalesce(nullif(r->>'error',''),'execution failed')), 'detail',jsonb_build_object('workflow',s,
+            'execution_id',r->>'id','node',r->>'error_node','observed_at',r->>'stopped')), NULL);
+    END IF;
     INSERT INTO lab_activity (slug, exec_id, started_at, stopped_at, status, trigger, output, tools, tool_count, tool_errors,
                               llm_calls, fallback, agent_ran, error, error_node, path, models, tokens_in, tokens_out, model_ms)
     VALUES (s, (r->>'id')::bigint, (r->>'started')::timestamptz, (r->>'stopped')::timestamptz, r->>'status',
@@ -1089,6 +1100,11 @@ BEGIN
   END IF;
   GET DIAGNOSTICS n = ROW_COUNT;
   IF n = 0 THEN RETURN jsonb_build_object('ok', false, 'error', 'no such case, or it is still running'); END IF;
+  IF k = 'O' THEN
+    UPDATE kuma_command SET status = 'denied', decided_at = now(), note = 'Case closed by operator'
+    WHERE agent = 'overseer' AND class = 'cmdb_change' AND status = 'pending'
+      AND id = (SELECT native_approval_id FROM lab_overseer WHERE id = cid);
+  END IF;
   RETURN jsonb_build_object('ok', true, 'ticket', 'INC-' || k || '-' || cid);
 END $$;
 
@@ -1105,8 +1121,13 @@ BEGIN
                           coalesce(a->>'who', a->>'by', 'operator'));
   ELSIF act = 'history' THEN
     RETURN lab_history(a);
+  ELSIF act = 'native_overseer_enqueue' THEN
+    RETURN lab_overseer_report(tok, a->'event', NULL);
   ELSIF act IN ('native_wiki_shadow_begin', 'native_wiki_shadow_finish', 'native_wiki_shadow_report') THEN
     RETURN lab_wiki_shadow_action(act, a);
+  ELSIF act IN ('native_wiki_claim', 'native_wiki_begin_page', 'native_wiki_check', 'native_wiki_apply', 'native_wiki_finish')
+    OR (act = 'native_cancel' AND s = 'wiki') THEN
+    RETURN lab_wiki_native_action(act, a);
   ELSIF act = 'native_assistant_wiki_apply' THEN
     RETURN lab_assistant_wiki_apply(a);
   ELSIF act = 'native_assistant_approval' THEN
