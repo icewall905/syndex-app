@@ -35,8 +35,10 @@
       <label for="assistant-mode">Mode</label>
       <select id="assistant-mode">
         <option value="read_only">Read-only</option>
+        <option value="wiki_edit">Propose wiki edit</option>
         <option value="approvals">With approvals</option>
       </select>
+      <input id="wiki-edit-page" aria-label="Wiki page title or slug" placeholder="Wiki page title or slug" hidden>
     </div>
     <p class="small as-foot" id="mode-hint">Review requested host changes here or on your phone.</p>
   </section>

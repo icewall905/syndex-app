@@ -60,3 +60,8 @@ main.as { grid-template-columns: 240px minmax(0, 1fr); align-items: start; paddi
 }
 .as-approval { margin-top: 8px; border: 1px solid var(--border); }
 .as-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
+.as-mode { flex-wrap: wrap; }
+.as-mode input[hidden] { display: none; }
+.as-approval del, .as-approval ins { display: block; text-decoration: none; }
+.as-approval del pre { border-left: 3px solid var(--critical); padding-left: 8px; }
+.as-approval ins pre { border-left: 3px solid var(--ok, currentColor); padding-left: 8px; }

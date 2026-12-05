@@ -1107,6 +1107,8 @@ BEGIN
     RETURN lab_history(a);
   ELSIF act IN ('native_wiki_shadow_begin', 'native_wiki_shadow_finish', 'native_wiki_shadow_report') THEN
     RETURN lab_wiki_shadow_action(act, a);
+  ELSIF act = 'native_assistant_wiki_apply' THEN
+    RETURN lab_assistant_wiki_apply(a);
   ELSIF act = 'native_assistant_approval' THEN
     RETURN lab_assistant_approval(a);
   ELSIF left(act, 17) = 'native_assistant_' OR (act = 'native_cancel' AND s = 'assistant') THEN

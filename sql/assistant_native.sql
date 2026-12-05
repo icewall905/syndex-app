@@ -94,3 +94,24 @@ BEGIN
   RETURN kuma_action((SELECT value FROM kuma_agent_settings WHERE key='webhook_token'),
     jsonb_build_object('action',decision,'command_id',row_id,'note','Assistant chat decision by ' || (a->>'by')));
 END $$;
+
+-- Private worker action. The hub resolves the approved proposal from the owner's chat.
+CREATE OR REPLACE FUNCTION lab_assistant_wiki_apply(a jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE p lab_wiki_page; old_text text := a->>'find'; new_text text := a->>'replacement'; pos int;
+BEGIN
+  SELECT * INTO p FROM lab_wiki_page WHERE slug=a->>'page' FOR UPDATE;
+  IF NOT FOUND OR p.deleted_at IS NOT NULL OR p.agent_locked THEN
+    RETURN jsonb_build_object('ok',false,'error','The wiki page is unavailable or locked.');
+  END IF;
+  IF p.rev IS DISTINCT FROM (a->>'rev')::int THEN
+    RETURN jsonb_build_object('ok',false,'error','The wiki page changed. Ask for a new proposal.');
+  END IF;
+  pos := strpos(p.body, old_text);
+  IF coalesce(pos,0) = 0 OR new_text IS NULL OR length(old_text)>3000 OR length(new_text)>3000
+     OR old_text=new_text OR strpos(substr(p.body,pos+1),old_text)>0 THEN
+    RETURN jsonb_build_object('ok',false,'error','The proposed edit no longer matches one exact passage.');
+  END IF;
+  RETURN lab_wiki_save(p.slug,p.title,overlay(p.body placing new_text from pos for length(old_text)),p.tags,p.rev,
+    a->>'by','Approved in Assistant chat');
+END $$;

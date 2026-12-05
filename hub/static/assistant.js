@@ -50,6 +50,19 @@ async function asNew() {
 
 function asBusy() { const j = AS.chat && AS.chat.job; return !!(j && !['done', 'error', 'gone', 'canceled'].includes(j.status)); }
 
+function asWikiProposal(p) {
+  if (!p) return '';
+  const pending = p.status === 'pending';
+  return `<section class="bub as-approval" aria-label="Wiki edit proposal">
+    <strong>${esc(p.title)}</strong> · Revision ${esc(p.rev)}
+    <div><del><pre>${esc(p.find)}</pre></del><ins><pre>${esc(p.replacement)}</pre></ins></div>
+    ${pending ? `<div class="actions">
+      <button type="button" class="btn primary" data-proposal="${esc(p.id)}" data-wiki-decision="approve">Approve and save</button>
+      <button type="button" class="btn" data-proposal="${esc(p.id)}" data-wiki-decision="deny">Deny</button>
+    </div>` : `<p>${p.status === 'approved' ? 'Saved to the wiki' : 'Edit denied'}</p>`}
+  </section>`;
+}
+
 function asMsgHTML(m) {
   const replay = m.run_id ? ` · <a href="/history.html#replay=assistant:${esc(m.run_id)}">Replay</a>` : '';
   if (m.role === 'user') return m.hidden ? '' : `<div class="msg user">${esc(m.text)}<div class="meta">${clock(m.at)}</div></div>`;
@@ -58,6 +71,7 @@ function asMsgHTML(m) {
   const steps = m.steps || [];
   return `<div class="msg bot">${m.greeting ? '<span class="greet">Expert ready</span>' : ''}<div class="bub md">${md(m.text)}</div>
     ${steps.length ? `<details class="steps"><summary>${steps.length} tool call${steps.length > 1 ? 's' : ''}: ${esc([...new Set(steps.map(s => s.tool))].slice(0, 5).join(', '))}</summary>${steps.map((s, i) => stepHTML(s, i, 0, false)).join('')}</details>` : ''}
+    ${asWikiProposal(m.proposal)}
     <div class="meta">${clock(m.at)}${m.ms ? ` · ${decimal(m.ms / 1000, 1)} s` : ''}${replay}</div></div>`;
 }
 
@@ -90,9 +104,12 @@ function asRender() {
 }
 
 function asModeHint() {
+  const wikiEdit = AS.chat?.native && $('#assistant-mode').value === 'wiki_edit';
+  $('#wiki-edit-page').hidden = !wikiEdit;
+  $('#wiki-edit-page').disabled = asBusy();
   const readOnly = AS.chat?.native && $('#assistant-mode').value === 'read_only';
-  $('#text').placeholder = readOnly ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
-  $('#mode-hint').textContent = readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Review requested host changes here or on your phone.';
+  $('#text').placeholder = wikiEdit ? 'Describe the edit you want…' : readOnly ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
+  $('#mode-hint').textContent = wikiEdit ? 'Review the proposed edit before saving.' : readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Review requested host changes here or on your phone.';
 }
 
 function asApprovals(requests) {
@@ -161,7 +178,12 @@ async function asSend(e) {
   if (!t || !AS.chat || asBusy()) return;
   $('#send').disabled = true;
   try {
-    AS.chat = await api(AAPI, { op: 'say', id: AS.chat.id, text: t,
+    const mode = $('#assistant-mode').value;
+    const page = $('#wiki-edit-page').value.trim();
+    if (mode === 'wiki_edit' && !page) {
+      $('#wiki-edit-page').focus(); $('#send').disabled = false; return;
+    }
+    AS.chat = await api(AAPI, { op: 'say', id: AS.chat.id, text: t, page,
       ...(AS.chat.native ? { mode: $('#assistant-mode').value } : {}) });
     $('#text').value = ''; asGrow();
     asRender(); asWatch(AS.chat.job);
@@ -169,6 +191,21 @@ async function asSend(e) {
 }
 
 function asGrow() { const t = $('#text'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 220) + 'px'; }
+
+$('#log').addEventListener('click', async e => {
+  const button = e.target.closest('button[data-wiki-decision]');
+  if (!button || !AS.chat) return;
+  const chat = AS.chat;
+  button.disabled = true;
+  try {
+    await api(AAPI, { op: 'wiki_decision', id: chat.id, proposal: button.dataset.proposal,
+      decision: button.dataset.wikiDecision });
+    if (AS.chat?.id === chat.id) await asOpen(chat.id);
+  } catch (err) {
+    toast(err.message, { err: true });
+    button.disabled = false;
+  }
+});
 
 $('#form').onsubmit = asSend;
 $('#assistant-mode').onchange = asModeHint;

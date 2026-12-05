@@ -56,3 +56,27 @@ BEGIN
   IF out->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'A decided request must not be approved again'; END IF;
 END $$;
 ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key='webhook_token');
+  result jsonb;
+  edit jsonb := '{"action":"native_assistant_wiki_apply","page":"native-assistant-fixture","rev":1,"find":"original port","replacement":"new port","by":"fixture"}';
+BEGIN
+  PERFORM lab_wiki_save('native-assistant-fixture','Fixture','The original port.', '{}', NULL,'fixture','setup');
+  UPDATE lab_wiki_page SET agent_locked=true WHERE slug='native-assistant-fixture';
+  IF lab_action(tok,edit)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'A locked wiki page must reject an Assistant edit';
+  END IF;
+  UPDATE lab_wiki_page SET agent_locked=false WHERE slug='native-assistant-fixture';
+  result := lab_action(tok,edit);
+  IF result->>'ok' IS DISTINCT FROM 'true'
+     OR (SELECT body FROM lab_wiki_page WHERE slug='native-assistant-fixture') <> 'The new port.' THEN
+    RAISE EXCEPTION 'An approved Assistant edit must save one exact passage: %', result;
+  END IF;
+  IF lab_action(tok,edit)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'An Assistant edit must reject an old revision';
+  END IF;
+END $$;
+ROLLBACK;
