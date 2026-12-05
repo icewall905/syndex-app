@@ -1,5 +1,5 @@
--- Public status page (status.example.net, hub/static/status.html) and the Status agent (n8n syndex-status, built by
--- n8n/lab_build.py) that posts incidents to it. Replaces the Uptime Kuma status page + troubleshooter.
+-- Public status page (status.example.net, hub/static/status.html) and the Status agent that posts incidents to it.
+-- Status can run in n8n or in the hub. Both use the same incident transitions and wording leases.
 --
 -- Components: one per published service (a example.net / example.edu name on the internal Traefik, from the route CIs and
 -- their route checks; Sablier routes fall back to backend availability) plus a short Infrastructure list (lab_status_infra).
@@ -64,19 +64,32 @@ CREATE OR REPLACE VIEW lab_status_hidden_entities AS
   WHERE r.kind = 'exposed_by' AND r.state = 'current' AND r.child LIKE 'group:route:%'
   GROUP BY r.child HAVING bool_and(h.entity IS NOT NULL);
 
-CREATE OR REPLACE VIEW lab_status_visible_incidents AS
-  SELECT i.* FROM lab_health_incident i
+-- Preserve the published column order on databases restored from older installations.
+DO $$
+DECLARE columns text;
+BEGIN
+  SELECT string_agg(format('i.%I', b.attname), ', ' ORDER BY v.attnum NULLS LAST, b.attnum) INTO columns
+  FROM pg_attribute b LEFT JOIN pg_attribute v ON v.attname = b.attname AND NOT v.attisdropped
+    AND v.attrelid = to_regclass('lab_status_visible_incidents')
+  WHERE b.attrelid = 'lab_health_incident'::regclass AND b.attnum > 0 AND NOT b.attisdropped;
+  EXECUTE format($view$CREATE OR REPLACE VIEW lab_status_visible_incidents AS
+  SELECT %s FROM lab_health_incident i
   WHERE lab_status_availability(i.kind, i.check_name)
     AND coalesce(i.resolution, '') NOT IN ('ignored', 'monitoring suspended')
     AND NOT lab_health_muted(i.check_id)
     AND (i.snoozed_until IS NULL OR i.snoozed_until <= coalesce(i.resolved_at, now()))
-    AND NOT EXISTS (SELECT 1 FROM lab_status_hidden_entities p WHERE p.entity = i.entity);
+    AND NOT EXISTS (SELECT 1 FROM lab_status_hidden_entities p WHERE p.entity = i.entity)$view$, columns);
 
-CREATE OR REPLACE VIEW lab_status_open_incidents AS
-  SELECT i.*
+  SELECT string_agg(format('i.%I', b.attname), ', ' ORDER BY v.attnum NULLS LAST, b.attnum) INTO columns
+  FROM pg_attribute b LEFT JOIN pg_attribute v ON v.attname = b.attname AND NOT v.attisdropped
+    AND v.attrelid = to_regclass('lab_status_open_incidents')
+  WHERE b.attrelid = 'lab_status_visible_incidents'::regclass AND b.attnum > 0 AND NOT b.attisdropped;
+  EXECUTE format($view$CREATE OR REPLACE VIEW lab_status_open_incidents AS
+  SELECT %s
   FROM lab_status_visible_incidents i
   WHERE i.resolved_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM lab_status_visible_incidents p WHERE p.id = i.suppressed_by);
+    AND NOT EXISTS (SELECT 1 FROM lab_status_visible_incidents p WHERE p.id = i.suppressed_by)$view$, columns);
+END $$;
 
 CREATE OR REPLACE FUNCTION lab_status_components()
 RETURNS TABLE (grp text, ckey text, name text, host text, status text, since timestamptz, checks text[], entities text[], sort int)
@@ -206,13 +219,17 @@ ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS wording_revision intege
 CREATE SEQUENCE IF NOT EXISTS lab_status_wording_claim_seq;
 ALTER TABLE lab_status_incident ADD COLUMN IF NOT EXISTS wording_claim bigint;
 
-CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION lab_status_tick(p_native boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE i record; si lab_status_incident; comps text[]; d lab_dispatch; infra boolean; n int; aff jsonb; live bigint[]; result jsonb;
+        changes jsonb := '[]'::jsonb;
 BEGIN
   -- A tick still running owns this round: queueing behind it would pile n8n executions up (a host reboot opens many
   -- incidents at once) until they fill every worker slot.
   IF NOT pg_try_advisory_xact_lock(hashtext('lab-status')) THEN
     RETURN jsonb_build_object('pending', '[]'::jsonb, 'busy', true);
+  END IF;
+  IF p_native IS DISTINCT FROM EXISTS (SELECT FROM lab_native_schedule WHERE slug = 'status') THEN
+    RETURN jsonb_build_object('pending', '[]'::jsonb, 'inactive', true);
   END IF;
   -- every open public INC-H, suppressed children included: what keeps a status incident open
   live := ARRAY(SELECT h.id FROM lab_health_incident h
@@ -243,7 +260,8 @@ BEGIN
                 || CASE WHEN n = 1 THEN ' is unavailable' ELSE ' are unavailable' END,
               CASE WHEN infra OR n >= 3 THEN 'major' ELSE 'minor' END, comps, i.opened_at,
               jsonb_build_array(jsonb_build_object('at', now(), 'state', 'investigating', 'by', 'status',
-                'text', 'We are aware of a problem and are looking into it.')), 'new');
+                'text', 'We are aware of a problem and are looking into it.')), 'new') RETURNING * INTO si;
+      changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'opened'));
       CONTINUE;
     END IF;
     UPDATE lab_status_incident SET components = (SELECT array_agg(DISTINCT x ORDER BY x) FROM unnest(components || comps) x),
@@ -254,12 +272,14 @@ BEGIN
         state = CASE WHEN dispatch_id IS NOT NULL THEN 'identified' ELSE 'investigating' END
       WHERE id = si.id RETURNING * INTO si;
       PERFORM lab_status_post(si.id, si.state, 'The problem has come back. We are looking into it again.', NULL);
+      changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'reopened'));
     ELSIF si.state = 'investigating' THEN   -- its Dispatcher run finished: the cause is known
       SELECT * INTO d FROM lab_dispatch WHERE source_slug = 'health' AND ref IN (SELECT x::text FROM unnest(si.health_incidents || i.id) x)
         AND status = 'done' ORDER BY id DESC LIMIT 1;
       IF FOUND THEN
         UPDATE lab_status_incident SET state = 'identified', dispatch_id = d.id WHERE id = si.id;
         PERFORM lab_status_post(si.id, 'identified', 'The cause has been identified and a fix is being worked on.', 'identified');
+        changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'identified'));
       END IF;
     END IF;
   END LOOP;
@@ -268,11 +288,12 @@ BEGIN
     PERFORM lab_status_post(si.id, 'resolved', 'This is working normally again.',
       CASE WHEN EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(si.health_incidents)
         AND lab_status_availability(h.kind, h.check_name)) THEN 'resolved' END);
+    changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'resolved'));
   END LOOP;
   IF lab_maintenance_active() THEN
     -- Keep the template updates and skip the model rewrite for them.
     UPDATE lab_status_incident SET pending = NULL WHERE pending IS NOT NULL;
-    RETURN jsonb_build_object('pending', '[]'::jsonb);
+    RETURN jsonb_build_object('pending', '[]'::jsonb, 'changes', changes, 'maintenance', true);
   END IF;
   UPDATE lab_status_incident s SET pending = NULL
   WHERE s.pending IS NOT NULL AND s.wording_revision = jsonb_array_length(s.updates)
@@ -292,12 +313,16 @@ BEGIN
                 FROM lab_dispatch dd WHERE dd.id = s.dispatch_id),
       'previous_updates', (SELECT jsonb_agg(u->>'text') FROM jsonb_array_elements(s.updates) u)) ORDER BY s.id)
     FROM claimed s LEFT JOIN lab_health_incident h ON h.id = s.health_incident), '[]')) INTO result;
-  RETURN result;
+  RETURN result || jsonb_build_object('changes', changes);
 END $$;
+
+CREATE OR REPLACE FUNCTION lab_status_tick() RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_status_tick(false)
+$$;
 
 -- The agent's wording: [{id, claim, title?, text}]. Only the current lease can clear an item's pending update.
 CREATE OR REPLACE FUNCTION lab_status_write(items jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE it jsonb; n int := 0;
+DECLARE it jsonb; n int := 0; saved lab_status_incident; decisions jsonb := '[]'::jsonb;
 BEGIN
   FOR it IN SELECT * FROM jsonb_array_elements(coalesce(items, '[]')) LOOP
     UPDATE lab_status_incident SET
@@ -309,10 +334,18 @@ BEGIN
       pending = NULL
     WHERE id = (it->>'id')::bigint AND pending IS NOT NULL
       AND wording_claim::text = it->>'claim' AND wording_lease_until > clock_timestamp()
-      AND wording_revision = jsonb_array_length(updates);
-    IF FOUND THEN n := n + 1; END IF;
+      AND wording_revision = jsonb_array_length(updates)
+    RETURNING * INTO saved;
+    IF FOUND THEN
+      n := n + 1;
+      decisions := decisions || jsonb_build_array(jsonb_build_object('id', saved.id, 'title', saved.title,
+        'text', saved.updates->-1->>'text', 'result', CASE WHEN saved.updates->-1->>'by' = 'agent'
+          THEN 'published' ELSE 'template' END, 'reason', it->>'reason'));
+    ELSE
+      decisions := decisions || jsonb_build_array(jsonb_build_object('id', it->'id', 'result', 'expired'));
+    END IF;
   END LOOP;
-  RETURN jsonb_build_object('ok', true, 'written', n);
+  RETURN jsonb_build_object('ok', true, 'written', n, 'items', decisions);
 END $$;
 
 -- What the page shows. Names only: no addresses, hosts or check details.

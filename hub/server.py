@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Labagent hub: serves static/ and proxies the n8n webhooks of every homelab agent.
+"""Labagent hub: serves static/ and connects Syndex to PostgreSQL and agent webhooks.
 Tokens stay server-side (.env); the browser only sees a session cookie or HTTP basic auth.
 Accounts: the owner (DASHBOARD_USER/PASSWORD in .env, always admin) plus accounts made on the Settings page,
 kept in data/users.json (scrypt hashes). Roles: admin (everything) or viewer (reads only; every POST but
@@ -52,6 +52,10 @@ SITE_OWNER = site("site.owner", "") or OWNER
 HUB_URL = site("site.hub_url", "").rstrip("/")
 N8N = os.environ.get("N8N_BASE") or (site("n8n.url", "").rstrip("/") + "/webhook" if site("n8n.url", "") else "http://n8n:5678/webhook")
 N8N = N8N.rstrip("/")
+DB_DSN = os.environ.get("SYNDEX_DB_DSN")
+HEALTH_WORKER_IP = os.environ.get("SYNDEX_HEALTH_WORKER_IP")
+if DB_DSN:
+    import psycopg
 
 METRICS_RECEIVER = os.environ.get("SYNDEX_METRICS_RECEIVER", "").rstrip("/")
 METRICS_PROMETHEUS = os.environ.get("SYNDEX_METRICS_PROMETHEUS", "").rstrip("/")
@@ -161,7 +165,7 @@ def graph_sources(entity, agents):
 def graph_ci(entity):
     qs = urllib.parse.urlencode({"view": "cmdb_ci", "slug": entity})
     raw = cached("lab:" + qs, False,
-                 lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout("cmdb_ci")))
+                 lambda: lab_view_reply(qs, view_timeout("cmdb_ci")))
     return json.loads(raw)
 
 
@@ -489,6 +493,36 @@ def n8n(path, method="GET", body=None, headers=None, timeout=40):
         return r.read()
 
 
+def db_call(query, params, timeout):
+    try:
+        with psycopg.connect(DB_DSN, connect_timeout=3, client_encoding="UTF8") as connection:
+            connection.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout * 1000)),))
+            result = connection.execute(query, params).fetchone()[0]
+            return result.encode()
+    except psycopg.errors.QueryCanceled:
+        raise TimeoutError("Syndex database request timed out") from None
+    except psycopg.Error as error:
+        print(f"Syndex database request failed ({error.sqlstate or type(error).__name__})",
+              file=sys.stderr, flush=True)
+        raise OSError("Syndex database request failed") from None
+
+
+def lab_view_reply(qs, timeout):
+    if DB_DSN:
+        args = urllib.parse.parse_qs(qs)
+        return db_call("SELECT lab_view(%s, %s, %s)::text",
+                       (LAB_TOKEN, args.get("view", ["overview"])[0], args.get("slug", [""])[0]), timeout)
+    return n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=timeout)
+
+
+def lab_action_reply(raw, timeout=40):
+    if DB_DSN:
+        # SQL_ASCII databases accept UTF-8 bytes but reject non-ASCII JSON escape sequences in jsonb.
+        payload = json.dumps(json.loads(raw), ensure_ascii=False)
+        return db_call("SELECT lab_action(%s, %s::jsonb)::text", (LAB_TOKEN, payload), timeout)
+    return n8n("labagent-action", "POST", raw, {"X-Lab-Token": LAB_TOKEN}, timeout=timeout)
+
+
 def http_error(e):
     """n8n error -> {ok:false, error:<its message>} so the page can show what went wrong"""
     try:
@@ -576,7 +610,7 @@ def operator_overview(qs, fresh):
     def refresh():
         global _operator_refreshing, _operator_snapshot
         try:
-            result = json.loads(n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=5))
+            result = json.loads(lab_view_reply(qs, 5))
             if not isinstance(result, dict) or not isinstance(result.get("attention"), list):
                 raise ValueError("Invalid overview response")
             saved_at = time.time()
@@ -638,7 +672,7 @@ def status_poll():
     global _status_snapshot
     while True:
         try:
-            body = n8n("labagent-view?view=status", headers={"X-Lab-Token": LAB_TOKEN})
+            body = lab_view_reply("view=status", 40)
             _status_snapshot = validate_status_snapshot(body)
             os.makedirs(os.path.dirname(os.path.abspath(STATUS_SNAPSHOT_FILE)), exist_ok=True)
             tmp = STATUS_SNAPSHOT_FILE + ".tmp"
@@ -730,7 +764,7 @@ _readiness = (float("-inf"), False)
 
 
 def syndex_ready():
-    """Check the live n8n/Postgres path and reject stale collector or health data."""
+    """Check core health freshness. The agent watchdog still reports collector freshness."""
     global _readiness
     if time.monotonic() - _readiness[0] < 15:
         return _readiness[1]
@@ -739,7 +773,15 @@ def syndex_ready():
     try:
         if time.monotonic() - _readiness[0] >= 15:
             try:
-                result = json.loads(n8n("labagent-view?view=watchdog", headers={"X-Lab-Token": LAB_TOKEN}, timeout=4))
+                if DB_DSN:
+                    reply = db_call("""
+                        SELECT jsonb_build_object('ready', lab_token_ok(%s) IS TRUE AND EXISTS (
+                            SELECT 1 FROM lab_health_state WHERE checked_at > now() - interval '10 minutes'
+                        ))::text
+                        """, (LAB_TOKEN,), 4)
+                else:
+                    reply = lab_view_reply("view=watchdog", 4)
+                result = json.loads(reply)
                 ready = isinstance(result, dict) and result.get("ready") is True
             except (OSError, ValueError, http.client.HTTPException):
                 ready = False
@@ -953,7 +995,7 @@ def check_ntfy_inbox():
     if not config["enabled"]:
         return
     qs = urllib.parse.urlencode({"view": "overview", "slug": ""})
-    overview = json.loads(cached("lab:" + qs, False, lambda: n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout("overview"))))
+    overview = json.loads(cached("lab:" + qs, False, lambda: lab_view_reply(qs, view_timeout("overview"))))
     if not isinstance(overview, dict) or not isinstance(overview.get("attention"), list):
         raise ValueError("Syndex Inbox is unavailable.")
     # A bundle is one notification item. An approval ID can overlap an agent's finding ID.
@@ -1703,7 +1745,11 @@ READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monit
 # never for tokens, whatever the scope: a human approves repair plans and manages accounts/settings
 # only the health worker / tools/health.py sync / the patch agent (lab token straight to n8n) may write these; never through the hub
 WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
-WORKER_ONLY_PREFIX = ("patch_",)   # sql/patching.sql: collectors and tools/patch_agent.py
+WORKER_ONLY_PREFIX = ("patch_", "native_")   # Worker-only SQL APIs.
+
+
+def native_execution(execution_id):
+    return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
 
@@ -1873,11 +1919,11 @@ MCP_TOOLS = [
 
 
 def lab_view(v, s=""):
-    return json.loads(n8n("labagent-view?" + urllib.parse.urlencode({"view": v, "slug": s}), headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v)))
+    return json.loads(lab_view_reply(urllib.parse.urlencode({"view": v, "slug": s}), view_timeout(v)))
 
 
 def lab_act(body):
-    return json.loads(n8n("labagent-action", "POST", json.dumps(body).encode(), {"X-Lab-Token": LAB_TOKEN}))
+    return json.loads(lab_action_reply(json.dumps(body).encode()))
 
 
 def wazuh_act(body):
@@ -2915,9 +2961,41 @@ class Handler(SimpleHTTPRequestHandler):
         except OSError:
             return self.send_json(503, b'{"error":"metrics receiver unavailable"}')
 
+    def worker_health(self, slug=None):
+        if not DB_DSN:
+            return self.send_json(404, b'{"error":"not found"}')
+        if HEALTH_WORKER_IP and self.client_address[0] != HEALTH_WORKER_IP:
+            return self.send_json(403, b'{"error":"unauthorized"}')
+        token = self.headers.get("X-Lab-Token", "").encode()
+        if not hmac.compare_digest(token, LAB_TOKEN.encode()):
+            return self.send_json(403, b'{"error":"unauthorized"}')
+        try:
+            if slug is None:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 1_048_576:
+                    return self.send_json(400, b'{"error":"bad body"}')
+                body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict) or body.get("action") not in ("health_results", "cmdb_health_result"):
+                    return self.send_json(400, b'{"error":"unsupported health action"}')
+                body["actor"] = "worker"
+                out = lab_action_reply(json.dumps(body).encode(), timeout=10)
+            else:
+                if slug not in ("", "all", "recovery"):
+                    return self.send_json(400, b'{"error":"unsupported health view"}')
+                out = lab_view_reply(urllib.parse.urlencode({"view": "health_due", "slug": slug}), 10)
+        except ValueError:
+            return self.send_json(400, b'{"error":"bad body"}')
+        except TimeoutError:
+            return self.send_json(504, b'{"error":"Syndex database request timed out"}')
+        except OSError:
+            return self.send_json(503, b'{"error":"Syndex database unavailable"}')
+        return self.send_json(200, out, compress=True)
+
     def do_GET(self):
         self.view_request_id = None
         parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/internal/health":
+            return self.worker_health(urllib.parse.parse_qs(parsed.query).get("slug", [""])[0])
         if parsed.path == "/api/lab/view":
             supplied = self.headers.get("X-Syndex-Request-Id", "")
             self.view_request_id = supplied if re.fullmatch(r"[a-f0-9]{32}", supplied) else secrets.token_hex(16)
@@ -3031,7 +3109,7 @@ class Handler(SimpleHTTPRequestHandler):
                 qs = urllib.parse.urlencode({"view": v, "slug": s})
                 def fetch_view():
                     self.view_upstream = "started"
-                    result = n8n("labagent-view?" + qs, headers={"X-Lab-Token": LAB_TOKEN}, timeout=view_timeout(v))
+                    result = lab_view_reply(qs, view_timeout(v))
                     self.view_upstream = "responded"
                     return result
 
@@ -3044,7 +3122,10 @@ class Handler(SimpleHTTPRequestHandler):
                 check_reply(f"/api/lab/view?view={v}", out)
                 return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory", "health"))
             if u.path == "/api/lab/live":
-                qs = urllib.parse.urlencode({"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]})
+                args = {"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]}
+                if native_execution(args["id"]):
+                    return self.send_json(200, lab_action_reply(json.dumps({"action": "run", **args}).encode()))
+                qs = urllib.parse.urlencode(args)
                 return self.send_json(200, n8n("labagent-live?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
             if u.path == "/wazuh/api/stats":
                 return self.send_json(200, cached("wazuh", fresh, lambda: n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN})))
@@ -3060,7 +3141,8 @@ class Handler(SimpleHTTPRequestHandler):
                 t = view_timeout(q.get("view", ["overview"])[0])
                 self.view_upstream = "timeout"
                 return self.send_json(504, json.dumps({"error": f"The view took longer than {t} s; try again in a moment."}).encode())
-            message = f"n8n webhook request failed: {e}"
+            backend = "Syndex database" if DB_DSN and u.path == "/api/lab/view" else "n8n webhook"
+            message = f"{backend} request failed: {e}"
             self.view_upstream = "connection_error"
             report_error("server", f"{u.path}: {message}", {"path": u.path, "request_id": self.view_request_id})
             return self.send_json(502, json.dumps({"error": message}).encode())
@@ -3257,6 +3339,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.do_login()
         if self.path == "/api/metrics/ingest":
             return self.ingest_resource_metrics()
+        if self.path == "/internal/health":
+            return self.worker_health()
         if not self.authorized():
             return
         routes = {"/api/lab/action": ("labagent-action", {"X-Lab-Token": LAB_TOKEN}),
@@ -3375,10 +3459,13 @@ class Handler(SimpleHTTPRequestHandler):
                 raw = json.dumps(j).encode()
             path, hdr = routes[self.path]
             if cancel_run:
-                path = "labagent-cancel"
+                if native_execution(j["id"]):
+                    raw = json.dumps({**j, "action": "native_cancel"}).encode()
+                else:
+                    path = "labagent-cancel"
             elif self.path == "/api/lab/action" and a == "scout_run":
                 path, raw = "syndex-scout", b"{}"   # "Run now": the Scout's webhook starts a run (it refuses if one is going)
-            out = n8n(path, "POST", raw, hdr)
+            out = lab_action_reply(raw) if path == "labagent-action" else n8n(path, "POST", raw, hdr)
         except urllib.error.HTTPError as e:
             body = http_error(e)
             report_error("server", f"{self.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
@@ -3414,8 +3501,26 @@ if __name__ == "__main__":
         else:
             print("server.py token list | create <name> read|write | revoke <name>")
         sys.exit(0)
-    httpd = ThreadingHTTPServer(("0.0.0.0", int(site("hub.port", 9457))), Handler)
+    port = int(site("hub.port", 9457))
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     load_status_snapshot()
     threading.Thread(target=status_poll, daemon=True, name="public-status").start()
     threading.Thread(target=ntfy_poll, daemon=True, name="ntfy-inbox").start()
+    if os.environ.get("SYNDEX_NATIVE_AGENTS") == "1":
+        if not DB_DSN:
+            raise SystemExit("Native agents require SYNDEX_DB_DSN")
+        from native_agents import run_agents
+
+        def complete_status(messages):
+            payload = json.dumps({"model": "syndex-status", "messages": messages}).encode()
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
+                                             headers={"Authorization": "Basic " + AUTH,
+                                                      "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                result = json.load(reply)
+                if isinstance(result, dict):
+                    result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
+                return result
+
+        threading.Thread(target=run_agents, args=(lab_act, complete_status), daemon=True, name="native-agents").start()
     httpd.serve_forever()

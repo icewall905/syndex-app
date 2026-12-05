@@ -618,6 +618,8 @@ def main():
                              "patches [HOST..]: pending updates per host (default: every primary server); certs: Traefik TLS expiry")
     parser.add_argument("hosts", nargs="*", help="patches: these hosts only")
     parser.add_argument("--base", default=os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook")
+    parser.add_argument("--health-hub", default=os.environ.get("SYNDEX_HEALTH_HUB"),
+                        help="use this Syndex hub URL for health reads and writes")
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--jump", default=get("jumphost.ssh"))
     parser.add_argument("--drain", type=int, metavar="N", default=0,
@@ -641,6 +643,17 @@ def main():
     token_path = args.token_file or Path(__file__).resolve().parents[1] / ".secrets/lab_token"
     token = os.environ.get("LAB_TOKEN") if args.token_file is None else None
     token = token or token_path.read_text().strip()
+    if args.mode == "health" and args.health_hub:
+        hub = args.health_hub.rstrip("/")
+        print("Health transport: Syndex hub", flush=True)
+
+        def health_view(slug):
+            return call(hub, token, "/internal/health?" + urlencode({"slug": slug}))
+
+        health(lambda body: call(hub, token, "/internal/health", body),
+               health_view("all" if args.all or args.only else ""), only=args.only, dry_run=args.dry_run,
+               recovery_view=lambda: health_view("recovery"))
+        return
     base = args.base.rstrip("/")
     def action(body):
         return call(base, token, "/labagent-action", {**body, "actor": "worker"})

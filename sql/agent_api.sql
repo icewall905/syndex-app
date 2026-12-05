@@ -116,7 +116,8 @@ BEGIN
   ELSIF v = 'watchdog' THEN
     RETURN (
       WITH installed AS (
-        SELECT slug, last_sync, meta FROM lab_agent WHERE enabled AND workflow_id NOT LIKE 'pending:%'
+        SELECT slug, last_sync, meta FROM lab_agent g WHERE enabled AND (workflow_id NOT LIKE 'pending:%'
+          OR EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug))
       )
       SELECT jsonb_build_object(
         'ready', EXISTS (SELECT 1 FROM installed)

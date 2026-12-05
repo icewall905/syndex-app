@@ -62,7 +62,7 @@ function renderRuns() {
   $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderRuns(); });
   const rows = data.runs.filter(r => (filter === 'all' || (filter === 'tools' && r.tool_count) || (filter === 'failed' && r.status !== 'success') || (filter === 'fallback' && r.fallback)) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
   $('#runs').innerHTML = rows.map(r => `<tr class="click" data-id="${r.id}"><td class="mono small" style="white-space:nowrap">${clock(r.at)}</td>
-    <td><div>${esc((r.trigger || (r.error ? 'failed in ' + r.error_node : '—')).slice(0, 180))}</div><div class="small">${esc(agentOutput(r.output).slice(0, 160))}</div></td>
+    <td><div>${esc((r.trigger || (r.error ? 'failed in ' + r.error_node : '—')).slice(0, 180))} ${r.slug === 'status' ? `<span class="pill">${r.runtime === 'native' ? 'Syndex' : 'n8n'}</span>` : ''}</div><div class="small">${esc(agentOutput(r.output).slice(0, 160))}</div></td>
     <td class="num">${r.tool_count}</td><td class="num mono">${dur(r.secs)}</td>
     <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : '--critical'})">${esc(r.status)}</span>${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" style="grid:none" data-th="1">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No runs yet.</td></tr>';
   $('#runs').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => e.target.closest('[data-th]') ? openTheater(slug, tr.dataset.id) : openRun(slug, tr.dataset.id));

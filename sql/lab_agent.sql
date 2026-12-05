@@ -36,6 +36,13 @@ CREATE TABLE IF NOT EXISTS lab_agent (
 );
 ALTER TABLE lab_agent ADD COLUMN IF NOT EXISTS meta jsonb NOT NULL DEFAULT '{}';  -- active, schedules, running (from the collector)
 
+CREATE TABLE IF NOT EXISTS lab_native_schedule (
+  slug text PRIMARY KEY REFERENCES lab_agent(slug) ON DELETE CASCADE,
+  next_at timestamptz NOT NULL DEFAULT now(),
+  run_id bigint,
+  lease_until timestamptz
+);
+
 INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
   ('wazuh', 'pending:wazuh', 'Wazuh alert agent', 'wazuh', 'Triages Wazuh security alerts (level >= 10) and recommends fixes', '--s7', 'shield', true, 10),
   ('kuma', 'pending:kuma', 'Uptime Kuma troubleshooter', 'kuma', 'Investigates Uptime Kuma DOWN alerts over SSH and reports back', '--s2', 'pulse', false, 20),
@@ -67,6 +74,8 @@ CREATE TABLE IF NOT EXISTS lab_activity (
 );
 CREATE INDEX IF NOT EXISTS lab_activity_started ON lab_activity (started_at DESC);
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS path jsonb;            -- [{n, type, t, ms, s}] node execution order
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS runtime text NOT NULL DEFAULT 'n8n';
+ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS native_trace jsonb;
 CREATE OR REPLACE FUNCTION lab_run_recovered(a lab_activity) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT a.error_node IS NOT NULL AND (
     EXISTS (SELECT 1 FROM lab_activity b
@@ -323,8 +332,10 @@ END $$;
 CREATE OR REPLACE FUNCTION lab_agents_due() RETURNS TABLE (slug text, workflow_id text, kind text, agent_only boolean, last_exec_id bigint, have bigint[])
 LANGUAGE sql STABLE AS $$
   SELECT g.slug, g.workflow_id, g.kind, g.agent_only, g.last_exec_id,
-         coalesce((SELECT array_agg(a.exec_id) FROM lab_activity a WHERE a.slug = g.slug AND a.exec_id > g.last_exec_id), '{}')
-  FROM lab_agent g WHERE g.enabled AND g.workflow_id NOT LIKE 'pending:%' ORDER BY g.sort;   -- pending: workflow not pushed yet (tools/push_workflow.py --register)
+         coalesce((SELECT array_agg(a.exec_id) FROM lab_activity a WHERE a.slug = g.slug AND a.runtime = 'n8n' AND a.exec_id > g.last_exec_id), '{}')
+  FROM lab_agent g WHERE g.enabled AND g.workflow_id NOT LIKE 'pending:%'
+    AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug)
+  ORDER BY g.sort;   -- pending: workflow not pushed yet (tools/push_workflow.py --register)
 $$;
 
 -- Collector: store one agent's batch. p = {slug, watermark, runs:[...], kuma:[[exec, payload], ...]}
@@ -352,7 +363,8 @@ BEGIN
     PERFORM kuma_log(k->>0, k->1);
   END LOOP;
   UPDATE lab_agent SET last_sync = now(), meta = coalesce(p->'meta', meta),
-    last_exec_id = greatest(last_exec_id, coalesce((p->>'watermark')::bigint, 0)) WHERE slug = s;
+    last_exec_id = greatest(last_exec_id, coalesce((p->>'watermark')::bigint, 0)) WHERE slug = s
+    AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = s);
   DELETE FROM lab_activity WHERE started_at < now() - interval '180 days';
   RETURN jsonb_build_object('slug', s, 'stored', n);
 END $$;
@@ -431,7 +443,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION lab_run_row(a lab_activity) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('slug', a.slug, 'id', a.exec_id, 'at', a.started_at,
-    'secs', round(extract(epoch FROM a.stopped_at - a.started_at)), 'status', a.status,
+    'secs', round(extract(epoch FROM a.stopped_at - a.started_at)), 'status', a.status, 'runtime', a.runtime,
     'outcome', lab_run_outcome(a), 'timing', CASE WHEN a.slug = 'dispatcher' THEN lab_dispatch_timing(a.exec_id) END,
     'trigger', lab_left(a.trigger, 240), 'output', lab_left(a.output, 240), 'tool_count', a.tool_count, 'tool_errors', a.tool_errors,
     'tools_used', (SELECT coalesce(jsonb_agg(DISTINCT t->>'tool'), '[]') FROM jsonb_array_elements(a.tools) t),
@@ -1021,7 +1033,7 @@ BEGIN
   SELECT jsonb_build_object(
     'generated', now(),
     'agent', (SELECT to_jsonb(g) - 'last_exec_id' FROM lab_agent g WHERE g.slug = s),
-    'kpi', (SELECT jsonb_build_object('runs', count(*) FILTER (WHERE agent_ran OR status IN ('error', 'crashed') OR s = 'kuma'), 'runs_24h', count(*) FILTER (WHERE (agent_ran OR status IN ('error', 'crashed') OR s = 'kuma') AND started_at > now() - interval '24 hours'),
+    'kpi', (SELECT jsonb_build_object('runs', count(*) FILTER (WHERE runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma'), 'runs_24h', count(*) FILTER (WHERE (runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma') AND started_at > now() - interval '24 hours'),
         'tool_calls', coalesce(sum(tool_count), 0), 'tool_errors', coalesce(sum(tool_errors), 0),
         'failed', count(*) FILTER (WHERE status IN ('error', 'crashed')), 'failed_open', count(*) FILTER (WHERE status IN ('error', 'crashed') AND ack_at IS NULL),
         'tokens_in', coalesce(sum(tokens_in), 0), 'tokens_out', coalesce(sum(tokens_out), 0), 'model_secs', round(coalesce(sum(model_ms), 0) / 1000.0),
@@ -1029,7 +1041,7 @@ BEGIN
         'first', min(started_at)) FROM lab_activity WHERE slug = s),
     'daily', (SELECT coalesce(jsonb_agg(x ORDER BY x->>'day'), '[]') FROM (
         SELECT jsonb_build_object('day', d::date::text,
-          'ok', (SELECT count(*) FROM lab_activity WHERE slug = s AND agent_ran AND status = 'success' AND (started_at AT TIME ZONE 'UTC')::date = d::date),
+          'ok', (SELECT count(*) FROM lab_activity WHERE slug = s AND (runtime = 'native' OR agent_ran) AND status = 'success' AND (started_at AT TIME ZONE 'UTC')::date = d::date),
           'failed', (SELECT count(*) FROM lab_activity WHERE slug = s AND status IN ('error', 'crashed') AND (started_at AT TIME ZONE 'UTC')::date = d::date),
           'tools', (SELECT coalesce(sum(tool_count), 0) FROM lab_activity WHERE slug = s AND (started_at AT TIME ZONE 'UTC')::date = d::date)) x
         FROM generate_series((now() AT TIME ZONE 'UTC')::date - 29, (now() AT TIME ZONE 'UTC')::date, interval '1 day') d) q),
@@ -1040,7 +1052,7 @@ BEGIN
         SELECT coalesce(nullif(lab_tool_args(t->'input')->>'host', ''), '(default)') h, count(*) n FROM lab_activity a, jsonb_array_elements(a.tools) t
         WHERE a.slug = s AND lab_tool_args(t->'input') ? 'command' GROUP BY 1 ORDER BY 2 DESC LIMIT 10) q),
     'runs', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
-        SELECT * FROM lab_activity WHERE slug = s AND (agent_ran OR status IN ('error', 'crashed', 'canceled') OR s = 'kuma')
+        SELECT * FROM lab_activity WHERE slug = s AND (runtime = 'native' OR agent_ran OR status IN ('error', 'crashed', 'canceled') OR s = 'kuma')
         ORDER BY started_at DESC LIMIT 300) a)
   ) INTO out;
   RETURN out;
@@ -1093,12 +1105,15 @@ BEGIN
                           coalesce(a->>'who', a->>'by', 'operator'));
   ELSIF act = 'history' THEN
     RETURN lab_history(a);
+  ELSIF left(act, 7) = 'native_' THEN
+    RETURN lab_native_action(act, s, e, a);
   ELSIF act = 'run' THEN
     SELECT * INTO r FROM lab_activity WHERE slug = s AND exec_id = e;
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
-    RETURN jsonb_build_object('ok', true, 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
-      'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models),
-      'graph', (SELECT meta->'graph' FROM lab_agent WHERE slug = s),
+    RETURN jsonb_build_object('ok', true, 'live', r.status = 'running', 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
+      'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models, 'trace', r.native_trace),
+      'graph', CASE WHEN r.runtime = 'native' THEN lab_native_graph(s)
+                    ELSE (SELECT meta->'graph' FROM lab_agent WHERE slug = s) END,
       'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
   ELSIF act = 'dispatch' THEN
     RETURN lab_dispatch_create(s, a->>'ref', a->>'instructions');

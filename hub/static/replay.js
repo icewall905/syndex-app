@@ -1,4 +1,4 @@
-/* Replay Theater: full-screen playback of one agent run over its n8n workflow graph.
+/* Replay Theater: full-screen playback of one agent run over its workflow graph.
    Steps come from lab_activity.path (every node run in order) + models (LLM calls with tokens) + tools.
    Runs collected before the path existed replay their tool calls only. */
 const TH = { steps: [], i: -1, playing: false, speed: 1, follow: true, timer: null, anim: null };
@@ -191,6 +191,14 @@ function thStepIcon(s) { return { trigger: '⚡', node: '◆', model: '🧠', to
 function thStepPanel(s, k, animate) {
   const run = TH.run, off = s.t && TH.t0 ? '+' + dur((s.t - TH.t0) / 1000) : '';
   const head = (sub) => `<div class="sh"><span class="si k-${s.kind}">${thStepIcon(s)}</span><div><div class="st1">${esc(thStepTitle(s))}</div><div class="st2">${sub}</div></div><span class="mono small">${off}</span></div>`;
+  if (run.runtime === 'native' && run.slug === 'status') {
+    const section = { 'Status tick': 'tick', 'Public wording': 'model', 'Publish wording': 'publication' }[s.node];
+    const details = section && nativeStatusTrace(run, section);
+    if (details) {
+      const state = run.status === 'running' ? 'In progress' : run.status === 'canceled' ? 'Canceled' : 'Interrupted';
+      return head(s.ms != null ? decimal(s.ms / 1000, 2) + ' s' : state) + details;
+    }
+  }
   if (s.kind === 'trigger') return head(esc(s.node || 'start') + ' · ' + clock(run.at)) + (run.trigger ? `<div class="md big">${md(run.trigger)}</div>` : '<div class="small">No request text was captured.</div>');
   if (s.kind === 'node') { const r = roleOf(s.type); return head(`${esc(r.label)} · <span class="mono">${esc(s.type)}</span>`) + `<div class="nodeinfo"><span class="pill">${s.ms != null ? decimal(s.ms / 1000, 2) + ' s' : ''}</span>${s.ok === false ? '<span class="tag crit">error</span>' : '<span class="tag up">ok</span>'}</div>`; }
   if (s.kind === 'model') {
@@ -312,10 +320,10 @@ async function openTheater(slug, id, opt = {}) {
       <button class="chip" id="thpresent" title="Presenter mode: bigger text (P)">Presenter</button><button class="iconbtn" id="thclose" title="Close (Esc)">✕</button></div>
     <div class="thmain"><div class="thgraphw"><div class="thgraph" id="thgraph"><div class="empty">Loading…</div></div><div class="thcap" id="thcap"></div>
       <details class="thhelp" id="thhelp"><summary>How to read this</summary><ul>
-        <li>This is the agent's real <b>n8n workflow</b>. Boxes are steps; round nodes hanging below the agent are its <b>model</b> 🧠 and <b>tools</b> ⚙ (dashed lines).</li>
+        <li>Boxes are execution steps. Round nodes attached by dashed lines represent model or tool calls.</li>
         <li>Press ▶ and the run plays back in order: <b>filled</b> nodes have run, the <b>glowing</b> one is running now, and moving lines show where the data went.</li>
         <li>The agent loops: the model reads everything so far → picks a tool → the tool's output goes back to the model → until it answers.</li>
-        <li>Everything ran on local hardware. Token counts are what the GPU read and wrote.</li>
+        <li>Token counts reflect usage reported by the model provider.</li>
         <li>Keys: space play/pause · ← → step · F follow camera · P presenter mode.</li></ul></details></div>
       <div class="thside"><div class="thstats" id="thstats"></div><div class="thstep" id="thstep"></div><div class="thlogh">Recent steps</div><div class="thlog" id="thlog"></div></div></div>
     <div class="thbot"><span class="mono small" id="thpos"></span><div class="thscrub" id="thscrub"></div><span class="mono small" id="thtot"></span></div></div>`);
@@ -337,7 +345,7 @@ async function openTheater(slug, id, opt = {}) {
     const b = thBuildSteps(run, TH.graph); TH.steps = b.steps; TH.t0 = b.t0; TH.vb = null;
     const a = agentBy(slug);
     $('#thttl').innerHTML = `${badge(slug)}${TH.live ? `<span class="livebadge" id="thlive"><i></i>${r.live ? 'LIVE' : 'finished'}</span>` : ''}<span class="tr">${esc((run.trigger || 'run #' + id).slice(0, 90))}</span>
-      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}<a href="${esc(n8nHref(`/workflow/${r.workflow_id || a.workflow_id || ''}/executions/${id}`))}" target="_blank" rel="noopener">n8n #${esc(id)}</a></span>${runTimingHTML(run)}`;
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}${runExecutionLink(run, r.workflow_id || a.workflow_id)}</span>${runTimingHTML(run)}`;
     $('#thgraph').innerHTML = TH.graph.nodes.length ? thGraphSVG(TH.graph) + `<div class="thlegend">${ROLES.map(x => `<span style="--c:var(${x[2]})">${x[3]}</span>`).join('')}</div>${run.path ? '' : '<div class="thnote">Collected before step tracing existed: only tool calls replay.</div>'}`
       : '<div class="empty">Workflow graph not collected yet (the hub syncs every 2 min).</div>';
     $('#thscrub').innerHTML = TH.steps.map((s, k) => `<button class="tk k-${s.kind} ${s.ok === false ? 'bad' : ''}" data-k="${k}" title="${esc(thStepIcon(s) + ' ' + (s.kind === 'tool' ? s.node + ': ' + (toolLabel(s.tool).cmd || '').slice(0, 80) : thStepTitle(s)))}${s.t && TH.t0 ? ' · +' + dur((s.t - TH.t0) / 1000) : ''}"></button>`).join('');
@@ -354,7 +362,7 @@ async function openTheater(slug, id, opt = {}) {
     $('#thpresent').onclick = () => { const t = $('#theater'); t.classList.toggle('present'); $('#thpresent').setAttribute('aria-pressed', String(t.classList.contains('present'))); setTimeout(() => { if (theater.isConnected) TH.follow ? thFocusNode(TH.steps[TH.i].node, false) : thFitView(false); }, 50); };
     try { TH.speed = +localStorage.getItem('lab-speed') || 1; } catch (e) {}
     thWireGraphNav(); thFitView(false); thCtlState();
-    if (TH.live && r.live && !(run.path || []).length) $('#thgraph').insertAdjacentHTML('beforeend', '<div class="thnote" id="thwait">Running now. This workflow only saves its steps when the run ends (n8n setting “Save execution progress” is off), so the replay fills in when it finishes.</div>');
+    if (TH.live && r.live && !(run.path || []).length) $('#thgraph').insertAdjacentHTML('beforeend', '<div class="thnote" id="thwait">Running now. Recorded steps will appear here as they become available.</div>');
     if (TH.live) { thGo(Math.max(0, TH.steps.length - 1), false); TH.liveFollow = true; if (r.live) TH.poll = setTimeout(thPoll, 3000); else thLiveDone(); }
     else {
       const match = { guard: /^BLOCKED:/i, budget: /TOOL BUDGET USED/i }[opt.diagnostic];

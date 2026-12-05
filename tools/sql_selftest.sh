@@ -22,6 +22,7 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatch_grouping_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/run_stop_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/agent_waste_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/native_status_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_dedupe_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/readiness_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/incident_detail_selftest.sql

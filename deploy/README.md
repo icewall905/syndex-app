@@ -26,7 +26,9 @@ and `hub_url`, plus `[jumphost] ssh` and `[worker] ssh`. Set `[db] name` to matc
 private infrastructure. Replace the sample checks in `site/health/checks/` before using health sync.
 
 `db-init` initializes the schema and loads site settings. The hub's `/healthz` endpoint should answer now.
-`/readyz` also requires the services configured below.
+`/readyz` requires a working PostgreSQL connection and a health result from the last ten minutes. The hub
+reads the CMDB and stores health results using the bundled PostgreSQL instance. Agent execution and its
+watchdog still use the n8n workflow setup below.
 
 ## Configure n8n and import the core workflows
 
@@ -59,6 +61,21 @@ private infrastructure. Replace the sample checks in `site/health/checks/` befor
    Scout settings before enabling its schedule. Restart the hub to reload IDs with `deploy/up.sh restart hub`.
    [Optional workflow requirements](../docs/SETUP.md#4-workflows) apply here too. Use
    `python3 tools/push_workflow.py --register --compose` after importing an optional workflow.
+
+### Native Status pilot
+
+The Status agent can run in the hub using the existing Status page model role from **Settings → AI models**.
+Set `SYNDEX_NATIVE_AGENTS=1` in the Compose environment and recreate the hub after the schema has been applied.
+To switch Status, let any current Status workflow execution finish, deactivate `syndex-status` if installed,
+then insert the schedule row into the Syndex database:
+
+```sql
+INSERT INTO lab_native_schedule (slug) VALUES ('status') ON CONFLICT DO NOTHING;
+```
+
+In **Agents**, Status should show **Runs in Syndex**. **History** and **Replay Theater** show the native run.
+To switch back, let the native run finish, remove the `status` row from `lab_native_schedule`, and reactivate
+the Status workflow. Other agents continue to use their existing execution paths.
 
 ## Add a check and verify readiness
 

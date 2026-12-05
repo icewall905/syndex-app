@@ -79,7 +79,8 @@ function render() {
       if (sc) now.push(`<a class="nowitem" href="/settings.html#f=scout">${badge(a.slug)}<div class="t">${sc.next_run ? clock(sc.next_run) : 'off'}</div><div class="l">nightly sweep · start time in Settings</div></a>`);
       return;
     }
-    const n = nextRun(s); now.push(`<div class="nowitem">${badge(a.slug)}<div class="t">${clockTime(n)}</div><div class="l">${esc(s.node)} · ${esc(s.label)}</div></div>`); }));
+    const n = a.meta.native_next ? new Date(a.meta.native_next) : nextRun(s);
+    now.push(`<div class="nowitem">${badge(a.slug)}<div class="t">${clockTime(n)}</div><div class="l">${esc(s.node)} · ${esc(s.label)}</div></div>`); }));
   A.forEach(a => { const ev = triggersOf(a).filter(t => t.kind !== 'schedule'); if (ev.length) now.push(`<div class="nowitem">${badge(a.slug)}<div class="t">on event</div><div class="l">${ev.map(t => esc(t.short)).join(' · ')}</div></div>`); });
   $('#now').innerHTML = now.join('') || '<div class="empty">Nothing scheduled.</div>';
 
@@ -160,13 +161,13 @@ function agentCard(a) {
     const tgt = agentByWf(c.id), role = (WF[c.id] || [])[1] || (tgt ? tgt.description : '');
     return `<li><span class="how">${c.how === 'tool' ? 'tool' : 'calls'}</span><b>${tgt ? `<a href="${PAGE_FOR(tgt)}">${esc(tgt.name)}</a>` : wfLink(c.id, c.name || undefined)}</b><span class="why">${esc(short(role, 140))}${role ? ' · ' : ''}via ${esc(c.nodes.slice(0, 3).join(', '))}${c.nodes.length > 3 ? ` +${c.nodes.length - 3}` : ''}</span></li>`;
   });
-  if (m.error_workflow) calls.push(`<li><span class="how">on error</span><b>${agentByWf(m.error_workflow) ? `<a href="${PAGE_FOR(agentByWf(m.error_workflow))}">${esc(wfName(m.error_workflow))}</a>` : wfLink(m.error_workflow)}</b><span class="why">gets this workflow's failed runs</span></li>`);
+  if (m.error_workflow && m.runtime !== 'native') calls.push(`<li><span class="how">on error</span><b>${agentByWf(m.error_workflow) ? `<a href="${PAGE_FOR(agentByWf(m.error_workflow))}">${esc(wfName(m.error_workflow))}</a>` : wfLink(m.error_workflow)}</b><span class="why">gets this workflow's failed runs</span></li>`);
   const toolNames = (m.tools || []).filter(t => !callsOf(a).some(c => c.nodes.includes(t)));
   const runs = `/history.html#agent=${encodeURIComponent(a.slug)}&period=`;
   return `<article class="acard" style="--c:var(${a.color})" id="a-${esc(a.slug)}">
     <header><span class="hexav">${ICONS[a.icon] || ICONS.bot}</span><div class="hd"><h3><a href="${PAGE_FOR(a)}">${esc(a.name)}</a></h3><p class="role">${esc(synRole(a))}</p>
       <div class="meta"><span class="duty ${synDuty(a)[0]}">${synDuty(a)[1]}</span>
-      <span>workflow ${wfLink(a.workflow_id, m.name || a.workflow_id)} · ${m.node_count || '?'} nodes</span></div></div>
+      <span>${m.runtime === 'native' ? 'Runs in Syndex' : `workflow ${wfLink(a.workflow_id, m.name || a.workflow_id)} · ${m.node_count || '?'} nodes`}</span></div></div>
       <div class="nums"><a href="${runs}24h"><b>${num(a.runs_24h)}</b><span>runs 24 h</span></a><a href="${runs}7d"><b>${num(a.runs_7d)}</b><span>7 days</span></a><a href="${runs}all"><b>${ago(a.last_run)}</b><span>last run</span></a></div></header>
     <p class="does">${esc(d.does)}</p>
     <div class="cols">

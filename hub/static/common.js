@@ -794,23 +794,58 @@ function runTimingHTML(run) {
   return known.length ? '<div class="actions small">' + known.map(([name, value]) =>
     `<span><b>${esc(name)}</b> ${dur(Math.round(value))}</span>`).join('') + '</div>' : '';
 }
+function runExecutionLink(run, workflowId) {
+  if (run.runtime === 'native') return `Syndex run #${esc(run.id)}`;
+  return `<a href="${esc(n8nHref(`/workflow/${workflowId || ''}/executions/${run.id}`))}" target="_blank" rel="noopener">n8n #${esc(run.id)}</a>`;
+}
+function nativeStatusTrace(run, section) {
+  const trace = run.trace || {};
+  const tick = trace.tick;
+  const model = trace.model;
+  const published = trace.publication;
+  const show = name => !section || section === name;
+  const payload = (label, text) => text ? `<details class="status-payload"><summary>${esc(label)}</summary><pre>${esc(text)}</pre></details>` : '';
+  const entries = (items, render) => `<ol class="status-trace-list">${items.map(render).join('')}</ol>`;
+  const label = { opened: 'Opened', reopened: 'Reopened', identified: 'Cause identified', resolved: 'Resolved',
+    published: 'Model wording published', template: 'Template kept', expired: 'Superseded or expired' };
+  const change = item => `<li><div class="status-trace-row"><strong>${esc(item.title || 'Status incident')}</strong>
+    <span class="status-trace-state" data-state="${esc(item.event || item.result)}">${esc(label[item.event || item.result] || '')}</span></div>
+    <span class="status-ref">Status #${esc(item.id)}</span>${item.text ? `<p>${esc(item.text)}</p>` : ''}${item.reason ? `<p class="status-trace-note">${esc(item.reason)}</p>` : ''}</li>`;
+  const parts = [];
+  if (tick && show('tick')) parts.push(`<section class="status-trace-section"><h3>Incident transitions</h3>
+    ${tick.changes?.length ? entries(tick.changes, change) : '<p class="status-trace-note">No incident state changes.</p>'}
+    <p class="status-trace-note">${tick.busy ? 'Another status tick held the lock.' : tick.maintenance ? 'Maintenance kept the template wording.' : `${num(tick.queued)} queued for wording`}</p></section>`);
+  if (model && show('model')) parts.push(`<section class="status-trace-section"><h3>Model request</h3>
+    <dl class="status-model-metrics"><div><dt>Backend</dt><dd>${esc(model.id || model.role)}</dd></div>
+    <div><dt>Time</dt><dd>${run.models?.[0]?.ms != null ? decimal(run.models[0].ms / 1000, 2) + ' s' : '–'}</dd></div>
+    <div><dt>Tokens</dt><dd>${num(run.tokens_in)} in / ${num(run.tokens_out)} out</dd></div></dl>
+    ${model.error || trace.end ? `<p class="status-trace-note">${esc(model.error || trace.end)}</p>` : ''}
+    ${(model.messages || []).map(message => payload(message.role === 'system' ? 'System prompt' : 'Incident input', message.content)).join('')}
+    ${payload('Model response', model.response)}</section>`);
+  if (published && show('publication')) parts.push(`<section class="status-trace-section"><h3>Public wording</h3>
+    ${entries(published.items || [], change)}</section>`);
+  if (trace.end && !section) parts.push(`<p class="status-trace-end">${esc(trace.end)}</p>`);
+  return parts.length ? `<div class="status-trace">${parts.join('')}</div>` : '';
+}
 function runHTML(run, extraTop = '') {
   const tools = run.tools || [];
   const t0 = run.at ? new Date(run.at).getTime() : (tools[0] && tools[0].at);
   const out = agentOutput(run.output);
+  const nativeStatus = run.runtime === 'native' && run.slug === 'status';
   return `${extraTop}
     <div class="actions">${badge(run.slug)}<span class="st" style="--c:var(${run.status === 'success' ? '--good' : '--critical'})">${esc(run.status)}</span>
-      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} · ${run.tool_count} tool calls · ${run.llm_calls} model calls${run.fallback ? ' · fallback model used' : ''}</span></div>
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)}${nativeStatus ? '' : ` · ${run.tool_count} tool calls`} · ${run.llm_calls} model call${run.llm_calls === 1 ? '' : 's'}${run.fallback ? (run.runtime === 'native' ? ' · template fallback' : ' · fallback model used') : ''}</span></div>
     ${runTimingHTML(run)}
     ${run.trigger ? `<div class="card"><h2>Trigger</h2><div class="md">${md(run.trigger)}</div></div>` : ''}
-    <div class="theaterbtn"><button class="btn primary big" id="play">▶ Open Replay Theater</button><span class="small">Watch the run move through its workflow: every node, model call (with tokens) and command. Step through or play at 0.5–8×.</span></div>
+    <div class="theaterbtn"><button class="btn primary big" id="play">▶ Open Replay Theater</button><span class="small">${nativeStatus ? 'Step through the incident check, model request, and publication.' : 'Watch the run move through its workflow: every node, model call (with tokens) and command. Step through or play at 0.5–8×.'}</span></div>
+    ${nativeStatus ? nativeStatusTrace(run) : ''}
     ${tools.length ? `<div class="card"><h2>Tool calls</h2>
       <p class="sub">Every tool call the agent made, in order, with what came back.</p>
       <div class="replay" id="replay">${tools.map((t, i) => stepHTML(t, i, t0, false)).join('')}</div></div>` : ''}
     ${out ? `<div class="card" id="answer"><h2>Agent's answer</h2><div class="md">${md(out)}</div></div>` : ''}
     ${run.error ? `<div class="card"><h2 class="err">Failed in ${esc(run.error_node || '?')}</h2><div class="term err">${esc(run.error)}</div>
       ${!run.ack ? `<div class="actions" style="margin-top:10px"><button class="btn" id="ackrun">Acknowledge</button></div>` : ''}</div>` : ''}
-    <div class="small">n8n execution <a href="${esc(n8nHref(`/workflow/${agentBy(run.slug).workflow_id || ''}/executions/${run.id}`))}" target="_blank" rel="noopener">#${run.id}</a></div>`;
+    <div class="small">${runExecutionLink(run, agentBy(run.slug).workflow_id)}</div>`;
 }
 function wireReplay(run) { const btn = $('#play'); if (btn) btn.onclick = () => openTheater(run.slug, run.id); }
 async function openRun(slug, id, extraTop) {

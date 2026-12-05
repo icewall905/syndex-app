@@ -365,6 +365,27 @@ html.thopen { overflow: hidden; }
 .si.k-error { background: color-mix(in srgb, var(--critical) 22%, transparent); }
 .md.big { font-size: 14px; }
 .nodeinfo { display: flex; gap: 8px; align-items: center; }
+.status-trace { display: grid; gap: 16px; }
+.status-trace-section { min-width: 0; padding: 14px 0 2px 14px; border-inline-start: 2px solid var(--s2); }
+.status-trace-section h3 { margin: 0 0 10px; font-size: 15px; }
+.status-trace-list { list-style: none; margin: 0; padding: 0; }
+.status-trace-list li { padding: 9px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.status-trace-list p { margin: 5px 0 0; line-height: 1.5; }
+.status-trace-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 12px; }
+.status-trace-state { font-size: 11px; font-weight: 650; color: var(--s2); }
+.status-trace-state[data-state="published"], .status-trace-state[data-state="resolved"] { color: var(--good); }
+.status-trace-state[data-state="template"], .status-trace-state[data-state="expired"] { color: color-mix(in srgb, var(--warning) 60%, var(--ink)); }
+.status-ref, .status-trace-note { color: var(--muted); font-size: 12px; }
+.status-ref { font-family: var(--mono); }
+.status-model-metrics { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px 16px; margin: 0 0 10px; }
+.status-model-metrics dt { color: var(--muted); font-size: 11px; }
+.status-model-metrics dd { margin: 4px 0 0; font: 600 12px var(--mono); overflow-wrap: anywhere; }
+.status-payload { border-top: 1px solid var(--border); padding: 8px 0; }
+.status-payload summary { cursor: pointer; font-weight: 600; }
+.status-payload summary:focus-visible { outline: 2px solid var(--s2); outline-offset: 3px; }
+.status-payload pre { background: var(--surface-2); padding: 10px; margin: 8px 0 0; font: 11.5px/1.5 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto; }
+.status-trace-end { margin: 0; color: var(--muted); }
 .think { display: none; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-2); }
 .think.on { display: flex; }
 .think span { width: 8px; height: 8px; border-radius: 50%; background: var(--s3); animation: dots 1s infinite ease-in-out; }

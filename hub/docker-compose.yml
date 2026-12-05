@@ -8,6 +8,7 @@ services:
     env_file: .env
     volumes:
       - ./server.py:/app/server.py:ro
+      - ./native_agents.py:/app/native_agents.py:ro
       - ./static:/app/static:ro
       - ./data:/app/data   # users.json: accounts made on the Settings page
     ports:   # container side = [hub].port of the site config (default 9457)
