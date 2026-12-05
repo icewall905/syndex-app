@@ -69,6 +69,18 @@ BEGIN
 
   UPDATE lab_native_schedule SET next_at = clock_timestamp() WHERE slug = 'status';
   id := lab_action(token, '{"action":"native_claim","slug":"status"}')->>'id';
+  args := jsonb_build_object('slug', 'status', 'id', id);
+  PERFORM lab_action(token, args || '{"action":"native_tick"}');
+  PERFORM lab_action(token, args || '{"action":"native_model_start","model":{"state":"running","started":1}}');
+  PERFORM lab_action(token, args || '{"action":"native_finish","error":"Fixture failure","stage":"Public wording"}');
+  result := lab_action(token, args || '{"action":"run"}')->'run';
+  IF result->>'status' IS DISTINCT FROM 'error' OR result->'path'->-1->>'s' IS DISTINCT FROM 'error'
+     OR result->'trace'->'model'->>'state' IS DISTINCT FROM 'error' THEN
+    RAISE EXCEPTION 'A failed run must not leave its model step running: %', result;
+  END IF;
+
+  UPDATE lab_native_schedule SET next_at = clock_timestamp() WHERE slug = 'status';
+  id := lab_action(token, '{"action":"native_claim","slug":"status"}')->>'id';
   UPDATE lab_native_schedule SET lease_until = clock_timestamp() - interval '1 second' WHERE slug = 'status';
   next_run := lab_action(token, '{"action":"native_claim","slug":"status"}')->>'id';
   IF next_run IS NULL OR next_run = id

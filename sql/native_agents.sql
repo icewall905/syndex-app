@@ -100,6 +100,14 @@ BEGIN
         'ms', round(extract(epoch FROM clock_timestamp() - started) * 1000), 's', 'success'));
   END IF;
   IF terminal <> 'success' THEN
+    -- A model step that was still running ends with the run.
+    IF run.path->-1->>'s' = 'running' THEN
+      run.path := jsonb_set(run.path, '{-1}', (run.path->-1) || jsonb_build_object('s', 'error',
+        'ms', greatest(0, round(extract(epoch FROM started) * 1000) - coalesce((run.path->-1->>'t')::numeric,
+          round(extract(epoch FROM started) * 1000)))));
+      run.native_trace := jsonb_set(coalesce(run.native_trace, '{}'), '{model,state}',
+        to_jsonb(CASE WHEN terminal = 'canceled' THEN 'canceled' ELSE 'error' END));
+    END IF;
     run.native_trace := coalesce(run.native_trace, '{}') || jsonb_build_object('end',
       CASE WHEN terminal = 'canceled' THEN 'Canceled by an operator' ELSE a->>'error' END);
   END IF;

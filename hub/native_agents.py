@@ -121,8 +121,9 @@ def run_status(action, complete):
                         finish[field] = value
         stage = "Publish wording" if pending else stage
         action(finish)
-    except (OSError, ValueError, KeyError, TypeError):
-        action({**run, "action": "native_finish", "error": "Native Status execution failed", "stage": stage})
+    except Exception as error:  # Finalize the run whatever failed, so its lease is released now.
+        action({**run, "action": "native_finish", "stage": stage,
+                "error": f"Native Status execution failed ({type(error).__name__})"})
 
 
 def run_agents(action, complete):
@@ -132,6 +133,8 @@ def run_agents(action, complete):
         except (OSError, ValueError):
             # A failed database connection cannot finalize a run. Another tick can reclaim its lease.
             print("Native agent worker could not reach its state store", flush=True)
+        except Exception as error:  # Keep the worker alive: an expired lease marks the run crashed.
+            print(f"Native agent worker failed ({type(error).__name__})", flush=True)
         time.sleep(5)
 
 
