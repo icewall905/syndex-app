@@ -1351,6 +1351,20 @@ CM.views.incident = async (el, params) => {
 };
 
 // ---------------------------------------------------------------- service health
+function cmHealthGroups(checks, incidents, state) {
+  const byId = new Map(incidents.map(i => [i.id, i]));
+  const byCheck = new Map(incidents.map(i => [i.check_id, i]));
+  const groups = new Map();
+  for (const check of checks) {
+    const incident = state(check) === 'down' ? byCheck.get(check.id) : null;
+    const parent = incident?.suppressed_by == null ? incident : byId.get(incident.suppressed_by);
+    const key = parent || check;
+    if (!groups.has(key)) groups.set(key, { parent, checks: [] });
+    groups.get(key).checks.push(check);
+  }
+  return [...groups.values()];
+}
+
 CM.views.health = async (el, params) => {
   let p = { ...params }, timer;
   el.innerHTML = `<div class="cm-pad" style="max-width:none"><div class="cm-tools">
@@ -1363,14 +1377,21 @@ CM.views.health = async (el, params) => {
   q.value = p.q || '';
   let typed = null;
   let feeds = null;
+  let incidents = null;
+  const expandedGroups = new Set();
   let drawId = 0;
   async function drawChecks(force, drawSeq) {
-    [typed, feeds] = await Promise.all([
+    const groupDown = !p.s || p.s === 'down';
+    const [health, infra, , openIncidents] = await Promise.all([
       !typed || force ? view('health', '', force) : typed,
       !feeds || force ? view('mcp_infra', '', force).catch(() => null) : feeds,
       cmCIs().catch(() => []),
+      groupDown && (!incidents || force) ? cmData('health_incidents', 'open', force).catch(() => null) : incidents,
     ]);
     if (drawSeq !== drawId || !el.isConnected) return;
+    typed = health;
+    feeds = infra;
+    incidents = Array.isArray(openIncidents) ? openIncidents : null;
     const checks = typed.checks || [];
     const marks = { pending: 'Awaiting first result', disabled: 'Disabled', suspended: 'Monitoring suspended',
       stale: 'Overdue', probe_error: 'Probe error' };
@@ -1389,17 +1410,38 @@ CM.views.health = async (el, params) => {
       ...Object.values(feeds?.not_collected || {}),
       feeds ? '' : 'Infrastructure feed coverage is unavailable',
     ].filter(Boolean);
-    $('#cm-h-body').innerHTML = `
-      ${feedNotes.length ? `<details class="card"><summary>Coverage gaps (${num(feedNotes.length)})</summary><ul>${feedNotes.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
-      <div class="tablewrap"><table><thead><tr><th>Check</th><th>Result</th><th>Interval</th><th>Last attempt</th><th>Last usable result</th></tr></thead>
-      <tbody>${shown.map(c => `<tr><td><button class="cm-link" data-ci="${esc(c.entity)}" data-tab="health">${esc(cmCI(c.entity)?.name || c.entity)}</button>
+    const checkRow = c => `<tr><td><button class="cm-link" data-ci="${esc(c.entity)}" data-tab="health">${esc(cmCI(c.entity)?.name || c.entity)}</button>
         <div class="small">${esc(c.name)} · ${esc(c.kind)}</div></td>
         <td>${cmState(state(c), marks[c.freshness] || CM_HEALTH_LABEL[state(c)] || state(c))}
         <div class="small">${esc(c.summary || c.detail || '')}</div>
         ${LAB.me?.role === 'admin' && ['down', 'degraded'].includes(state(c)) ? `<button class="btn sm" type="button" data-health-send="${esc(c.entity)}">Send agent</button>` : ''}</td>
         <td>${dur(c.interval)}</td><td>${c.checked_at ? clock(c.checked_at) : '–'}</td>
-        <td>${c.last_observed_ok_at ? clock(c.last_observed_ok_at) : '–'}</td></tr>`).join('') ||
-          '<tr><td colspan="5" class="cm-empty">No checks match.</td></tr>'}</tbody></table></div>`;
+        <td>${c.last_observed_ok_at ? clock(c.last_observed_ok_at) : '–'}</td></tr>`;
+    const groups = cmHealthGroups(shown, groupDown ? incidents || [] : [], state);
+    const rows = groups.map(({ parent, checks }) => {
+      if (checks.length === 1) return `<tbody>${checkRow(checks[0])}</tbody>`;
+      const id = `cm-h-group-${parent.id}`;
+      const open = expandedGroups.has(id);
+      const name = parent.name || cmCI(parent.entity)?.name || parent.entity;
+      return `<tbody><tr class="cm-h-group"><td colspan="5">
+        <button class="cm-link" type="button" data-health-group aria-expanded="${open}" aria-controls="${esc(id)}">
+          <span class="cm-h-chevron" aria-hidden="true">▸</span> <b>${esc(name)}</b> · ${cmPlural(checks.length, 'sensor')}
+        </button> ${incLink(parent.ticket)}</td></tr></tbody>
+        <tbody class="cm-h-group-members" id="${esc(id)}"${open ? '' : ' hidden'}>${checks.map(checkRow).join('')}</tbody>`;
+    }).join('');
+    $('#cm-h-body').innerHTML = `
+      ${feedNotes.length ? `<details class="card"><summary>Coverage gaps (${num(feedNotes.length)})</summary><ul>${feedNotes.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+      <div class="tablewrap"><table><thead><tr><th>Check</th><th>Result</th><th>Interval</th><th>Last attempt</th><th>Last usable result</th></tr></thead>
+      ${rows || '<tbody><tr><td colspan="5" class="cm-empty">No checks match.</td></tr></tbody>'}</table></div>`;
+    el.querySelectorAll('[data-health-group]').forEach(button => button.onclick = () => {
+      const id = button.getAttribute('aria-controls');
+      const members = document.getElementById(id);
+      const open = members.hidden;
+      members.hidden = !open;
+      button.setAttribute('aria-expanded', String(open));
+      if (open) expandedGroups.add(id);
+      else expandedGroups.delete(id);
+    });
     el.querySelectorAll('[data-health-send]').forEach(button => button.onclick = async () => {
       button.disabled = true;
       const instructions = await ask('Send agent', 'The Dispatcher will investigate this outage and follow your repair approval settings.', 'Optional instructions', 'Send agent');

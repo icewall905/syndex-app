@@ -568,6 +568,10 @@ button.wk-tw:hover { background: var(--surface-3); color: var(--ink); }
 .cm-hform .cm-hfield { display: grid; align-content: start; gap: 3px; font-size: 12px; }
 .cm-hform .cm-hfield > span:first-child { font-weight: 600; }
 .cm-hform details > summary { cursor: pointer; margin-bottom: 8px; }
+.cm-h-group td { background: var(--surface-2); }
+.cm-h-chevron { display: inline-block; }
+.cm-h-group [aria-expanded="true"] .cm-h-chevron { transform: rotate(90deg); }
+.cm-h-group-members td:first-child { padding-inline-start: 24px; }
 .cm-hform [data-resource-policy] { overflow-x: auto; }
 .cm-hform .cm-hfield[data-row="note"] { grid-column: 1 / -1; }
 .cm-hform .cm-hfield .cm-input { width: 100%; box-sizing: border-box; }
