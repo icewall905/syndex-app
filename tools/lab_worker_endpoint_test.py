@@ -122,9 +122,20 @@ assert status == 200 and shown["matrix"]["url"].endswith("/hooks/matrix/" + "m" 
 assert shown["wazuh"]["url"].endswith("/hooks/wazuh-alert") and "test-wazuh" not in json.dumps(shown)
 assert settings_hooks("owner:wrong")[0] == 401
 
+# Wazuh stats and plain actions go straight to SQL; actions that start an LLM run still go to the n8n workflow.
+queries = []
+server.db_call = lambda query, params, timeout: queries.append((query, params)) or b'{"ok":true}'
+sent.clear()
+assert server.wazuh_stats_reply() == b'{"ok":true}' and queries[-1] == ("SELECT wazuh_stats(%s)::text", ("test-wazuh",))
+assert server.wazuh_act({"action": "snooze", "id": 7, "note": "\u00e6"}) == {"ok": True}
+assert "wazuh_action" in queries[-1][0] and json.loads(queries[-1][1][1]) == {"action": "snooze", "id": 7, "note": "\u00e6"}
+for action in sorted(server.WAZUH_LLM_ACTIONS):
+    server.wazuh_act({"action": action, "id": 7})
+assert [x[0] for x in sent] == ["wazuh-agent-action"] * len(server.WAZUH_LLM_ACTIONS) and len(queries) == 2
+
 # Without SYNDEX_LAB_HUB the workers keep the n8n webhook base.
 del os.environ["SYNDEX_LAB_HUB"]
 os.environ["N8N_BASE"] = "https://n8n.example.net/webhook/"
 assert siteconf.lab_base() == "https://n8n.example.net/webhook"
 httpd.shutdown()
-print("Worker routes and inbound webhooks: tokens, source IP, allowlists, actor, forwarding, and the SYNDEX_LAB_HUB switch.")
+print("Worker routes, inbound webhooks and Wazuh SQL routing: tokens, source IP, allowlists, actor, forwarding, and the SYNDEX_LAB_HUB switch.")

@@ -57,7 +57,7 @@ Every remaining agent needs SSH. Build these first; each has its own shadow phas
      re-checks the command (two independent checks, low latency); or
    - (b) a jumphost runner claims command rows from PostgreSQL through a hub `/internal` endpoint (no new key on the
      hub, adds polling latency to every tool call).
-   Recommended: (a). Every call keeps writing the same audit rows as today (`wazuh_ssh_*` / guard audit).
+   **Decided: (a)**, hub key + forced gate. Every call keeps writing the same audit rows as today (`wazuh_ssh_*` / guard audit).
 3. **Safety judge** as a native LLM role (`judge`) through `llm_acquire`, same prompt and verdict schema as
    `syndex-judge`.
 4. **Change executor** replacing `lab-ssh-guard`: plan rows, `kuma_gate`, `kuma_auto_policy` and the judge stay in
@@ -99,8 +99,8 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 | # | item | depends on | risk | notes |
 |---|---|---|---|---|
 | 1 | Worker routes `/internal/labagent-view` and `/internal/labagent-action` (built; OPERATIONS "Worker transport"); repoint `discover`, `sweep`, `patch_agent`, topology timer | — | low | switch = worker env (`SYNDEX_LAB_HUB`); rollback = unset it. No LLM, no SSH. `tools/health.py` (workstation) moves later |
-| 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP | — | low | LLM follow-ups (Run check, Re-analyse) keep posting to the webhook until item 9 |
-| 3 | Read-only SSH executor + guard port | decision (a)/(b) | high | shadow: replay the guard audit log through both guards, zero differences |
+| 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP (built: `wazuh_stats_reply` / `wazuh_action_reply`, needs `syndex_core` definer wrappers on a restricted hub role) | — | low | LLM follow-ups (`WAZUH_LLM_ACTIONS`: investigate, reanalyze, take_action, prepare_repair, approve_saved_plan, bulk) keep posting to the webhook until item 9; rollback = redeploy the previous hub |
+| 3 | Read-only SSH executor + guard port, design (a) | — | high | shadow: replay the guard audit log through both guards, zero differences |
 | 4 | Native safety judge | 3 | medium | shadow verdicts on logged blocked commands |
 | 5 | Change executor (`lab-ssh-guard`) + `templatePlan` port | 3, 4 | high | plan-text parity vectors; auto-approval stays off for the first week of native plans |
 | 6 | Scout nightly + Run now | 3 | medium | port the **live** graph; switch `scout.runtime`; Run now goes to a hub action |

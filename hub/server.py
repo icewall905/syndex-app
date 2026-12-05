@@ -538,6 +538,24 @@ def lab_action_reply(raw, timeout=40):
     return n8n("labagent-action", "POST", raw, {"X-Lab-Token": LAB_TOKEN}, timeout=timeout)
 
 
+# Wazuh actions whose result starts an LLM run in the wazuh-agent-action workflow; everything else is plain SQL.
+WAZUH_LLM_ACTIONS = frozenset(("investigate", "reanalyze", "take_action", "prepare_repair", "approve_saved_plan", "bulk"))
+
+
+def wazuh_stats_reply(timeout=40):
+    if DB_DSN:
+        return db_call("SELECT wazuh_stats(%s)::text", (WAZUH_TOKEN,), timeout)
+    return n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN}, timeout=timeout)
+
+
+def wazuh_action_reply(raw, timeout=40):
+    body = json.loads(raw)
+    if DB_DSN and isinstance(body, dict) and body.get("action") not in WAZUH_LLM_ACTIONS:
+        payload = json.dumps(body, ensure_ascii=False)
+        return db_call("SELECT wazuh_action(%s, %s::jsonb, NULL)::text", (WAZUH_TOKEN, payload), timeout)
+    return n8n("wazuh-agent-action", "POST", raw, {"X-Wazuh-Token": WAZUH_TOKEN}, timeout=timeout)
+
+
 def http_error(e):
     """n8n error -> {ok:false, error:<its message>} so the page can show what went wrong"""
     try:
@@ -1951,7 +1969,7 @@ def lab_act(body):
 
 
 def wazuh_act(body):
-    return json.loads(n8n("wazuh-agent-action", "POST", json.dumps(body).encode(), {"X-Wazuh-Token": WAZUH_TOKEN}))
+    return json.loads(wazuh_action_reply(json.dumps(body).encode()))
 
 
 def audit(who, what, args, result):
@@ -2197,7 +2215,7 @@ def mcp_call(name, a, me):
     if name == "kuma_monitor":
         return _trim(lab_act({"action": "kuma_monitor", "monitor": a["monitor"]}), 600)
     if name == "wazuh_stats":
-        r = json.loads(n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN}))
+        r = json.loads(wazuh_stats_reply())
         keep = ("id", "agent", "status", "severity", "description", "count", "last_seen", "snoozed_until", "verdict")
         g = [{k: x.get(k) for k in keep} for x in r.get("groups", [])
              if (not a.get("status") or x.get("status") == a["status"]) and (not a.get("agent") or a["agent"] in str(x.get("agent")))]
@@ -3477,7 +3495,7 @@ class Handler(SimpleHTTPRequestHandler):
                 qs = urllib.parse.urlencode(args)
                 return self.send_json(200, n8n("labagent-live?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
             if u.path == "/wazuh/api/stats":
-                return self.send_json(200, cached("wazuh", fresh, lambda: n8n("wazuh-agent-stats", headers={"X-Wazuh-Token": WAZUH_TOKEN})))
+                return self.send_json(200, cached("wazuh", fresh, wazuh_stats_reply))
         except urllib.error.HTTPError as e:
             body = http_error(e)
             self.view_upstream = "http_error"
@@ -3831,7 +3849,8 @@ class Handler(SimpleHTTPRequestHandler):
                     path = "labagent-cancel"
             elif self.path == "/api/lab/action" and a == "scout_run":
                 path, raw = "syndex-scout", b"{}"   # "Run now": the Scout's webhook starts a run (it refuses if one is going)
-            out = lab_action_reply(raw) if path == "labagent-action" else n8n(path, "POST", raw, hdr)
+            out = lab_action_reply(raw) if path == "labagent-action" else \
+                wazuh_action_reply(raw) if path == "wazuh-agent-action" else n8n(path, "POST", raw, hdr)
         except urllib.error.HTTPError as e:
             body = http_error(e)
             report_error("server", f"{self.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
