@@ -42,13 +42,14 @@ class LogicTest {
     @Test fun autoRepairsKeepOnlyRepairPlans() {
         val a = JSONObject("""{"rows":[
           {"id":226,"agent":"dispatcher","class":"repair_plan","ticket":"INC-H-497","title":"sendspin: cannot connect","wrong":"start limit hit",
-           "did":"reset-failed and start","result":"Fixed: the plan ran.","result_state":"ok","exec_id":1133,"seen":false,"requested_at":"2026-12-04T20:05:00+01:00"},
+           "did":"reset-failed and start","result":"Fixed: the plan ran.","result_state":"ok","exec_id":1133,"seen":false,"note":"auto: judge It only clears the start limit","requested_at":"2026-12-04T20:05:00+01:00"},
           {"id":225,"agent":"dispatcher","class":"investigation_judged","seen":true}]}""")
         val rows = AutoRepair.list(a)
         assertEquals(1, rows.size)
         val r = rows[0]
         assertEquals("INC-H-497", r.ticket); assertEquals("ok", r.state); assertEquals("1133", r.execId); assertEquals(false, r.seen)
         assertEquals("sendspin: cannot connect", r.title)
+        assertEquals(true, r.judged)
         assertEquals(emptyList<AutoRepair>(), AutoRepair.list(null))
     }
 

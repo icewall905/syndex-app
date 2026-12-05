@@ -162,12 +162,15 @@ data class QueuedAgentJob(val slug: String, val source: String, val ref: String,
 data class AutoRepair(
     val id: Long, val agent: String, val host: String?, val ticket: String?, val title: String,
     val wrong: String?, val did: String?, val result: String?, val state: String, val execId: String?, val at: Long?, val seen: Boolean,
+    /** The safety judge let it run (web: Always allow / Never automatic apply). */
+    val judged: Boolean = false,
 ) {
     companion object {
         fun parse(o: JSONObject) = AutoRepair(
             o.long("id"), o.str("agent") ?: "kuma", o.str("host"), o.str("ticket"),
             o.str("title") ?: o.str("service") ?: "Repair", o.str("wrong"), o.str("did"), o.str("result"),
             o.str("result_state") ?: "unknown", o.str("exec_id"), parseTime(o.str("requested_at")), o.optBoolean("seen"),
+            (o.str("note") ?: "").let { it.startsWith("judge:") || it.startsWith("auto: judge") },
         )
         /** Only repair plans; read-only checks the judge allowed are not incidents. */
         fun list(a: JSONObject?) = a?.optJSONArray("rows").objs().filter { it.str("class") == "repair_plan" }.map(::parse)

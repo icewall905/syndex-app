@@ -289,7 +289,14 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 AutoRepairCard(r, o.agents,
                     onTicket = { t -> vm.go(Screen.Incident(t)) },
                     onRun = r.execId?.let { e -> { vm.go(Screen.RunS(r.agent, e)) } },
-                    onSeen = { vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id)) })
+                    onSeen = { vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id)) },
+                    onRule = { never ->
+                        hidden.value += "auto:${r.id}"
+                        vm.act({ res -> okOr(res, if (never) "The judge will leave this command to you" else "Allowed - rules are in Settings › Repair approvals") },
+                            onFail = { hidden.value -= "auto:${r.id}" },
+                            body = arrayOf("action" to "command_allow", "id" to r.id, "kind" to (if (never) "never" else null), "by" to vm.accountName))
+                        vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id))
+                    })
             }
         }
 
@@ -564,7 +571,8 @@ internal val AUTO_RESULT = mapOf("ok" to "Solved", "warn" to "Not run", "bad" to
 /** Same card as the web Inbox "Handled automatically": What was wrong / What I did / The result. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AutoRepairCard(r: AutoRepair, agents: List<Agent>, onTicket: (String) -> Unit, onRun: (() -> Unit)?, onSeen: () -> Unit) {
+fun AutoRepairCard(r: AutoRepair, agents: List<Agent>, onTicket: (String) -> Unit, onRun: (() -> Unit)?, onSeen: () -> Unit,
+                   onRule: (never: Boolean) -> Unit = {}) {
     val h = LocalHub.current
     val state = if (r.state in AUTO_RESULT) r.state else "unknown"
     val tone = when (state) { "ok" -> h.good; "bad" -> h.crit; "unknown" -> MaterialTheme.colorScheme.onSurfaceVariant; else -> h.warn }
@@ -588,6 +596,10 @@ fun AutoRepairCard(r: AutoRepair, agents: List<Agent>, onTicket: (String) -> Uni
         }
         FlowRow(Modifier.padding(top = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s), itemVerticalAlignment = Alignment.CenterVertically) {
             if (onRun != null) OutlinedButton(onClick = onRun) { Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs)); Text("Open run") }
+            if (r.judged) {
+                OutlinedButton(onClick = { onRule(false) }) { Text("Always allow") }
+                OutlinedButton(onClick = { onRule(true) }) { Text("Never automatic") }
+            }
             if (!r.seen) OutlinedButton(onClick = onSeen) { Text("Seen") }
         }
     }
