@@ -11,6 +11,7 @@ const SECTIONS = {
   kuma: { group: 'Agents', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
   wazuh: { group: 'Agents', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
   wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
+  monitoring: { group: 'Operations', title: 'Monitoring pause', lede: 'Hold back new health alerts while you work on the lab, or resume them early.', admin: true },
   maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Use 24-hour time (HH:MM). The window can cross midnight.' },
   ntfy: { group: 'Operations', title: 'ntfy notifications', lede: 'Get a summary when new approvals or Inbox items need your attention.', admin: true },
   accounts: { group: 'People', title: 'Accounts', lede: 'Who can sign in to Syndex and the Android app. Admins can do everything; view-only accounts can look but not approve, change or run anything.', admin: true },
@@ -23,6 +24,7 @@ const ICON_ME = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stro
 const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.7-.8 1.7-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/></svg>';
 const ICON_CHIP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>';
 const ICON_MAINTENANCE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>';
+const ICON_MONITORING = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>';
 
 async function load(fresh) {
   try {
@@ -367,6 +369,55 @@ function wireNtfy() {
   };
 }
 
+/* ---------------------------------------------------------------- monitoring pause (common.js setMonitoringPause, hub header) */
+function monitoringBody() {
+  return `<div class="setrow monrow" data-find="pause monitoring health alerts hold quiet resume">
+    <div class="lbl"><label>New health alerts</label>
+      <p>Checks keep running and findings still reach the CMDB; pausing holds back new alerts only, and lifts by itself when the time is up.</p>
+      <div class="meta"><span class="monstate">Checking the current pause…</span><span class="sv" role="status" aria-live="polite"></span></div></div>
+    <div class="ctl"><div class="chips" role="group" aria-label="Pause new health alerts">
+        ${[5, 15, 30, 60].map(minutes => `<button class="chip" type="button" data-pause-minutes="${minutes}">${minutes} min</button>`).join('')}
+      </div>
+      <button class="btn" type="button" data-pause-minutes="0" hidden>Resume now</button></div></div>`;
+}
+function drawMonitoring() {
+  const row = $('.monrow');
+  if (!row) return;
+  if (!LAB.monitoringPause && !LAB.monitoringAt) LAB.monitoringAt = Date.now();
+  const until = Date.parse(LAB.monitoringPause?.until), seconds = Math.ceil((until - Date.now()) / 1000), active = seconds > 0;
+  const state = row.querySelector('.monstate');
+  state.classList.toggle('paused', active);
+  state.textContent = LAB.monitoringPause
+    ? active ? `Paused until ${clockTime(until)} · ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')} left`
+             : 'Not paused. New health alerts reach the Inbox as they come in.'
+    : Date.now() - LAB.monitoringAt > 10000 ? 'Could not read the current pause. Reload the page to try again.'
+    : 'Checking the current pause…';
+  row.querySelector('[data-pause-minutes="0"]').hidden = !active;
+}
+function wireMonitoring() {
+  const row = $('.monrow');
+  if (!row) return;
+  const buttons = [...row.querySelectorAll('[data-pause-minutes]')], st = row.querySelector('.sv');
+  for (const button of buttons) button.onclick = async () => {
+    const minutes = Number(button.dataset.pauseMinutes);
+    for (const choice of buttons) choice.disabled = true;
+    status(st, '', 'Saving…');
+    try {
+      const result = await act({ action: 'health_monitoring_pause', minutes, by: me.user });
+      if (!result?.ok || !result.monitoring_pause) throw new Error(result?.error || 'Could not change the monitoring pause.');
+      setMonitoringPause(result.monitoring_pause);
+      status(st, '', '');
+      toast(minutes ? `Health alerts paused for ${minutes} min` : 'Monitoring resumed');
+    } catch (e) {
+      status(st, 'bad', e.message);
+    } finally {
+      for (const choice of buttons) choice.disabled = false;
+    }
+  };
+}
+document.addEventListener('lab-monitoring', drawMonitoring);   // header snapshots and the action land here
+setInterval(drawMonitoring, 1000);                            // countdown
+
 /* ---------------------------------------------------------------- appearance (localStorage, common.js THEMES) */
 const MODES = [[null, 'Match system'], ['light', 'Light'], ['dark', 'Dark']];
 function appearanceBody() {
@@ -487,7 +538,7 @@ function render(o) {
   const ro = me.role !== 'admin';
   const by = {};
   data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
-  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' ? !ro : by[k]));
+  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : by[k]));
   const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
   const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
   $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
@@ -495,8 +546,8 @@ function render(o) {
   $('#sections').innerHTML = (ro ? '<div class="card roinfo">This is a view-only account: you can see every setting, but only an admin can change them.</div>' : '')
     + keys.map(k => {
       const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
-      const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
-      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'ntfy' ? ntfyBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'monitoring' ? ICON_MONITORING : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
+      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
       const review = k === 'kuma' && !ro ? `<div id="command-review" class="command-review" data-find="rejected commands allowlist">
         <h3>Rejected commands</h3>
         <label>Agent <select><option value="">All agents</option></select></label>
@@ -510,7 +561,7 @@ function render(o) {
       return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">
         <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}${review}</section>`;
     }).join('') + '<p class="setempty" id="noresult" hidden></p>';
-  wire(); wireNtfy();
+  wire(); wireNtfy(); wireMonitoring(); drawMonitoring();
   wireCommandReview();
   updateMaintenanceClock();
   filter();

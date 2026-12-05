@@ -61,6 +61,8 @@ main.settings { max-width: 1120px; }
   border: 1px solid var(--border); background: var(--page); color: var(--ink); font-variant-numeric: tabular-nums; }
 .setrow .ctl > select { width: min(100%, 250px); }
 .maintenance-clock { color: var(--muted); font-variant-numeric: tabular-nums; }
+.monrow .monstate { font-variant-numeric: tabular-nums; }
+.monrow .monstate.paused { color: var(--warning); font-weight: 600; }
 .setrow textarea { font: 13px/1.5 var(--mono); width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--page); color: var(--ink); resize: vertical; }
 .setrow.k-list, .setrow.k-cidrs { grid-template-columns: minmax(0, 1fr) minmax(220px, 340px); }
