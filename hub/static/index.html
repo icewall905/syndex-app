@@ -23,24 +23,23 @@
   </header>
   <div id="overview-error" class="card err" role="status" hidden></div>
   <section class="kpis" id="kpis" aria-label="Operational status"></section>
-  <div class="actions" id="run-outcomes" aria-label="Investigation outcomes, last 7 days"></div>
 
   <section class="overview-queue" aria-label="Needs your attention">
-  <section id="apprsect">
-    <div class="sect-title"><h2 id="approvals">Waiting for your approval</h2><span class="sub" id="apprsub"></span></div>
-    <div id="appr" style="margin-top:12px"></div>
+    <section id="apprsect">
+      <div class="sect-title"><h2 id="approvals">Waiting for your approval</h2><span class="sub" id="apprsub"></span></div>
+      <div id="appr" style="margin-top:12px"></div>
+    </section>
+    <section id="inboxsect">
+      <div class="sect-title"><h2 id="inbox">Inbox</h2><span class="sub" id="inboxsub"></span></div>
+      <div style="margin-top:12px"><div id="bulk"></div><div class="inbox" id="att"></div><div id="attmore"></div></div>
+    </section>
   </section>
+
+  <section class="card" id="acknowledged-health" hidden></section>
+  <div class="actions" id="run-outcomes" aria-label="Investigation outcomes, last 7 days"></div>
   <section id="autosect" hidden>
     <div class="sect-title"><h2 id="handled">Handled automatically</h2><span class="sub" id="autosub"></span><button class="btn" type="button" id="autoseen" hidden>Mark all seen</button></div>
     <div id="auto" class="autolist" style="margin-top:12px"></div>
-  </section>
-
-  <section id="acknowledged-health" hidden></section>
-  <section id="inboxsect">
-    <div class="sect-title"><h2 id="inbox">Inbox</h2><span class="sub" id="inboxsub"></span></div>
-    <div style="margin-top:12px"><div id="bulk"></div><div class="inbox" id="att"></div><div id="attmore"></div></div>
-  </section>
-
   </section>
 
   <section>
