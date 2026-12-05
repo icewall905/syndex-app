@@ -88,6 +88,8 @@ relations and recent incidents, redacted and capped at about 8 KB per CI. Claims
 as unverified rather than wrong, so an "ok" verdict means nothing supplied contradicts the page.
 Docker status text such as "Up 23 hours" is left out when it predates the container's current state in its
 health check, so a stale snapshot cannot be used to correct a page.
+Evidence times are UTC and page times may be local. A patch that moves a clock time by whole hours is dropped
+as a time zone difference and listed under `dropped` in the report.
 
 ```bash
 docker compose exec -T hub python server.py wiki-shadow network-inventory@4 backup-policy@2
