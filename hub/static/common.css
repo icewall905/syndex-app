@@ -92,7 +92,7 @@ nav.tabs a .cnt.warn { background: var(--warning); color: #1a1a1a; }
 .top-actions > a { display: grid; place-items: center; text-decoration: none; }
 .top-actions > .iconbtn { border-color: transparent; background: transparent; border-radius: 10px; font-size: 15px; transition: background-color .15s, color .15s; }
 .top-actions > .iconbtn:hover { background: var(--surface-2); color: var(--ink); }
-#monitoring-pause { margin-inline-end: 4px; white-space: nowrap; }
+#monitoring-pause { margin-inline-end: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #monitoring-pause.is-paused { border-color: var(--warning); color: var(--ink); }
 #monitoring-pause[hidden], #monitoring-pause-dialog [hidden] { display: none; }
 

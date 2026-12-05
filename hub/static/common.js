@@ -345,17 +345,18 @@ function showMonitoringPause(state) {
     LAB.monitoringPause = state;
   }
   const until = Date.parse(LAB.monitoringPause?.until);
-  const minutes = Math.ceil((until - Date.now()) / 60_000);
-  const active = minutes > 0;
+  const seconds = Math.ceil((until - Date.now()) / 1000);
+  const active = seconds > 0;
+  const countdown = active ? `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}` : '';
   const untilText = active ? `Paused until ${clockTime(new Date(until))}` : '';
   trigger.hidden = LAB.me?.role !== 'admin' || !LAB.monitoringPause;
-  const label = active ? `Paused · ${minutes} min` : 'Pause monitoring';
+  const label = active ? `Paused · ${countdown}` : 'Pause monitoring';
   if (trigger.textContent !== label) trigger.textContent = label;
   trigger.title = untilText || 'Pause new health alerts';
   trigger.classList.toggle('is-paused', active);
   const status = $('#monitoring-pause-until');
   status.hidden = !active;
-  status.textContent = untilText;
+  status.textContent = active ? `${untilText} · ${countdown} left` : '';
   $('#monitoring-pause-dialog [data-pause-minutes="0"]').hidden = !active;
 }
 function bindMonitoringPause() {
