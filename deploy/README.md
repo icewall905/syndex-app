@@ -86,6 +86,8 @@ recorded against the same revision when one is available.
 Each linked CI (up to eight) contributes its facts, operator notes, health checks, observations, current
 relations and recent incidents, redacted and capped at about 8 KB per CI. Claims the evidence does not cover count
 as unverified rather than wrong, so an "ok" verdict means nothing supplied contradicts the page.
+Docker status text such as "Up 23 hours" is left out when it predates the container's current state in its
+health check, so a stale snapshot cannot be used to correct a page.
 
 ```bash
 docker compose exec -T hub python server.py wiki-shadow network-inventory@4 backup-policy@2
