@@ -122,6 +122,8 @@ blast radius, with one agent in shadow at a time.
 - **Checks for items 3–4:** `tools/ssh_guard_test.py`, `tools/guard_shadow.py` (JS and Python guards and safety
   filters agree on every shared case and logged command), `tools/ssh_gate.py --selftest`, `tools/ssh_exec_test.py`,
   `node n8n/wazuh_guard_test.js`. `tools/judge_shadow.py` replays `kuma_judge_log` through the native judge (live only).
+  First replay (42 logged decisions): where both judges answered (16), 15 agree and the native one was stricter
+  once. The judge model times out often at 45 s (n8n 20 of 42, native 15 of 42), and a timeout is a deny.
 - **Next: item 5**, the change executor. It needs approvals (`kuma_gate` / `kuma_poll` rows, phone approval), the
   judge's `change` kind (`safety_judge("change", ..., command_id=...)` exists), the repair-plan wrapper (no outer
   `sudo sh`, sudo shim for root hosts), `force_approval`, and a gate mode for approved commands. Until then
