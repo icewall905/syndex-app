@@ -5,12 +5,16 @@ DECLARE
   start_turn jsonb := '{"action":"native_assistant_start","slug":"assistant"}';
   first_turn jsonb; second_turn jsonb; replay jsonb;
   model_step jsonb := '{"action":"native_assistant_step","step":{"n":"Answer question","s":"success","type":"lmChatOpenAi","t":1,"ms":2,"tokens_in":20,"tokens_out":5,"output":"private fixture"}}';
+  host_step jsonb := '{"action":"native_assistant_step","step":{"n":"Check host","s":"success","type":"ssh","t":3,"ms":2,"tool":"host_diagnostics"}}';
 BEGIN
   first_turn := jsonb_build_object('slug','assistant','id',lab_action(token,start_turn)->>'id');
   second_turn := jsonb_build_object('slug','assistant','id',lab_action(token,start_turn)->>'id');
   IF first_turn->>'id' IS NULL OR second_turn->>'id' IS NULL
      OR lab_action(token,start_turn)->>'ok' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'Assistant must reserve at most two active turns';
+  END IF;
+  IF lab_action(token,second_turn || host_step)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'A read-only chat must not record a host diagnostic';
   END IF;
   IF lab_action(token,first_turn || '{"action":"native_cancel"}')->>'status' IS DISTINCT FROM 'canceled'
      OR lab_action(token,first_turn || model_step)->>'status' IS DISTINCT FROM 'canceled'
@@ -29,6 +33,29 @@ BEGIN
                     AND llm_calls=1 AND tokens_in=20 AND tokens_out=5 AND native_graph IS NOT NULL)
      OR EXISTS (SELECT FROM lab_native_schedule WHERE slug='assistant') THEN
     RAISE EXCEPTION 'Assistant must record private-safe replay metadata without a schedule: %',replay;
+  END IF;
+  start_turn := start_turn || '{"mode":"say","ready":true}';
+  DELETE FROM lab_settings WHERE key = 'assistant.runtime';
+  IF lab_action(token,start_turn)->>'runtime' IS DISTINCT FROM 'n8n' THEN
+    RAISE EXCEPTION 'Approval-mode ownership must default to n8n';
+  END IF;
+  INSERT INTO lab_settings (key,value) VALUES ('assistant.runtime','native');
+  IF lab_action(token,start_turn || '{"ready":false}')->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'An unavailable approval worker must not reserve a run';
+  END IF;
+  first_turn := jsonb_build_object('slug','assistant','id',lab_action(token,start_turn)->>'id');
+  IF first_turn->>'id' IS NULL
+     OR (lab_action(token,first_turn || '{"action":"run"}') #>> '{run,trigger}')
+        IS DISTINCT FROM 'Assistant chat with approvals' THEN
+    RAISE EXCEPTION 'Native approval-mode turn must be identifiable in Replay';
+  END IF;
+  IF lab_action(token,first_turn || host_step)->>'ok' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'Approval chat did not record its guarded host diagnostic';
+  END IF;
+  DELETE FROM lab_settings WHERE key = 'assistant.runtime';
+  IF lab_action(token,first_turn || '{"action":"native_assistant_finish"}')->>'status'
+     IS DISTINCT FROM 'success' OR lab_action(token,start_turn)->>'runtime' IS DISTINCT FROM 'n8n' THEN
+    RAISE EXCEPTION 'Rollback must preserve completion of a previously claimed approval turn';
   END IF;
 END $$;
 ROLLBACK;

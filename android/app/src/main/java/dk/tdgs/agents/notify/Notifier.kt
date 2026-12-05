@@ -94,7 +94,7 @@ object Notifier {
             .setAuthenticationRequired(true) // device must be unlocked to approve or deny
             .build()
         val n = base(ctx, CH_APPROVAL)
-            .setContentTitle(if (a.planSummary != null) "$agentName repair plan" else "$agentName wants to run on ${a.host}")
+            .setContentTitle(if (a.dryRun) "Syndex repair dry run" else if (a.planSummary != null) "$agentName repair plan" else "$agentName wants to run on ${a.host}")
             .setContentText(if (a.planSummary != null) "Open Syndex to review the plan" else a.command)
             .setStyle(NotificationCompat.BigTextStyle().bigText(planText ?: "$ ${a.command}\n\nFlagged: ${a.reason ?: "dangerous pattern"}"))
             .setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -103,7 +103,7 @@ object Notifier {
             .setPublicVersion(base(ctx, CH_APPROVAL).setContentTitle("Command approval needed").build())
             .setContentIntent(openIntent(ctx, id, Nav.EXTRA to Nav.NEEDS, Nav.FOCUS to "appr:${a.id}"))
             .apply {
-                if (a.planSummary == null) {
+                if (a.planSummary == null && !a.dryRun) {
                     addAction(action("approve", "Approve & run"))
                     addAction(action("deny", "Deny"))
                 }

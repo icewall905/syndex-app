@@ -69,6 +69,33 @@ MATRIX_HOOK_SECRET = os.environ.get("SYNDEX_MATRIX_HOOK_SECRET", "")
 HOOK_FORWARD = {"wazuh": os.environ.get("SYNDEX_WAZUH_HOOK_FORWARD", "wazuh-alert-agent"),
                 "matrix": os.environ.get("SYNDEX_MATRIX_HOOK_FORWARD", "")}
 _hook_slots = threading.BoundedSemaphore(8)
+_wazuh_native_wake = threading.Event()   # set when native intake queued an analysis (wazuh.runtime = native)
+_wazuh_check_wake = threading.Event()    # set when a follow-up question was queued for the native check worker
+
+
+def wazuh_native_intake(raw):
+    """(status, body) when Syndex owns Wazuh intake (wazuh.runtime = native), else None: the caller forwards to n8n.
+    wazuh_native_ingest stores the alert and, when it is to be analysed, the exact analysis input in one transaction.
+    A database error also returns None: n8n's wazuh_ingest takes the same durable path once native owns intake."""
+    try:
+        alert = json.loads(raw)
+    except ValueError:
+        return 400, b'{"error":"bad body"}'
+    if not isinstance(alert, dict):
+        return 400, b'{"error":"bad body"}'
+    try:
+        r = lab_act({"action": "native_wazuh_ingest", "token": WAZUH_TOKEN, "alert": alert})
+    except Exception as e:   # noqa: BLE001 - any failure falls back to the legacy forward
+        report_error("server", f"wazuh webhook: native intake failed ({type(e).__name__})", {"hook": "wazuh"})
+        return None
+    if not isinstance(r, dict) or r.get("runtime") != "native":
+        return None
+    if r.get("rejected") is True:
+        return 404, b'{"error":"not found"}'
+    if r.get("queued") is True:
+        _wazuh_native_wake.set()
+    return 202, json.dumps({"ok": True, "queued": r.get("queued") is True,
+                            "disposition": r.get("disposition")}).encode()
 if DB_DSN:
     import psycopg
 
@@ -538,8 +565,9 @@ def lab_action_reply(raw, timeout=40):
     return n8n("labagent-action", "POST", raw, {"X-Lab-Token": LAB_TOKEN}, timeout=timeout)
 
 
-# Wazuh actions whose result starts an LLM run in the wazuh-agent-action workflow; everything else is plain SQL.
-WAZUH_LLM_ACTIONS = frozenset(("investigate", "reanalyze", "take_action", "prepare_repair", "approve_saved_plan", "bulk"))
+# Wazuh actions whose result starts an LLM run (n8n wazuh-agent-action, or the native workers through
+# wazuh_native_request); everything else is plain SQL. A bulk re-analysis only queues re-checks: plain SQL too.
+WAZUH_LLM_ACTIONS = frozenset(("investigate", "reanalyze", "take_action", "prepare_repair", "approve_saved_plan"))
 
 
 def wazuh_stats_reply(timeout=40):
@@ -550,15 +578,25 @@ def wazuh_stats_reply(timeout=40):
 
 def wazuh_action_reply(raw, timeout=40):
     body = json.loads(raw)
-    if DB_DSN and isinstance(body, dict) and body.get("action") not in WAZUH_LLM_ACTIONS:
+    if DB_DSN and isinstance(body, dict):
         payload = json.dumps(body, ensure_ascii=False)
-        return db_call("SELECT wazuh_action(%s, %s::jsonb, NULL)::text", (WAZUH_TOKEN, payload), timeout)
+        if body.get("action") not in WAZUH_LLM_ACTIONS:
+            return db_call("SELECT wazuh_action(%s, %s::jsonb, NULL)::text", (WAZUH_TOKEN, payload), timeout)
+        # wazuh.runtime = native: the run is queued for the hub's own workers; otherwise n8n runs it
+        reply = db_call("SELECT wazuh_native_request(%s, %s::jsonb)::text", (WAZUH_TOKEN, payload), timeout)
+        result = json.loads(reply)
+        if result.get("runtime") != "n8n":
+            (_wazuh_check_wake if result.get("run") == "investigate" else _wazuh_native_wake).set()
+            return reply
     return n8n("wazuh-agent-action", "POST", raw, {"X-Wazuh-Token": WAZUH_TOKEN}, timeout=timeout)
 
 
 # ---- native read-only SSH executor (n8n exit plan item 3): hub guard -> jumphost gate (forced command) -> host
 SSH_GATE = os.environ.get("SYNDEX_SSH_GATE", "")   # agent@<jumphost>; empty = not configured
 SSH_GATE_DIR = os.environ.get("SYNDEX_SSH_GATE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ssh"))
+REPAIR_SHADOW = os.environ.get("SYNDEX_REPAIR_SHADOW") == "1"
+REPAIR_EXEC = os.environ.get("SYNDEX_REPAIR_EXEC") == "1"
+NATIVE_AGENTS = os.environ.get("SYNDEX_NATIVE_AGENTS") == "1"
 
 
 def ssh_output(out, limit=4000, head=2400):
@@ -632,6 +670,158 @@ def safety_judge(kind, host, command, agent="", reason="", piece="", exec_id="",
     return {"allow": r.get("allow") is True, "why": r.get("why", "")}
 
 
+def ssh_gate_process(request, timeout):
+    import subprocess
+
+    cmd = ["ssh", "-i", os.path.join(SSH_GATE_DIR, "gate_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+           "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + os.path.join(SSH_GATE_DIR, "known_hosts"),
+           "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", SSH_GATE]
+    return subprocess.run(cmd, input=json.dumps(request).encode(), capture_output=True, timeout=timeout)
+
+
+def scout_nightly_evidence(claim):
+    import subprocess
+    from scout_nightly import collect_native_nightly
+
+    overlays = site("network.scout_overlay")
+    if not SSH_GATE or not isinstance(overlays, list):
+        raise OSError("Nightly Scout gate or overlay configuration is missing")
+
+    def request(payload):
+        try:
+            process = ssh_gate_process(payload, timeout=230)
+            reply = json.loads(process.stdout)
+        except (ValueError, subprocess.SubprocessError) as error:
+            raise OSError("Nightly Scout gate response unavailable") from error
+        if process.returncode or not isinstance(reply, dict):
+            raise OSError("Nightly Scout gate response unavailable")
+        return reply
+
+    return collect_native_nightly(claim, request, overlays)
+
+
+def run_scout_nightly(manual=False):
+    from scout_nightly import polish_nightly, run_native_nightly
+
+    ready = bool(NATIVE_AGENTS and SSH_GATE and isinstance(site("network.scout_overlay"), list))
+    claim = lab_act({"action": "native_scout_claim", "manual": manual, "ready": ready})
+    if claim.get("start") is not True:
+        return claim
+
+    def record(exec_id, observations, failure):
+        return lab_act({"action": "native_scout_record", "id": exec_id,
+                        "obs": observations, "failure": failure})
+
+    def execute():
+        try:
+            result = run_native_nightly(claim, scout_nightly_evidence, record)
+            if result.get("worklist"):
+                identifying = {"id": claim["exec_id"]}
+
+                def check_active(_entry=None):
+                    if not lab_act({"action": "native_scout_active", **identifying}).get("ok"):
+                        raise OSError("Scout run is no longer active")
+
+                finish = {"action": "native_scout_polish", **identifying}
+                try:
+                    ops, summary = polish_nightly(
+                        result["worklist"], claim["max_steps"],
+                        lambda messages, tools: local_agent_completion("scout", messages, 60, tools),
+                        lab_view, check_active)
+                    finish.update(ops=ops, summary=summary)
+                except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                    finish["failure"] = "Scout polish did not produce a usable answer"
+                lab_act(finish)
+        except (OSError, ValueError):
+            print("Native Scout could not record its run", flush=True)
+        finally:
+            invalidate("/api/lab/action", "scout_run")
+
+    if manual:
+        threading.Thread(target=execute, daemon=True, name="native-scout-manual").start()
+    else:
+        execute()
+    return {"ok": True, "start": True, "runtime": "native", "id": claim["exec_id"]}
+
+
+def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=None, wazuh_run=None):
+    import subprocess
+    from repair_templates import build_repair_preview, repair_target_allowed
+
+    if assistant_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+        return {"ok": False, "error": "Native Assistant repair proposals are unavailable"}
+    if dispatch is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+        return {"ok": False, "error": "Native Dispatcher repair proposals are unavailable"}
+    if wazuh_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+        return {"ok": False, "error": "Native Wazuh repair proposals are unavailable"}
+    plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []))
+    if plan is None:
+        return {"ok": False, "error": "Select a standard repair template and a permitted target"}
+    if native and (plan["host"] in site("ssh.root_hosts", {}) or not repair_target_allowed(
+        site("ssh.native_repair_targets", {}), plan["host"], plan["template"]
+    )):
+        return {"ok": False, "error": "Standard repair target is not enrolled"}
+    mode = "repair_native_preview" if native else "repair_shadow"
+    request = {key: body[key] for key in ("host", "template", "restart_id") if key in body}
+    request.update(mode=mode, preview_sha256=plan["preview_sha256"])
+    try:
+        process = ssh_gate_process(request, timeout=20)
+        reply = json.loads(process.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": False, "error": "The jumphost did not return a repair dry run"}
+    if process.returncode or not isinstance(reply, dict) or reply.get("mode") != mode \
+            or reply.get("host") != plan["host"] or reply.get("preview_sha256") != plan["preview_sha256"]:
+        return {"ok": False, "error": "The jumphost did not confirm the exact host and repair template"}
+    payload = {"action": "native_repair_submit" if native else "native_repair_shadow_request",
+               "host": plan["host"], "template": plan["template"], "restart_id": request.get("restart_id", ""),
+               "command": plan["command"], "preview_sha256": plan["preview_sha256"],
+               "reason": plan["force_approval"].encode("utf-8", "replace").decode()}
+    if assistant_run is not None:
+        payload.update(action="native_assistant_repair", run_id=assistant_run)
+    if dispatch is not None:
+        payload.update(action="native_dispatch_propose", id=dispatch["id"], report=dispatch["report"])
+    if wazuh_run is not None:
+        payload.update(action="native_wazuh_propose", slug="wazuh", id=wazuh_run)
+    return lab_act(payload)
+
+
+def run_native_repair(plan, capability, claim_hash):
+    import subprocess
+
+    request = {key: plan[key] for key in ("id", "host", "template", "restart_id", "preview_sha256")}
+    request.update(mode="repair_execute", capability=capability)
+    outcome = "indeterminate"
+    try:
+        process = ssh_gate_process(request, timeout=235)
+        reply = json.loads(process.stdout)
+        if not process.returncode and isinstance(reply, dict):
+            output = str(reply.get("stdout", "")).splitlines()
+            if reply.get("code") == 0 and "PLAN_OK" in output:
+                outcome = "verified"
+            elif reply.get("code") == 1 and "PLAN_STALE" in output:
+                outcome = "stale"
+            elif reply.get("refused") or type(reply.get("code")) is int and reply["code"] not in (124, 255):
+                outcome = "failed"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        lab_act({"action": "native_repair_finish", "id": plan["id"], "status": outcome, "claim_hash": claim_hash})
+    except (OSError, ValueError):
+        print(f"Native repair {plan['id']} result unavailable", file=sys.stderr, flush=True)
+
+
+def approve_native_repair(command_id, operator):
+    capability = secrets.token_urlsafe(32)
+    claim_hash = hashlib.sha256(capability.encode()).hexdigest()
+    result = lab_act({"action": "native_repair_authorize", "id": command_id, "by": operator, "claim_hash": claim_hash})
+    if result.get("handled") is False:
+        return None
+    if result.get("ok"):
+        threading.Thread(target=run_native_repair, args=(result, capability, claim_hash), daemon=True).start()
+        return {"ok": True, "native_repair": True, "status": result["status"], "id": result["id"]}
+    return result
+
+
 def ssh_check(host, command, agent="", exec_id=""):
     """One read-only command for an agent: the wazuh-ssh-guard budget and rules, then the jumphost gate.
     Returns the text the agent sees. A parser refusal goes to the safety judge when it is switched on.
@@ -656,13 +846,10 @@ def ssh_check(host, command, agent="", exec_id=""):
         db_call("SELECT lab_ssh_block(%s, %s, %s, %s, %s, %s, %s)::text",
                 (LAB_TOKEN, exec_id, agent, v["host"], v["command"], v["reason"], v.get("piece") or ""), 10)
         return f"BLOCKED: {v['reason']}. Do not retry variants of this command; put it in your recommendations instead."
-    req = json.dumps({"host": v["host"], "command": v["command"], "allow": ctx.get("allow") or [],
-                      "exec": exec_id, "agent": agent, "mode": mode})
-    cmd = ["ssh", "-i", os.path.join(SSH_GATE_DIR, "gate_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-           "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + os.path.join(SSH_GATE_DIR, "known_hosts"),
-           "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", SSH_GATE]
+    req = {"host": v["host"], "command": v["command"], "allow": ctx.get("allow") or [],
+           "exec": exec_id, "agent": agent, "mode": mode}
     try:
-        p = subprocess.run(cmd, input=req.encode(), capture_output=True, timeout=230)
+        p = ssh_gate_process(req, timeout=230)
         out = json.loads(p.stdout or b"{}")
     except subprocess.TimeoutExpired:
         return "SSH tool error: the jumphost gate did not answer within 230 s"
@@ -873,6 +1060,8 @@ ACTION_VIEWS = {   # exact action name, or a prefix ending in "_"
     "set_host_context": ("cmdb", "inventory", "topology"),
     "health_": INBOX_VIEWS + ("cmdb_ci", "gaps"),
     "kuma_": INBOX_VIEWS,
+    "native_repair_shadow_": INBOX_VIEWS,
+    "native_repair_": INBOX_VIEWS,
     "scout_": SUMMARY_VIEWS + ("scout", "inventory", "cmdb"),
     "cancel_run": SUMMARY_VIEWS + ("wazuh",),
     **{a: INBOX_VIEWS for a in ("ack", "unack", "snooze", "add_note", "delete_note", "reanalyze", "dispatch", "investigate",
@@ -2524,6 +2713,7 @@ GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").removeprefix("Bearer ").stri
 _jobs, _alock = {}, threading.Lock()
 _assistant_mutations = threading.RLock()
 ASSIST_NATIVE = bool(DB_DSN) and os.environ.get("SYNDEX_NATIVE_ASSISTANT") == "1"
+ASSIST_NATIVE_SAY = ASSIST_NATIVE and os.environ.get("SYNDEX_NATIVE_ASSISTANT_SAY") == "1"
 STATUS_PUBLIC = ("/status.html", "/status.css", "/status.js", "/api/status", "/syndex.svg")
 _CID = re.compile(r"^[a-z0-9]{12}$")
 _ASSIST_OVERVIEW = re.compile(
@@ -2678,8 +2868,108 @@ def assist_native_call(job, action, **data):
     return lab_act({"action": action, "slug": "assistant", "id": job["run_id"], **data})
 
 
+def native_host_diagnostics(agent, exec_id, request):
+    from ipaddress import IPv4Address, ip_network
+
+    commands = {
+        "uptime": "uptime",
+        "disk_usage": "df -h",
+        "failed_units": "systemctl list-units --type=service --state=failed --no-pager",
+        "running_containers": "docker ps",
+    }
+    command = commands.get(request["check"])
+    try:
+        host = IPv4Address(request["host"])
+        ranges = [ip_network(scope) for scope in site("site.networks", [])]
+    except ValueError:
+        return {"error": "Select an IPv4 host inside the configured site networks"}
+    if command is None or not any(host in scope for scope in ranges):
+        return {"error": "Select a supported check and an IPv4 host inside the configured site networks"}
+    result = ssh_check(str(host), command, agent, exec_id)
+    if result.startswith(("BLOCKED:", "SSH tool error")) or re.search(r"\[exit code \d+", result):
+        return {"error": result}
+    return {"result": result}
+
+
+def dispatcher_investigation_tick():
+    from native_agents import run_dispatcher_investigation
+
+    def read(run, view, args):
+        if view == "host_diagnostics":
+            return native_host_diagnostics("dispatcher", run["id"], args)
+        return lab_view(view, args)
+
+    def propose(run, report, fields):
+        return repair_shadow_request(fields | {"issue": report["summary"]}, native=True,
+                                     dispatch={"id": run["id"], "report": report})
+
+    retry = None
+    pending = lab_act({"action": "native_dispatch_pending"})
+    if pending.get("id"):
+        run = {"slug": "dispatcher", "id": pending["id"]}
+        reconciled = lab_act({"action": "native_dispatch_reconcile", **run})
+        if not reconciled.get("retry"):
+            return reconciled
+        retry = (run, reconciled["retry"])
+    return run_dispatcher_investigation(
+        lab_act, lambda messages, tools: local_agent_completion("dispatcher", messages, 60, tools),
+        read, propose, retry=retry)
+
+
+def wazuh_fetch(url):
+    """(status, JSON body or None) for one HTTPS GET of the native Wazuh analyst; no redirects, 12 s."""
+    if not str(url).startswith("https://"):
+        return 0, None
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Syndex/1.0"})
+    try:
+        with urllib.request.build_opener(NtfyNoRedirect).open(req, timeout=12) as r:
+            data = r.read(2_000_000)
+            try:
+                return r.status, json.loads(data)
+            except ValueError:
+                return r.status, None
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def wazuh_analysis_tick():
+    """Native Wazuh analysis (wazuh.runtime = native): work the queue, then wait for intake to queue more."""
+    from wazuh_native import run_wazuh_analysis
+
+    def read(name, value):
+        return howto(value) if name == "howto" else lab_view(name, value)
+
+    while True:
+        done = run_wazuh_analysis(
+            lab_act, lambda messages, tools: local_agent_completion("wazuh", messages, 600, tools),
+            lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), wazuh_fetch, read,
+            owner=SITE_OWNER, lab=site("wazuh.lab_summary", ""), search_url=site("wazuh.search_url", ""),
+            propose=lambda run_id, fields: repair_shadow_request(fields, native=True, wazuh_run=run_id))
+        if "claimed" in done:   # nothing queued
+            break
+    _wazuh_native_wake.wait(60)
+    _wazuh_native_wake.clear()
+
+
+def wazuh_check_tick():
+    """Native follow-up questions (Investigate on a finding): answer the queue read-only, then wait."""
+    from wazuh_native import run_wazuh_check
+
+    while "claimed" not in run_wazuh_check(
+            lab_act, lambda messages, tools: local_agent_completion("wazuh-investigator", messages, 900, tools),
+            lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), owner=SITE_OWNER):
+        pass
+    _wazuh_check_wake.wait(60)
+    _wazuh_check_wake.clear()
+
+
 def assist_native_reply(job, messages, text):
-    from native_agents import assistant_readonly
+    from native_agents import assistant_approval_chat, assistant_readonly
+
+    approval_mode = job["kind"] == "native_approval"
 
     def step(entry=None):
         state = (assist_native_call(job, "native_assistant_check") if entry is None
@@ -2687,17 +2977,21 @@ def assist_native_reply(job, messages, text):
         if state.get("status") == "canceled":
             raise AssistantCanceled()
         if not state.get("ok"):
-            raise ValueError("The read-only run is no longer active")
+            raise ValueError("The Assistant run is no longer active")
 
     def read(view, slug):
+        if view == "propose_repair" and approval_mode:
+            return repair_shadow_request(slug, native=True, assistant_run=job["run_id"])
+        if view == "host_diagnostics" and approval_mode:
+            return native_host_diagnostics("assistant", job["run_id"], slug)
         query = urllib.parse.urlencode({"view": view, "slug": slug})
         return json.loads(lab_view_reply(query, 8))
 
     history = [{"role": m["role"], "content": m["text"][:3000]}
                for m in messages[:-1] if m["role"] in ("user", "assistant") and not m.get("hidden")][-9:]
     history.append({"role": "user", "content": text})
-    return assistant_readonly(history, lambda msgs, tools: local_agent_completion("assistant", msgs, 45, tools),
-                              read, step)
+    chat = assistant_approval_chat if approval_mode else assistant_readonly
+    return chat(history, lambda msgs, tools: local_agent_completion("assistant", msgs, 45, tools), read, step)
 
 
 def assist_wiki_proposal(job, text):
@@ -2744,6 +3038,8 @@ def assist_wiki_proposal(job, text):
 
 
 def _assist_run(job, cid, text):
+    repair_request = None
+
     def set_(**kw):
         with _alock:
             job.update(kw)
@@ -2756,8 +3052,9 @@ def _assist_run(job, cid, text):
             except FileNotFoundError:
                 return
             if c.get("job") == job["id"]:
-                c["messages"].append({"role": "event", "text": "Read-only turn canceled", "at": _now_iso(),
-                                      "run_id": job["run_id"]})
+                c["messages"].append({"role": "event", "text": "Assistant turn canceled", "at": _now_iso(),
+                                      "run_id": job["run_id"],
+                                      **({"repair_request": repair_request} if repair_request else {})})
                 c.pop("job", None)
                 c.pop("native_run_id", None)
                 chat_save(c)
@@ -2769,7 +3066,7 @@ def _assist_run(job, cid, text):
         proposal = None
         if overview:
             reply, steps = assistant_overview(), []
-        elif job["kind"] == "native":
+        elif job["kind"] in ("native", "native_approval"):
             reply, steps = assist_native_reply(job, c["messages"], text)
         elif job["kind"] == "wiki_edit":
             reply, proposal = assist_wiki_proposal(job, text)
@@ -2795,13 +3092,15 @@ def _assist_run(job, cid, text):
                 return
             if job.get("run_id"):
                 state = assist_native_call(job, "native_assistant_finish")
+                repair_request = state.get("repair_request")
                 if state.get("status") == "canceled":
                     raise AssistantCanceled()
                 if not state.get("ok"):
-                    raise ValueError("The read-only run could not be completed")
+                    raise ValueError("The Assistant run could not be completed")
             c["messages"].append({"role": "assistant", "text": reply, "steps": steps, "ms": int((time.monotonic() - t0) * 1000),
                                   "at": _now_iso(), **({"overview": True} if overview else {}),
                                   **({"proposal": proposal} if proposal else {}),
+                                  **({"repair_request": repair_request} if repair_request else {}),
                                   **({"run_id": job["run_id"]} if job.get("run_id") else {})})
             c.pop("job", None)
             c.pop("native_run_id", None)
@@ -2812,9 +3111,11 @@ def _assist_run(job, cid, text):
         canceled()
     except Exception as e:
         if job.get("run_id"):
-            err = "The read-only Assistant could not complete this turn."
+            err = "The Assistant could not complete this turn."
             try:
-                if assist_native_call(job, "native_assistant_finish", error=True).get("status") == "canceled":
+                state = assist_native_call(job, "native_assistant_finish", error=True)
+                repair_request = state.get("repair_request")
+                if state.get("status") == "canceled":
                     canceled()
                     return
             except (OSError, ValueError):
@@ -2826,7 +3127,8 @@ def _assist_run(job, cid, text):
             with _assistant_mutations:
                 c = chat_load(cid)
                 if c.get("job") == job["id"]:
-                    c["messages"].append({"role": "error", "text": err, "at": _now_iso()})
+                    c["messages"].append({"role": "error", "text": err, "at": _now_iso(),
+                                          **({"repair_request": repair_request} if repair_request else {})})
                     if job.get("run_id"):
                         c["messages"][-1]["run_id"] = job["run_id"]
                     c.pop("job", None)
@@ -2884,7 +3186,7 @@ def _assist_op(me, j):
         with _alock:
             job = _jobs.get(c.get("job"))
         if not job or not job.get("run_id"):
-            return 409, {"error": "No read-only turn is active"}
+            return 409, {"error": "No native Assistant turn is active"}
         state = assist_native_call(job, "native_cancel")
         if state.get("status") != "canceled":
             return 409, {"error": "The turn has already finished"}
@@ -2892,8 +3194,9 @@ def _assist_op(me, j):
             job["status"] = "canceled"
         c.pop("job", None)
         c.pop("native_run_id", None)
-        c["messages"].append({"role": "event", "text": "Read-only turn canceled", "at": _now_iso(),
-                              "run_id": job["run_id"]})
+        c["messages"].append({"role": "event", "text": "Assistant turn canceled", "at": _now_iso(),
+                              "run_id": job["run_id"],
+                              **({"repair_request": state["repair_request"]} if state.get("repair_request") else {})})
         chat_save(c)
         return 200, chat_public(c)
     if op == "delete":
@@ -2928,6 +3231,13 @@ def _assist_op(me, j):
             if not run.get("ok"):
                 return 409, {"error": run.get("error", "The read-only Assistant is unavailable")}
             run_id, kind = run["id"], "wiki_edit" if wiki_page else "native"
+        elif kind == "say" and ASSIST_NATIVE_SAY:
+            run = lab_act({"action": "native_assistant_start", "slug": "assistant", "mode": "say",
+                           "ready": bool(REPAIR_EXEC and SSH_GATE)})
+            if run.get("runtime") != "n8n":
+                if not run.get("ok"):
+                    return 409, {"error": run.get("error", "Native Assistant approval mode is unavailable")}
+                run_id, kind = run["id"], "native_approval"
         c["messages"].append({"role": "user", "text": text, "at": _now_iso()})
         if c.get("title") == "New chat":
             c["title"] = re.sub(r"\s+", " ", text)[:60]
@@ -3422,6 +3732,10 @@ class Handler(SimpleHTTPRequestHandler):
         raw = self.rfile.read(size)
         if len(raw) != size:
             return self.send_json(400, b'{"error":"bad body"}')
+        if kind == "wazuh" and DB_DSN:
+            native = wazuh_native_intake(raw)
+            if native is not None:
+                return self.send_json(*native)
         if not _hook_slots.acquire(blocking=False):
             return self.send_json(503, b'{"error":"busy"}')
         method = self.command
@@ -3849,6 +4163,30 @@ class Handler(SimpleHTTPRequestHandler):
             return self.inbound_hook("matrix")
         return self.send_json(405, b'{"error":"method not allowed"}')
 
+    def worker_repair_claim(self):
+        if not (REPAIR_EXEC and DB_DSN and SCOUT_WORKER_IP and self.client_address[0] == SCOUT_WORKER_IP):
+            return self.send_json(404, b'{"ok":false,"error":"not found"}')
+        self.connection.settimeout(8)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 2048 or self.headers.get_content_type() != "application/json":
+                raise ValueError("invalid native repair claim")
+            raw = self.rfile.read(length)
+            body = json.loads(raw)
+            if len(raw) != length or not isinstance(body, dict):
+                raise ValueError("invalid native repair claim")
+            capability = body.get("capability")
+            if not isinstance(capability, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", capability):
+                raise ValueError("invalid native repair claim")
+            request = {key: body.get(key) for key in ("id", "host", "preview_sha256")}
+            result = lab_act({**request, "action": "native_repair_claim",
+                              "claim_hash": hashlib.sha256(capability.encode()).hexdigest()})
+        except ValueError:
+            return self.send_json(400, b'{"ok":false,"error":"Invalid repair claim"}')
+        except OSError:
+            return self.send_json(503, b'{"ok":false,"error":"Repair claim unavailable"}')
+        return self.send_json(200 if result.get("ok") else 409, json.dumps(result).encode())
+
     def do_POST(self):
         if self.path == "/login":
             return self.do_login()
@@ -3858,6 +4196,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.worker_health()
         if self.path == "/internal/scout-watch":
             return self.worker_scout_watch()
+        if self.path == "/internal/repair-claim":
+            return self.worker_repair_claim()
         if self.path == "/internal/labagent-action":
             return self.worker_lab()
         if self.path == "/hooks/wazuh-alert":
@@ -3966,10 +4306,29 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"View-only account: ask an admin to do this"}')
         if a in WORKER_ONLY:
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
-        if isinstance(a, str) and a.startswith(WORKER_ONLY_PREFIX):
-            return self.send_json(403, b'{"ok":false,"error":"Only the CMDB worker writes patch records"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
+        if self.path == "/api/lab/action" and a in ("native_repair_shadow_request", "native_repair_shadow_cancel",
+                                                    "native_repair_submit", "native_repair_status", "native_repair_cancel",
+                                                    "native_repair_close"):
+            if me.startswith("token:") or self.headers.get_content_type() != "application/json":
+                return self.send_json(403, b'{"ok":false,"error":"A signed-in admin must submit a JSON request"}')
+            native = a == "native_repair_submit"
+            submitting = a == "native_repair_shadow_request" or native
+            if not DB_DSN or (submitting and not (SSH_GATE and (REPAIR_EXEC if native else REPAIR_SHADOW))):
+                return self.send_json(404, b'{"ok":false,"error":"Repair submissions are disabled"}')
+            if submitting:
+                try:
+                    result = repair_shadow_request(j, native=True) if native else repair_shadow_request(j)
+                except (ValueError, OSError):
+                    return self.send_json(503, b'{"ok":false,"error":"Repair preview is unavailable"}')
+                if result.get("ok"):
+                    invalidate(self.path, a)
+                return self.send_json(200 if result.get("ok") else 422, json.dumps(result).encode())
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", str(j.get("id", ""))):
+                return self.send_json(400, b'{"ok":false,"error":"Invalid repair ID"}')
+        elif isinstance(a, str) and a.startswith(WORKER_ONLY_PREFIX):
+            return self.send_json(403, b'{"ok":false,"error":"Only workers can use this action"}')
         cancel_run = self.path == "/api/lab/action" and a == "cancel_run"
         if cancel_run:
             if me.startswith("token:"):
@@ -3981,6 +4340,13 @@ class Handler(SimpleHTTPRequestHandler):
             j = {"slug": slug, "id": execution}
             raw = json.dumps(j).encode()
         try:
+            if self.path == "/api/lab/action" and a == "kuma_approve" and REPAIR_EXEC and DB_DSN and SSH_GATE \
+                    and self.headers.get_content_type() == "application/json" \
+                    and re.fullmatch(r"[1-9][0-9]{0,8}", str(j.get("command_id", ""))):
+                result = approve_native_repair(j["command_id"], me)
+                if result is not None:
+                    invalidate(self.path, a)
+                    return self.send_json(200, json.dumps(result).encode())
             if isinstance(j, dict) and isinstance(j.get("by"), str):   # who did it: the signed-in account, not what the page says
                 j["by"] = me
                 raw = json.dumps(j).encode()
@@ -3991,6 +4357,14 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     path = "labagent-cancel"
             elif self.path == "/api/lab/action" and a == "scout_run":
+                if DB_DSN:
+                    scout = run_scout_nightly(manual=True)
+                    if scout.get("runtime") != "n8n":
+                        if scout.get("start") is not True:
+                            scout = {"ok": False, "error": scout.get("error") or scout.get("why")
+                                     or "Native Scout could not start"}
+                        invalidate(self.path, a)
+                        return self.send_json(200, json.dumps(scout).encode())
                 path, raw = "syndex-scout", b"{}"   # "Run now": the Scout's webhook starts a run (it refuses if one is going)
             out = lab_action_reply(raw) if path == "labagent-action" else \
                 wazuh_action_reply(raw) if path == "wazuh-agent-action" else n8n(path, "POST", raw, hdr)
@@ -4046,6 +4420,120 @@ def local_overseer_health():
     return checks
 
 
+def assistant_shadow(payload, complete):
+    """Replay approval-mode chat with supplied evidence and an in-memory proposal sink."""
+    from native_agents import assistant_approval_chat
+    from repair_templates import build_repair_preview, repair_target_allowed
+
+    text = payload["text"]
+    if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+        raise ValueError("Invalid Assistant prompt")
+    history = [{"role": row["role"], "content": row["text"][:3000]}
+               for row in payload.get("history", [])[-9:] if row["role"] in ("user", "assistant")]
+    evidence = {}
+    for row in payload.get("evidence", []):
+        key = (row["view"], json.dumps(row["value"], sort_keys=True))
+        if key in evidence:
+            raise ValueError("Duplicate captured tool evidence")
+        evidence[key] = row["result"]
+    legacy = {(row["host"], row["command"]) for row in payload["legacy_proposals"]}
+    native = set()
+    misses = 0
+
+    def view(target, value):
+        nonlocal misses
+        if target == "propose_repair":
+            plan = build_repair_preview(value, site("site.networks", []), site("ssh.protected_hosts", []))
+            if not plan or plan["host"] in site("ssh.root_hosts", {}) or not repair_target_allowed(
+                site("ssh.native_repair_targets", {}), plan["host"], plan["template"]
+            ):
+                return {"error": "Standard repair is outside policy"}
+            if native:
+                return {"error": "This Assistant turn already proposed a repair"}
+            native.add((plan["host"], plan["command"]))
+            return {"ok": True, "status": "pending", "id": 1}
+        key = (target, json.dumps(value, sort_keys=True))
+        if key not in evidence:
+            misses += 1
+            return {"error": "This read was not retained in the legacy execution"}
+        return evidence[key]
+
+    _, steps = assistant_approval_chat(
+        [*history, {"role": "user", "content": text}], complete, view, lambda *_: None,
+    )
+    return {"tool_calls": len(steps), "missing_tool_evidence": misses,
+            "native_proposals": len(native), "legacy_proposals": len(legacy),
+            "exact_plan_matches": len(native & legacy), "decision_agreement": bool(native) == bool(legacy)}
+
+
+def assistant_shadow_cli(args):
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="server.py assistant-shadow")
+    parser.parse_args(args)
+    try:
+        report = assistant_shadow(json.load(sys.stdin), lambda messages, tools: local_agent_completion(
+            "assistant", messages, 45, tools))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        print("Assistant shadow could not use the saved evidence or model response.", file=sys.stderr)
+        return 2
+    print(json.dumps(report))
+    return int(report["missing_tool_evidence"] > 0 or report["exact_plan_matches"] != max(
+        report["native_proposals"], report["legacy_proposals"]))
+
+
+def scout_shadow_cli(args):
+    import argparse
+    from scout_nightly import (
+        legacy_nightly_evidence, legacy_polish_evidence, nightly_shadow_report,
+        polish_nightly, polish_shadow_report,
+    )
+
+    parser = argparse.ArgumentParser(prog="server.py scout-shadow")
+    parser.add_argument("--legacy-stdin", action="store_true", help="compare with a private n8n export on stdin")
+    parser.add_argument("--polish-only", action="store_true", help="compare proposals from the saved worklist")
+    options = parser.parse_args(args)
+    if options.polish_only and not options.legacy_stdin:
+        parser.error("--polish-only requires --legacy-stdin")
+    if not DB_DSN or (not options.polish_only and not SSH_GATE):
+        parser.error("Scout shadow requires the Syndex database and a jumphost gate for acquisition")
+    try:
+        baseline = None
+        if options.legacy_stdin:
+            execution = json.load(sys.stdin)
+            if options.polish_only:
+                worklist, max_steps, legacy_ops = legacy_polish_evidence(execution)
+            else:
+                baseline = legacy_nightly_evidence(execution)
+                if baseline is None or len(baseline[0]) != len(baseline[1]):
+                    raise ValueError("Missing complete legacy execution stages")
+        plan = lab_act({"action": "native_scout_shadow_plan"})
+        if plan.get("error"):
+            print(json.dumps({"error": plan["error"]}), file=sys.stderr)
+            return 1
+        if options.polish_only:
+            started = time.monotonic()
+            native_ops, _ = polish_nightly(
+                worklist, max_steps,
+                lambda messages, tools: local_agent_completion("scout", messages, 60, tools),
+                lab_view, lambda *_: None,
+            )
+            result = polish_shadow_report(native_ops, legacy_ops)
+            result["polish_ms"] = round((time.monotonic() - started) * 1000)
+            print(json.dumps(result))
+            return 0
+        plan["exec_id"] = "scout-shadow:" + secrets.token_hex(8)
+        started = time.monotonic()
+        observed = scout_nightly_evidence(plan)
+        report = nightly_shadow_report(observed, baseline)
+        report["acquisition_ms"] = round((time.monotonic() - started) * 1000)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        print("Scout shadow evidence could not be collected or compared.", file=sys.stderr)
+        return 1
+    print(json.dumps(report))
+    return int(baseline is not None and not (report["legacy_evidence_complete"] and report["legacy_parser_match"]))
+
+
 def wiki_shadow_cli(args):
     import argparse
     from native_agents import run_wiki_native, run_wiki_shadow
@@ -4088,6 +4576,10 @@ def wiki_shadow_cli(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["assistant-shadow"]:
+        sys.exit(assistant_shadow_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["scout-shadow"]:
+        sys.exit(scout_shadow_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["wiki-shadow"]:
         sys.exit(wiki_shadow_cli(sys.argv[2:]))
     load_operator_snapshot()
@@ -4108,7 +4600,7 @@ if __name__ == "__main__":
     load_status_snapshot()
     threading.Thread(target=status_poll, daemon=True, name="public-status").start()
     threading.Thread(target=ntfy_poll, daemon=True, name="ntfy-inbox").start()
-    if os.environ.get("SYNDEX_NATIVE_AGENTS") == "1":
+    if NATIVE_AGENTS:
         if not DB_DSN:
             raise SystemExit("Native agents require SYNDEX_DB_DSN")
         from native_agents import run_agent_loop, run_overseer, run_status, run_wiki_native
@@ -4121,4 +4613,14 @@ if __name__ == "__main__":
         }
         for name, run in native_workers.items():
             threading.Thread(target=run_agent_loop, args=(name, run), daemon=True, name=f"native-{name}").start()
+        threading.Thread(target=run_agent_loop, args=("scout", run_scout_nightly, 60),
+                         daemon=True, name="native-scout").start()
+        if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and SSH_GATE and REPAIR_EXEC:
+            threading.Thread(target=run_agent_loop, args=("dispatcher", dispatcher_investigation_tick, 15),
+                             daemon=True, name="native-dispatcher").start()
+        if os.environ.get("SYNDEX_NATIVE_WAZUH") == "1":   # the SQL switch wazuh.runtime decides who analyses
+            threading.Thread(target=run_agent_loop, args=("wazuh", wazuh_analysis_tick, 1),
+                             daemon=True, name="native-wazuh").start()
+            threading.Thread(target=run_agent_loop, args=("wazuh-check", wazuh_check_tick, 1),
+                             daemon=True, name="native-wazuh-check").start()
     httpd.serve_forever()

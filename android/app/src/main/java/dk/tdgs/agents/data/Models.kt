@@ -54,13 +54,14 @@ data class Approval(
     val snoozeLabel: String? = null,
     /** Late run of a saved plan (hub late_plans): "running" | "failed" | null, and the failed run's output. */
     val lateStatus: String? = null, val lateOutput: String? = null,
+    val dryRun: Boolean = false, val nativeRepair: Boolean = false,
 ) {
     val planSummary get() = reason?.takeIf { it.startsWith("Repair plan\n") }?.removePrefix("Repair plan\n")
 
     val wazuhFindingId get() = service?.let { WazuhGroup.find(it)?.groupValues?.get(1) }.takeIf { agent == "wazuh" }
 
     /** Repair plans that re-check their own preconditions have no deadline (same rule as the web page). */
-    val noDeadline get() = saved || (planSummary != null && (agent == "wazuh" || "PLAN_STALE" in command))
+    val noDeadline get() = !dryRun && !nativeRepair && (saved || (planSummary != null && (agent == "wazuh" || "PLAN_STALE" in command)))
 
     fun expiresAt(timeoutMin: Int) = if (noDeadline) null else requestedAt?.let { it + timeoutMin * 60_000L }
     companion object {
@@ -70,6 +71,8 @@ data class Approval(
             o.optString("id"), o.str("agent") ?: "kuma", o.str("host") ?: "?", o.str("service"), o.optString("command"),
             o.str("reason"), parseTime(o.str("requested_at")), o.str("exec_id"), o.str("target"), o.optBoolean("saved"),
             o.optJSONObject("snooze")?.let { it.str("label") ?: "target" }, o.str("late_status"), o.str("late_output"),
+            o.optString("class") == "repair_shadow",
+            o.optString("class") == "repair_native",
         )
     }
 }

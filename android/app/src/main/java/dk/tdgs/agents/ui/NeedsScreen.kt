@@ -167,7 +167,11 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                     hide()
                     if (a.saved) vm.act({ r -> okOr(r, "Running the saved plan - the result shows here in a few minutes") }, onFail = unhide,
                         body = arrayOf("action" to "kuma_run_late", "command_id" to a.id))
-                    else vm.act({ "Approved - the agent runs it within 15 s" }, onFail = unhide,
+                    else vm.act({ r -> okOr(r, when {
+                        a.dryRun -> "Dry run confirmed"
+                        a.nativeRepair -> "Native repair approved"
+                        else -> "Approved - the agent runs it within 15 s"
+                    }) }, onFail = unhide,
                         body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to ""))
                 },
                 onDeny = {
@@ -522,7 +526,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
                 a.noDeadline -> Tag("no deadline")
             }
         }
-        Text(if (a.saved) "Saved plan for ${a.host}" else if (a.planSummary != null) "Repair plan for ${a.host}" else "Command for ${a.host}",
+        Text(if (a.dryRun) "Repair dry run for ${a.host}" else if (a.saved) "Saved plan for ${a.host}" else if (a.planSummary != null) "Repair plan for ${a.host}" else "Command for ${a.host}",
             style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
         if (a.service != null) Row(Modifier.padding(top = Space.xs)) { Tag(a.service) }
         a.planSummary?.let { summary ->
@@ -540,7 +544,11 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
             if (!lateBusy) Button(onClick = onApprove, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
-                Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text("Approve & run")
+                Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
+                    a.dryRun -> "Confirm dry run"
+                    a.nativeRepair -> "Approve native repair"
+                    else -> "Approve & run"
+                })
             }
             Button(onClick = onDeny, colors = ButtonDefaults.buttonColors(containerColor = h.crit, contentColor = onColor(h.crit)),
                 modifier = Modifier.weight(1f).height(52.dp)) {

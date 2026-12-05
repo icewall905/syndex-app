@@ -288,6 +288,15 @@ BEGIN
     UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL WHERE monitor = mon AND ack_note LIKE 'muted:%';
     GET DIAGNOSTICS n = ROW_COUNT;
   ELSIF act IN ('approve', 'deny') THEN
+    IF EXISTS (SELECT 1 FROM kuma_command WHERE id = (a->>'command_id')::int AND class = 'repair_native') THEN
+      IF act = 'deny' THEN
+        RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', a->>'command_id'));
+      END IF;
+      RETURN jsonb_build_object('ok', false, 'error', 'Native repairs require an approval through the configured hub');
+    END IF;
+    IF EXISTS (SELECT 1 FROM kuma_command WHERE id = (a->>'command_id')::int AND class = 'repair_shadow') THEN
+      RETURN kuma_repair_shadow_decide((a->>'command_id')::int, act, a->>'note');
+    END IF;
     native_decision := lab_overseer_decide((a->>'command_id')::int, act, a->>'note');
     IF native_decision IS NOT NULL THEN RETURN native_decision; END IF;
     UPDATE kuma_command SET status = CASE act WHEN 'approve' THEN 'approved' ELSE 'denied' END, decided_at = now(),
@@ -396,6 +405,20 @@ ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_status text;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_at timestamptz;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_output text;
+CREATE TABLE IF NOT EXISTS kuma_repair_shadow (
+  command_id int PRIMARY KEY REFERENCES kuma_command (id) ON DELETE CASCADE,
+  template text NOT NULL,
+  preview_sha256 text NOT NULL CHECK (preview_sha256 ~ '^[0-9a-f]{64}$')
+);
+CREATE TABLE IF NOT EXISTS kuma_repair_native (
+  command_id int PRIMARY KEY REFERENCES kuma_command (id) ON DELETE CASCADE,
+  template text NOT NULL,
+  restart_id text NOT NULL,
+  fingerprint text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
+  claim_hash text CHECK (claim_hash ~ '^[0-9a-f]{64}$'),
+  approved_by text,
+  finished_at timestamptz
+);
 CREATE INDEX IF NOT EXISTS kuma_command_exec ON kuma_command (exec_id);
 CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE status = 'pending';
 
@@ -472,7 +495,7 @@ CREATE OR REPLACE FUNCTION kuma_hard_deny(c text) RETURNS boolean LANGUAGE sql I
     OR coalesce(c, '') ~* '\mrm[[:space:]]+(-[a-z]*[[:space:]]+)*-[a-z]*r[a-z]*[[:space:]]+(-[a-z]+[[:space:]]+)*/(\*)?([[:space:];&|]|$)'
     OR coalesce(c, '') ~* '\mdd[[:space:]][^;&|]*of=/dev/'
     OR coalesce(c, '') ~* '(^|[;&|(`\n][[:space:]]*|\msudo[[:space:]]+)(fdisk|sfdisk|parted)[[:space:]]+[^-[:space:]]'
-    OR coalesce(c, '') ~* '(/etc/(g?shadow|sudoers)|id_rsa|id_ed25519)';
+    OR coalesce(c, '') ~* '(/etc/(g?shadow|sudoers)|id_rsa|id_ed25519|\mapi[-_]?keys?\M)';
 $$;
 
 -- A word that changes things; a read-only rule never covers a command line that has one (CHANGING in n8n/wazuh_guard.js).
@@ -923,6 +946,9 @@ BEGIN
   WHERE id = cid AND status = 'pending'
     AND requested_at < now() - make_interval(mins => (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'));
   SELECT * INTO c FROM kuma_command WHERE id = cid;
+  IF c.class IN ('repair_shadow', 'repair_native') THEN
+    RETURN jsonb_build_object('status', 'blocked', 'note', 'Syndex manages this approval directly');
+  END IF;
   pol := split_part(c.note, ' ', 2);
   -- an exact-command permission removed before the agent picked the approval up
   IF c.status = 'approved' AND c.claimed_at IS NULL AND pol = 'allowlist' AND NOT EXISTS (
@@ -952,6 +978,62 @@ BEGIN
   RETURN jsonb_build_object('status', reply_status, 'note', coalesce(c.note, ''), 'command', c.command, 'host', c.host);
 END $$;
 
+-- A dry-run approval uses an isolated class and never becomes a late repair.
+CREATE OR REPLACE FUNCTION kuma_repair_shadow_request(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE plan_host text := a->>'host'; command_text text := a->>'command'; template_name text := a->>'template';
+  digest text := a->>'preview_sha256'; kind text; gate jsonb; cid int;
+BEGIN
+  kind := coalesce(kuma_start_template(plan_host, command_text), kuma_restart_template(plan_host, command_text));
+  IF kind IS NULL OR coalesce(template_name, '') !~ '^(container_start|unit_start|unit_start_inactive|container_restart|unit_restart):[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127}$'
+     OR (CASE split_part(template_name, ':', 1) WHEN 'unit_start_inactive' THEN 'unit_start'
+          ELSE split_part(template_name, ':', 1) END) <> kind
+     OR digest IS DISTINCT FROM encode(sha256(convert_to(plan_host || E'\n' || template_name || E'\n' || command_text, 'UTF8')), 'hex') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Repair dry run failed template or checksum validation');
+  END IF;
+  gate := kuma_gate(jsonb_build_object('agent', 'repair-shadow', 'class', 'repair_shadow',
+    'host', plan_host, 'command', command_text, 'service', template_name, 'reason', a->>'reason'));
+  cid := (gate->>'id')::int;
+  INSERT INTO kuma_repair_shadow (command_id, template, preview_sha256) VALUES (cid, template_name, digest);
+  RETURN gate || jsonb_build_object('ok', gate->>'status' = 'pending', 'shadow', true,
+    'error', CASE WHEN gate->>'status' <> 'pending' THEN 'Repair approvals are disabled' END);
+END $$;
+
+CREATE OR REPLACE FUNCTION kuma_repair_shadow_decide(cid int, decision text, detail text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE plan kuma_command; proof kuma_repair_shadow; next_status text;
+BEGIN
+  SELECT c.* INTO plan
+    FROM kuma_repair_shadow s JOIN kuma_command c ON c.id = s.command_id
+    WHERE s.command_id = cid AND c.class = 'repair_shadow' FOR UPDATE OF c;
+  IF NOT FOUND OR plan.status <> 'pending' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Repair dry run is no longer pending');
+  END IF;
+  SELECT * INTO STRICT proof FROM kuma_repair_shadow WHERE command_id = cid;
+  IF plan.requested_at + make_interval(mins => coalesce(
+      (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) <= now() THEN
+    next_status := 'expired';
+  ELSIF decision = 'cancel' THEN
+    next_status := 'canceled';
+  ELSIF decision = 'deny' THEN
+    next_status := 'denied';
+  ELSIF decision = 'approve' AND plan.service = proof.template AND proof.preview_sha256 = encode(sha256(convert_to(
+      plan.host || E'\n' || proof.template || E'\n' || plan.command, 'UTF8')), 'hex')
+     AND coalesce(kuma_start_template(plan.host, plan.command), kuma_restart_template(plan.host, plan.command)) IS NOT NULL THEN
+    next_status := 'approved';
+  ELSE
+    next_status := 'blocked';
+  END IF;
+  UPDATE kuma_command SET status = next_status, decided_at = now(),
+    claimed_at = CASE WHEN next_status = 'approved' THEN now() END,
+    note = CASE next_status WHEN 'approved' THEN 'Dry run verified against the approved script'
+      WHEN 'expired' THEN 'Dry run approval expired'
+      WHEN 'blocked' THEN 'Dry run no longer matches policy or the reviewed script'
+      ELSE lab_left(detail, 1000) END
+    WHERE id = cid;
+  RETURN jsonb_build_object('ok', next_status IN ('approved', 'denied', 'canceled'), 'shadow', true, 'status', next_status,
+    'error', CASE WHEN next_status = 'expired' THEN 'Repair dry run expired'
+                  WHEN next_status = 'blocked' THEN 'Repair dry run no longer matches policy' END);
+END $$;
+
 -- ---------------------------------------------------------------- expired plans, run later from the Inbox
 -- The agent stops waiting after approval_timeout_minutes, but a repair plan that re-checks its own preconditions
 -- stays in Approvals (kuma_pending_plans, saved = true) until it is answered or its problem is gone.
@@ -965,9 +1047,15 @@ $$;
 
 -- Approvals feed (web + phone): live requests plus saved repair plans nobody has answered yet. No deadline on the saved ones.
 CREATE OR REPLACE FUNCTION kuma_pending_plans() RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT coalesce(jsonb_agg(to_jsonb(c) - 'late_output' || jsonb_build_object('snooze', kuma_snooze_target(c), 'saved', c.status = 'expired') ORDER BY c.id), '[]')
+  SELECT coalesce(jsonb_agg(to_jsonb(c) - 'late_output' || jsonb_build_object(
+    'snooze', CASE WHEN c.class NOT IN ('repair_shadow', 'repair_native') THEN kuma_snooze_target(c) END, 'saved', c.status = 'expired') ORDER BY c.id), '[]')
   FROM kuma_command c
-  WHERE c.status = 'pending' OR (c.status = 'expired' AND c.late_status IS NULL AND kuma_saved_plan_current(c));
+  WHERE (c.status = 'pending' AND (c.class NOT IN ('repair_shadow', 'repair_native') OR (
+    (EXISTS (SELECT 1 FROM kuma_repair_shadow WHERE command_id = c.id)
+     OR EXISTS (SELECT 1 FROM kuma_repair_native WHERE command_id = c.id)) AND
+    c.requested_at + make_interval(mins => coalesce(
+      (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) > now())))
+  OR (c.status = 'expired' AND c.late_status IS NULL AND kuma_saved_plan_current(c));
 $$;
 
 -- labagent-hub stores what a late run printed. ok: a line starting with PLAN_OK, no nonzero exit code, not rejected.

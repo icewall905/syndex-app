@@ -64,6 +64,7 @@ instances = [
 [network]
 recovery_check = ""                      # optional typed router probe ID, e.g. server:198.51.100.1#gateway
 router = "198.51.100.1"                  # topology reads DHCP leases / ARP here (empty = skip)
+# scout_overlay = ["192.0.2.0/24"]       # required for native nightly Scout; use [] on LAN-only sites
 router_aliases = ["192.0.2.1"]           # other addresses of that router (topology blast radius starts from the router)
 other_routers = ["192.0.2.115"]          # other sites' routers; a CMDB merge of one with the router is flagged
 
@@ -93,6 +94,12 @@ pbs_namespaces = ["example-cluster"]                 # PBS namespaces backup che
 root_hosts = { "192.0.2.52" = "Home Assistant SSH add-on", "198.51.100.11" = "Home Assistant SSH add-on", "198.51.100.1" = "router", "192.0.2.55" = "TrueNAS (users belong to its middleware)", "192.0.2.108" = "authentik (agent has a read-only sudo allowlist)", "198.51.100.193" = "authentik (agent has a read-only sudo allowlist)" }
 # hosts automatic repair templates never touch (hypervisors, jumphost, proxy, n8n, database, router ...)
 protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0.2.41", "192.0.2.55", "192.0.2.60", "192.0.2.81", "192.0.2.150", "198.51.100.1", "198.51.100.16"]
+# Explicit host and workload allowlist for manually approved native repairs. Empty by default.
+native_repair_targets = {}
+# native_repair_targets = { "192.0.2.23" = ["unit_start:sample-worker.service"] }
+# Direct hub address over the private network and an independently verified target host key file on the jumphost.
+# native_repair_claim_url = "http://192.0.2.164:9457/internal/repair-claim"
+# native_repair_known_hosts = "/etc/syndex-repair-known-hosts"
 # tools/agent_account.sh: hosts that get the agent login account
 agent_hosts = [
   "192.0.2.6", "192.0.2.7", "192.0.2.9", "192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.16", "192.0.2.17",
@@ -111,6 +118,8 @@ fallback = "direct-example"
 manager = "192.0.2.41"                   # Wazuh manager address: firewall blocks of agent traffic to it (port 1514) get a clear label
 oom_repair_hosts = ["192.0.2.7"]         # agents (Proxmox nodes) whose container OOM kills may get a prepared memory repair
 dashboard_url = "https://secboard.example.net"   # links in Wazuh notifications (empty = none)
+lab_summary = "Proxmox guests on 192.0.2.0/24, firewall 198.51.100.1, Wazuh manager 192.0.2.41"   # native analyst prompt
+search_url = "https://search.example.net"   # SearXNG for the native analyst's web_search and CVE research (empty = none)
 
 [status]
 apex_labels = { "example.edu" = "examplehome" }  # status page component name for a bare site.domains name (no subdomain)

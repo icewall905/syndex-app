@@ -37,7 +37,7 @@ HOST = J(r"^[A-Za-z0-9._:-]{1,253}$")
 CMDPOS = r"(?:^|[;&|(`]\s*|\bsudo\s+(?:-\S+\s+)*|\bnohup\s+|\btimeout\s+\S+\s+)"
 POWER = J(CMDPOS + r"(?:\S*/)?(?:reboot|shutdown|poweroff|halt|init\s+[06])(?![\w.-])|\bsystemctl\s+(?:[^\s;&|]+\s+)*(?:reboot|poweroff|halt|kexec)\b", I)
 DISK = J(CMDPOS + r"(?:\S*/)?(?:mkfs(?:\.\w+)?|wipefs)(?![\w-])|" + CMDPOS + r"(?:\S*/)?(?:fdisk|sfdisk|parted)\s+(?!-l\b)\S|\brm\s+-[a-z]*r[a-z]*\s+\/(\s|$)", I)
-SECRET = J(r"(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private)", I)
+SECRET = J(r"(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private|\bapi[-_]?keys?\b)", I)
 PUBLIC_CERT = J(r"\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])")
 
 SIMPLE = set("""ps top free df du uptime w who whoami last lastb lastlog id hostname uname dmesg ss netstat cat tail head
@@ -626,16 +626,18 @@ def dangerous(command):
     """the reasons lab-ssh-guard's safety filter flags a command for (empty list = it would run straight away)"""
     command = clean_command(command)
     reasons = []
-    if t(r"rm\s+.*-[rR]", command) or t(r"rm\s+.*--recursive", command):
-        m = J(r"rm\s+(-[rRfF]+\s+)+(.+)", I).search(command)
-        for target in ([] if not m else [re.sub(r"[\"']", "", a) for a in J(r"\s+").split(m.group(2)) if not a.startswith("-")]):
+    for deletion in J(r"\brm[ \t]+((?:(?:--[a-zA-Z-]*|-[a-zA-Z]+)[ \t]+)+)([^;&|\n]+)").finditer(command):
+        flags = deletion[1].split()
+        if not any(flag == "--recursive" or t(r"^-[a-zA-Z]*[rR]", flag) for flag in flags):
+            continue
+        for target in [re.sub(r"[\"']", "", word) for word in deletion[2].split() if not word.startswith("-")]:
             if target in ("/", "/*"):
                 reasons.append("Recursive delete on root filesystem")
             elif target in ("*", "./*"):
                 pass
             elif _critical(target):
                 reasons.append(f"Recursive delete on critical path: {target}")
-        if "--no-preserve-root" in command:
+        if "--no-preserve-root" in flags:
             reasons.append("Use of --no-preserve-root flag")
     reasons += [why for rx, why in DANGER if rx.search(command)]
     return reasons

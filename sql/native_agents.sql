@@ -2,7 +2,25 @@
 CREATE SEQUENCE IF NOT EXISTS lab_native_run_seq MINVALUE 8000000000000000 MAXVALUE 9007199254740991;
 
 CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE WHEN s = 'assistant' THEN '{
+  SELECT CASE WHEN s = 'dispatcher' THEN '{
+    "nodes":[{"name":"Collect evidence","type":"postgres","x":0,"y":0},
+             {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},
+             {"name":"Await repair review","type":"postgres","x":480,"y":0},
+             {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0}],
+    "edges":[["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
+             ["Await repair review","Investigate retry","main"],["Investigate retry","Await repair review","main"]]
+  }'::jsonb WHEN s = 'scout' THEN '{
+    "nodes":[{"name":"Collect inventory evidence","type":"ssh","x":0,"y":0},
+             {"name":"Polish inventory","type":"lmChatOpenAi","x":240,"y":0}],
+    "edges":[["Collect inventory evidence","Polish inventory","main"]]
+  }'::jsonb WHEN s = 'assistant_approval' THEN '{
+    "nodes":[{"name":"Answer question","type":"lmChatOpenAi","x":0,"y":0},
+             {"name":"Read Syndex data","type":"postgres","x":240,"y":0},
+             {"name":"Queue repair proposal","type":"postgres","x":240,"y":120},
+             {"name":"Check host","type":"ssh","x":240,"y":240}],
+    "edges":[["Answer question","Read Syndex data","main"],["Answer question","Queue repair proposal","main"],
+             ["Answer question","Check host","main"]]
+  }'::jsonb WHEN s = 'assistant' THEN '{
     "nodes":[{"name":"Answer question","type":"lmChatOpenAi","x":0,"y":0},
              {"name":"Read Syndex data","type":"postgres","x":240,"y":0}],
     "edges":[["Answer question","Read Syndex data","main"]]
@@ -11,6 +29,27 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
              {"name":"Review page","type":"lmChatOpenAi","x":230,"y":0},
              {"name":"Record verdict","type":"postgres","x":460,"y":0}],
     "edges":[["Select Wiki pages","Review page","main"],["Review page","Record verdict","main"]]
+  }'::jsonb WHEN s = 'wazuh' THEN '{
+    "nodes":[{"name":"Build prompt","type":"postgres","x":0,"y":0},
+             {"name":"CVE research","type":"httpRequest","x":240,"y":-120},
+             {"name":"Analyze alert","type":"lmChatOpenAi","x":480,"y":0},
+             {"name":"Check host","type":"ssh","x":720,"y":-120},
+             {"name":"Search web","type":"httpRequest","x":720,"y":0},
+             {"name":"Read Syndex data","type":"postgres","x":720,"y":120},
+             {"name":"Queue repair proposal","type":"postgres","x":960,"y":-120},
+             {"name":"Store verdict","type":"postgres","x":1200,"y":0}],
+    "edges":[["Build prompt","CVE research","main"],["Build prompt","Analyze alert","main"],
+             ["CVE research","Analyze alert","main"],["Analyze alert","Check host","main"],
+             ["Analyze alert","Search web","main"],["Analyze alert","Read Syndex data","main"],
+             ["Analyze alert","Queue repair proposal","main"],["Queue repair proposal","Store verdict","main"],
+             ["Analyze alert","Store verdict","main"]]
+  }'::jsonb WHEN s = 'wazuh-check' THEN '{
+    "nodes":[{"name":"Build check prompt","type":"postgres","x":0,"y":0},
+             {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},
+             {"name":"Check host","type":"ssh","x":480,"y":-120},
+             {"name":"Store check","type":"postgres","x":480,"y":0}],
+    "edges":[["Build check prompt","Investigate","main"],["Investigate","Check host","main"],
+             ["Investigate","Store check","main"]]
   }'::jsonb WHEN s = 'overseer' THEN '{
     "nodes":[{"name":"Claim case","type":"postgres","x":0,"y":0},
              {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},

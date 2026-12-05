@@ -99,10 +99,10 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 | # | item | depends on | risk | notes |
 |---|---|---|---|---|
 | 1 | Worker routes `/internal/labagent-view` and `/internal/labagent-action` (built; OPERATIONS "Worker transport"); repoint `discover`, `sweep`, `patch_agent`, topology timer | — | low | switch = worker env (`SYNDEX_LAB_HUB`); rollback = unset it. No LLM, no SSH. `tools/health.py` (workstation) moves later |
-| 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP (built: `wazuh_stats_reply` / `wazuh_action_reply`, needs `syndex_core` definer wrappers on a restricted hub role) | — | low | LLM follow-ups (`WAZUH_LLM_ACTIONS`: investigate, reanalyze, take_action, prepare_repair, approve_saved_plan, bulk) keep posting to the webhook until item 9; rollback = redeploy the previous hub |
+| 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP (built: `wazuh_stats_reply` / `wazuh_action_reply`, needs `syndex_core` definer wrappers on a restricted hub role) | — | low | LLM follow-ups (`WAZUH_LLM_ACTIONS`: investigate, reanalyze, take_action, prepare_repair, approve_saved_plan) keep posting to the webhook until `wazuh.runtime = native` (item 9); bulk goes to SQL; rollback = redeploy the previous hub |
 | 3 | Read-only SSH executor + guard port, design (a) (built: `hub/ssh_guard.py`, `ssh_check`, `tools/ssh_gate.py`; OPERATIONS "Native SSH executor"; no agent uses it until 6-10) | — | high | shadow: replay the guard audit log through both guards, zero differences |
 | 4 | Native safety judge (built: `safety_judge` / `judge_verdict` in the hub, used by `ssh_check`; gate checks judged commands with the lab-ssh-guard filter; the `change` kind waits for item 5) | 3 | medium | shadow verdicts on logged blocked commands |
-| 5 | Change executor (`lab-ssh-guard`) + `templatePlan` port | 3, 4 | high | plan-text parity vectors; auto-approval stays off for the first week of native plans |
+| 5 | Change executor (`lab-ssh-guard`) + `templatePlan` port | 3, 4 | high | live dry run and one synthetic systemd start verified; execution disabled after each pilot; regular repairs retain their existing path |
 | 6 | Scout nightly + Run now | 3 | medium | port the **live** graph; switch `scout.runtime`; Run now goes to a hub action |
 | 7 | Assistant say mode | 3, 5 | medium | make native the only mode; `ssh_change` creates plans only; remove the webhook call |
 | 8 | Dispatcher | 3, 4, 5 | high | native claim replaces the collector queue; retry agent and plan request included |
@@ -124,12 +124,242 @@ blast radius, with one agent in shadow at a time.
   `node n8n/wazuh_guard_test.js`. `tools/judge_shadow.py` replays `kuma_judge_log` through the native judge (live only).
   First replay (42 logged decisions): where both judges answered (16), 15 agree and the native one was stricter
   once. The judge model times out often at 45 s (n8n 20 of 42, native 15 of 42), and a timeout is a deny.
-- **Next: item 5**, the change executor. It needs approvals (`kuma_gate` / `kuma_poll` rows, phone approval), the
-  judge's `change` kind (`safety_judge("change", ..., command_id=...)` exists), the repair-plan wrapper (no outer
-  `sudo sh`, sudo shim for root hosts), `force_approval`, and a gate mode for approved commands. Until then
-  `ssh_check` answers BLOCKED for approved fix runs, and for judged commands the safety filter flags.
-- **Known gaps carried over unchanged (both guards agree):** the secrets rule does not match API-key files such as
-  `~/.n8n-api-key`; the safety filter misses `rm -fr` (flags in that order). Fix them in both places with a vector.
+- **Item 5, tested locally:** `hub/repair_templates.py` builds deterministic Docker and systemd start/restart plans.
+  `tools/repair_templates_test.py` compares plan text with legacy JavaScript and checks shell syntax.
+  The rollback-only PostgreSQL test checks that production policy recognizes each script, rejects additional
+  content, and releases a manually approved script only once. It also checks denial and expiry.
+  Native previews use the configured networks and protected hosts, and apply the stricter restart
+  protected-name list to starts as well.
+- **Item 5 approval dry run, tested locally:** the hub and restricted jumphost gate independently render the
+  selected template and compare a fingerprint covering the host, workload, and command. The existing Approvals
+  view labels it as a dry run. PostgreSQL records confirmation once and refuses expired, canceled or altered
+  requests. The jumphost proves the template at review time and does not connect to the target in this mode.
+  The submission endpoint is disabled by default. A disposable hub with PostgreSQL 17 exercised authenticated
+  submission, the Approvals feed, confirmation, duplicate refusal and cancellation through HTTP.
+- **Item 5 live dry-run pilot complete (2026-12-05):** the deployed gate logged two synthetic previews. The
+  approval feed accepted one confirmation and refused a duplicate. The second request was canceled and
+  could not be confirmed. The hub passed readiness and new dry-run submissions returned 404 after closure.
+  The deployed code remains available for a future approved pilot.
+- **Item 5 standard execution, tested locally:** the hub queues a standard Docker or systemd repair for
+  manual approval. The jumphost rebuilds the exact template, claims the approval once over the private
+  hub route, and opens SSH only to an enrolled workload with a pinned host key and the agent account.
+  PostgreSQL verifies the claim against the approved host and fingerprint and keeps the outcome.
+  A disposable hub and PostgreSQL instance exercised one successful claim and one simulated SSH execution
+  through the authenticated approval path. Native execution is disabled by default.
+- **Item 5 live execution pilot complete (2026-12-05):** one operator-approved start of an enrolled,
+  disposable systemd unit passed over pinned SSH. The gate recorded one execution and refused reuse.
+  The existing application kept the same service invocation. The fixture and temporary enrollment were
+  removed, both native execution endpoints returned 404, and hub readiness passed.
+- **Next within item 5:** enroll a real workload only with separate approval for that catalog entry and
+  a planned maintenance action. Confirm its independent health check before widening execution.
+- **Item 5 candidate check (2026-12-05):** Syndex reported zero active repair incidents. The unhealthy
+  playtest container lacked an independent recovery check; the other container findings were init or cleanup
+  jobs. No workload was enrolled or changed during this check.
+- **Item 6 checkpoint (2026-12-05):** read the active nightly Scout graph from n8n. Its acquisition and
+  parser nodes differ from the builder. The live graph combines LAN sweep output with router ARP, Kea,
+  and WireGuard evidence, and uses WireGuard handshakes for overlay sightings. Added a local evidence
+  parser in `hub/scout_nightly.py` and an offline replay command in `tools/scout_nightly_replay.py`.
+  Both files passed Python compilation. Recent n8n execution details lacked saved sweep data. PostgreSQL
+  shows nightly Scout is enabled at 01:00 UTC, with the most recent recorded run a manual run on
+  2026-11-30. That manual execution and the preceding scheduled execution are no longer available via
+  the n8n API (both returned Not Found). `tools/scout_nightly_parity_test.py site/n8n/live/syndex-scout.json`
+  verified synthetic parser parity against the archived live graph, including mixed evidence, failures
+  and guard truncation. Full-run evidence parity remains open.
+- **Item 6 schedule diagnosis (2026-12-05):** n8n fired every 15 minutes before the outage. The 01:01 and
+  02:01 UTC ticks returned `maintenance window`. The 02:19 UTC tick timed out on the PostgreSQL
+  connection in `Due?`. A later post-recovery tick returned `not time yet`. The failed connection
+  targeted the previous database host, and the archived graph uses that same Postgres credential for
+  start, ingest, lookup, apply and finish. The current Syndex database still has November 30 as its
+  latest nightly Scout record. Treat that history as evidence about the current database only.
+  Before a shadow trial, obtain a complete observation capture from the acquisition and parser stages
+  with CMDB writes disabled, then replay it through `tools/scout_nightly_replay.py`.
+- **Item 6 native LAN evidence validation, tested locally:** validate each structured SSH result before
+  constructing the observation payload. Require a complete nmap XML document with a successful run
+  footer, counts that match the planned network and returned observations, and in-range IPv4 addresses.
+  A successful scan with zero responders is valid evidence for its range. A missing, truncated, or
+  failed response rejects the entire LAN payload.
+- **Item 6 combined evidence preview, tested locally:** nightly Scout reuses the passive Scout Watch
+  router reads and completion checks. The combined preview rejects a batch if a required router read
+  fails or is incomplete. LAN-only configurations skip WireGuard, and overlay-only configurations
+  require the router reads without a LAN sweep. To validate a private native capture offline, run
+  `python3 tools/scout_nightly_replay.py --native < capture.json`. The capture contains `timestamp`
+  (Unix seconds), `networks` (LAN CIDRs), `sweeps` (structured SSH replies in CIDR order),
+  `include_wireguard` (boolean), and `router` (output strings keyed by `arp_kea` and, when requested,
+  `wireguard`). The command reports counts only.
+- **Item 6 one-shot capture, tested with simulated SSH:** `python3 tools/scout_nightly_capture.py
+  --lan 198.51.100.0/24 --wireguard --output /tmp/scout-nightly.json` illustrates a capture with
+  both LAN and overlay evidence. Use the actual LAN CIDRs from the nightly Scout plan and include
+  `--wireguard` when the plan includes the overlay. The command bounds LAN targets to configured
+  networks, uses the operator's configured jumphost and router SSH access, writes a new 0600 capture
+  file, and prints validated counts. This reference capture does not use the hub's native executor
+  or touch inventory. Live capture and native scheduler integration remain open.
+- **Item 6 database ownership, tested locally:** scheduled and manual claims share
+  `lab_scout_run` and the `lab-scout` advisory lock. With `scout.runtime` absent, n8n owns claims.
+  When set to `native`, both legacy entry points stand by and native claims use the native execution
+  ID range. A run already claimed can finish across takeover or rollback, and the once-per-night
+  check uses shared history. This fences only callers using the same database. The legacy workflow's
+  previous-database connection must be accounted for before cutover. The hub does not call the native
+  claim yet and the production switch has not been applied.
+- **Item 6 native History and cancellation, tested locally:** a native claim creates a replayable
+  History row with the acquisition step. Finishing records the Scout summary and a terminal outcome.
+  Lease expiry closes the History row, and cancellation through the existing run action prevents
+  subsequent ingest, polish, and finish calls from accepting the canceled run. Acquisition and
+  scheduling still need to call this lifecycle from the hub.
+- **Item 6 deterministic execution, tested locally:** the runner accepts a claimed run and a
+  complete evidence batch. Native inventory ingestion and terminal reporting commit together.
+  Failed acquisition and batches below the existing minimum finish with an error before writing
+  sightings. When polish is disabled or its worklist is empty, the same transaction closes the run.
+- **Item 6 hub acquisition transport, tested locally:** the jumphost gate accepts a fixed Scout
+  evidence source and selects the configured host and command itself. LAN sweeps are bounded by
+  the configured networks. Overlay ranges use only passive WireGuard reads. Configure
+  `network.scout_overlay` explicitly before deploying this transport, including an empty list on
+  LAN-only sites. The hub acquisition adapter uses structured replies through its existing gated
+  SSH connection.
+- **Item 6 hub timer and Run now, tested locally:** the hub polls the SQL claim once a minute when
+  native agents are enabled. Run now uses the same claim in manual mode and runs acquisition in
+  a background thread. While n8n owns the claim, Run now uses the existing webhook. With native
+  ownership, an unavailable worker yields an error before a lease is reserved. Apply updated SQL
+  before deploying this hub version.
+- **Item 6 native polish, tested locally:** successful ingestion stages a worklist when polish is
+  enabled. The native Scout model role reads CMDB and wiki evidence within the configured call budget.
+  Proposals are limited to worklist items, and the existing Scout SQL rules apply changes and preserve
+  operator-authored fields. Replay shows the acquisition and polish phases. The legacy polish agent
+  also used SSH diagnostics. Native polish currently uses collected inventory, CMDB and wiki evidence,
+  so compare how that affects edit coverage during shadow. Live shadow and cutover remain open.
+- **Item 6 hub acquisition shadow, tested locally:** run `python3 server.py scout-shadow` inside the
+  hub container after deploying the updated SQL, hub and gate with operator approval. Add
+  `--legacy-stdin` and pipe a private n8n export through stdin for comparison. The command reads the
+  current legacy plan and exercises the native acquisition transport without claiming a run or writing
+  inventory. It prints per-source counts, address/source overlap and acquisition time. The comparison
+  reports retained legacy evidence loss and checks parser agreement on identical saved input.
+  Overlap across separate acquisitions can vary with device availability.
+- **Item 6 proposal-only polish shadow, tested locally:** use `python3 server.py scout-shadow
+  --legacy-stdin --polish-only` in the hub container with an export retaining the Ingest, Build Prompt,
+  and Parse edits stages. The native Scout model receives the saved worklist and its call budget,
+  and can read current CMDB and wiki evidence. The report compares action, target and edited-field
+  counts without outputting proposal text, reading targets over SSH, or applying edits. Matching
+  targets measure edit coverage. The legacy and native wording and live lookup context may differ.
+  Production acquisition and polish shadow runs remain open.
+- **Item 6 Agents and collector handoff, tested locally:** the overview, agent detail and working
+  header show active native runs from the Scout lease. After the ownership switch the collector
+  stops polling nightly Scout. A late collector batch cannot overwrite native execution state or
+  Scout metadata. Rollback restores legacy polling while any already-claimed native run stays
+  visible until it finishes. Deploy the Scout SQL definitions before the lab agent definitions
+  when applying just these files to an existing installation.
+- **Item 6 deployment preflight, tested locally:** both Compose templates mount the nightly Scout
+  and Scout Watch Python modules read-only. Server deployment copies and backs up the same modules
+  it previews. An existing host-local Compose file needs these two mounts added to its current hub
+  service, then a recreation of that service to apply the mount changes. A container restart alone
+  cannot add mounts. The existing restricted hub role passed a disposable database rehearsal for
+  reading the shadow plan, claiming and recording a native run through `lab_action`, and being denied
+  direct Scout table access. A live shadow deployment still needs approval and a scoped file review
+  because this checkout also contains repair and other changes.
+- **Item 6 production preflight (2026-12-05):** the hub container mounts neither Scout module.
+  PostgreSQL still defaults to n8n ownership, has no running Scout row at the time of the check,
+  and lacks the native claim, polish and shadow entry points. The existing jumphost gate has the
+  Scout Watch module but lacks the fixed nightly mode and its three routing settings. A shadow
+  deployment therefore needs the Scout database definitions, the hub modules and two read-only
+  mounts, and the gate code and additive Scout configuration. Reuse the existing gate key and
+  known-hosts file. Leave the ownership setting absent until a separate cutover is approved.
+- **Item 6 baseline diagnosis (2026-12-05):** the legacy and current databases both show the same
+  November 30 manual run as their latest nightly Scout record. Recent n8n ticks retained the due
+  decision but no usable acquisition or polish data was found. The legacy maintenance window
+  covers the entire Scout eligibility window. The current database's maintenance window also covers
+  the entire Scout eligibility window in winter. A natural tick cannot verify cutover under these
+  settings. Agree on a Scout start time outside maintenance before natural-tick acceptance.
+- **Item 7 local groundwork:** the Assistant's database claim recognizes a separate
+  `assistant.runtime` switch for approval-mode chat. The default remains n8n. The native claim
+  requires a ready worker, shares the existing interactive concurrency limit, and labels approval
+  turns in Replay. A claimed turn can finish after ownership rolls back. The hub's approval-mode
+  route is gated by `SYNDEX_NATIVE_ASSISTANT_SAY=1` in addition to the database switch.
+  The plan-submission path independently verifies an enrolled standard
+  template at the jumphost and queues at most one manual review per active approval turn. The
+  request records the turn's execution ID. Approving and executing it use the existing native repair
+  path. A canceled or stale turn cannot submit. Native approval chat reads CMDB and wiki evidence
+  and can run guarded uptime, disk usage, failed-unit and running-container checks. Host diagnostics
+  are limited to configured IPv4 networks, use the turn's SSH budget and appear in Replay. Compare
+  diagnostic coverage and plan decisions with legacy chat during shadow. No Assistant shadow has
+  been started. Chat and Replay retain the database-backed repair request ID after the turn ends,
+  even if the model fails after submitting it. Review still happens in the existing Approvals view.
+  This work is outside the Scout shadow release.
+- **Item 7 saved-evidence comparison, tested locally:** `python3 server.py assistant-shadow < fixture.json`
+  uses the native approval-mode prompt and model with captured tool responses. The private fixture supplies
+  `text`, optional `history` entries (`role`, `text`), `evidence` entries (`view`, `value`, `result`),
+  and `legacy_proposals` entries (`host`, `command`). The command returns missing evidence counts,
+  agreement on whether to propose a repair, and exact host/script matches. The replay has no database
+  or SSH tool transport and holds proposed repairs in memory. Prepare live-derived fixtures and run
+  the model comparison after the preceding Scout shadow.
+- **Item 8 local queue groundwork:** `dispatcher.runtime` defaults to n8n. The collector and
+  future native worker claim from the same FIFO under the existing `lab-fix-queue` lock. Switch
+  ownership under that lock. An already-claimed job can finish, and neither runtime skips a queue
+  head owned by the other. The native entry point reserves a native execution ID for Dispatcher
+  only. Legacy Wazuh claims still use the same collector function. Native claims create History
+  and Replay entries and use the existing exact-check evidence and report functions. Cancellation
+  and lease expiry close the run, and the legacy report endpoint cannot update a native claim.
+  The investigation worker, repair and retry stages, and live shadow remain open.
+- **Item 8 investigation port, tested locally:** direct Inbox dispatches enter the shared queue under
+  native ownership. The native investigator reads the exact-check evidence bundle, uses a bounded
+  read-only tool loop, and retries malformed report formatting once with tools disabled. It can
+  propose a typed standard repair and requires a fresh up sample before returning `not_needed`.
+  The hub investigation tick can now publish the first decision and queue one verified standard
+  template for manual review. A repeat with the same fingerprint returns the same request ID.
+  Canceling a dispatch also cancels a repair that has not been claimed for execution. The tick
+  resumes persisted repair reviews and waits for a fresh independent
+  health sample after execution before reporting a health incident fixed. A missing recovery sample
+  after five minutes, a denied repair, or an indeterminate outcome goes to human review. A
+  definitively failed, claimed repair allows one fresh investigation and a different template
+  for the same host, with separate manual approval. The optional hub loop requires
+  `SYNDEX_NATIVE_DISPATCHER=1`, native agents, the SSH gate and native repair execution enabled.
+  Runtime ownership still defaults to n8n. Live shadow and cutover remain open.
+- **Item 9 local intake groundwork:** `wazuh.runtime` defaults to n8n. With native ownership,
+  the SQL intake reuses the existing suppression, deduplication and analysis budgets. It stores
+  the exact analysis input in the same transaction as the alert. Even an in-flight legacy
+  forwarding call uses that durable path after takeover, and its response tells n8n to stop
+  before analysis. The old snooze trigger also stands by.
+- **Item 9 hub route, tested locally:** `/hooks/wazuh-alert` calls `native_wazuh_ingest` first. With native
+  ownership it answers 202 itself (404 when the database rejects the token) and forwards nothing; a queued
+  analysis sets the hub's wake event for the future consumer. With n8n ownership, or when the database call
+  fails, it forwards to n8n as before (n8n's `wazuh_ingest` takes the same durable path after takeover).
+  `tools/lab_worker_endpoint_test.py` covers both.
+- **Item 9 native analysis, tested locally:** `hub/wazuh_native.py` ports the live analysis path: Build Prompt
+  (owner, `wazuh.lab_summary`), CVE context and the cached or fetched research bundle (CVE record plus SearXNG at
+  `wazuh.search_url`), the Wazuh Analyst as a bounded tool loop (`ssh_check` through the native read-only
+  executor, `web_search` capped at four, read-only `howto` / `wiki_search` / `wiki_page`; 30 model turns, 40 tool
+  calls) and Parse Verdict (CVE severity floor, research gap). SQL `wazuh_native_claim` / `wazuh_native_action`
+  claim one queued group, record Replay steps (model, tokens, tool input/output), store the verdict through
+  `wazuh_store_verdict`, and close failures (group `error`), cancellation (`needs_action`) and a claim older than
+  30 minutes (run crashed, group `error`); queued work whose group moved on is dropped. The hub thread runs with
+  `SYNDEX_NATIVE_WAZUH=1` and native agents, wakes on intake and polls once a minute. Tests:
+  `tools/native_wazuh_analysis_selftest.sql`, `tools/wazuh_native_test.py`.
+- **Item 9 schedules and repairs, tested locally:** under native ownership `wazuh_native_claim` also does what
+  n8n's two timers did: one due snooze, patch check, requested re-check or failed-run retry per call
+  (`wazuh_claim_snoozed_owned`), and `wazuh_hourly_owned` once an hour after minute 5 (`lab_settings`
+  `wazuh.native_hourly_at`); the legacy `wazuh_claim_snoozed` and `wazuh_hourly` stand by. Repair stage: an
+  OOM-killed Docker container that `docker inspect` still shows stopped becomes an enrolled `container_start`
+  template, queued for manual approval through the native repair executor (one per analysis, recorded in
+  Replay). The group waits in `remediating`; the claim loop closes it through `wazuh_finish_guarded_plan` once
+  the request is verified, denied, expired, stale or failed. A plan flag without this run's own pending request
+  is dropped. Result shaping follows Build repair plan (CVE manual-review recommendations without commands,
+  mitigation-in-place summary, "No one-click repair verified." prefix).
+- **Differences from n8n that remain:** the wiki is read-only (corrections go into recommendations).
+  Agent-written scripts (`proposed_fix`, CVE patch and mitigation plans) have no native executor (item 5 runs
+  enrolled templates only), so they stay in the analysis for manual review, and the retry analyst that re-plans
+  a failed script is not ported. The site-specific LXC memory and single-package plans of the live graph are not
+  ported either. **Decision (2026-12-05): agent-written plans stay manual-only under native ownership**; no
+  native script executor will be built for them. Still open: a shadow comparison on live alerts and the cutover
+  (`wazuh.runtime = native`).
+- **Follow-up actions (built, not deployed):** under `wazuh.runtime = native` the hub sends `WAZUH_LLM_ACTIONS`
+  to `wazuh_native_request` instead of the `wazuh-agent-action` webhook. Re-analyse, take action and prepare
+  repair run `wazuh_action` under a native run id and queue the group for the analysis worker. Investigate
+  queues the question in `wazuh_native_check`; a second hub thread (`run_wazuh_check`, model role
+  `wazuh-investigator`, `ssh_check` only, plain-text answer) claims it, replays as graph `wazuh-check` and
+  stores the answer through `wazuh_store_investigation`. A failed model call is stored as the answer; a claim
+  older than 30 minutes is swept. `approve_saved_plan` is refused (agent plans are manual-only). Bulk actions
+  only change SQL state (a bulk re-analysis queues re-checks for the claim loop), so they go straight to SQL
+  under both runtimes. Tests: `tools/native_wazuh_followup_selftest.sql`, `tools/wazuh_native_test.py` case 9,
+  `tools/lab_worker_endpoint_test.py`.
+- **Guard fixes staged locally:** the native and legacy guard sources now flag API-key files and check recursive
+  deletion flags regardless of order. Shared regression vectors passed. Production retains the deployed guards.
 - The live `wazuh-ssh-guard` in n8n is older than `n8n/wazuh_guard.js` (no read-only rules or judge flag). The native
   port follows the repo file; n8n is not updated.
 

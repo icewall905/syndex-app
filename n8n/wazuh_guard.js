@@ -48,7 +48,7 @@ if (HARD_DENY.test(command)) return block('hard-denied command');
 // Commands already run as root: a leading sudo is ignored. Writes stay impossible: no > except
 // to /dev/null, no tee/cp/mv/rm/apt install, no package or service changes.
 // Public CA certificates (/etc/ssl/certs, /usr/share/ca-certificates, the Java cacerts store) are not secrets.
-if (/(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private)/i.test(command.replace(/\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])/g, '')))
+if (/(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private|\bapi[-_]?keys?\b)/i.test(command.replace(/\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])/g, '')))
   return block('reading secrets is not allowed');
 const SIMPLE = new Set(['ps','top','free','df','du','uptime','w','who','whoami','last','lastb','lastlog','id','hostname',
   'uname','dmesg','ss','netstat','cat','tail','head','grep','egrep','zgrep','zcat','wc','sort','uniq','cut','tr','ls','stat',

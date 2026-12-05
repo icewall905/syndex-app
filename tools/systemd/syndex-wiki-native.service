@@ -1,0 +1,10 @@
+[Unit]
+Description=Syndex native Wiki review worker
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/syndex-wiki-native.env
+ExecStart=/bin/sh -c 'exec docker exec -i "$$SYNDEX_HUB_CONTAINER" python -u - < "$$SYNDEX_WIKI_WORKER"'
+TimeoutStartSec=55min

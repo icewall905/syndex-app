@@ -284,14 +284,14 @@ CREATE OR REPLACE FUNCTION wazuh_inbox_open() RETURNS SETOF wazuh_alert_group LA
 
 -- The scheduler claims one due finding per execution. Alert ingest and manual
 -- re-analysis use the same lock and analysis state.
-CREATE OR REPLACE FUNCTION wazuh_claim_snoozed(p_exec text) RETURNS TABLE (r jsonb) LANGUAGE plpgsql AS $$
+-- Owned body: the caller holds the lock and owns Wazuh (n8n's wazuh_claim_snoozed or wazuh_native_claim).
+CREATE OR REPLACE FUNCTION wazuh_claim_snoozed_owned(p_exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE g wazuh_alert_group; v_alert jsonb; v_retry boolean; maintenance boolean;
 BEGIN
-  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   IF wazuh_analyses_last_hour() >= wazuh_setting('max_analyses_per_hour')::int
      OR (SELECT count(*) FROM wazuh_alert_group WHERE status = 'analyzing'
          AND analysis_started_at > now() - interval '30 minutes') >= wazuh_setting('max_concurrent')::int THEN
-    RETURN;
+    RETURN NULL;
   END IF;
   maintenance := lab_maintenance_active();
   SELECT * INTO g FROM wazuh_alert_group
@@ -306,7 +306,7 @@ BEGIN
    -- a re-check of an open finding (Inbox / bulk re-investigate) goes before re-checks of closed ones and snooze expiries
    ORDER BY (recheck_requested_at IS NOT NULL AND status IN ('needs_action', 'error')) DESC,
             coalesce(recheck_requested_at, snoozed_until, maintenance_deferred_at, analyzed_at + interval '30 minutes'), id LIMIT 1 FOR UPDATE;
-  IF NOT FOUND THEN RETURN; END IF;
+  IF NOT FOUND THEN RETURN NULL; END IF;
   v_retry := g.status = 'error' AND g.recheck_requested_at IS NULL AND g.snoozed_until IS NULL AND g.maintenance_deferred_at IS NULL;
 
   v_alert := wazuh_latest_group_alert(g.id);
@@ -314,7 +314,7 @@ BEGIN
     UPDATE wazuh_alert_group SET snoozed_until = NULL, recheck_requested_at = NULL, recheck_note = NULL, maintenance_deferred_at = NULL, status = 'error', analyzed_at = now(), exec_id = p_exec,
       summary = 'Scheduled recheck could not start because the original alert is unavailable.'
     WHERE id = g.id;
-    RETURN;
+    RETURN NULL;
   END IF;
   UPDATE wazuh_alert_group SET snoozed_until = NULL, recheck_requested_at = NULL, recheck_note = NULL, status = 'analyzing',
     maintenance_deferred_at = NULL, resolved_at = CASE WHEN g.maintenance_deferred_at IS NOT NULL THEN NULL ELSE resolved_at END,
@@ -331,7 +331,16 @@ BEGIN
          WHEN v_retry THEN 'The last investigation failed (' || lab_left(coalesce(g.summary, '?'), 120) || '). Automatic retry started.'
          ELSE 'Snooze expired. Scheduled recheck started.' END, p_exec,
     CASE WHEN v_retry THEN '{"auto_retry":true}'::jsonb END);
-  RETURN QUERY SELECT wazuh_group_payload(g.id, v_alert, g.status, g.summary);
+  RETURN wazuh_group_payload(g.id, v_alert, g.status, g.summary);
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_claim_snoozed(p_exec text) RETURNS TABLE (r jsonb) LANGUAGE plpgsql AS $$
+DECLARE v jsonb;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() = 'native' THEN RETURN; END IF;
+  v := wazuh_claim_snoozed_owned(p_exec);
+  IF v IS NOT NULL THEN RETURN QUERY SELECT v; END IF;
 END $$;
 
 -- ---------------------------------------------------------------- vulnerability shortcuts (no LLM run)
@@ -423,7 +432,20 @@ BEGIN
   RETURN jsonb_build_object('policy', v_policy, 'status', v_status, 'reason', v_policy || coalesce(' #' || o.id, ''));
 END $$;
 
-CREATE OR REPLACE FUNCTION wazuh_ingest(p jsonb, p_exec text, p_token text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION wazuh_runtime() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (SELECT value FROM lab_settings WHERE key = 'wazuh.runtime') = 'native'
+              THEN 'native' ELSE 'n8n' END
+$$;
+
+CREATE TABLE IF NOT EXISTS wazuh_native_analysis (
+  exec_id bigint PRIMARY KEY,
+  group_id bigint NOT NULL REFERENCES wazuh_alert_group(id) ON DELETE CASCADE,
+  payload jsonb NOT NULL,
+  queued_at timestamptz NOT NULL DEFAULT now(),
+  claimed_at timestamptz
+);
+
+CREATE OR REPLACE FUNCTION wazuh_ingest_owned(p jsonb, p_exec text, p_token text) RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
   v_agent text := coalesce(nullif(p->'agent'->>'name',''), nullif(p->'agent'->>'ip',''), 'unknown');
@@ -531,6 +553,295 @@ BEGIN
   RETURN jsonb_build_object(
     'analyze', CASE WHEN v_disp = 'analyzed' THEN 'yes' ELSE 'no' END,
     'disposition', v_disp, 'reason', v_reason) || wazuh_group_payload(g.id, p, g.status, g.summary);
+END $$;
+
+-- Durably enqueue the exact analysis input in the same transaction as the alert and group.
+CREATE OR REPLACE FUNCTION wazuh_native_ingest(p jsonb, p_token text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE e bigint; result jsonb;
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN
+    RETURN '{"runtime":"native","rejected":true,"reason":"bad token"}'::jsonb;
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' THEN
+    RETURN '{"runtime":"n8n"}'::jsonb;
+  END IF;
+  e := nextval('lab_native_run_seq');
+  result := wazuh_ingest_owned(p, e::text, p_token);
+  IF result->>'analyze' = 'yes' THEN
+    INSERT INTO wazuh_native_analysis (exec_id, group_id, payload)
+      VALUES (e, (result->>'group_id')::bigint, result);
+  END IF;
+  RETURN jsonb_strip_nulls(jsonb_build_object('runtime', 'native', 'queued', result->>'analyze' = 'yes',
+    'rejected', coalesce(result->'rejected', 'false'), 'disposition', result->'disposition'));
+END $$;
+
+-- A forwarded request that arrives during takeover still gets ingested once.
+CREATE OR REPLACE FUNCTION wazuh_ingest(p jsonb, p_exec text, p_token text) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() = 'native' THEN
+    RETURN wazuh_native_ingest(p, p_token) || '{"analyze":"no"}'::jsonb;
+  END IF;
+  RETURN wazuh_ingest_owned(p, p_exec, p_token);
+END $$;
+
+-- Native analysis worker (hub/native_agents.py run_wazuh_analysis): claim one queued group, replay its steps
+-- in History, store the verdict through wazuh_store_verdict. A claim older than 30 minutes is a dead worker:
+-- its run is marked crashed and its group goes to error, as wazuh_hourly does for a stuck n8n run.
+CREATE OR REPLACE FUNCTION wazuh_native_claim() RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q wazuh_native_analysis; t timestamptz := clock_timestamp(); e bigint; p jsonb; g wazuh_alert_group; rr jsonb;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
+  -- Record repair outcome: a native repair request that reached its end closes the group's guarded plan
+  FOR g IN SELECT * FROM wazuh_alert_group WHERE status = 'remediating' AND analysis->>'guarded_plan_ready' = 'true'
+             AND analysis->>'native_repair_request' ~ '^[1-9][0-9]{0,8}$' LOOP
+    rr := kuma_repair_native_action(jsonb_build_object('action', 'native_repair_status', 'id', g.analysis->>'native_repair_request'));
+    CONTINUE WHEN rr->>'ok' IS DISTINCT FROM 'true' AND rr->>'handled' IS DISTINCT FROM 'false';
+    CONTINUE WHEN rr->>'status' IN ('pending', 'approved', 'running');
+    PERFORM wazuh_finish_guarded_plan(g.id, g.exec_id, rr->>'status' = 'verified',
+      CASE rr->>'status'
+        WHEN 'verified' THEN 'Repair verified: the container is running again. Application health and recurrence need follow-up.'
+        WHEN 'denied' THEN 'Repair denied.'
+        WHEN 'expired' THEN 'Repair request expired without a decision.'
+        WHEN 'stale' THEN 'Repair skipped: the container was no longer stopped.'
+        ELSE format('Repair ended as %s. Verify the target before making changes.', coalesce(rr->>'status', 'unavailable')) END,
+      coalesce(rr->>'status' IN ('verified', 'denied', 'failed', 'stale', 'indeterminate'), false));
+  END LOOP;
+  -- work whose group moved on (canceled, re-analysed, swept as stuck) is dropped
+  DELETE FROM wazuh_native_analysis w USING wazuh_alert_group ag
+   WHERE ag.id = w.group_id AND (ag.status <> 'analyzing' OR ag.exec_id IS DISTINCT FROM w.exec_id::text)
+     AND NOT EXISTS (SELECT FROM lab_activity x WHERE x.slug = 'wazuh' AND x.exec_id = w.exec_id AND x.status = 'running');
+  FOR q IN SELECT * FROM wazuh_native_analysis WHERE claimed_at < t - interval '30 minutes' LOOP
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = 'Worker lease expired',
+      path = lab_native_terminal_path(path, 'crashed', t)
+     WHERE slug = 'wazuh' AND exec_id = q.exec_id AND status = 'running';
+    UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
+      analyzed_at = now(), analyzed_level = max_level
+     WHERE id = q.group_id AND status = 'analyzing' AND exec_id = q.exec_id::text;
+    DELETE FROM wazuh_native_analysis WHERE exec_id = q.exec_id;
+  END LOOP;
+  -- n8n's Hourly trigger at minute 5, once per hour
+  IF t >= date_trunc('hour', t) + interval '5 minutes' AND coalesce((SELECT value::timestamptz FROM lab_settings
+       WHERE key = 'wazuh.native_hourly_at'), '-infinity') < date_trunc('hour', t) + interval '5 minutes' THEN
+    PERFORM wazuh_hourly_owned();
+    INSERT INTO lab_settings (key, value) VALUES ('wazuh.native_hourly_at', t::text)
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  END IF;
+  -- n8n's Check Snoozes: one due snooze, patch check, requested re-check or failed-run retry per call
+  IF NOT EXISTS (SELECT FROM wazuh_native_analysis WHERE claimed_at IS NULL) THEN
+    e := nextval('lab_native_run_seq');
+    p := wazuh_claim_snoozed_owned(e::text);
+    IF p IS NOT NULL THEN
+      INSERT INTO wazuh_native_analysis (exec_id, group_id, payload) VALUES (e, (p->>'group_id')::bigint, p);
+    END IF;
+  END IF;
+  SELECT * INTO q FROM wazuh_native_analysis WHERE claimed_at IS NULL ORDER BY queued_at, exec_id LIMIT 1;
+  IF NOT FOUND THEN RETURN '{"ok":true,"claimed":false}'::jsonb; END IF;
+  UPDATE wazuh_native_analysis SET claimed_at = t WHERE exec_id = q.exec_id;
+  -- the 30-minute stuck limit counts from the claim, not from the time the alert waited in the queue
+  UPDATE wazuh_alert_group SET analysis_started_at = t WHERE id = q.group_id;
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_trace, native_graph)
+  VALUES ('wazuh', q.exec_id, t, 'running', 'native',
+          lab_left(format('Wazuh alert group #%s: %s', q.group_id, q.payload->>'description'), 300),
+          '[]', '{}', lab_native_graph('wazuh'))
+  ON CONFLICT (slug, exec_id) DO NOTHING;
+  RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', q.exec_id::text, 'payload', q.payload);
+END $$;
+
+-- One recorded step of a native Wazuh run (analysis or check) on its History row.
+-- plpgsql: lab_activity comes from sql/lab_agent.sql, applied after this file
+CREATE OR REPLACE FUNCTION wazuh_native_trace(e bigint, step jsonb, model boolean) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE lab_activity SET
+      path = path || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('n', step->>'n', 's', step->>'s',
+        'type', step->>'type', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int, 'tool', step->>'tool'))),
+      tools = CASE WHEN step ? 'tool' THEN tools || jsonb_build_array(jsonb_build_object('tool', step->>'tool',
+        'input', step->'input', 'output', lab_left(step->>'output', 4000), 'ok', step->>'s' = 'success')) ELSE tools END,
+      agent_ran = true, llm_calls = llm_calls + model::int,
+      models = CASE WHEN model THEN coalesce(models, '[]') || jsonb_build_array(jsonb_build_object('node', step->>'n',
+        'model', step->>'model', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int,
+        'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int)) ELSE models END,
+      model_ms = model_ms + CASE WHEN model THEN coalesce((step->>'ms')::int, 0) ELSE 0 END,
+      fallback = fallback OR coalesce((step->>'fallback')::boolean, false),
+      tool_count = tool_count + (step ? 'tool')::int,
+      tool_errors = tool_errors + (step ? 'tool' AND step->>'s' = 'error')::int,
+      tokens_in = tokens_in + coalesce((step->>'tokens_in')::int, 0),
+      tokens_out = tokens_out + coalesce((step->>'tokens_out')::int, 0)
+   WHERE slug = 'wazuh' AND exec_id = e;
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_native_action(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q wazuh_native_analysis; run lab_activity; t timestamptz := clock_timestamp(); step jsonb; result jsonb;
+        terminal text; why text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO q FROM wazuh_native_analysis WHERE exec_id = e AND claimed_at IS NOT NULL;
+  SELECT * INTO run FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e AND runtime = 'native' FOR UPDATE;
+  IF q.exec_id IS NULL OR run.status IS DISTINCT FROM 'running' THEN
+    RETURN '{"ok":false,"error":"Native Wazuh run is no longer active"}'::jsonb;
+  END IF;
+  IF act = 'native_wazuh_check' THEN
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_cve_context' THEN
+    RETURN jsonb_build_object('ok', true, 'context', wazuh_cve_context(a->>'cve', q.group_id));
+  ELSIF act = 'native_wazuh_cve_save' THEN
+    RETURN jsonb_build_object('ok', true) || wazuh_cve_research_save(a->>'cve', a->>'variant', a->'entries');
+  ELSIF act = 'native_wazuh_step' THEN
+    step := a->'step';
+    IF coalesce(step->>'n', '') NOT IN ('Build prompt', 'CVE research', 'Analyze alert', 'Check host', 'Search web',
+                                        'Read Syndex data', 'Queue repair proposal')
+       OR coalesce(step->>'s', '') NOT IN ('success', 'error') THEN
+      RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
+    END IF;
+    PERFORM wazuh_native_trace(e, step, step->>'n' = 'Analyze alert');
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_propose' THEN   -- one enrolled standard repair per analysis, manual approval
+    IF EXISTS (SELECT FROM kuma_command WHERE exec_id = e AND class = 'repair_native') THEN
+      RETURN '{"ok":false,"error":"This analysis already queued a repair"}'::jsonb;
+    END IF;
+    RETURN kuma_repair_native_action(a || jsonb_build_object('action', 'native_repair_submit', 'exec', e));
+  ELSIF act NOT IN ('native_wazuh_finish', 'native_cancel') THEN
+    RETURN '{"ok":false,"error":"Unsupported Wazuh action"}'::jsonb;
+  END IF;
+  -- a plan is ready only when this run's own request is still waiting for its decision
+  IF a->'result'->>'guarded_plan_ready' = 'true' AND (act <> 'native_wazuh_finish' OR a ? 'error' OR NOT EXISTS (
+       SELECT FROM kuma_command WHERE exec_id = e AND class = 'repair_native' AND status = 'pending'
+         AND id::text = a->'result'->>'native_repair_request')) THEN
+    a := jsonb_set(a, '{result,guarded_plan_ready}', 'false');
+  END IF;
+  IF act = 'native_cancel' OR a ? 'error' THEN
+    PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', c.id))
+       FROM kuma_command c WHERE c.exec_id = e AND c.class = 'repair_native' AND c.status IN ('pending', 'approved');
+  END IF;
+  terminal := CASE WHEN act = 'native_cancel' THEN 'canceled' WHEN a ? 'error' THEN 'error' ELSE 'success' END;
+  IF terminal = 'success' THEN
+    IF jsonb_typeof(a->'result') <> 'object' THEN RETURN '{"ok":false,"error":"Missing verdict"}'::jsonb; END IF;
+    result := wazuh_store_verdict(q.group_id, e::text, a->'result');
+    IF result->>'accepted' IS DISTINCT FROM 'true' THEN
+      terminal := 'error'; why := 'The verdict was not accepted: the group changed during the analysis';
+    END IF;
+  ELSIF terminal = 'error' THEN
+    why := lab_left(a->>'error', 300);
+    UPDATE wazuh_alert_group SET status = 'error', analyzed_at = now(), analyzed_level = max_level,
+      summary = lab_left('Investigation failed: ' || coalesce(why, 'unknown error') || '. Manual attention is needed.', 2000)
+     WHERE id = q.group_id AND status = 'analyzing' AND exec_id = e::text;
+  ELSE
+    why := 'Canceled by an operator';
+    UPDATE wazuh_alert_group SET status = 'needs_action', analyzed_at = now(),
+      summary = lab_left('Execution canceled by an operator. ' || coalesce(summary, ''), 2000)
+     WHERE id = q.group_id AND status = 'analyzing' AND exec_id = e::text;
+  END IF;
+  DELETE FROM wazuh_native_analysis WHERE exec_id = e;
+  UPDATE lab_activity SET status = terminal, stopped_at = t,
+    path = CASE WHEN terminal = 'success' THEN path || jsonb_build_array(jsonb_build_object('n', 'Store verdict',
+             'type', 'postgres', 't', round(extract(epoch FROM t) * 1000),
+             'ms', round(extract(epoch FROM clock_timestamp() - t) * 1000), 's', 'success'))
+           ELSE lab_native_terminal_path(path, terminal, t) END,
+    output = CASE WHEN terminal = 'success' THEN lab_left(concat_ws(': ', result->>'verdict', a->'result'->>'summary'), 2000) END,
+    error = CASE WHEN terminal = 'error' THEN why END,
+    error_node = CASE WHEN terminal = 'error' THEN coalesce(a->>'stage', 'Store verdict') END,
+    native_trace = coalesce(native_trace, '{}') || jsonb_strip_nulls(jsonb_build_object('verdict', result, 'end', why))
+   WHERE slug = 'wazuh' AND exec_id = e;
+  RETURN jsonb_build_object('ok', true, 'status', terminal) || coalesce(result - 'ok', '{}');
+END $$;
+
+-- ---------------------------------------------------------------- native follow-up actions
+-- Under wazuh.runtime = native the hub sends the LLM actions here instead of n8n's wazuh-agent-action:
+-- a re-analysis is queued for the analysis worker, a question for the check worker (wazuh_native_check).
+-- Agent-written plans stay manual-only (decision 2026-12-05): approve_saved_plan does not run them.
+CREATE TABLE IF NOT EXISTS wazuh_native_check (
+  exec_id bigint PRIMARY KEY,
+  activity_id bigint NOT NULL REFERENCES wazuh_group_activity(id) ON DELETE CASCADE,
+  payload jsonb NOT NULL,
+  queued_at timestamptz NOT NULL DEFAULT now(),
+  claimed_at timestamptz
+);
+
+CREATE OR REPLACE FUNCTION wazuh_native_request(p_token text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE e bigint; r jsonb;
+BEGIN
+  IF NOT wazuh_token_ok(p_token) THEN RETURN jsonb_build_object('ok',false,'error','unauthorized'); END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' THEN RETURN '{"runtime":"n8n"}'::jsonb; END IF;
+  IF a->>'action' = 'approve_saved_plan' THEN
+    RETURN '{"ok":false,"error":"Saved agent plans are manual-only: run the steps yourself or re-analyse."}'::jsonb;
+  END IF;
+  e := nextval('lab_native_run_seq');
+  r := wazuh_action(p_token, a, e::text);
+  IF r->>'run' = 'analyze' THEN
+    INSERT INTO wazuh_native_analysis (exec_id, group_id, payload) VALUES (e, (r->'r'->>'group_id')::bigint, r->'r');
+  ELSIF r->>'run' = 'investigate' THEN
+    INSERT INTO wazuh_native_check (exec_id, activity_id, payload) VALUES (e, (r->>'activity_id')::bigint, r - 'ok' - 'run');
+  END IF;
+  RETURN CASE WHEN r ? 'run' THEN jsonb_build_object('ok', r->'ok', 'run', r->'run', 'runtime', 'native') ELSE r END;
+END $$;
+
+-- Check worker (hub/wazuh_native.py run_wazuh_check): one question per claim, read-only ssh_check only.
+CREATE OR REPLACE FUNCTION wazuh_native_check_claim() RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q wazuh_native_check; t timestamptz := clock_timestamp();
+BEGIN
+  IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
+  FOR q IN SELECT * FROM wazuh_native_check WHERE claimed_at < t - interval '30 minutes' FOR UPDATE SKIP LOCKED LOOP
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = 'Worker lease expired',
+      path = lab_native_terminal_path(path, 'crashed', t)
+     WHERE slug = 'wazuh' AND exec_id = q.exec_id AND status = 'running';
+    PERFORM wazuh_store_investigation(q.activity_id, 'Check did not finish.', true);
+    DELETE FROM wazuh_native_check WHERE exec_id = q.exec_id;
+  END LOOP;
+  -- a question whose activity already ended (operator stop, hourly sweep) is dropped
+  DELETE FROM wazuh_native_check c USING wazuh_group_activity x
+   WHERE x.id = c.activity_id AND x.status <> 'running' AND c.claimed_at IS NULL;
+  SELECT * INTO q FROM wazuh_native_check WHERE claimed_at IS NULL ORDER BY queued_at, exec_id
+    LIMIT 1 FOR UPDATE SKIP LOCKED;
+  IF NOT FOUND THEN RETURN '{"ok":true,"claimed":false}'::jsonb; END IF;
+  UPDATE wazuh_native_check SET claimed_at = t WHERE exec_id = q.exec_id;
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_trace, native_graph)
+  VALUES ('wazuh', q.exec_id, t, 'running', 'native',
+          lab_left(format('Wazuh check on group #%s: %s', q.payload->'group'->>'id', q.payload->>'question'), 300),
+          '[]', '{}', lab_native_graph('wazuh-check'))
+  ON CONFLICT (slug, exec_id) DO NOTHING;
+  RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', q.exec_id::text, 'payload', q.payload);
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_native_check_action(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q wazuh_native_check; run lab_activity; t timestamptz := clock_timestamp(); terminal text; answer text;
+BEGIN
+  SELECT * INTO q FROM wazuh_native_check WHERE exec_id = e AND claimed_at IS NOT NULL FOR UPDATE;
+  SELECT * INTO run FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e AND runtime = 'native' FOR UPDATE;
+  IF q.exec_id IS NULL OR run.status IS DISTINCT FROM 'running'
+     OR NOT EXISTS (SELECT FROM wazuh_group_activity WHERE id = q.activity_id AND status = 'running') THEN
+    RETURN '{"ok":false,"error":"Native Wazuh check is no longer active"}'::jsonb;
+  END IF;
+  IF act = 'native_wazuh_check' THEN
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_step' THEN
+    IF coalesce(a->'step'->>'n', '') NOT IN ('Build check prompt', 'Investigate', 'Check host')
+       OR coalesce(a->'step'->>'s', '') NOT IN ('success', 'error') THEN
+      RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
+    END IF;
+    PERFORM wazuh_native_trace(e, a->'step', a->'step'->>'n' = 'Investigate');
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act NOT IN ('native_wazuh_answer', 'native_cancel') THEN
+    RETURN '{"ok":false,"error":"Unsupported Wazuh action"}'::jsonb;
+  END IF;
+  answer := CASE WHEN act = 'native_cancel' THEN 'Execution canceled by an operator.'
+                 ELSE coalesce(nullif(btrim(a->>'answer'), ''), 'Check produced no answer.') END;
+  terminal := CASE WHEN act = 'native_cancel' THEN 'canceled'
+                   WHEN (a->>'failed')::boolean IS TRUE THEN 'error' ELSE 'success' END;
+  PERFORM wazuh_store_investigation(q.activity_id, answer, terminal <> 'success');
+  DELETE FROM wazuh_native_check WHERE exec_id = e;
+  UPDATE lab_activity SET status = terminal, stopped_at = t,
+    path = CASE WHEN terminal = 'success' THEN path || jsonb_build_array(jsonb_build_object('n', 'Store check',
+             'type', 'postgres', 't', round(extract(epoch FROM t) * 1000), 'ms', 0, 's', 'success'))
+           ELSE lab_native_terminal_path(path, terminal, t) END,
+    output = CASE WHEN terminal = 'success' THEN lab_left(answer, 2000) END,
+    error = CASE WHEN terminal = 'error' THEN lab_left(answer, 300) END,
+    error_node = CASE WHEN terminal = 'error' THEN 'Investigate' END
+   WHERE slug = 'wazuh' AND exec_id = e;
+  RETURN jsonb_build_object('ok', true, 'status', terminal);
 END $$;
 
 -- ---------------------------------------------------------------- verdict
@@ -721,7 +1032,14 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------- hourly digest + housekeeping
-CREATE OR REPLACE FUNCTION wazuh_hourly() RETURNS jsonb
+CREATE OR REPLACE FUNCTION wazuh_hourly() RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() = 'native' THEN RETURN '{"send":"no","runtime":"native"}'::jsonb; END IF;
+  RETURN wazuh_hourly_owned();
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_hourly_owned() RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
   v_stuck int; v_pending int; v_supp int; v_fp int; v_events int; v_lines text;

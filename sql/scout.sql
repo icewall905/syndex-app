@@ -195,6 +195,9 @@ CREATE TABLE IF NOT EXISTS lab_scout_run (
   report jsonb
 );
 
+ALTER TABLE lab_scout_run ADD COLUMN IF NOT EXISTS runtime text NOT NULL DEFAULT 'n8n'
+  CHECK (runtime IN ('n8n', 'native'));
+
 -- what the sweep saw, per address; missed = silent nights in a row (counted at most once per 12 h)
 CREATE TABLE IF NOT EXISTS lab_scout_sighting (
   addr text PRIMARY KEY,
@@ -273,14 +276,45 @@ $$;
 
 
 -- ================================================================ run lifecycle
--- n8n calls this every 15 minutes (manual=false) and on "Run now" (manual=true). It owns the schedule.
-CREATE OR REPLACE FUNCTION lab_scout_start(tok text, exec text, manual boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE loc timestamp := now() AT TIME ZONE 'UTC'; t time; tgt timestamp; r lab_scout_run;
+CREATE OR REPLACE FUNCTION lab_scout_runtime() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (SELECT value FROM lab_settings WHERE key = 'scout.runtime') = 'native'
+              THEN 'native' ELSE 'n8n' END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_scout_agent_meta(metadata jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH active_runs AS (
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id', exec_id::text, 'started', started_at)
+      ORDER BY started_at), '[]') AS items
+    FROM lab_scout_run WHERE status = 'running' AND exec_id IS NOT NULL
+      AND (runtime = 'native' OR lab_scout_runtime() = 'native')
+  )
+  SELECT CASE WHEN lab_scout_runtime() = 'native' THEN
+    (metadata - ARRAY['error','error_workflow','calls','webhooks','schedules','native_next'])
+      || jsonb_build_object('active', true, 'runtime', 'native', 'running', items)
+  WHEN items <> '[]' THEN metadata || jsonb_build_object('running', coalesce(metadata->'running', '[]') || items)
+  ELSE metadata END
+  FROM active_runs
+$$;
+
+-- Each runtime uses the same schedule and lease. Switch ownership under the same advisory lock.
+CREATE OR REPLACE FUNCTION lab_scout_start_owned(tok text, exec text, manual boolean, owner text)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE loc timestamp := now() AT TIME ZONE 'UTC'; t time; tgt timestamp; r lab_scout_run; eid bigint;
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   PERFORM pg_advisory_xact_lock(hashtext('lab-scout'));
-  UPDATE lab_scout_run SET status = 'error', finished_at = now(), report = jsonb_build_object('summary', 'Timed out after 2 hours')
-   WHERE status = 'running' AND started_at < now() - interval '2 hours';
+  IF owner IS DISTINCT FROM lab_scout_runtime() THEN
+    RETURN jsonb_build_object('start', false, 'why', 'another runtime owns nightly Scout');
+  END IF;
+  FOR r IN
+    UPDATE lab_scout_run SET status = 'error', finished_at = now(), report = jsonb_build_object('summary', 'Timed out after 2 hours')
+     WHERE status = 'running' AND started_at < now() - interval '2 hours'
+     RETURNING *
+  LOOP
+    IF r.runtime = 'native' THEN
+      PERFORM lab_native_expire('scout', r.exec_id, now());
+    END IF;
+  END LOOP;
   IF EXISTS (SELECT 1 FROM lab_scout_run WHERE status = 'running') THEN RETURN jsonb_build_object('start', false, 'why', 'a scout run is already going'); END IF;
   IF NOT manual THEN
     IF lab_maintenance_active() THEN RETURN jsonb_build_object('start', false, 'why', 'maintenance window'); END IF;
@@ -292,12 +326,29 @@ BEGIN
     IF EXISTS (SELECT 1 FROM lab_scout_run WHERE NOT lab_scout_run.manual AND started_at >= tgt AT TIME ZONE 'UTC') THEN
       RETURN jsonb_build_object('start', false, 'why', 'already ran tonight'); END IF;
   END IF;
-  INSERT INTO lab_scout_run (manual, exec_id) VALUES (manual, nullif(exec, '')::bigint) RETURNING * INTO r;
+  eid := CASE WHEN owner = 'native' THEN nextval('lab_native_run_seq') ELSE nullif(exec, '')::bigint END;
+  INSERT INTO lab_scout_run (manual, exec_id, runtime) VALUES (manual, eid, owner) RETURNING * INTO r;
+  IF owner = 'native' THEN
+    INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_graph)
+      VALUES ('scout', eid, r.started_at, 'running', 'native', CASE WHEN manual THEN 'Run now' ELSE 'Nightly Scout' END,
+        jsonb_build_array(jsonb_build_object('n', 'Collect inventory evidence', 'type', 'ssh',
+          't', round(extract(epoch FROM r.started_at) * 1000), 's', 'running')), lab_native_graph('scout'));
+  END IF;
   RETURN jsonb_build_object('start', true, 'run_id', r.id,
+    'exec_id', r.exec_id::text,
     'networks', (SELECT string_agg(host(n) || '/' || masklen(n), ' ') FROM unnest(lab_scout_nets()) n),
     'polish', lab_setting('scout.polish') = 'true', 'max_steps', lab_setting('scout.max_steps')::int,
     'router', lab_scout_router_cmds());   -- sql/scout_inventory.sql
 END $$;
+
+-- Preserve the n8n node's existing entry point and arguments.
+CREATE OR REPLACE FUNCTION lab_scout_start(tok text, exec text, manual boolean) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_scout_start_owned(tok, exec, manual, 'n8n')
+$$;
+
+CREATE OR REPLACE FUNCTION lab_scout_native_start(tok text, manual boolean) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_scout_start_owned(tok, NULL, manual, 'native')
+$$;
 
 -- obs = {"hosts": [{"addr","mac","vendor","hostname"}]} from the nmap sweep
 CREATE OR REPLACE FUNCTION lab_scout_ingest(tok text, rid int, obs jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
@@ -437,7 +488,8 @@ CREATE OR REPLACE FUNCTION lab_scout_apply(tok text, rid int, ops jsonb) RETURNS
 DECLARE op jsonb; k text; cur jsonb; d jsonb; touched boolean; res jsonb; done int := 0; disc int := 0; rejected jsonb := '[]'; f text;
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
-  IF NOT EXISTS (SELECT 1 FROM lab_scout_run WHERE id = rid AND status = 'running') THEN RETURN jsonb_build_object('error', 'run is not running'); END IF;
+  PERFORM 1 FROM lab_scout_run WHERE id = rid AND status = 'running' FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('error', 'run is not running'); END IF;
   IF jsonb_typeof(ops) IS DISTINCT FROM 'array' THEN RETURN jsonb_build_object('ok', true, 'applied', 0, 'rejected', '[]'); END IF;
   FOR op IN SELECT x FROM jsonb_array_elements(ops) WITH ORDINALITY e(x, i) WHERE i <= 30 LOOP
     k := op->>'entity';
@@ -478,12 +530,95 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION lab_scout_finish(tok text, rid int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r lab_scout_run; terminal text := CASE WHEN failed THEN 'error' ELSE 'success' END;
 BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
-  UPDATE lab_scout_run SET status = CASE WHEN failed THEN 'error' ELSE 'done' END, finished_at = now(), report = rep,
+  UPDATE lab_scout_run SET status = CASE WHEN failed THEN 'error' ELSE 'done' END, finished_at = clock_timestamp(), report = rep,
     summary = (SELECT coalesce(jsonb_object_agg(kind, n), '{}') FROM (SELECT kind, count(*) n FROM lab_scout_finding WHERE run_id = rid GROUP BY kind) c)
-   WHERE id = rid AND status = 'running';
-  RETURN jsonb_build_object('ok', FOUND);
+   WHERE id = rid AND status = 'running' RETURNING * INTO r;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false); END IF;
+  IF r.runtime = 'native' THEN
+    UPDATE lab_activity SET status = terminal, stopped_at = r.finished_at,
+      path = lab_native_terminal_path(path, terminal, r.finished_at),
+      native_trace = jsonb_build_object('swept', r.swept, 'findings', r.summary),
+      output = CASE WHEN NOT failed THEN format('%s addresses observed.', coalesce(r.swept, 0)) END,
+      error = CASE WHEN failed THEN lab_left(rep->>'summary', 300) END
+      WHERE slug = 'scout' AND exec_id = r.exec_id AND status = 'running';
+  END IF;
+  RETURN jsonb_build_object('ok', true);
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_scout_native_cancel(e bigint) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE canceled_at timestamptz := clock_timestamp();
+BEGIN
+  UPDATE lab_scout_run SET status = 'error', finished_at = canceled_at,
+    report = '{"summary":"Canceled by an operator","status":"canceled"}'
+    WHERE exec_id = e AND runtime = 'native' AND status = 'running';
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Scout run is no longer active'); END IF;
+  UPDATE lab_activity SET status = 'canceled', stopped_at = canceled_at,
+    path = lab_native_terminal_path(path, 'canceled', canceled_at),
+    native_trace = '{"end":"Canceled by an operator"}'
+    WHERE slug = 'scout' AND exec_id = e AND status = 'running';
+  RETURN jsonb_build_object('ok', true, 'status', 'canceled');
+END $$;
+
+-- A complete evidence batch and its terminal report commit together.
+CREATE OR REPLACE FUNCTION lab_scout_native_record(tok text, e bigint, obs jsonb, failure text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r lab_scout_run; ingested jsonb; summary_text text; eligible int; nets cidr[];
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('ok', false, 'error', 'unauthorized'); END IF;
+  SELECT * INTO r FROM lab_scout_run WHERE exec_id = e AND runtime = 'native' AND status = 'running' FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Scout run is no longer active'); END IF;
+  IF r.swept IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Native Scout already ingested its evidence');
+  END IF;
+  IF failure IS NULL THEN
+    IF jsonb_typeof(obs->'hosts') IS DISTINCT FROM 'array' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Missing Scout observation batch');
+    END IF;
+    -- Check the same minimum as legacy ingestion before any native sighting writes.
+    nets := lab_scout_nets();
+    SELECT count(DISTINCT h.addr) INTO eligible
+      FROM jsonb_to_recordset(obs->'hosts') h(addr text)
+      WHERE lab_cmdb_target(h.addr) IS NOT NULL AND h.addr::inet <<= ANY (nets);
+    IF eligible < 5 THEN
+      failure := format('Sweep saw only %s eligible addresses; inventory was not updated.', eligible);
+    ELSE
+      ingested := lab_scout_ingest(tok, r.id, obs);
+      IF ingested->>'ok' IS DISTINCT FROM 'true' THEN
+        failure := coalesce(ingested->>'error', 'Scout inventory ingest failed');
+      END IF;
+    END IF;
+  END IF;
+  IF failure IS NULL AND lab_setting('scout.polish') = 'true'
+     AND jsonb_array_length(ingested->'new') + jsonb_array_length(ingested->'unpolished') > 0 THEN
+    UPDATE lab_activity SET path = lab_native_terminal_path(path, 'success', clock_timestamp()) ||
+      jsonb_build_array(jsonb_build_object('n', 'Polish inventory', 'type', 'lmChatOpenAi', 's', 'running',
+        't', round(extract(epoch FROM clock_timestamp()) * 1000)))
+      WHERE slug = 'scout' AND exec_id = e;
+    RETURN jsonb_build_object('ok', true, 'worklist', ingested);
+  END IF;
+  summary_text := coalesce(lab_left(failure, 300), format('%s addresses observed.', ingested->>'swept'));
+  PERFORM lab_scout_finish(tok, r.id, jsonb_build_object('summary', summary_text), failure IS NOT NULL);
+  RETURN jsonb_build_object('ok', failure IS NULL, 'error', failure, 'swept', ingested->'swept');
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_scout_native_polish(tok text, e bigint, ops jsonb, summary text, failure text)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r lab_scout_run; applied jsonb;
+BEGIN
+  IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('ok', false, 'error', 'unauthorized'); END IF;
+  SELECT * INTO r FROM lab_scout_run WHERE exec_id = e AND runtime = 'native' AND status = 'running'
+    AND swept >= 5 FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Scout polish is no longer active'); END IF;
+  IF failure IS NULL THEN
+    applied := lab_scout_apply(tok, r.id, ops);
+  END IF;
+  PERFORM lab_scout_finish(tok, r.id, jsonb_build_object(
+    'summary', concat_ws(' ', format('%s addresses observed.', r.swept), lab_left(coalesce(failure, summary), 500)),
+    'applied', applied), failure IS NOT NULL);
+  RETURN jsonb_build_object('ok', failure IS NULL, 'error', failure, 'applied', applied);
 END $$;
 
 -- Inbox buttons. approve: remove (missing/removal) or keep in CMDB (new); dismiss: keep (missing/removal) or ignore the device (new)

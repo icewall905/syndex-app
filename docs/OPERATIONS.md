@@ -157,7 +157,30 @@ lab-ssh-guard's safety filter (`ssh_guard.dangerous`, catastrophic patterns) and
 filter flags is answered BLOCKED (n8n would ask a human; approvals are item 5). `tools/judge_shadow.py` asks the
 native judge again about logged n8n decisions without recording anything.
 
-Not yet native: approved fix runs (exit plan item 5) - `ssh_check` answers BLOCKED. Both guards and both safety
+**Repair dry runs.** Apply `sql/kuma_agent.sql` and `sql/lab_agent.sql` to the test database, mount
+`repair_templates.py` next to `server.py` in the test hub, and install the matching jumphost gate. On that
+hub with `SYNDEX_REPAIR_SHADOW=1`, submit a standard workload template from an admin session with
+`POST /api/lab/action` and an `application/json` body. Use action
+`native_repair_shadow_request` with `host`, `template` and, for restart templates, `restart_id`.
+The hub and jumphost independently rebuild the template and compare a checksum. The Approvals page shows
+the command and **Confirm dry run**. Confirmation records the review without connecting to the target.
+To cancel a pending request, send `native_repair_shadow_cancel` with its returned `id`.
+
+Standard native repair execution has a separate, disabled-by-default path. Apply `sql/kuma_agent.sql`,
+`sql/repair_native.sql` and `sql/lab_agent.sql` before enabling `SYNDEX_REPAIR_EXEC=1` on a test hub.
+Set `ssh.native_repair_targets` to an explicit host-to-template map. The jumphost also needs
+`ssh.native_repair_claim_url` at the hub's direct private `/internal/repair-claim` address, and
+`ssh.native_repair_known_hosts` with independently verified host keys. The hub accepts a claim only from
+the configured jumphost IP. Enroll workloads reachable through the agent account.
+
+An admin submits `native_repair_submit` through `/api/lab/action` with a `host`, a `template` and a
+`restart_id` for restart templates. A manual approval issues a one-time claim that expires after 90 seconds.
+The gate compares the rebuilt template and claims it before opening pinned SSH. Use `native_repair_status`
+or `native_repair_cancel` with the request ID. Cancellation is available before claim. If a claimed repair
+loses its result, inspect the workload. After five minutes, `native_repair_close` records the observation
+and clears the outstanding claim. A new attempt needs a new approval.
+
+Legacy approved fix runs still use n8n. The read-only `ssh_check` refuses them. Both guards and both safety
 filters run the shared cases (`n8n/guard_vectors.json`: `tools/ssh_guard_test.py`, `node n8n/wazuh_guard_test.js`);
 `tools/guard_shadow.py [--site corpus.json]` compares them on logged commands.
 

@@ -104,6 +104,36 @@ assert hook("/hooks/matrix/" + "m" * 32, event, "DELETE") in (405, 501)
 time.sleep(0.2)
 assert len(sent) == count
 
+# wazuh.runtime = native: the hub stores the alert itself (native_wazuh_ingest) and forwards nothing.
+legacy_reply = server.lab_action_reply
+replies = iter([{"runtime": "native", "queued": True, "disposition": "new"},
+                {"runtime": "native", "queued": False, "disposition": "deduped"},
+                {"runtime": "native", "rejected": True},
+                {"runtime": "n8n"}])
+server.lab_action_reply = lambda raw, timeout=40: calls.append(("action", json.loads(raw), timeout)) or json.dumps(next(replies)).encode()
+headers = {"X-Wazuh-Token": "test-wazuh", "Content-Type": "application/json"}
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 202 and server._wazuh_native_wake.is_set()
+assert calls[-1][1] == {"action": "native_wazuh_ingest", "token": "test-wazuh", "alert": json.loads(alert)}
+server._wazuh_native_wake.clear()
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 202 and not server._wazuh_native_wake.is_set()
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 404   # the database's token disagrees
+assert hook("/hooks/wazuh-alert", b"[1]", headers=headers) == 400
+time.sleep(0.2)
+assert len(sent) == count
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 202   # n8n still owns intake: forwarded
+assert forwarded.wait(5) and sent[-1][:3] == ("wazuh-alert-agent", "POST", alert)
+forwarded.clear()
+
+
+def broken(raw, timeout=40):
+    raise OSError("database down")
+
+
+server.lab_action_reply = broken   # no database: n8n's wazuh_ingest still takes the native path after takeover
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 202 and forwarded.wait(5)
+forwarded.clear()
+server.lab_action_reply = legacy_reply
+
 # Settings > Inbound webhooks: admins see the Matrix address with its secret; others do not.
 import base64  # noqa: E402
 
@@ -122,16 +152,56 @@ assert status == 200 and shown["matrix"]["url"].endswith("/hooks/matrix/" + "m" 
 assert shown["wazuh"]["url"].endswith("/hooks/wazuh-alert") and "test-wazuh" not in json.dumps(shown)
 assert settings_hooks("owner:wrong")[0] == 401
 
-# Wazuh stats and plain actions go straight to SQL; actions that start an LLM run still go to the n8n workflow.
-queries = []
-server.db_call = lambda query, params, timeout: queries.append((query, params)) or b'{"ok":true}'
+# Wazuh stats and plain actions (bulk too) go straight to SQL; actions that start an LLM run go to the n8n
+# workflow while n8n owns Wazuh, and to the native queues (wazuh_native_request) once wazuh.runtime = native.
+queries, runtime = [], [b'{"runtime":"n8n"}']
+server.db_call = lambda query, params, timeout: queries.append((query, params)) or (
+    runtime[0] if "wazuh_native_request" in query else b'{"ok":true}')
 sent.clear()
 assert server.wazuh_stats_reply() == b'{"ok":true}' and queries[-1] == ("SELECT wazuh_stats(%s)::text", ("test-wazuh",))
 assert server.wazuh_act({"action": "snooze", "id": 7, "note": "\u00e6"}) == {"ok": True}
 assert "wazuh_action" in queries[-1][0] and json.loads(queries[-1][1][1]) == {"action": "snooze", "id": 7, "note": "\u00e6"}
+assert server.wazuh_act({"action": "bulk", "op": "reanalyze", "group_ids": [7]}) == {"ok": True}
+assert "wazuh_action(" in queries[-1][0] and not sent
 for action in sorted(server.WAZUH_LLM_ACTIONS):
     server.wazuh_act({"action": action, "id": 7})
-assert [x[0] for x in sent] == ["wazuh-agent-action"] * len(server.WAZUH_LLM_ACTIONS) and len(queries) == 2
+assert [x[0] for x in sent] == ["wazuh-agent-action"] * len(server.WAZUH_LLM_ACTIONS)
+assert sum("wazuh_native_request" in q for q, _ in queries) == len(server.WAZUH_LLM_ACTIONS)
+sent.clear()
+server._wazuh_native_wake.clear(); server._wazuh_check_wake.clear()
+runtime[0] = b'{"ok":true,"run":"investigate","runtime":"native"}'
+assert server.wazuh_act({"action": "investigate", "group_id": 7, "note": "why"})["run"] == "investigate"
+assert server._wazuh_check_wake.is_set() and not server._wazuh_native_wake.is_set() and not sent
+runtime[0] = b'{"ok":true,"run":"analyze","runtime":"native"}'
+assert server.wazuh_act({"action": "reanalyze", "group_id": 7})["run"] == "analyze" and server._wazuh_native_wake.is_set()
+runtime[0] = b'{"ok":false,"error":"Saved agent plans are manual-only"}'
+assert server.wazuh_act({"action": "approve_saved_plan", "group_id": 7})["ok"] is False and not sent
+
+# The public API must keep this pilot unavailable by default and refuse API tokens.
+admin = "Basic " + base64.b64encode(b"owner:test-password").decode()
+dry_run = {"action": "native_repair_shadow_request", "host": "192.0.2.23", "template": "container_start:sample-web"}
+pilot_calls = []
+server.repair_shadow_request = lambda body: pilot_calls.append(body) or {"ok": True, "id": 12}
+server.token_user = lambda _: ("token:pilot-fixture", "admin")
+server.SSH_GATE = "agent@gate.example.net"
+server.REPAIR_SHADOW = False
+
+
+def pilot(body, auth=admin, content_type="application/json"):
+    return hook("/api/lab/action", json.dumps(body).encode(),
+                headers={"Authorization": auth, "Content-Type": content_type})
+
+
+assert pilot(dry_run) == 404 and pilot_calls == []
+server.REPAIR_SHADOW = True
+assert pilot(dry_run, "Bearer fixture") == 403
+assert pilot(dry_run, content_type="text/plain") == 403
+assert pilot_calls == []
+assert pilot(dry_run) == 200 and pilot_calls == [dry_run]
+server.REPAIR_SHADOW = False
+assert pilot({"action": "native_repair_shadow_cancel", "id": -1}) == 400
+assert pilot({"action": "native_repair_shadow_cancel", "id": 12}) == 200
+assert calls[-1][1] == {"action": "native_repair_shadow_cancel", "id": 12}
 
 # Without SYNDEX_LAB_HUB the workers keep the n8n webhook base.
 del os.environ["SYNDEX_LAB_HUB"]

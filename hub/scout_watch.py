@@ -77,9 +77,10 @@ echo ==END
 MAX_OUTPUT = 12_000
 
 
-def collect_router(read, *, now=None):
+def collect_router(read, *, now=None, include_wireguard=True):
     outputs, sources = [], {}
-    for source, sections, script in ROUTER_READS:
+    reads = ROUTER_READS if include_wireguard else ROUTER_READS[:1]
+    for source, sections, script in reads:
         t = time.monotonic()
         try:
             output = read(script)

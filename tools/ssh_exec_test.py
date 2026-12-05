@@ -119,3 +119,261 @@ ctx["judge_mode"] = "off"
 ctx["granted"] = True
 assert "approved fix runs" in check("192.0.2.5", "systemctl restart nginx")
 print("Native SSH executor: hub guard, budget/audit calls, safety judge, gate re-check and filter, root hosts, output format.")
+
+# Repair dry runs stop at the jumphost and only queue a review after its proof matches.
+config_path = tmp / "gate.json"
+gate_conf = json.loads(config_path.read_text())
+config_path.write_text(json.dumps({**gate_conf, "protected_hosts": []}))
+proposal = {"host": "192.0.2.5", "template": "container_start:sample-web", "command": "ignored field"}
+(tmp / "remote.txt").unlink()
+submitted = []
+server.lab_act = lambda payload: submitted.append(payload) or {"ok": True, "status": "pending", "id": 12}
+assert server.repair_shadow_request(proposal)["id"] == 12
+assert not (tmp / "remote.txt").exists()
+assert submitted[0]["action"] == "native_repair_shadow_request"
+assert "ignored field" not in submitted[0]["command"]
+config_path.write_text(json.dumps({**gate_conf, "protected_hosts": [proposal["host"]]}))
+assert not server.repair_shadow_request(proposal)["ok"] and len(submitted) == 1
+assert not (tmp / "remote.txt").exists()
+print("Repair dry run: matching jumphost proof queues a review without opening target SSH.")
+
+# Native execution uses the typed plan, a successful claim, and the repair-specific pinned host key file.
+import io
+from unittest.mock import patch
+from repair_templates import build_repair_preview
+
+sys.path.insert(0, str(ROOT / "tools"))
+import ssh_gate
+
+known_hosts = tmp / "repair-known-hosts"
+known_hosts.write_text("fixture-host-key\n")
+conf = {**gate_conf, "protected_hosts": [], "native_repair_claim_url": "http://192.0.2.164:9457/internal/repair-claim",
+        "native_repair_targets": {proposal["host"]: [proposal["template"]]}, "native_repair_known_hosts": str(known_hosts)}
+config_path.write_text(json.dumps(conf))
+plan = build_repair_preview(proposal, conf["networks"], [])
+attempt = {"mode": "repair_execute", "host": plan["host"], "template": plan["template"],
+           "preview_sha256": plan["preview_sha256"], "capability": "a" * 43, "id": 12}
+assert ssh_gate.decide({**attempt, "command": "ignored field"}, conf)[1]
+assert ssh_gate.decide({**attempt, "preview_sha256": "0" * 64}, conf)[1]
+assert ssh_gate.decide({**attempt, "host": "192.0.2.6"}, conf)[1]
+assert ssh_gate.decide(attempt, {**conf, "root_hosts": [proposal["host"]]})[1]
+assert ssh_gate.decide(attempt, {**conf, "native_repair_claim_url": "https://example.net/internal/repair-claim"})[1]
+
+for granted in (False, True):
+    with patch.object(ssh_gate, "CONF", str(config_path)), patch.object(
+        ssh_gate.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(attempt).encode()))
+    ), patch.object(ssh_gate, "claim_repair", return_value=granted), patch.object(
+        ssh_gate.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout=b"PLAN_OK\n", stderr=b"")
+    ) as target, patch("builtins.print"):
+        assert ssh_gate.main() == 0
+        assert target.call_count == int(granted)
+        if granted:
+            args = target.call_args.args[0]
+            assert "StrictHostKeyChecking=yes" in args and "UserKnownHostsFile=" + str(known_hosts) in args
+print("Native repair gate refuses a changed plan and opens pinned target SSH only after a claim.")
+
+# Timer and Run now share the same database claim, with an asynchronous manual execution.
+scout_id = "8000000000000000"
+scout_claim = {"start": True, "runtime": "native", "exec_id": scout_id, "polish": False}
+scout_observations = {"hosts": [{"addr": "192.0.2.5", "src": "sweep"}]}
+with patch.object(server, "NATIVE_AGENTS", True), patch.object(
+    server, "SITE", {"network": {"scout_overlay": []}}
+), patch.object(server, "scout_nightly_evidence", return_value=scout_observations) as acquire, patch.object(
+    server, "lab_act", side_effect=[{"runtime": "n8n", "start": False}, scout_claim, {"ok": True},
+                                    scout_claim, {"ok": True}]
+) as action:
+    assert server.run_scout_nightly(manual=True)["runtime"] == "n8n"
+    acquire.assert_not_called()
+    assert server.run_scout_nightly()["id"] == scout_id
+    original_thread = server.threading.Thread
+    started = []
+
+    def make_thread(**kwargs):
+        worker = original_thread(**kwargs)
+        started.append(worker)
+        return worker
+
+    with patch.object(server.threading, "Thread", side_effect=make_thread):
+        assert server.run_scout_nightly(manual=True)["id"] == scout_id
+    started[0].join(timeout=5)
+    assert not started[0].is_alive()
+    assert [call.args[0] for call in action.call_args_list] == [
+        {"action": "native_scout_claim", "manual": True, "ready": True},
+        {"action": "native_scout_claim", "manual": False, "ready": True},
+        {"action": "native_scout_record", "id": scout_id, "obs": scout_observations, "failure": None},
+        {"action": "native_scout_claim", "manual": True, "ready": True},
+        {"action": "native_scout_record", "id": scout_id, "obs": scout_observations, "failure": None},
+    ]
+print("Native Scout timer and Run now route through the shared claim and recording path.")
+
+# Shadow reads the database plan, exercises acquisition, and never claims or records a run.
+with patch.object(server, "lab_act", return_value={"networks": "192.0.2.0/24"}) as action, patch.object(
+    server, "scout_nightly_evidence", return_value=scout_observations
+) as acquire, patch("builtins.print") as output:
+    assert server.scout_shadow_cli([]) == 0
+    assert action.call_args_list[0].args[0] == {"action": "native_scout_shadow_plan"}
+    assert action.call_count == 1
+    assert acquire.call_args.args[0]["exec_id"].startswith("scout-shadow:")
+    assert json.loads(output.call_args.args[0])["observations"] == 1
+    assert "192.0.2." not in output.call_args.args[0]
+print("Native Scout shadow reads a plan and reports counts without claiming or writing inventory.")
+
+# Compare the saved legacy proposals to a fresh model answer without executing either.
+polish_export = {"data": {"resultData": {"runData": {
+    stage: [{"startTime": 1000, "data": {"main": [[{"json": row}]]}}]
+    for stage, row in {
+        "Ingest": {"w": {"ok": True, "new": [{"addr": "192.0.2.5", "added": True}], "unpolished": []}},
+        "Build Prompt": {"max_steps": 1},
+        "Parse edits": {"ops": [{"action": "cmdb_edit", "entity": "server:192.0.2.5",
+                                "details": {"name": "legacy"}}]},
+    }.items()
+}}}}
+answer = {"edits": [{"entity": "server:192.0.2.5", "details": {"name": "native", "description": "Fixture"}}]}
+with patch.object(server, "lab_act", return_value={"networks": "192.0.2.0/24"}) as action, patch.object(
+    server, "scout_nightly_evidence"
+) as acquire, patch.object(server.sys, "stdin", io.StringIO(json.dumps(polish_export))), patch.object(
+    server, "local_agent_completion", return_value={"choices": [{"message": {"content": json.dumps(answer)}}]}
+) as complete, patch("builtins.print") as output:
+    assert server.scout_shadow_cli(["--legacy-stdin", "--polish-only"]) == 0
+    assert action.call_count == 1
+    assert action.call_args.args[0] == {"action": "native_scout_shadow_plan"}
+    acquire.assert_not_called()
+    assert complete.call_args.args[0] == "scout"
+    rendered = output.call_args.args[0]
+    comparison = json.loads(rendered)
+    assert comparison["matching_targets"] == 1 and comparison["native_only_targets"] == 1
+    assert "192.0.2." not in rendered and "Fixture" not in rendered
+print("Native Scout polish shadow compares proposal targets without applying either set of edits.")
+
+# Approval-mode chat can queue an enrolled template through its own run, with no executor call.
+approval_job = {"kind": "native_approval", "run_id": "8000000000000001"}
+proposal_args = {"host": "192.0.2.5", "template": "unit_start:fixture.service",
+                 "restart_id": "", "issue": "The fixture service has stopped."}
+tool_call = {"id": "plan", "type": "function",
+             "function": {"name": "propose_repair", "arguments": json.dumps(proposal_args)}}
+with patch.object(server, "assist_native_call", return_value={"ok": True}) as lifecycle, patch.object(
+    server, "repair_shadow_request", return_value={"ok": True, "status": "pending", "id": 29}
+) as submit, patch.object(server, "run_native_repair") as execute, patch.object(
+    server, "local_agent_completion", side_effect=[{"choices": [{"message": {"tool_calls": [tool_call]}}]},
+        {"choices": [{"message": {"content": "Request 29 is pending review."}}]}]
+) as model:
+    reply, steps = server.assist_native_reply(approval_job, [], "Start the fixture service.")
+    assert "pending review" in reply and steps[0]["ok"]
+    assert submit.call_args.kwargs == {"native": True, "assistant_run": approval_job["run_id"]}
+    assert submit.call_args.args[0] == proposal_args
+    execute.assert_not_called()
+    assert any(step.kwargs.get("step", {}).get("n") == "Queue repair proposal" for step in lifecycle.call_args_list)
+    offered = model.call_args_list[0].args[3]
+    assert any(tool["function"]["name"] == "propose_repair" for tool in offered)
+
+for owner, expected_kind in (("n8n", "say"), ("native", "native_approval")):
+    with patch.object(server, "ASSIST_NATIVE_SAY", True), patch.object(server, "REPAIR_EXEC", True), patch.object(
+        server, "chat_load", return_value={"id": "fixture", "user": "owner", "title": "Fixture", "messages": []}
+    ), patch.object(server, "chat_public", return_value={}), patch.object(server, "assist_start_job") as start, patch.object(
+        server, "lab_act", return_value={"runtime": owner, "ok": owner == "native", "id": approval_job["run_id"]}
+    ):
+        status, _ = server._assist_op("owner", {"op": "say", "id": "fixture", "text": "Start the fixture service."})
+        assert status == 200 and start.call_args.args[1] == expected_kind
+print("Assistant approval chat follows ownership and queues a typed proposal without executing it.")
+
+with patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), patch.object(
+    server, "ssh_check", return_value="up 1 day"
+) as check_host:
+    expected_check = {"host": "192.0.2.5", "check": "uptime"}
+    assert server.native_host_diagnostics("assistant", approval_job["run_id"], expected_check) == {"result": "up 1 day"}
+    check_host.assert_called_once_with("192.0.2.5", "uptime", "assistant", approval_job["run_id"])
+    for rejected in (dict(expected_check, host="198.51.100.5"), dict(expected_check, check="uptime; reboot")):
+        assert "error" in server.native_host_diagnostics("assistant", approval_job["run_id"], rejected)
+    assert check_host.call_count == 1
+    check_host.return_value = "BLOCKED: fixture"
+    assert "error" in server.native_host_diagnostics("assistant", approval_job["run_id"], expected_check)
+print("Assistant approval diagnostics use fixed checks and the existing run-scoped SSH guard.")
+
+# The durable result, not the model's wording, supplies the chat's approval reference.
+for failed in (False, True):
+    job = dict(approval_job, id="turn-fixture")
+    chat = {"id": "chat-fixture", "job": job["id"], "messages": []}
+    native_reply = {"side_effect": ValueError("model fixture")} if failed else {"return_value": ("No request number.", [])}
+    with patch.object(server, "chat_load", return_value=chat), patch.object(server, "chat_save"), patch.object(
+        server, "report_error"
+    ), patch.object(server, "assist_native_reply", **native_reply), patch.object(
+        server, "assist_native_call", return_value={"ok": True, "status": "error" if failed else "success",
+                                                   "repair_request": 29}
+    ):
+        server._assist_run(job, chat["id"], "Start the fixture service.")
+    assert chat["messages"][-1]["repair_request"] == 29
+    assert chat["messages"][-1]["role"] == ("error" if failed else "assistant")
+print("Assistant chat retains the database repair reference after a reply or model failure.")
+
+# Compare proposals from saved evidence without invoking the database or SSH.
+from repair_templates import build_repair_preview
+
+shadow_site = {"site": {"networks": ["192.0.2.0/24"]},
+               "ssh": {"native_repair_targets": {"192.0.2.5": ["unit_start:fixture.service"]}}}
+shadow_plan = build_repair_preview(proposal_args, shadow_site["site"]["networks"], [])
+shadow_capture = {"text": "Start the fixture service.",
+                  "legacy_proposals": [{"host": shadow_plan["host"], "command": shadow_plan["command"]}]}
+with patch.object(server, "SITE", shadow_site), patch.object(server, "lab_act") as database, patch.object(
+    server, "ssh_gate_process"
+) as gate, patch.object(server, "local_agent_completion", side_effect=[
+    {"choices": [{"message": {"tool_calls": [tool_call]}}]},
+    {"choices": [{"message": {"content": "Review the proposed repair."}}]},
+]), patch.object(server.sys, "stdin", io.StringIO(json.dumps(shadow_capture))), patch("builtins.print") as output:
+    assert server.assistant_shadow_cli([]) == 0
+    database.assert_not_called()
+    gate.assert_not_called()
+    report = json.loads(output.call_args.args[0])
+    assert report["exact_plan_matches"] == 1 and report["decision_agreement"] is True
+    assert "192.0.2." not in output.call_args.args[0]
+print("Assistant approval shadow compares exact plan decisions without calling the database or SSH.")
+
+# Native Dispatcher produces a bounded report and cannot claim stale recovery.
+from datetime import datetime, timedelta, timezone
+from native_agents import investigate_dispatch
+
+for observed_at, expected_status in (
+    (datetime.now(timezone.utc) - timedelta(seconds=30), "not_needed"),
+    (datetime.now(timezone.utc) - timedelta(hours=2), "needs_human"),
+):
+    with patch.object(server, "local_agent_completion", side_effect=[
+        {"choices": [{"message": {"content": "not JSON"}}]},
+        {"choices": [{"message": {"content": '{"summary":"The endpoint responds.","fix_status":"not_needed"}'}}]},
+    ]) as model:
+        result = investigate_dispatch({"evidence": {"interval_s": 60,
+            "current": {"status": "up", "at": observed_at.isoformat()}}},
+            model, lambda *args: {}, lambda *args: None)
+        assert result["fix_status"] == expected_status
+        assert model.call_args.args[1] is None
+print("Dispatcher retries report formatting without tools and requires fresh recovery evidence.")
+
+# A Dispatcher worker publishes its proposal once and leaves the run for review.
+from native_agents import run_dispatcher_investigation
+
+dispatch_context = {"source": "fixture", "title": "Fixture investigation"}
+proposed = {"host": "192.0.2.5", "template": "unit_start:fixture.service"}
+response = {"summary": "The fixture service is down.", "fix_status": "needs_fix", "proposed_fix": proposed}
+dispatch_actions = []
+
+
+def dispatch_action(body):
+    dispatch_actions.append(body["action"])
+    return {"native_dispatch_claim": {"kind": "dispatch", "exec_id": scout_id},
+            "native_dispatch_context": {"ok": True, "evidence": dispatch_context},
+            "native_dispatch_check": {"ok": True}}[body["action"]]
+
+
+with patch.object(server, "local_agent_completion", return_value={
+    "choices": [{"message": {"content": json.dumps(response)}}]
+}) as complete, patch.object(server, "repair_shadow_request", return_value={"ok": True, "id": 29}) as propose:
+    assert run_dispatcher_investigation(dispatch_action, complete, lambda *args: {},
+                                       propose) == {"ok": True, "id": 29}
+    assert "native_dispatch_finish" not in dispatch_actions
+    propose.assert_called_once()
+print("Dispatcher worker leaves a successfully queued plan waiting for manual review.")
+
+with patch.object(server, "lab_act", side_effect=[{"id": scout_id}, {"ok": True, "waiting": True}]) as dispatch:
+    assert server.dispatcher_investigation_tick()["waiting"]
+    assert [call.args[0]["action"] for call in dispatch.call_args_list] == [
+        "native_dispatch_pending", "native_dispatch_reconcile",
+    ]
+print("Dispatcher tick resumes repair review from persisted state before claiming another job.")

@@ -14,10 +14,14 @@ Self-test: python3 ssh_gate.py --selftest
 """
 import base64
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "hub")]   # installed: ssh_guard.py next to this file; checkout: hub/
@@ -49,16 +53,85 @@ def wrapper(command):
             'if command -v timeout >/dev/null 2>&1; then exec timeout 170 $sh_ -c "$c" </dev/null; else exec $sh_ -c "$c" </dev/null; fi\n')
 
 
-def remote(host, command, root_hosts):
+def remote(host, command, root_hosts, ssh_options=SSH):
     as_root = host in root_hosts
     user, shell = ("root", "sh") if as_root else ("agent", "sudo -n -H sh")
     wrapped = base64.b64encode(wrapper(command).encode()).decode()
-    return SSH + [f"{user}@{host}", f"echo {wrapped} | base64 -d | {shell}"]
+    return ssh_options + [f"{user}@{host}", f"echo {wrapped} | base64 -d | {shell}"]
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def repair_claim_url(value):
+    """The one direct, private hub route allowed to receive a claim capability."""
+    try:
+        url = urlsplit(value or "")
+        address = ipaddress.IPv4Address(url.hostname or "")
+        valid = url.port is not None and address.is_private and not address.is_loopback
+    except ValueError:
+        return None
+    if valid and url.scheme in ("https", "http") and url.username is None and not (
+        url.query or url.fragment
+    ) and url.path == "/internal/repair-claim":
+        return url.geturl()
+    return None
+
+
+def native_repair_options(conf):
+    known_hosts = conf.get("native_repair_known_hosts")
+    if not isinstance(known_hosts, str) or not os.path.isabs(known_hosts) or not os.path.isfile(known_hosts):
+        return None
+    return ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known_hosts,
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-i", os.path.expanduser("~/.ssh/agent_key"),
+            "-i", os.path.expanduser("~/.ssh/id_rsa")]
+
+
+def claim_repair(url, req, verdict):
+    fields = {"id": req.get("id"), "capability": req.get("capability"),
+              "host": verdict["host"], "preview_sha256": verdict["preview_sha256"]}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(fields["capability"] or "")):
+        return False
+    request = Request(url, json.dumps(fields).encode(), {"Content-Type": "application/json"})
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=8) as reply:
+            result = json.loads(reply.read(4096))
+        return isinstance(result, dict) and result.get("status") == "running" and result.get("ok") is True
+    except (OSError, ValueError):
+        return False
 
 
 def decide(req, conf):
     host, command = str(req.get("host") or "").strip(), req.get("command")
     allow = req.get("allow") if isinstance(req.get("allow"), list) else []
+    mode = req.get("mode")
+    if mode == "scout_nightly":
+        return scout_nightly_request(req, conf)
+    if mode in ("repair_shadow", "repair_native_preview", "repair_execute"):
+        from repair_templates import build_repair_preview, repair_target_allowed
+
+        protected = conf.get("protected_hosts")
+        if not isinstance(protected, list):
+            return None, "repair dry run target policy is missing"
+        plan = build_repair_preview(req, conf.get("networks", []), protected)
+        if plan is None or plan["preview_sha256"] != req.get("preview_sha256"):
+            return None, "repair dry run differs from the gate template or target policy"
+        result = {"mode": mode, "host": plan["host"], "preview_sha256": plan["preview_sha256"]}
+        if mode != "repair_shadow":
+            claim_url = repair_claim_url(conf.get("native_repair_claim_url"))
+            ssh_options = native_repair_options(conf)
+            if not claim_url or not ssh_options or plan["host"] in conf.get("root_hosts", []) or not repair_target_allowed(
+                conf.get("native_repair_targets"), plan["host"], plan["template"]
+            ):
+                return None, "native repair target is not enrolled"
+            if mode == "repair_execute":
+                if "command" in req:
+                    return None, "native repair takes a standard template only"
+                result.update(command=plan["command"], claim_url=claim_url, ssh_options=ssh_options)
+        return result, None
     if req.get("mode") == "judged":
         # the hub's safety judge allowed a command the read-only parser refused: as in n8n, the second check is
         # lab-ssh-guard's safety filter (catastrophic patterns) plus the hard rules
@@ -78,6 +151,33 @@ def decide(req, conf):
     return verdict, None
 
 
+def scout_nightly_request(req, conf):
+    from scout_watch import ROUTER_READS
+
+    source = req.get("source")
+    if set(req) - {"mode", "source", "network", "exec"}:
+        return None, "Scout takes a fixed evidence source only"
+    try:
+        overlays = [ipaddress.IPv4Network(value) for value in conf["scout_overlay"]]
+        if source == "lan":
+            host = str(ipaddress.IPv4Address(conf["scout_jumphost"]))
+            network = ipaddress.IPv4Network(req["network"])
+            allowed = [ipaddress.ip_network(value) for value in conf["networks"]]
+            if network.prefixlen < 24 or not any(network.subnet_of(scope) for scope in allowed if scope.version == 4):
+                return None, "Scout LAN range exceeds the gate scope"
+            if any(network.overlaps(overlay) for overlay in overlays):
+                return None, "Scout overlay evidence is passive only"
+            command = f"nmap -sn -T3 --max-rate 50 {network} -oX -"
+        else:
+            host = str(ipaddress.IPv4Address(conf["scout_router"]))
+            command = next(script for name, _, script in ROUTER_READS if name == source)
+            if "network" in req or (source == "wireguard" and not overlays):
+                return None, "Scout router source is outside the configured plan"
+    except (KeyError, ValueError, TypeError, StopIteration):
+        return None, "Invalid Scout source or gate configuration"
+    return {"host": host, "command": command, "mode": "scout_nightly"}, None
+
+
 def main():
     conf = json.load(open(CONF))
     raw = sys.stdin.buffer.read(MAX_IN + 1)
@@ -93,9 +193,19 @@ def main():
     if why:
         log(f"refused from={client} host={str(req.get('host'))[:64]!r} cmd={digest} reason={why[:200]!r}")
         print(json.dumps({"refused": why})); return 0
+    if verdict["mode"] in ("repair_shadow", "repair_native_preview"):
+        log(f"repair dry run from={client} host={verdict['host']} sha256={verdict['preview_sha256']}")
+        print(json.dumps(verdict))
+        return 0
+    ssh_options = SSH
+    if verdict["mode"] == "repair_execute":
+        if not claim_repair(verdict["claim_url"], req, verdict):
+            print(json.dumps({"refused": "native repair claim was not accepted"}))
+            return 0
+        ssh_options = verdict["ssh_options"]
     log(f"run from={client} mode={verdict.get('mode', 'read-only')} host={verdict['host']} cmd={digest} exec={str(req.get('exec', ''))[:40]!r} agent={str(req.get('agent', ''))[:40]!r}")
     try:
-        p = subprocess.run(remote(verdict["host"], verdict["command"], set(conf.get("root_hosts", []))),
+        p = subprocess.run(remote(verdict["host"], verdict["command"], set(conf.get("root_hosts", [])), ssh_options),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=200)
         out = {"code": p.returncode, "stdout": p.stdout[:MAX_OUT].decode("utf-8", "replace"),
                "stderr": p.stderr[:MAX_OUT].decode("utf-8", "replace")}
@@ -117,6 +227,16 @@ def selftest():
     assert decide({"host": "192.0.2.5", "command": "rm -rf /etc", "mode": "judged"}, conf)[1]
     assert decide({"host": "192.0.2.5", "command": "reboot", "mode": "judged"}, conf)[1]
     assert decide({"host": "192.0.2.5", "command": "python3 -V"}, conf)[1]
+    scout = dict(conf, networks=["192.0.2.0/24", "198.51.100.0/24"], scout_jumphost="192.0.2.29",
+                 scout_router="192.0.2.1", scout_overlay=["198.51.100.0/24"])
+    lan = {"mode": "scout_nightly", "source": "lan", "network": "192.0.2.0/24"}
+    assert decide(lan, scout)[0]["host"] == "192.0.2.29"
+    assert decide(dict(lan, network="198.51.100.0/24"), scout)[1]
+    assert decide(dict(lan, network="203.0.113.0/24"), scout)[1]
+    assert decide(dict(lan, command="uptime"), scout)[1]
+    assert decide(dict(lan, host="192.0.2.5"), scout)[1]
+    assert decide(lan, conf)[1]
+    assert decide({"mode": "scout_nightly", "source": "wireguard"}, scout)[0]["host"] == "192.0.2.1"
     cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
     assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")
     assert remote("192.0.2.1", "uptime", set(conf["root_hosts"]))[-2] == "root@192.0.2.1"

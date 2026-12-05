@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS lab_native_schedule (
 INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
   ('wazuh', 'pending:wazuh', 'Wazuh alert agent', 'wazuh', 'Triages Wazuh security alerts (level >= 10) and recommends fixes', '--s7', 'shield', true, 10),
   ('kuma', 'pending:kuma', 'Uptime Kuma troubleshooter', 'kuma', 'Investigates Uptime Kuma DOWN alerts over SSH and reports back', '--s2', 'pulse', false, 20),
-  ('matrix', 'pending:matrix', 'Homelab chat agent', 'generic', 'Matrix homelab super agent: answers chat requests, runs SSH and searches the KB', '--s3', 'chat', true, 30)
+  ('matrix', 'pending:matrix', 'Homelab chat agent', 'generic', 'Matrix homelab super agent: answers chat requests, runs SSH and searches the KB', '--s3', 'chat', true, 30),
+  ('dispatcher', 'pending:dispatcher', 'Dispatcher', 'generic', 'Investigates dispatched Inbox items and reports evidence and repair options.', '--s5', 'compass', true, 40)
 ON CONFLICT (slug) DO NOTHING;
 -- Assistant page (/assistant.html, n8n syndex-assistant built by lab_build.py)
 INSERT INTO lab_agent (slug, workflow_id, name, kind, description, color, icon, agent_only, sort) VALUES
@@ -251,8 +252,16 @@ $$;
 
 CREATE OR REPLACE FUNCTION lab_fix_sweep() RETURNS void LANGUAGE sql AS $$
   SELECT lab_fix_skip_recovered();
-  UPDATE lab_dispatch SET status = 'failed', finished_at = now(), report = jsonb_build_object('summary', 'never finished (timed out after 90 min)')
-  WHERE status = 'running' AND coalesce(started_at, created_at) < now() - interval '90 minutes';
+  WITH expired AS (
+    UPDATE lab_dispatch SET status = 'failed', finished_at = now(),
+      report = jsonb_build_object('summary', 'never finished (timed out after 90 min)')
+    WHERE status = 'running' AND coalesce(started_at, created_at) < now() - interval '90 minutes'
+    RETURNING exec_id
+  )
+  UPDATE lab_activity SET status = 'crashed', stopped_at = now(), error = 'Worker lease expired',
+    path = lab_native_terminal_path(path, 'crashed', now())
+  WHERE slug = 'dispatcher' AND runtime = 'native' AND status = 'running'
+    AND exec_id IN (SELECT exec_id FROM expired);
   UPDATE lab_dispatch SET status = 'failed', finished_at = now(), report = jsonb_build_object('summary', 'waited in the queue for 12 h and was dropped')
   WHERE status = 'queued' AND created_at < now() - interval '12 hours';
   UPDATE wazuh_remediation SET status = 'failed', finished_at = now(), summary = 'waited in the queue for 12 h and was dropped'
@@ -277,10 +286,19 @@ CREATE OR REPLACE FUNCTION lab_fix_queue() RETURNS jsonb LANGUAGE sql STABLE AS 
 $$;
 
 -- called when a fix agent finishes (and every 2 min by the hub): claim the next job if nothing is running
-CREATE OR REPLACE FUNCTION lab_fix_next() RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE q jsonb; maintenance boolean; health_paused boolean;
+CREATE OR REPLACE FUNCTION lab_dispatch_runtime() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN (SELECT value FROM lab_settings WHERE key = 'dispatcher.runtime') = 'native'
+              THEN 'native' ELSE 'n8n' END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_fix_next_owned(owner text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q jsonb; maintenance boolean; health_paused boolean; dispatch_owner text; eid bigint;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+  dispatch_owner := lab_dispatch_runtime();
+  IF owner IS NULL OR owner NOT IN ('native', 'n8n') OR (owner = 'native' AND dispatch_owner <> 'native') THEN
+    RETURN jsonb_build_object('kind', 'none', 'why', 'another runtime owns Dispatcher');
+  END IF;
   PERFORM kuma_sweep();   -- keep run cleanup on the scheduled tick even when no Overview is open
   PERFORM lab_fix_sweep();
   IF lab_fix_busy() THEN RETURN jsonb_build_object('kind', 'none', 'why', 'busy'); END IF;
@@ -298,18 +316,37 @@ BEGIN
   IF q IS NULL THEN RETURN jsonb_build_object('kind', 'none', 'why', CASE WHEN maintenance THEN 'maintenance window'
     WHEN health_paused THEN 'monitoring paused' ELSE 'empty' END); END IF;
   IF q->>'kind' = 'dispatch' THEN
+    IF owner <> dispatch_owner THEN
+      RETURN jsonb_build_object('kind', 'none', 'why', 'Dispatcher is waiting for its owning runtime');
+    END IF;
+    IF owner = 'native' THEN eid := nextval('lab_native_run_seq'); END IF;
     -- An Overview poll can sweep a recovered incident between selection and claim.
-    UPDATE lab_dispatch d SET status = 'running', started_at = now()
+    UPDATE lab_dispatch d SET status = 'running', started_at = now(), exec_id = coalesce(eid, exec_id)
     WHERE d.id = (q->>'id')::int AND d.status = 'queued'
       AND NOT (d.source_slug = 'health' AND d.instructions LIKE 'Auto:%' AND EXISTS (
         SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
           AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp())));
     IF NOT FOUND THEN RETURN jsonb_build_object('kind', 'none', 'why', 'dispatch no longer queued'); END IF;
-    RETURN jsonb_build_object('kind', 'dispatch', 'id', q->>'id');
+    IF owner = 'native' THEN
+      INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_graph)
+      VALUES ('dispatcher', eid, now(), 'running', 'native', lab_left(q->>'title', 400),
+        jsonb_build_array(jsonb_build_object('n', 'Collect evidence', 'type', 'postgres',
+          't', round(extract(epoch FROM clock_timestamp()) * 1000), 's', 'running')),
+        lab_native_graph('dispatcher'));
+    END IF;
+    RETURN jsonb_build_object('kind', 'dispatch', 'id', q->>'id')
+      || CASE WHEN owner = 'native' THEN jsonb_build_object('exec_id', eid::text) ELSE '{}'::jsonb END;
+  END IF;
+  IF owner = 'native' THEN
+    RETURN jsonb_build_object('kind', 'none', 'why', 'Wazuh is waiting for the legacy collector');
   END IF;
   UPDATE wazuh_remediation SET status = 'running', requested_at = now() WHERE id = (q->>'id')::bigint;
   RETURN jsonb_build_object('kind', 'wazuh', 'id', q->>'id', 'group_id', q->>'ref', 'token', wazuh_setting('webhook_token'));
 END $$;
+
+CREATE OR REPLACE FUNCTION lab_fix_next() RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_fix_next_owned('n8n')
+$$;
 
 
 
@@ -336,6 +373,7 @@ LANGUAGE sql STABLE AS $$
          coalesce((SELECT array_agg(a.exec_id) FROM lab_activity a WHERE a.slug = g.slug AND a.runtime = 'n8n' AND a.exec_id > g.last_exec_id), '{}')
   FROM lab_agent g WHERE g.enabled AND g.workflow_id NOT LIKE 'pending:%'
     AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug)
+    AND (g.slug <> 'scout' OR lab_scout_runtime() = 'n8n')
   ORDER BY g.sort;   -- pending: workflow not pushed yet (tools/push_workflow.py --register)
 $$;
 
@@ -367,15 +405,16 @@ BEGIN
       tool_errors = EXCLUDED.tool_errors, llm_calls = EXCLUDED.llm_calls, fallback = EXCLUDED.fallback,
       agent_ran = EXCLUDED.agent_ran, error = EXCLUDED.error, error_node = EXCLUDED.error_node,
       path = EXCLUDED.path, models = EXCLUDED.models, tokens_in = EXCLUDED.tokens_in, tokens_out = EXCLUDED.tokens_out,
-      model_ms = EXCLUDED.model_ms;
-    n := n + 1;
+      model_ms = EXCLUDED.model_ms WHERE lab_activity.runtime = 'n8n';
+    IF FOUND THEN n := n + 1; END IF;
   END LOOP;
   FOR k IN SELECT * FROM jsonb_array_elements(coalesce(p->'kuma', '[]')) LOOP
     PERFORM kuma_log(k->>0, k->1);
   END LOOP;
   UPDATE lab_agent SET last_sync = now(), meta = coalesce(p->'meta', meta),
     last_exec_id = greatest(last_exec_id, coalesce((p->>'watermark')::bigint, 0)) WHERE slug = s
-    AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = s);
+    AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = s)
+    AND (s <> 'scout' OR lab_scout_runtime() = 'n8n');
   DELETE FROM lab_activity WHERE started_at < now() - interval '180 days';
   RETURN jsonb_build_object('slug', s, 'stored', n);
 END $$;
@@ -896,7 +935,8 @@ BEGIN
     'monitoring_pause', lab_health_monitoring_pause_state(),
     'agents', (SELECT jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'kind', g.kind, 'description', g.description, 'color', g.color, 'icon', g.icon,
-        'workflow_id', g.workflow_id, 'last_sync', g.last_sync, 'meta', g.meta,
+        'workflow_id', g.workflow_id, 'last_sync', g.last_sync,
+        'meta', CASE WHEN g.slug = 'scout' THEN lab_scout_agent_meta(g.meta) ELSE g.meta END,
         'runs_24h', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '24 hours'),
         'runs_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '7 days'),
         'errors_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.status IN ('error', 'crashed') AND a.started_at > now() - interval '7 days'),
@@ -1000,7 +1040,7 @@ BEGIN
         FROM (SELECT * FROM lab_activity WHERE started_at > now() - interval '7 days' AND tokens_in + tokens_out > 0
               ORDER BY tokens_in + tokens_out DESC LIMIT 10) q),
     'recent', (SELECT coalesce(jsonb_agg(lab_run_row(a) ORDER BY a.started_at DESC), '[]') FROM (
-        SELECT * FROM lab_activity WHERE agent_ran OR status IN ('error', 'crashed', 'canceled') OR slug = 'kuma'
+        SELECT * FROM lab_activity WHERE runtime = 'native' OR agent_ran OR status IN ('error', 'crashed', 'canceled') OR slug = 'kuma'
         ORDER BY started_at DESC LIMIT 60) a)
   ) INTO out;
   RETURN out;
@@ -1012,7 +1052,8 @@ CREATE OR REPLACE FUNCTION lab_header() RETURNS jsonb LANGUAGE sql STABLE AS $$
     'monitoring_pause', lab_health_monitoring_pause_state(),
     'agents', (SELECT coalesce(jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'color', g.color, 'icon', g.icon,
-        'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running', g.meta->'running')
+        'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running',
+          CASE WHEN g.slug = 'scout' THEN lab_scout_agent_meta(g.meta)->'running' ELSE g.meta->'running' END)
       ) ORDER BY g.sort), '[]') FROM lab_agent g WHERE g.enabled),
     'attention_by_slug', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (
       SELECT coalesce(item->>'slug', 'null') AS slug, count(*) AS n
@@ -1043,7 +1084,8 @@ BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   SELECT jsonb_build_object(
     'generated', now(),
-    'agent', (SELECT to_jsonb(g) - 'last_exec_id' FROM lab_agent g WHERE g.slug = s),
+    'agent', (SELECT to_jsonb(g) - 'last_exec_id' || CASE WHEN s = 'scout'
+      THEN jsonb_build_object('meta', lab_scout_agent_meta(g.meta)) ELSE '{}' END FROM lab_agent g WHERE g.slug = s),
     'kpi', (SELECT jsonb_build_object('runs', count(*) FILTER (WHERE runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma'), 'runs_24h', count(*) FILTER (WHERE (runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma') AND started_at > now() - interval '24 hours'),
         'tool_calls', coalesce(sum(tool_count), 0), 'tool_errors', coalesce(sum(tool_errors), 0),
         'failed', count(*) FILTER (WHERE status IN ('error', 'crashed')), 'failed_open', count(*) FILTER (WHERE status IN ('error', 'crashed') AND ack_at IS NULL),
@@ -1123,6 +1165,54 @@ BEGIN
     RETURN lab_history(a);
   ELSIF act = 'native_overseer_enqueue' THEN
     RETURN lab_overseer_report(tok, a->'event', NULL);
+  ELSIF act = 'native_dispatch_claim' THEN
+    RETURN lab_fix_next_owned('native');
+  ELSIF act = 'native_wazuh_ingest' THEN
+    RETURN wazuh_native_ingest(a->'alert', a->>'token');
+  ELSIF act = 'native_wazuh_claim' THEN
+    RETURN wazuh_native_claim();
+  ELSIF act = 'native_wazuh_check_claim' THEN
+    RETURN wazuh_native_check_claim();
+  ELSIF act IN ('native_wazuh_check', 'native_wazuh_cve_context', 'native_wazuh_cve_save', 'native_wazuh_step',
+                'native_wazuh_propose', 'native_wazuh_finish', 'native_wazuh_answer') OR (act = 'native_cancel' AND s = 'wazuh') THEN
+    IF e IS NULL THEN RETURN '{"ok":false,"error":"Invalid Wazuh run"}'::jsonb; END IF;
+    IF EXISTS (SELECT FROM wazuh_native_check WHERE exec_id = e) THEN RETURN wazuh_native_check_action(act, e, a); END IF;
+    RETURN wazuh_native_action(act, e, a);
+  ELSIF act = 'native_dispatch_pending' THEN
+    RETURN coalesce((
+      SELECT jsonb_build_object('id', d.exec_id::text)
+      FROM lab_dispatch d JOIN lab_activity active_run ON active_run.slug = 'dispatcher' AND active_run.exec_id = d.exec_id
+      WHERE d.status = 'running' AND active_run.status = 'running' AND active_run.runtime = 'native'
+        AND d.report ? 'repair_request' AND coalesce(d.started_at, d.created_at) > now() - interval '90 minutes'
+      ORDER BY d.started_at, d.id LIMIT 1
+    ), '{}');
+  ELSIF act IN ('native_dispatch_check', 'native_dispatch_context', 'native_dispatch_finish', 'native_dispatch_propose',
+                'native_dispatch_reconcile')
+      OR (act = 'native_cancel' AND s = 'dispatcher') THEN
+    RETURN lab_dispatch_native_action(act, e, a);
+  ELSIF act = 'native_cancel' AND s = 'scout' THEN
+    RETURN lab_scout_native_cancel(e);
+  ELSIF act = 'native_scout_shadow_plan' THEN
+    IF lab_scout_runtime() IS DISTINCT FROM 'n8n' THEN
+      RETURN '{"error":"Scout shadow requires legacy ownership"}'::jsonb;
+    END IF;
+    RETURN jsonb_build_object('networks', (SELECT string_agg(host(scope.network) || '/' || masklen(scope.network), ' ')
+      FROM unnest(lab_scout_nets()) AS scope(network)));
+  ELSIF act = 'native_scout_claim' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('lab-scout'));
+    IF lab_scout_runtime() = 'n8n' THEN
+      RETURN '{"runtime":"n8n","start":false}'::jsonb;
+    ELSIF a->'ready' IS DISTINCT FROM 'true'::jsonb THEN
+      RETURN '{"runtime":"native","start":false,"error":"Native Scout worker is unavailable"}'::jsonb;
+    END IF;
+    RETURN lab_scout_native_start(tok, a->'manual' IS NOT DISTINCT FROM 'true'::jsonb) || '{"runtime":"native"}'::jsonb;
+  ELSIF act = 'native_scout_record' THEN
+    RETURN lab_scout_native_record(tok, e, a->'obs', a->>'failure');
+  ELSIF act = 'native_scout_active' THEN
+    RETURN jsonb_build_object('ok', EXISTS (SELECT FROM lab_scout_run
+      WHERE exec_id = e AND runtime = 'native' AND status = 'running'));
+  ELSIF act = 'native_scout_polish' THEN
+    RETURN lab_scout_native_polish(tok, e, a->'ops', a->>'summary', a->>'failure');
   ELSIF act IN ('native_wiki_shadow_begin', 'native_wiki_shadow_finish', 'native_wiki_shadow_report') THEN
     RETURN lab_wiki_shadow_action(act, a);
   ELSIF act IN ('native_wiki_claim', 'native_wiki_begin_page', 'native_wiki_check', 'native_wiki_apply', 'native_wiki_finish')
@@ -1132,8 +1222,20 @@ BEGIN
     RETURN lab_assistant_wiki_apply(a);
   ELSIF act = 'native_assistant_approval' THEN
     RETURN lab_assistant_approval(a);
+  ELSIF act = 'native_assistant_repair' THEN
+    RETURN lab_assistant_native_repair(a);
   ELSIF left(act, 17) = 'native_assistant_' OR (act = 'native_cancel' AND s = 'assistant') THEN
     RETURN lab_assistant_native_action(act, a);
+  ELSIF act = 'native_repair_shadow_request' THEN
+    RETURN kuma_repair_shadow_request(a);
+  ELSIF act = 'native_repair_shadow_cancel' THEN
+    IF e IS NULL OR e NOT BETWEEN 1 AND 999999999 THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Invalid repair dry run ID');
+    END IF;
+    RETURN kuma_repair_shadow_decide(e::int, 'cancel', 'Dry run canceled by operator');
+  ELSIF act IN ('native_repair_submit', 'native_repair_authorize', 'native_repair_claim',
+                'native_repair_finish', 'native_repair_status', 'native_repair_cancel', 'native_repair_close') THEN
+    RETURN kuma_repair_native_action(a);
   ELSIF left(act, 7) = 'native_' THEN
     RETURN lab_native_action(act, s, e, a);
   ELSIF act = 'run' THEN
@@ -1258,7 +1360,7 @@ BEGIN
   INSERT INTO lab_dispatch (source_slug, ref, title, context, instructions)
   VALUES (src, ref, ttl, ctx, nullif(lab_left(trim(coalesce(instr, '')), 2000), '')) RETURNING id INTO i;
   -- one fix agent at a time: wait behind a running Dispatcher / Wazuh fix and anything queued earlier
-  IF lab_fix_busy() OR jsonb_array_length(lab_fix_queue()) > 1 THEN
+  IF lab_dispatch_runtime() = 'native' OR lab_fix_busy() OR jsonb_array_length(lab_fix_queue()) > 1 THEN
     RETURN jsonb_build_object('ok', true, 'run', 'queued', 'dispatch_id', i,
       'position', (SELECT (q->>'position')::int FROM jsonb_array_elements(lab_fix_queue()) q WHERE q->>'kind' = 'dispatch' AND (q->>'id')::int = i));
   END IF;
@@ -1435,12 +1537,15 @@ LANGUAGE sql STABLE AS $$
       AND coalesce(s.observed_at, s.checked_at) >= now() - make_interval(secs => greatest(c.interval_s * 2, 120))))
 $$;
 
-CREATE OR REPLACE FUNCTION lab_dispatch_done(did int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION lab_dispatch_finish_owned(did int, rep jsonb, failed boolean, native_exec bigint)
+RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE d lab_dispatch; fixed boolean := NOT failed AND lower(coalesce(rep->>'fix_status', '')) IN ('fixed', 'not_needed');
 BEGIN
   UPDATE lab_dispatch SET status = CASE WHEN failed THEN 'failed' ELSE 'done' END, report = rep, finished_at = now(),
     decision_at = coalesce(decision_at, clock_timestamp())
-  WHERE id = did RETURNING * INTO d;
+  WHERE id = did AND CASE WHEN native_exec IS NULL THEN coalesce(exec_id, 0) < 8000000000000000
+    ELSE exec_id = native_exec AND status = 'running' END RETURNING * INTO d;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Dispatcher job is no longer active'); END IF;
   IF fixed AND d.source_slug = 'kuma' THEN
     UPDATE kuma_agent_run SET ack_at = now(), ack_note = 'resolved by dispatcher #' || did WHERE exec_id::text = d.ref AND ack_at IS NULL;
   ELSIF fixed AND d.source_slug = 'health' THEN
@@ -1454,6 +1559,155 @@ BEGIN
   RETURN jsonb_build_object('id', did, 'title', d.title, 'fixed', fixed,
     'gotify_title', CASE WHEN failed THEN '⚠ Dispatcher failed · ' ELSE CASE WHEN fixed THEN '✅ Dispatcher fixed · ' ELSE '🧭 Dispatcher report · ' END END || lab_left(coalesce(d.title, ''), 80),
     'gotify_message', lab_left(coalesce(rep->>'summary', rep->>'error', '(no summary)'), 2000) || E'\n\n' || coalesce(lab_site_text('site.hub_url'), '') || '/agent.html?slug=dispatcher#run' || coalesce(d.exec_id::text, ''));
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_done(did int, rep jsonb, failed boolean) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_dispatch_finish_owned(did, rep, failed, NULL)
+$$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_native_action(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; t timestamptz := clock_timestamp(); result jsonb; terminal text; summary_text text;
+        proposal_id int; proposal_fingerprint text; repair_status text; repair_end timestamptz;
+        probe jsonb; final_report jsonb; retry_waiting boolean; first_host text; first_template text;
+BEGIN
+  SELECT * INTO d FROM lab_dispatch WHERE exec_id = e AND status = 'running'
+    AND coalesce(started_at, created_at) > t - interval '90 minutes'
+    AND EXISTS (SELECT FROM lab_activity WHERE slug = 'dispatcher' AND exec_id = e AND runtime = 'native' AND status = 'running')
+    FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Dispatcher run is no longer active'); END IF;
+  retry_waiting := coalesce(d.report ? 'retry_started_at' AND NOT d.report ? 'retry_repair_request', false);
+  IF act = 'native_dispatch_check' THEN
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_dispatch_context' THEN
+    IF d.evidence_ready_at IS NOT NULL THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Dispatcher evidence was already collected');
+    END IF;
+    result := lab_dispatch_start(d.id, e::text);
+    IF result IS NOT NULL THEN
+      UPDATE lab_activity SET path = lab_native_terminal_path(path, 'success', t) ||
+        jsonb_build_array(jsonb_build_object('n', 'Investigate', 'type', 'lmChatOpenAi',
+          't', round(extract(epoch FROM t) * 1000), 's', 'running'))
+        WHERE slug = 'dispatcher' AND exec_id = e;
+      RETURN jsonb_build_object('ok', true, 'evidence', result);
+    END IF;
+    terminal := 'success';
+    SELECT report->>'summary' INTO summary_text FROM lab_dispatch WHERE id = d.id;
+  ELSIF act = 'native_dispatch_propose' THEN
+    IF d.evidence_ready_at IS NULL THEN
+      RETURN '{"ok":false,"error":"Dispatcher evidence was not collected"}'::jsonb;
+    END IF;
+    SELECT c.id, r.fingerprint, c.host, r.template INTO proposal_id, proposal_fingerprint, first_host, first_template
+      FROM kuma_command c JOIN kuma_repair_native r ON r.command_id = c.id
+      WHERE c.exec_id = e AND c.class = 'repair_native' ORDER BY c.id DESC LIMIT 1;
+    IF proposal_id IS NOT NULL AND NOT retry_waiting THEN
+      IF proposal_fingerprint = a->>'preview_sha256' THEN
+        RETURN jsonb_build_object('ok', true, 'id', proposal_id, 'already_queued', true);
+      END IF;
+      RETURN '{"ok":false,"error":"Dispatcher already proposed a different repair"}'::jsonb;
+    END IF;
+    IF (d.decision_at IS NOT NULL AND NOT retry_waiting) OR a->'report'->>'fix_status' IS DISTINCT FROM 'needs_fix' THEN
+      RETURN '{"ok":false,"error":"Dispatcher is not awaiting a repair proposal"}'::jsonb;
+    END IF;
+    IF retry_waiting AND (t >= (d.report->>'retry_started_at')::timestamptz + interval '15 minutes'
+      OR a->>'host' IS DISTINCT FROM first_host OR a->>'template' IS NOT DISTINCT FROM first_template) THEN
+      RETURN '{"ok":false,"error":"A Dispatcher retry needs a different template on the same host within its lease"}'::jsonb;
+    END IF;
+    result := kuma_repair_native_action(a || jsonb_build_object('action', 'native_repair_submit', 'exec', e));
+    IF result->>'ok' = 'true' THEN
+      final_report := ((a->'report') - 'proposed_fix'::text) || jsonb_build_object('repair_request', result->'id');
+      IF retry_waiting THEN
+        UPDATE lab_dispatch SET report = d.report || final_report ||
+          jsonb_build_object('first_repair_request', proposal_id, 'retry_repair_request', result->'id') WHERE id = d.id;
+      ELSE
+        PERFORM lab_dispatch_publish(d.id, e, final_report);
+      END IF;
+      UPDATE lab_activity SET path = lab_native_terminal_path(path, 'success', t) ||
+        jsonb_build_array(jsonb_build_object('n', 'Await repair review', 'type', 'postgres',
+          't', round(extract(epoch FROM t) * 1000), 's', 'running'))
+        WHERE slug = 'dispatcher' AND exec_id = e;
+    END IF;
+    RETURN result;
+  ELSIF act = 'native_dispatch_reconcile' THEN
+    SELECT c.id INTO proposal_id FROM kuma_command c
+      WHERE c.exec_id = e AND c.class = 'repair_native' ORDER BY c.id DESC LIMIT 1;
+    IF NOT FOUND THEN
+      RETURN '{"ok":false,"error":"Dispatcher has no queued repair"}'::jsonb;
+    END IF;
+    result := kuma_repair_native_action(jsonb_build_object('action', 'native_repair_status', 'id', proposal_id));
+    IF result->>'ok' IS DISTINCT FROM 'true' THEN RETURN result; END IF;
+    repair_status := result->>'status';
+    IF repair_status IN ('pending', 'approved', 'running') THEN
+      RETURN jsonb_build_object('ok', true, 'waiting', true, 'repair_status', repair_status);
+    END IF;
+    IF repair_status = 'failed' AND NOT d.report ? 'retry_started_at'
+      AND EXISTS (SELECT FROM kuma_command WHERE id = proposal_id AND claimed_at IS NOT NULL) THEN
+      UPDATE lab_dispatch SET report = d.report || jsonb_build_object('retry_started_at', t) WHERE id = d.id;
+      UPDATE lab_activity SET path = lab_native_terminal_path(path, 'error', t) ||
+        jsonb_build_array(jsonb_build_object('n', 'Investigate retry', 'type', 'lmChatOpenAi',
+          't', round(extract(epoch FROM t) * 1000), 's', 'running'))
+        WHERE slug = 'dispatcher' AND exec_id = e;
+      RETURN jsonb_build_object('ok', true, 'retry', jsonb_build_object(
+        'source', d.source_slug, 'title', d.title, 'context', d.context, 'instructions', d.instructions,
+        'evidence', CASE WHEN d.source_slug = 'health' THEN lab_dispatch_health_evidence(d.ref) END,
+        'previous_repair', jsonb_build_object('host', result->'host', 'template', result->'template',
+          'status', repair_status)));
+    ELSIF retry_waiting AND t < (d.report->>'retry_started_at')::timestamptz + interval '15 minutes' THEN
+      RETURN '{"ok":true,"waiting":true,"repair_status":"investigating_retry"}'::jsonb;
+    END IF;
+    IF repair_status = 'verified' THEN
+      SELECT finished_at INTO repair_end FROM kuma_repair_native WHERE command_id = proposal_id;
+      IF repair_end IS NOT NULL AND (d.source_slug = 'health' OR d.context ? 'route_check_id') THEN
+        probe := lab_dispatch_probe(d.id, e, repair_end);
+        IF probe->>'status' IS DISTINCT FROM 'up' AND t < repair_end + interval '5 minutes' THEN
+          RETURN '{"ok":true,"waiting":true,"repair_status":"awaiting_health"}'::jsonb;
+        END IF;
+      END IF;
+    END IF;
+    summary_text := CASE WHEN probe->>'status' = 'up'
+      THEN 'The repair completed and the independent health check passed.'
+      WHEN repair_status = 'verified' THEN 'The repair completed, but independent recovery could not be verified.'
+      ELSE format('Repair request ended as %s. Review the workload before any further changes.', repair_status) END;
+    final_report := coalesce(d.report, '{}') || jsonb_build_object(
+      'summary', lab_left(concat_ws(' ', d.report->>'summary', summary_text), 2000),
+      'fix_status', CASE WHEN probe->>'status' = 'up' THEN 'fixed' ELSE 'needs_human' END,
+      'repair_status', repair_status, 'repair_request', proposal_id, 'verification', probe);
+    result := lab_dispatch_finish_owned(d.id, final_report, false, e);
+    summary_text := final_report->>'summary';
+    terminal := 'success';
+  ELSIF act = 'native_cancel' THEN
+    terminal := 'canceled';
+    summary_text := 'Canceled by an operator';
+    SELECT id INTO proposal_id FROM kuma_command WHERE exec_id = e AND class = 'repair_native'
+      AND status IN ('pending', 'approved');
+    IF FOUND THEN
+      PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', proposal_id));
+    END IF;
+    UPDATE lab_dispatch SET status = 'skipped', finished_at = t,
+      report = jsonb_build_object('summary', summary_text) WHERE id = d.id;
+  ELSIF act = 'native_dispatch_finish' THEN
+    IF EXISTS (SELECT FROM kuma_command WHERE exec_id = e AND class = 'repair_native'
+      AND status IN ('pending', 'approved', 'running')) THEN
+      RETURN '{"ok":false,"error":"Dispatcher repair review or execution is still active"}'::jsonb;
+    END IF;
+    IF d.evidence_ready_at IS NULL AND NOT (a ? 'error') THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Dispatcher evidence was not collected');
+    END IF;
+    terminal := CASE WHEN a ? 'error' THEN 'error' ELSE 'success' END;
+    summary_text := lab_left(coalesce(a->>'error', a->'report'->>'summary'), 2000);
+    final_report := CASE WHEN terminal = 'error' THEN jsonb_build_object('summary', summary_text) ELSE a->'report' END;
+    IF retry_waiting THEN
+      final_report := d.report || final_report || jsonb_build_object('fix_status', 'needs_human');
+    END IF;
+    result := lab_dispatch_finish_owned(d.id, final_report, terminal = 'error', e);
+  ELSE
+    RETURN jsonb_build_object('ok', false, 'error', 'Unsupported Dispatcher action');
+  END IF;
+  UPDATE lab_activity SET status = terminal, stopped_at = t,
+    path = lab_native_terminal_path(path, terminal, t),
+    output = CASE WHEN terminal = 'success' THEN summary_text END,
+    error = CASE WHEN terminal = 'error' THEN summary_text END
+    WHERE slug = 'dispatcher' AND exec_id = e;
+  RETURN coalesce(result, '{}') || jsonb_build_object('ok', true, 'status', terminal);
 END $$;
 
 

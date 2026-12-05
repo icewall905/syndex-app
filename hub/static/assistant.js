@@ -65,14 +65,16 @@ function asWikiProposal(p) {
 
 function asMsgHTML(m) {
   const replay = m.run_id ? ` · <a href="/history.html#replay=assistant:${esc(m.run_id)}">Replay</a>` : '';
+  const repair = Number.isSafeInteger(m.repair_request) && m.repair_request > 0
+    ? ` · <a href="/#approvals">Repair request #${m.repair_request}</a>` : '';
   if (m.role === 'user') return m.hidden ? '' : `<div class="msg user">${esc(m.text)}<div class="meta">${clock(m.at)}</div></div>`;
-  if (m.role === 'event') return `<div class="msg event">${esc(m.text)}${replay}</div>`;
-  if (m.role === 'error') return `<div class="msg bot err"><div class="bub md"><p><b>Something went wrong.</b> ${esc(m.text)}</p></div><div class="meta">${clock(m.at)}${replay}</div></div>`;
+  if (m.role === 'event') return `<div class="msg event">${esc(m.text)}${replay}${repair}</div>`;
+  if (m.role === 'error') return `<div class="msg bot err"><div class="bub md"><p><b>Something went wrong.</b> ${esc(m.text)}</p></div><div class="meta">${clock(m.at)}${replay}${repair}</div></div>`;
   const steps = m.steps || [];
   return `<div class="msg bot">${m.greeting ? '<span class="greet">Expert ready</span>' : ''}<div class="bub md">${md(m.text)}</div>
     ${steps.length ? `<details class="steps"><summary>${steps.length} tool call${steps.length > 1 ? 's' : ''}: ${esc([...new Set(steps.map(s => s.tool))].slice(0, 5).join(', '))}</summary>${steps.map((s, i) => stepHTML(s, i, 0, false)).join('')}</details>` : ''}
     ${asWikiProposal(m.proposal)}
-    <div class="meta">${clock(m.at)}${m.ms ? ` · ${decimal(m.ms / 1000, 1)} s` : ''}${replay}</div></div>`;
+    <div class="meta">${clock(m.at)}${m.ms ? ` · ${decimal(m.ms / 1000, 1)} s` : ''}${replay}${repair}</div></div>`;
 }
 
 function asPendingHTML(job) {

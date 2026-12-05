@@ -678,16 +678,19 @@ function approvalsHTML(pending, timeoutMin, late = []) {
   return `<div class="approvals">${late.map(latePlanHTML).join('')}${pending.map(c => {
     const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
     const cmdb = c.class === 'cmdb_change';
+    const shadow = c.class === 'repair_shadow';
+    const nativeRepair = c.class === 'repair_native';
     const plan = c.reason?.startsWith('Repair plan\n');
-    const saved = plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
-    const actionLabel = c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
+    const saved = !shadow && !nativeRepair && plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
+    const actionLabel = shadow ? 'Confirm dry run' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
       ? 'Fix and snooze' : 'Approve & run';
     const finding = c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null;
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
-    return `<div class="appr" data-id="${c.id}">
-      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+    return `<div class="appr" data-id="${c.id}"${shadow ? ' data-shadow="true"' : ''}>
+      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+      ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
       <div class="term">${cmdb ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
       <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
@@ -712,11 +715,35 @@ function wireApprovals(root, after) {
       return;
     }
     card.querySelectorAll('button').forEach(x => x.disabled = true);
-    const msg = { approve: 'Approved - the agent runs it within 15 s', deny: 'Denied - the agent has been told',
+    const msg = { approve: card.dataset.shadow ? 'Dry run confirmed' : 'Approved - the agent runs it within 15 s',
+      deny: card.dataset.shadow ? 'Dry run denied' : 'Denied - the agent has been told',
       run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed' }[a];
-    try { await act({ action: 'kuma_' + a, command_id: id, note }); toast(msg); card.remove(); if (after) after(); }
+    try {
+      const result = await act({ action: 'kuma_' + a, command_id: id, note });
+      if (result?.native_repair) {
+        toast(`Native repair #${id} approved`);
+        reportNativeRepair(id);
+      } else toast(msg);
+      card.remove();
+      if (after) after();
+    }
     catch (e) { toast('Failed: ' + e.message); card.querySelectorAll('button').forEach(x => x.disabled = false); }
   }));
+}
+async function reportNativeRepair(id) {
+  const end = Date.now() + 310000;
+  while (Date.now() < end) {
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    try {
+      const result = await act({ action: 'native_repair_status', id });
+      if (['approved', 'running'].includes(result.status)) continue;
+      const labels = { verified: 'verified', stale: 'preconditions changed', failed: 'failed',
+        indeterminate: 'outcome needs review', expired: 'approval expired', canceled: 'canceled' };
+      if (labels[result.status]) toast(`Native repair #${id} · ${labels[result.status]}`);
+      return;
+    } catch { /* The hub may restart while a repair is in flight. */ }
+  }
+  toast(`Native repair #${id} · outcome needs review`);
 }
 function openContext(agent, exec) {
   if (agent === 'kuma') location.href = `/kuma.html#run${exec}`;

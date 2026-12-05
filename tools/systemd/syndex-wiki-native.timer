@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll the Syndex native Wiki schedule
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
