@@ -109,6 +109,7 @@ services:
     volumes:
       - ../hub/server.py:/app/server.py:ro
       - ../hub/native_agents.py:/app/native_agents.py:ro
+      - ../hub/ssh_guard.py:/app/ssh_guard.py:ro
       - ../hub/static:/app/static:ro
       - hub-data:/app/data
       - ${SYNDEX_SITE:-../site.example}:/site:ro   # your private site repo (README "Site data")

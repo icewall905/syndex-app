@@ -13,6 +13,7 @@
 #   tools/deploy.sh worker            cmdb_worker.py + health_engine.py + collectors + site config + systemd units -> worker host
 #   tools/deploy.sh topology          topology_refresh.py + collectors + site config + its timer -> jumphost
 #   tools/deploy.sh scout-watch       stage the native Scout Watch service and timer on the jumphost
+#   tools/deploy.sh gate              the jumphost gate of the hub's read-only SSH executor (key, forced command, config)
 #   tools/deploy.sh health            validate site/health/checks/*.toml and make the deployed checks equal to them
 # Workflows: tools/push_workflow.py
 # real site values: when run from a repo checkout, run a rendered copy instead (tools/sitevals.py run)
@@ -26,7 +27,7 @@ site_conf() { ssh $HUB "mkdir -p $DIR/data"; scp -q "$CONF" $HUB:$DIR/data/site.
               [ -f site/n8n/ids.json ] && scp -q site/n8n/ids.json $HUB:$DIR/data/n8n_ids.json
               ssh $HUB "chmod 644 $DIR/data/site.toml"; }   # no secrets in it
 # public schema, in apply order (tools/sql_selftest.sh reads this line)
-SQL_FILES=(sql/patching.sql sql/health.sql sql/wazuh_agent.sql sql/lab_agent.sql sql/kuma_agent.sql sql/incidents.sql sql/cmdb_operations.sql sql/cmdb_topology.sql sql/overseer.sql sql/scout.sql sql/scout_inventory.sql sql/status.sql sql/wiki.sql sql/wiki_shadow.sql sql/native_agents.sql sql/wiki_native.sql sql/assistant_native.sql sql/agent_api.sql)
+SQL_FILES=(sql/patching.sql sql/health.sql sql/wazuh_agent.sql sql/lab_agent.sql sql/kuma_agent.sql sql/incidents.sql sql/cmdb_operations.sql sql/cmdb_topology.sql sql/overseer.sql sql/scout.sql sql/scout_inventory.sql sql/status.sql sql/wiki.sql sql/wiki_shadow.sql sql/native_agents.sql sql/wiki_native.sql sql/assistant_native.sql sql/agent_api.sql sql/ssh_native.sql)
 psql_q() { echo "$1" | ssh $DB "su - postgres -c 'psql -d $DB_NAME -X -q -At -v ON_ERROR_STOP=1'"; }
 # syndex.toml values the SQL functions read (lab_site() in sql/patching.sql); idempotent upsert, also before every apply
 site_settings() { python3 tools/siteconf.py sql | ssh $DB "su - postgres -c 'psql -d $DB_NAME -X -q -v ON_ERROR_STOP=1'" >/dev/null
@@ -134,14 +135,14 @@ case "${1:-}" in
         ssh $HUB "test -f $DIR/docker-compose.yml" || scp -q hub/docker-compose.yml $HUB:$DIR/docker-compose.yml
         ssh $HUB "test -f $DIR/.env" || scp -q hub/.env.example $HUB:$DIR/.env
         ssh $HUB "chmod 600 $DIR/.env"
-        scp -q hub/server.py hub/native_agents.py $HUB:$DIR/; scp -rq hub/static/. $HUB:$DIR/static/; site_conf
+        scp -q hub/server.py hub/native_agents.py hub/ssh_guard.py $HUB:$DIR/; scp -rq hub/static/. $HUB:$DIR/static/; site_conf
         site_settings; bootstrap_sql; apply_sql
         echo "--- fill in $DIR/.env on the hub host ($HUB), then: cd $DIR && docker compose up -d"
         echo "LAB_TOKEN=$(psql_q "SELECT value FROM lab_settings WHERE key = 'webhook_token'")"
         echo "WAZUH_AGENT_TOKEN=$(psql_q "SELECT value FROM wazuh_agent_settings WHERE key = 'webhook_token'")"
         echo "DASHBOARD_USER=<you>  DASHBOARD_PASSWORD=<a long password>";;
   static) backup static; scp -rq hub/static/. $HUB:$DIR/static/; site_conf; echo "static deployed";;
-  server) backup server.py; backup native_agents.py; scp -q hub/server.py hub/native_agents.py $HUB:$DIR/; site_conf
+  server) backup server.py; backup native_agents.py; backup ssh_guard.py; scp -q hub/server.py hub/native_agents.py hub/ssh_guard.py $HUB:$DIR/; site_conf
           ssh $HUB "cd $DIR && docker compose restart $HUB_CONTAINER"; echo "server deployed";;
   metrics)
           ssh $HUB "cd $DIR && test -f docker-compose.yml && mkdir -p metrics"
@@ -158,7 +159,7 @@ case "${1:-}" in
           scp -rq hub/static/. $HUB:$DIR/static/
           site_conf
           ssh $HUB "cd $DIR && docker compose -f docker-compose.yml -f metrics.compose.yml config -q && docker compose -f docker-compose.yml -f metrics.compose.yml pull metrics-receiver metrics-prometheus"
-          scp -q hub/native_agents.py $HUB:$DIR/native_agents.py
+          scp -q hub/native_agents.py hub/ssh_guard.py $HUB:$DIR/
           scp -q hub/server.py $HUB:$DIR/server.py.new
           ssh $HUB "cd $DIR && mv server.py.new server.py && docker compose -f docker-compose.yml -f metrics.compose.yml up -d --force-recreate syndex-hub metrics-receiver metrics-prometheus"
           ;;
@@ -200,6 +201,17 @@ case "${1:-}" in
           scp -q tools/systemd/syndex-scout-watch.service tools/systemd/syndex-scout-watch.timer "$JUMP:/etc/systemd/system/"
           ssh "$JUMP" 'systemctl daemon-reload'
           echo "Scout Watch staged on the jumphost. Activate after switching ownership in PostgreSQL.";;
+  gate) # hub key -> jumphost agent account, forced to ssh_gate.py (docs/OPERATIONS.md "Native SSH executor")
+          gate_conf=$(python3 -c 'import json, sys; sys.path.insert(0, "tools"); from siteconf import get
+print(json.dumps({"networks": get("site.networks", []), "domains": get("site.domains", [])[:1], "root_hosts": sorted(get("ssh.root_hosts", {}))}))')
+          ssh "$JUMP" "mkdir -p /usr/local/lib/agents-cmdb && cat > /etc/syndex-ssh-gate.json && chmod 644 /etc/syndex-ssh-gate.json" <<< "$gate_conf"
+          scp -q hub/ssh_guard.py tools/ssh_gate.py "$JUMP:/usr/local/lib/agents-cmdb/"
+          ssh "$JUMP" 'chmod 644 /usr/local/lib/agents-cmdb/ssh_guard.py /usr/local/lib/agents-cmdb/ssh_gate.py && runuser -u agent -- python3 /usr/local/lib/agents-cmdb/ssh_gate.py --selftest'
+          ssh $HUB "mkdir -p $DIR/data/ssh && chmod 700 $DIR/data/ssh && cd $DIR/data/ssh && { test -f gate_key || ssh-keygen -q -t ed25519 -N '' -C syndex-hub-gate -f gate_key; } && ssh-keyscan -q -t ed25519 ${JUMP#*@} > known_hosts.new && test -s known_hosts.new && mv known_hosts.new known_hosts"
+          pub=$(ssh $HUB "cat $DIR/data/ssh/gate_key.pub")
+          line="restrict,from=\"${HUB#*@}\",command=\"/usr/bin/python3 /usr/local/lib/agents-cmdb/ssh_gate.py\" $pub"
+          ssh "$JUMP" "f=/home/agent/.ssh/authorized_keys; cp -a \$f \$f.bak-gate-\$(date +%Y%m%d%H%M); grep -v 'syndex-hub-gate\$' \$f > \$f.new; echo '$line' >> \$f.new; chown agent:agent \$f.new; chmod 600 \$f.new; mv \$f.new \$f"
+          echo "gate deployed; hub .env: SYNDEX_SSH_GATE=agent@${JUMP#*@} (then recreate the hub container)";;
   health) python3 tools/health.py sync;;
   *) sed -n 2,11p "$0"; exit 1;;
 esac

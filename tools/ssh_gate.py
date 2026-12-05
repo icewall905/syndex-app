@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Jumphost gate for the hub's read-only SSH executor (forced command of the hub's key).
+
+The hub's key on the jumphost can only start this script:
+  restrict,from="<hub address>",command="/usr/bin/python3 /usr/local/lib/agents-cmdb/ssh_gate.py" ssh-ed25519 ... syndex-hub-gate
+It reads one JSON request on stdin, {"host", "command", "allow": [read-only rules]}, checks the command again with
+the read-only guard (ssh_guard.py next to this file; limits are the hub's job), runs it on the host the way the n8n
+lab-ssh-guard does (agent@host with sudo -n -H sh, root@host for ssh.root_hosts, base64 wrapper, 170 s timeout) and
+prints {"code", "stdout", "stderr"} or {"refused": reason}. Every request is logged to syslog (tag syndex-ssh-gate).
+
+Config /etc/syndex-ssh-gate.json (tools/deploy.sh gate): {"networks": [...], "domains": [...], "root_hosts": [...]}.
+Self-test: python3 ssh_gate.py --selftest
+"""
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "..", "hub")]   # installed: ssh_guard.py next to this file; checkout: hub/
+import ssh_guard  # noqa: E402
+
+CONF = os.environ.get("SYNDEX_SSH_GATE_CONF", "/etc/syndex-ssh-gate.json")
+MAX_IN, MAX_OUT = 262144, 2 * 1024 * 1024
+SSH = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+       "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+       "-i", os.path.expanduser("~/.ssh/agent_key"), "-i", os.path.expanduser("~/.ssh/id_rsa")]
+
+
+def log(msg):
+    try:
+        import syslog
+        syslog.openlog("syndex-ssh-gate", 0, syslog.LOG_AUTH)
+        syslog.syslog(syslog.LOG_INFO, msg)
+    except Exception:
+        pass
+
+
+def wrapper(command):
+    """the remote script lab-ssh-guard sends: PATH, $HOME, bash when present, no stdin, 170 s cap"""
+    b64 = base64.b64encode(command.encode()).decode()
+    return ('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH\n'
+            'cd "$HOME" 2>/dev/null\n'
+            f'c=$(echo {b64} | base64 -d)\n'
+            'if command -v bash >/dev/null 2>&1; then sh_=bash; else sh_=sh; fi\n'
+            'if command -v timeout >/dev/null 2>&1; then exec timeout 170 $sh_ -c "$c" </dev/null; else exec $sh_ -c "$c" </dev/null; fi\n')
+
+
+def remote(host, command, root_hosts):
+    as_root = host in root_hosts
+    user, shell = ("root", "sh") if as_root else ("agent", "sudo -n -H sh")
+    wrapped = base64.b64encode(wrapper(command).encode()).decode()
+    return SSH + [f"{user}@{host}", f"echo {wrapped} | base64 -d | {shell}"]
+
+
+def decide(req, conf):
+    host, command = str(req.get("host") or "").strip(), req.get("command")
+    allow = req.get("allow") if isinstance(req.get("allow"), list) else []
+    verdict = ssh_guard.decide(host, command, {"allow": allow, "calls": 0, "max_calls": 1},
+                               ssh_guard.nmap_prefixes(conf.get("networks", [])), conf.get("domains", []))
+    if verdict["allowed"] != "yes" or verdict.get("mode") != "read-only":
+        return None, verdict.get("reason") or "read-only commands only"
+    return verdict, None
+
+
+def main():
+    conf = json.load(open(CONF))
+    raw = sys.stdin.buffer.read(MAX_IN + 1)
+    try:
+        req = json.loads(raw) if len(raw) <= MAX_IN else None
+    except ValueError:
+        req = None
+    if not isinstance(req, dict):
+        print(json.dumps({"refused": "bad request"})); return 2
+    verdict, why = decide(req, conf)
+    digest = hashlib.sha256(str(req.get("command", "")).encode()).hexdigest()[:12]
+    client = (os.environ.get("SSH_CLIENT") or "?").split(" ")[0]
+    if why:
+        log(f"refused from={client} host={str(req.get('host'))[:64]!r} cmd={digest} reason={why[:200]!r}")
+        print(json.dumps({"refused": why})); return 0
+    log(f"run from={client} host={verdict['host']} cmd={digest} exec={str(req.get('exec', ''))[:40]!r} agent={str(req.get('agent', ''))[:40]!r}")
+    try:
+        p = subprocess.run(remote(verdict["host"], verdict["command"], set(conf.get("root_hosts", []))),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=200)
+        out = {"code": p.returncode, "stdout": p.stdout[:MAX_OUT].decode("utf-8", "replace"),
+               "stderr": p.stderr[:MAX_OUT].decode("utf-8", "replace")}
+    except subprocess.TimeoutExpired:
+        out = {"code": 124, "stdout": "", "stderr": "ssh did not finish within 200 s"}
+    print(json.dumps(out))
+    return 0
+
+
+def selftest():
+    conf = {"networks": ["192.0.2.0/24"], "domains": ["example.net"], "root_hosts": ["192.0.2.1"]}
+    assert decide({"host": "192.0.2.5", "command": "uptime"}, conf)[0]
+    assert decide({"host": "192.0.2.5", "command": "systemctl restart nginx"}, conf)[1]
+    assert decide({"host": "192.0.2.5", "command": "reboot"}, conf)[1]
+    assert decide({"host": "x;rm", "command": "uptime"}, conf)[1]
+    assert decide({"host": "192.0.2.5", "command": "systemd-analyze blame", "allow": ["systemd-analyze"]}, conf)[0]
+    assert decide({"host": "192.0.2.5", "command": "systemd-analyze set-log-level x", "allow": ["systemd-analyze"]}, conf)[1]
+    cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
+    assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")
+    assert remote("192.0.2.1", "uptime", set(conf["root_hosts"]))[-2] == "root@192.0.2.1"
+    script = base64.b64decode(cmd[-1].split()[1]).decode()
+    inner = script.split("c=$(echo ")[1].split(" |")[0]
+    assert base64.b64decode(inner).decode() == "echo 'a b' | wc -c"
+    print("ssh_gate self-test ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    else:
+        sys.exit(main())

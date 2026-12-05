@@ -556,6 +556,66 @@ def wazuh_action_reply(raw, timeout=40):
     return n8n("wazuh-agent-action", "POST", raw, {"X-Wazuh-Token": WAZUH_TOKEN}, timeout=timeout)
 
 
+# ---- native read-only SSH executor (n8n exit plan item 3): hub guard -> jumphost gate (forced command) -> host
+SSH_GATE = os.environ.get("SYNDEX_SSH_GATE", "")   # agent@<jumphost>; empty = not configured
+SSH_GATE_DIR = os.environ.get("SYNDEX_SSH_GATE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ssh"))
+
+
+def ssh_output(out, limit=4000, head=2400):
+    """the gate's {code, stdout, stderr} as the agent reads it (lab-ssh-guard Parse Output + wazuh-ssh-guard Trim)"""
+    code, stdout, stderr = out.get("code"), str(out.get("stdout") or "").strip(), str(out.get("stderr") or "").strip()
+    if not stdout and not stderr:
+        r = f"Exit code {code}, no output." if code else "Command ran successfully but produced no output."
+    else:
+        r = stdout + (("\n\n[stderr]\n" if stdout else "[stderr]\n") + stderr if stderr else "")
+        if code:
+            r += f"\n\n[exit code {code}" + (" - TIMED OUT after 170 s" if code == 124 else
+                                              " - ssh could not connect/authenticate" if code == 255 else "") + "]"
+    if len(r) > limit:
+        r = r[:head] + f"\n... [{len(r) - limit} chars cut: narrow the command (grep, tail -n, head -n) to see them] ...\n" + r[-(limit - head):]
+    return r
+
+
+def ssh_check(host, command, agent="", exec_id=""):
+    """One read-only command for an agent: the wazuh-ssh-guard budget and rules, then the jumphost gate.
+    Returns the text the agent sees. Approved fix runs (item 5) and the safety judge (item 4) still run in n8n."""
+    import ssh_guard
+    import subprocess
+    if not (DB_DSN and SSH_GATE):
+        return "SSH tool error: the native SSH executor is not configured (SYNDEX_SSH_GATE)"
+    host, exec_id = str(host or "").strip(), str(exec_id or "") or "unknown"
+    ctx = json.loads(db_call("SELECT lab_ssh_begin(%s, %s, %s)::text", (LAB_TOKEN, exec_id, host), 10))
+    if ctx.get("error"):
+        raise OSError("lab_ssh_begin: " + str(ctx["error"]))
+    nets, domains = ssh_guard.nmap_prefixes(site("site.networks", [])), site("site.domains", [])[:1]
+    v = ssh_guard.decide(host, command, ctx, nets, domains)
+    if v["allowed"] == "yes" and v.get("mode") != "read-only":
+        return "BLOCKED: approved fix runs do not use the native SSH executor yet. Report this; do not retry."
+    if v["allowed"] != "yes":
+        db_call("SELECT lab_ssh_block(%s, %s, %s, %s, %s, %s, %s)::text",
+                (LAB_TOKEN, exec_id, agent, v["host"], v["command"], v["reason"], v.get("piece") or ""), 10)
+        return f"BLOCKED: {v['reason']}. Do not retry variants of this command; put it in your recommendations instead."
+    req = json.dumps({"host": v["host"], "command": v["command"], "allow": ctx.get("allow") or [],
+                      "exec": exec_id, "agent": agent})
+    cmd = ["ssh", "-i", os.path.join(SSH_GATE_DIR, "gate_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+           "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + os.path.join(SSH_GATE_DIR, "known_hosts"),
+           "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", SSH_GATE]
+    try:
+        p = subprocess.run(cmd, input=req.encode(), capture_output=True, timeout=230)
+        out = json.loads(p.stdout or b"{}")
+    except subprocess.TimeoutExpired:
+        return "SSH tool error: the jumphost gate did not answer within 230 s"
+    except ValueError:
+        return f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
+    if out.get("refused"):   # the hub's guard allowed it: the two checks disagree, which the Overseer should see
+        report_error("server", "ssh_check: the jumphost gate refused a command the hub allowed",
+                     {"host": v["host"], "reason": str(out["refused"])[:300], "agent": agent, "exec": exec_id})
+        return f"BLOCKED: {out['refused']} (jumphost gate). Do not retry variants of this command; put it in your recommendations instead."
+    if "code" not in out:
+        return f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
+    return ssh_output(out)
+
+
 def http_error(e):
     """n8n error -> {ok:false, error:<its message>} so the page can show what went wrong"""
     try:

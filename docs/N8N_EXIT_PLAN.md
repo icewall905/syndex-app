@@ -100,7 +100,7 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 |---|---|---|---|---|
 | 1 | Worker routes `/internal/labagent-view` and `/internal/labagent-action` (built; OPERATIONS "Worker transport"); repoint `discover`, `sweep`, `patch_agent`, topology timer | — | low | switch = worker env (`SYNDEX_LAB_HUB`); rollback = unset it. No LLM, no SSH. `tools/health.py` (workstation) moves later |
 | 2 | Wazuh stats and non-LLM actions direct to SQL (`wazuh_stats`, `wazuh_action`) in the hub and MCP (built: `wazuh_stats_reply` / `wazuh_action_reply`, needs `syndex_core` definer wrappers on a restricted hub role) | — | low | LLM follow-ups (`WAZUH_LLM_ACTIONS`: investigate, reanalyze, take_action, prepare_repair, approve_saved_plan, bulk) keep posting to the webhook until item 9; rollback = redeploy the previous hub |
-| 3 | Read-only SSH executor + guard port, design (a) | — | high | shadow: replay the guard audit log through both guards, zero differences |
+| 3 | Read-only SSH executor + guard port, design (a) (built: `hub/ssh_guard.py`, `ssh_check`, `tools/ssh_gate.py`; OPERATIONS "Native SSH executor"; no agent uses it until 6-10) | — | high | shadow: replay the guard audit log through both guards, zero differences |
 | 4 | Native safety judge | 3 | medium | shadow verdicts on logged blocked commands |
 | 5 | Change executor (`lab-ssh-guard`) + `templatePlan` port | 3, 4 | high | plan-text parity vectors; auto-approval stays off for the first week of native plans |
 | 6 | Scout nightly + Run now | 3 | medium | port the **live** graph; switch `scout.runtime`; Run now goes to a hub action |

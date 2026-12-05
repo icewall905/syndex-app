@@ -129,6 +129,29 @@ Syndex its hook calls the native code instead; the sender keeps its address.
 Admins see both addresses, the Matrix one with its secret, under Settings → Operations → **Inbound webhooks**
 (`GET /api/hooks`, admin accounts only, never API tokens). The address uses `site.hub_url`.
 
+### Native SSH executor (read-only)
+
+`ssh_check(host, command, agent, exec_id)` in the hub runs one read-only command for an agent without n8n:
+
+1. **Hub guard** (`hub/ssh_guard.py`, the Python port of `n8n/wazuh_guard.js`): the same per-execution budget as
+   `wazuh-ssh-guard` (`lab_ssh_begin`: `wazuh.max_tool_calls`, `max_run_minutes`, `max_blocked_calls`, read-only rules,
+   judge mode) and the same parser. A refused command is counted and listed under Rejected commands (`lab_ssh_block`).
+2. **Jumphost gate** (`tools/ssh_gate.py`): the hub's own key (`data/ssh/gate_key`, host key pinned in
+   `data/ssh/known_hosts`) is accepted by the jumphost's `agent` account only with
+   `restrict,from="<hub>",command="... ssh_gate.py"`. The gate reads `{host, command, allow}` on stdin, checks the
+   command again with the same guard (no limits; those are the hub's), runs it like `lab-ssh-guard` (agent@host with
+   `sudo -n -H sh`, root@host for `ssh.root_hosts`, base64 wrapper, 170 s timeout) and logs each request to syslog
+   (`journalctl -t syndex-ssh-gate`). A gate refusal of a command the hub allowed is reported to Overseer.
+
+Install or refresh: `tools/deploy.sh gate` (key, forced command, `/etc/syndex-ssh-gate.json` from `site.networks`,
+the first `site.domains` entry and `ssh.root_hosts`), then `SYNDEX_SSH_GATE=agent@<jumphost>` in the hub `.env` and
+recreate the hub container. The hub image needs `openssh-client` (`hub/Dockerfile`). Rollback: remove the
+`syndex-hub-gate` line from the agent's `authorized_keys`.
+
+Not yet native: the safety judge for parser refusals (exit plan item 4) and approved fix runs (item 5) - `ssh_check`
+answers BLOCKED for both. Both guards run the shared cases (`n8n/guard_vectors.json`: `tools/ssh_guard_test.py`,
+`node n8n/wazuh_guard_test.js`); `tools/guard_shadow.py [--site corpus.json]` compares them on logged commands.
+
 ### Recovery after a shared network outage
 
 Set `network.recovery_check` in the private site config to the ID of an enabled typed router or gateway probe.
