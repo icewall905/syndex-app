@@ -2635,15 +2635,6 @@ def _assist_op(me, j):
     c = chat_load(j.get("id"))
     if c.get("user") != me:
         return 404, {"error": "no such chat"}
-    if op == "cancel":
-        with _alock:
-            job = _jobs.get(c.get("job"))
-        if not job or not job.get("run_id"):
-            return 409, {"error": "No read-only turn is active"}
-        state = assist_native_call(job, "native_cancel")
-        if state.get("status") != "canceled":
-            return 409, {"error": "The turn has already finished"}
-        with _alock:
     if op == "approval":
         with _alock:
             job = _jobs.get(c.get("job"))
@@ -2654,6 +2645,15 @@ def _assist_op(me, j):
         result = lab_act({"action": "native_assistant_approval", "turn": job["id"],
                           "id": j.get("request"), "decision": j["decision"], "by": me})
         return (200 if result.get("ok") else 409), result
+    if op == "cancel":
+        with _alock:
+            job = _jobs.get(c.get("job"))
+        if not job or not job.get("run_id"):
+            return 409, {"error": "No read-only turn is active"}
+        state = assist_native_call(job, "native_cancel")
+        if state.get("status") != "canceled":
+            return 409, {"error": "The turn has already finished"}
+        with _alock:
             job["status"] = "canceled"
         c.pop("job", None)
         c.pop("native_run_id", None)
@@ -3230,6 +3230,9 @@ class Handler(SimpleHTTPRequestHandler):
                         job = _jobs.get(q["job"][0])
                         out = ({k: v for k, v in job.items() if k != "owner"}
                                if job and job["owner"] == me else {"status": "gone"})
+                    if DB_DSN and out.get("kind") == "say" and out.get("status") == "thinking":
+                        out["approvals"] = lab_act({"action": "native_assistant_approval",
+                                                    "turn": out["id"]}).get("requests", [])
                 elif q.get("id"):
                     c = chat_load(q["id"][0])
                     out = chat_public(c) if c.get("user") == me else {"error": "no such chat"}
@@ -3239,9 +3242,6 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(404, b'{"error":"no such chat"}')
             return self.send_json(200, json.dumps(out, ensure_ascii=False, default=str).encode())
         if u.path == "/api/users":
-                    if DB_DSN and out.get("kind") == "say" and out.get("status") == "thinking":
-                        out["approvals"] = lab_act({"action": "native_assistant_approval",
-                                                    "turn": out["id"]}).get("requests", [])
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"View-only account: ask an admin"}')
             return self.send_json(200, json.dumps({"users": user_list()}).encode())

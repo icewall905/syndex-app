@@ -386,11 +386,11 @@ CREATE TABLE IF NOT EXISTS kuma_command (
   note         text
 );
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS agent text NOT NULL DEFAULT 'kuma';  -- shared by every agent's SSH guard
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS assistant_turn text;
+CREATE INDEX IF NOT EXISTS kuma_command_assistant_turn ON kuma_command (assistant_turn) WHERE assistant_turn IS NOT NULL;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 -- expired repair plans the Inbox offers to run later: NULL (available for approval) | running | ok | failed | dismissed
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_status text;
-ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS assistant_turn text;
-CREATE INDEX IF NOT EXISTS kuma_command_assistant_turn ON kuma_command (assistant_turn) WHERE assistant_turn IS NOT NULL;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_at timestamptz;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_output text;
 CREATE INDEX IF NOT EXISTS kuma_command_exec ON kuma_command (exec_id);
@@ -828,12 +828,12 @@ CREATE OR REPLACE FUNCTION kuma_gate(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS 
 DECLARE mode text := (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode');
         st text; i int; pol text; restart boolean := false;
 BEGIN
-  st := CASE WHEN p->>'class' = 'invalid' OR mode = 'block' THEN 'blocked' ELSE 'pending' END;
-  -- Robin approved this exact repair script in advance (Inbox "Approve and run" on a plan that expired
-  -- unanswered): use that approval once. A different script falls through to a normal approval request.
   IF p->>'agent' = 'assistant' AND p->>'assistant_turn' ~ '^[0-9a-f]{12}$' AND length(p->>'command') > 4000 THEN
     RETURN jsonb_build_object('decision','deny','status','blocked');
   END IF;
+  st := CASE WHEN p->>'class' = 'invalid' OR mode = 'block' THEN 'blocked' ELSE 'pending' END;
+  -- Robin approved this exact repair script in advance (Inbox "Approve and run" on a plan that expired
+  -- unanswered): use that approval once. A different script falls through to a normal approval request.
   IF st = 'pending' AND p->>'class' = 'repair_plan' AND p->'manual_only' IS DISTINCT FROM 'true'::jsonb THEN
     UPDATE kuma_command SET status = 'expired', decided_at = now(), note = 'advance approval not used within 30 minutes'
      WHERE status = 'preapproved' AND requested_at < now() - interval '30 minutes';
