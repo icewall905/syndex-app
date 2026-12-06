@@ -1,0 +1,372 @@
+"""Bounded configuration diagnostics shared by the Reporting Client and hub."""
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import threading
+import time
+
+
+MAX_FILES = 32
+MAX_CHECK_FILES = 4
+MAX_SOURCE = 128 * 1024
+MAX_FIELDS = 40
+MAX_BODY = 128 * 1024
+MASK = "***"
+FILE_ID = re.compile(r"[a-f0-9]{24}")
+PATH = re.compile(r"/[A-Za-z0-9_./@-]{1,239}")
+ROOTS = ("/etc/", "/srv/", "/opt/", "/var/lib/", "/root/compose/")
+SUFFIXES = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".service", ".socket"}
+PRIVATE = re.compile(r"secret|credentials?|tokens?|password|passwd|vault|private|shadow|\.env|\.ssh|\.gnupg|"
+                     r"^auth(?:[._-]|$)|\.git|htpasswd|id_rsa|id_ed25519", re.I)
+BOOL_FIELDS = {"enabled", "debug", "tls_enabled", "ssl_enabled", "readonly", "read_only", "compression", "ipv6",
+               "verify_tls", "keepalive", "healthcheck_enabled", "proxy_protocol", "daemon"}
+NUMBER_FIELDS = {"port", "listen_port", "http_port", "https_port", "bind_port", "timeout", "timeout_sec",
+                 "connect_timeout", "read_timeout", "write_timeout", "request_timeout", "interval",
+                 "interval_sec", "retries", "max_retries", "workers", "threads", "max_connections",
+                 "max_clients", "listen_backlog", "max_body_size", "client_max_body_size",
+                 "keepalive_timeout", "start_period", "restart_delay", "restart_sec", "timeout_start_sec",
+                 "timeout_stop_sec", "start_limit_interval_sec", "start_limit_burst"}
+ENUM_FIELDS = {
+    "protocol": {"http", "https", "tcp", "udp", "tls", "unix", "h2", "h2c"},
+    "scheme": {"http", "https", "tcp", "tls"},
+    "log_level": {"trace", "debug", "info", "notice", "warn", "warning", "error", "fatal", "critical", "off"},
+    "restart": {"always", "unless-stopped", "on-failure", "on-success", "on-abnormal", "on-abort", "on-watchdog", "no"},
+}
+FIELDS = tuple(sorted(BOOL_FIELDS | NUMBER_FIELDS | ENUM_FIELDS.keys()))
+NUMBER = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?(?:ms|s|m|h|k|mib|mb|gib|gb)?")
+ASSIGNMENT = re.compile(r"""^\s*(?:-\s+)?([A-Za-z_][\w.-]{0,80})(?:\s*[:=]\s*|\s+)(.*?)\s*;?\s*$""")
+UNSAFE_ANCESTRY = re.compile(r"secret|credential|token|password|passwd|private|auth|environment|cookie|header|"
+                             r"api[-_. ]?key|access[-_. ]?key|signing[-_. ]?key|connection[-_. ]?string", re.I)
+
+
+def allowed_path(path, *, directory=False):
+    if not isinstance(path, str) or not PATH.fullmatch(path) or not path.startswith(ROOTS):
+        return False
+    parts = path.split("/")[1:]
+    if any(not part or part.startswith(".") or part == "syndex-resource-probe" or PRIVATE.search(part) for part in parts):
+        return False
+    return directory or Path(path).suffix.lower() in SUFFIXES
+
+
+def open_path(path, *, directory=False):
+    """Open only real directories and regular files, including across concurrent path changes."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    parts = path.split("/")[1:]
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(parts[-1], flags | (os.O_DIRECTORY if directory else os.O_NONBLOCK), dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def read_regular(path, limit, *, policy=False):
+    fd = open_path(path)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (policy and (info.st_uid != 0 or info.st_mode & 0o022))):
+            raise ValueError("not a permitted configuration file")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            raw = file.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        raise ValueError("file exceeds the reporting limit")
+    return raw.decode("utf-8")
+
+
+def file_id(path):
+    return hashlib.sha256(path.encode()).hexdigest()[:24]
+
+
+def discover(policy_path):
+    """List metadata inside an operator-supplied policy. No configuration contents are read here."""
+    policy = json.loads(read_regular(str(policy_path), 16_384, policy=True))
+    if not isinstance(policy, dict) or set(policy) - {"files", "directories"}:
+        raise ValueError("invalid reporting policy")
+    files = policy.get("files", [])
+    directories = policy.get("directories", [])
+    if (not isinstance(files, list) or not isinstance(directories, list)
+            or len(files) > MAX_FILES or len(directories) > 8
+            or any(not allowed_path(path) for path in files)
+            or any(not allowed_path(path, directory=True) for path in directories)):
+        raise ValueError("invalid reporting paths")
+    paths = dict.fromkeys(files)
+    for path in directories:
+        try:
+            fd = open_path(path, directory=True)
+            try:
+                # Bound traversal even if the directory contains no candidates.
+                with os.scandir(fd) as entries:
+                    for index, entry in enumerate(entries):
+                        if index >= 256 or len(paths) >= MAX_FILES:
+                            break
+                        candidate = f"{path}/{entry.name}"
+                        if allowed_path(candidate) and entry.is_file(follow_symlinks=False):
+                            paths[candidate] = None
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+    return {file_id(path): path for path in sorted(paths)}
+
+
+def field_name(value):
+    if not isinstance(value, str) or UNSAFE_ANCESTRY.search(value):
+        return ""
+    leaf = value.rsplit(".", 1)[-1]
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", "_", leaf).lower().replace("-", "_")
+
+
+def safe_value(field, value):
+    if type(value) not in (str, bool, int, float):
+        return MASK
+    scalar = str(value).strip().lower()
+    if field in BOOL_FIELDS and scalar in ("true", "false", "on", "off", "yes", "no", "0", "1"):
+        return "true" if scalar in ("true", "on", "yes", "1") else "false"
+    if field in NUMBER_FIELDS and NUMBER.fullmatch(scalar):
+        if field.endswith("port") and (not scalar.isdigit() or not 1 <= int(scalar) <= 65535):
+            return MASK
+        return scalar
+    if scalar in ENUM_FIELDS.get(field, ()):
+        return scalar
+    return MASK
+
+
+def project(path, raw, redactions):
+    """Extract typed diagnostics. Never forward raw strings, comments, keys, or literals."""
+    rows = []
+    omitted = False
+
+    def add(key, value):
+        nonlocal omitted
+        field = field_name(key)
+        if field in FIELDS and len(rows) < MAX_FIELDS - 1:
+            rows.append([field, MASK if field in redactions else safe_value(field, value)])
+        elif type(value) in (str, bool, int, float):
+            omitted = True
+
+    def visit(value, depth=0):
+        nonlocal omitted
+        if depth > 12 or len(rows) >= MAX_FIELDS - 1:
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if UNSAFE_ANCESTRY.search(key):
+                    omitted = True
+                    continue
+                add(key, child)
+                visit(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:256]:
+                visit(child, depth + 1)
+
+    if Path(path).suffix.lower() == ".json":
+        visit(json.loads(raw))
+    else:
+        # A conservative scalar projection for YAML, TOML, INI, and key/value .conf files.
+        # Skip nested secret blocks, including YAML sequences, and multiline literals.
+        blocked_indent = None
+        unsafe_section = False
+        literal = None
+        for line in raw.splitlines()[:4096]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if literal:
+                marker, start = literal
+                if marker:
+                    if marker in stripped:
+                        literal = None
+                    continue
+                if indent > start:
+                    continue
+                literal = None
+            if stripped.startswith("[") and stripped.endswith("]"):
+                unsafe_section = bool(UNSAFE_ANCESTRY.search(stripped))
+                omitted |= unsafe_section
+                blocked_indent = None
+                continue
+            if blocked_indent is not None:
+                if indent > blocked_indent or (indent == blocked_indent and stripped.startswith("- ")):
+                    continue
+                blocked_indent = None
+            match = ASSIGNMENT.fullmatch(line)
+            if not match or unsafe_section:
+                continue
+            key, value = match.groups()
+            marker = value[:3]
+            if marker in ('"""', "'''") and marker not in value[3:]:
+                literal = (marker, indent)
+            elif value.startswith(("|", ">")):
+                literal = ("", indent)
+            if UNSAFE_ANCESTRY.search(key):
+                blocked_indent = indent
+                omitted = True
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            add(key, value)
+    if omitted:
+        rows.append(["redacted", MASK])
+    return rows
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+def collect_changes(candidates, plan):
+    reports = {}
+    for item in plan[:MAX_FILES]:
+        if not isinstance(item, dict):
+            continue
+        ref = item.get("id")
+        path = candidates.get(ref) if isinstance(ref, str) else None
+        if not path:
+            continue
+        redactions = normalize_redactions(item.get("redact"))
+        try:
+            rows = project(path, read_regular(path, MAX_SOURCE), redactions)
+            report = {"state": "ok", "fields": rows}
+        except OSError as error:
+            report = {"state": "missing" if error.errno == errno.ENOENT else "unavailable", "fields": []}
+        except (ValueError, RecursionError):
+            report = {"state": "unsupported", "fields": []}
+        if fingerprint(report) != item.get("digest"):
+            reports[ref] = report
+    return reports
+
+
+def normalize_redactions(fields):
+    if not isinstance(fields, list) or len(fields) > len(FIELDS) or any(
+        not isinstance(field, str) or field not in FIELDS for field in fields
+    ):
+        raise ValueError("invalid redaction fields")
+    return sorted(set(fields))
+
+
+def valid_report(report, redact):
+    if not isinstance(report, dict) or set(report) != {"state", "fields"}:
+        return False
+    state, rows = report["state"], report["fields"]
+    if state not in ("ok", "missing", "unavailable", "unsupported") or not isinstance(rows, list) or len(rows) > MAX_FIELDS:
+        return False
+    if state != "ok":
+        return not rows
+    return all(isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and isinstance(row[1], str)
+               and (row == ["redacted", MASK] or (row[0] in FIELDS and
+                    (row[1] == MASK or (row[0] not in redact and safe_value(row[0], row[1]) == row[1]))))
+               for row in rows)
+
+
+class ReportingStore:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def load(self):
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"clients": {}, "checks": {}}
+
+    def save(self, data):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".reporting-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(data, file, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+    def bindings(self, agent):
+        return {key: value["entity"] for key, value in self.load()["checks"].items() if value["client"] == agent}
+
+    def plan(self, data, agent, catalog, active=None):
+        by_file = {}
+        for check_id, check in data["checks"].items():
+            if check["client"] != agent or (active is not None and check_id not in active):
+                continue
+            for ref, redactions in check["files"].items():
+                if ref in catalog:
+                    by_file.setdefault(ref, set()).update(redactions)
+        return {ref: sorted(fields) for ref, fields in sorted(by_file.items())}
+
+    def exchange(self, agent, body, active):
+        if not isinstance(body, dict):
+            raise ValueError("invalid reporting request")
+        catalog = body.get("candidates")
+        updates = body.get("reports", {})
+        if (not isinstance(catalog, dict) or len(catalog) > MAX_FILES or not isinstance(updates, dict)
+                or len(updates) > MAX_FILES or any(not allowed_path(path) or ref != file_id(path)
+                                                 for ref, path in catalog.items())):
+            raise ValueError("invalid reporting catalogue")
+        with self.lock:
+            data = self.load()
+            client = data["clients"].setdefault(agent, {"candidates": {}, "reports": {}})
+            before = fingerprint(client)
+            plan = self.plan(data, agent, catalog, active)
+            if any(ref not in plan or not valid_report(report, plan[ref]) for ref, report in updates.items()):
+                raise ValueError("report violates the current selection or redaction")
+            client["candidates"] = catalog
+            reports = client["reports"]
+            for ref in list(reports):
+                if ref not in plan or not valid_report(reports[ref]["report"], plan[ref]):
+                    del reports[ref]
+            for ref, report in updates.items():
+                digest = fingerprint(report)
+                if reports.get(ref, {}).get("digest") != digest:
+                    reports[ref] = {"digest": digest, "report": report, "changed_at": int(time.time())}
+            if fingerprint(client) != before:
+                self.save(data)
+            return {"files": [{"id": ref, "redact": redact, "digest": reports.get(ref, {}).get("digest")}
+                              for ref, redact in plan.items()]}
+
+    def configure(self, check, entity, client, selections, revision):
+        with self.lock:
+            data = self.load()
+            previous = data["checks"].get(check, {})
+            if revision != fingerprint(previous):
+                return False
+            if len(data["checks"]) >= 512 and check not in data["checks"] and selections:
+                raise ValueError("reporting check limit reached")
+            available = data["clients"].get(client, {}).get("candidates", {})
+            if set(selections) - available.keys():
+                raise ValueError("selected file is no longer available")
+            if selections:
+                data["checks"][check] = {"entity": entity, "client": client, "files": selections}
+            else:
+                data["checks"].pop(check, None)
+            for agent in {client, previous.get("client")} & data["clients"].keys():
+                state = data["clients"][agent]
+                plan = self.plan(data, agent, state["candidates"])
+                for ref, entry in list(state["reports"].items()):
+                    if ref not in plan or not valid_report(entry["report"], plan[ref]):
+                        del state["reports"][ref]
+            self.save(data)
+            return True
+
+    def details(self, check, agent):
+        data = self.load()
+        client = data["clients"].get(agent, {})
+        selection = data["checks"].get(check, {})
+        catalogue = client.get("candidates", {})
+        selected = selection.get("files", {}) if selection.get("client") == agent else {}
+        return {"revision": fingerprint(selection), "candidates": [
+            {"id": ref, "path": path, "selected": ref in selected, "redact": selected.get(ref, []),
+             "snapshot": client.get("reports", {}).get(ref) if ref in selected else None}
+            for ref, path in catalogue.items()
+        ]}

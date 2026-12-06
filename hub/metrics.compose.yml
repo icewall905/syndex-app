@@ -4,6 +4,8 @@ services:
     environment:
       SYNDEX_METRICS_RECEIVER: http://metrics-receiver:9464
       SYNDEX_METRICS_PROMETHEUS: http://metrics-prometheus:9090
+    volumes:
+      - ./syndex_reporting.py:/app/syndex_reporting.py:ro
 
   metrics-receiver:
     image: python:3.12-alpine

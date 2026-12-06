@@ -25,7 +25,7 @@ if [ "${1:-}" = --ssh ]; then
     shift 2
   fi
   [ "$#" -eq 1 ] || usage
-  files=(tools/{install_resource_probe.sh,resource_probe.py} tools/systemd/syndex-resource-probe.{service,timer})
+  files=(tools/{install_resource_probe.sh,resource_probe.py} hub/syndex_reporting.py tools/systemd/syndex-resource-probe.{service,timer})
   if [ -n "$config" ]; then
     credentials=$(mktemp -d)
     trap 'rm -rf -- "$credentials"' EXIT
@@ -53,6 +53,7 @@ python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' ||
   { echo "Python 3.9 or later is required." >&2; exit 1; }
 
 install -m 0755 tools/resource_probe.py /usr/local/sbin/syndex-resource-probe
+install -m 0644 hub/syndex_reporting.py /usr/local/sbin/syndex_reporting.py
 if [ -n "$config" ]; then
   install -d -m 0700 /etc/syndex-resource-probe
   install -m 0600 "$config" /etc/syndex-resource-probe/metrics.json

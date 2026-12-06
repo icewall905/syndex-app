@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent settings · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/agent-settings.css">
+</head>
+<body>
+<main class="settings agent-settings">
+  <div class="sethead">
+    <div><h1>Agent settings</h1><p class="sub">Configure prompts, model tools, and model assignments for native agents.</p></div>
+    <div class="agentlinks"><a class="btn" href="/settings.html">General settings</a><a class="btn" href="/agents.html">Agent activity</a></div>
+  </div>
+  <p id="agent-settings-status" class="roinfo" role="status">Loading agents…</p>
+  <div id="agent-layout" class="setlayout" hidden>
+    <nav class="setside" aria-label="Native agents"><div class="setgrp" id="agent-list"></div></nav>
+    <div id="agent-panels"></div>
+  </div>
+</main>
+<script src="/common.js"></script>
+<script src="/agent-settings.js"></script>
+</body>
+</html>

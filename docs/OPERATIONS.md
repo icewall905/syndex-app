@@ -228,7 +228,7 @@ version runs there.
 
 ### Host resource probe
 
-The optional probe samples Linux hosts and Proxmox VE nodes. It needs Python 3.9+
+The Syndex Reporting Client samples Linux hosts and Proxmox VE nodes. It needs Python 3.9+
 and systemd, with no Python packages to install. It reads CPU, load, memory, swap,
 filesystem capacity, network and block I/O counters, hardware temperatures and
 systemd service states. It also reads SMART when `smartctl` is installed, Docker
@@ -317,6 +317,39 @@ Delivery failures appear in `journalctl -u syndex-resource-probe.service`.
 The next scheduled run retries with a fresh sample. Existing local snapshots
 remain available during a hub failure. Prometheus marks a probe stale after
 three minutes, and raw values stop appearing until delivery resumes.
+
+#### Configuration diagnostics
+
+The Reporting Client can send a redacted diagnostic view of selected configuration files. Upgrade the hub, the
+metrics receiver, and each participating client with the existing metrics deployment and probe installer. The
+systemd unit and enrollment credentials retain their existing names. Configuration reporting is opt-in per host.
+
+On the host, create root-owned `/etc/syndex-resource-probe/reporting.json` with mode 0600. Approve only files or
+directories used by the services you want to diagnose. For example:
+
+```json
+{
+  "files": ["/etc/example-web/app.json", "/etc/systemd/system/example-web.service"],
+  "directories": ["/srv/example-web/config"]
+}
+```
+
+The client lists candidates in those directories without recursing or following symlinks. In the Index, open the
+service’s **Health** tab and choose **Reporting files** for a check. You can also find the check from **Settings →
+Reporting Client**. The discovery agent suggests files and extra fields to mask using the check and candidate paths.
+Review or edit the suggestion, then save. A check must map to a client enrolled in `metrics.agents`.
+
+The client publishes typed fields such as ports, timeouts, retry limits and boolean flags. It drops comments, masks
+unknown or sensitive values as `***`, and excludes credential paths. JSON is parsed structurally. YAML, TOML, INI,
+systemd units and other supported configuration formats use a conservative scalar projection. The view is intended
+for diagnostics and cannot restore a file. Extra masks apply on the client and combine when several checks use the
+same file. The hub stores only the latest accepted redacted view in `data/reporting-configs.json`. Changes to masked
+values do not trigger uploads. Disable or remove a selection to stop receiving it. Remove the local policy to clear
+the host’s catalogue on its next successful contact.
+
+Dispatcher includes the selected config views and recent telemetry for the relevant mapped hosts before its first
+model call. A view includes the timestamp of its last change. Compare it with the client’s latest sample when
+investigating an offline host.
 
 #### Show metrics on a CMDB asset
 
@@ -956,6 +989,15 @@ daily discovery sweeps and health flips do not count), and a server or guest see
 `wiki_save`, `cmdb_note` (name, description, troubleshooting) and `cmdb_relate` (add links as probable / source
 coding-agent, or retire them), as the MCP instructions tell them. `tools/wiki_ingest.py <docs dir>` is the one-time
 importer for a `<service>/notes/*.md` docs tree (one page per service, generated files skipped, matching CIs linked).
+
+## Native agent settings
+
+Open Settings → Agent settings to inspect the built-in prompts, model tools and model assignments for each
+native agent. Admins can add custom instructions and disable individual model tools. The hub applies those
+settings to new runs and stores them in `data/agent-settings.json` (mode 600). Restore defaults clears the custom
+instructions and re-enables the built-in tool set when saved. Model assignments use the same roles as
+Settings → AI models. Automated evidence collection and repair approval policies are controlled by the linked
+operational settings.
 
 ## Accounts
 

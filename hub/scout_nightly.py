@@ -235,13 +235,12 @@ Use only items in the worklist for proposed changes."""
 
 
 def polish_nightly(worklist, max_steps, complete, view, step):
-    from native_agents import ASSISTANT_READ_TOOLS, assistant_readonly
+    from native_agents import INVENTORY_READ_TOOLS, assistant_readonly
 
-    tools = {name: ASSISTANT_READ_TOOLS[name] for name in ('cmdb_search', 'cmdb_item', 'wiki_search', 'wiki_page')}
     budget = min(60, max(1, max_steps or 25))
     answer, _ = assistant_readonly(
         [{'role': 'user', 'content': json.dumps(worklist, ensure_ascii=False)}],
-        complete, view, step, prompt=POLISH_PROMPT, catalog=tools, max_calls=budget, max_turns=budget + 1,
+        complete, view, step, prompt=POLISH_PROMPT, catalog=INVENTORY_READ_TOOLS, max_calls=budget, max_turns=budget + 1,
     )
     text = re.sub(r'<think>[\s\S]*?</think>', '', answer, flags=re.I)
     parsed = json.loads(text[text.index('{'):text.rindex('}') + 1])

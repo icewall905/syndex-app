@@ -1,0 +1,23 @@
+.reporting-settings [hidden] { display: none; }
+.reporting-card { margin-top: 18px; padding: 18px 20px; }
+.reporting-card form, .reporting-card header, .reporting-actions {
+  display: flex; align-items: end; gap: 10px 16px; flex-wrap: wrap;
+}
+.reporting-card header { justify-content: space-between; align-items: start; }
+.reporting-card h2 { font-size: 18px; margin: 0 0 4px; }
+.reporting-card p, .reporting-card small { color: var(--muted); line-height: 1.5; }
+.reporting-card p { margin: 8px 0; }
+.reporting-card form label { display: grid; gap: 5px; min-width: 0; }
+.reporting-card form label:last-child { flex: 1 1 220px; }
+.reporting-card input:not([type=checkbox]), .reporting-card select {
+  width: 100%; padding: 8px; font: inherit; color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.reporting-file { padding: 12px 0; border-top: 1px solid var(--border); }
+.reporting-file code { overflow-wrap: anywhere; }
+.reporting-file details { margin: 6px 0 0 24px; }
+.reporting-file summary { cursor: pointer; color: var(--muted); }
+.reporting-file pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; font: 12px/1.6 var(--mono); }
+.reporting-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 6px 12px; margin-top: 8px; }
+.reporting-card input[type=checkbox] { accent-color: var(--syn); }
+.reporting-actions { margin-top: 12px; align-items: center; }

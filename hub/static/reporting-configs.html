@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reporting Client · Syndex</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/reporting-configs.css">
+</head>
+<body>
+<main class="settings reporting-settings">
+  <div class="sethead">
+    <div><h1>Reporting Client</h1><p class="sub">Choose which config files to include in a health check’s investigation.</p></div>
+    <a class="btn" href="/settings.html">Settings</a>
+  </div>
+  <div class="card reporting-card">
+    <form id="reporting-asset">
+      <label>CMDB item<input name="entity" list="reporting-assets" placeholder="server:192.0.2.10" required autocomplete="off"></label>
+      <datalist id="reporting-assets"></datalist>
+      <button class="btn" type="submit">Find checks</button>
+      <label id="reporting-check-label" hidden>Health check<select id="reporting-check"></select></label>
+    </form>
+    <p id="reporting-status" role="status"></p>
+  </div>
+  <form class="card reporting-card" id="reporting-editor" hidden>
+    <header>
+      <div><h2>Configuration files</h2><p id="reporting-client-name"></p></div>
+      <button class="btn" type="button" id="reporting-suggest">Suggest files and redactions</button>
+    </header>
+    <p>The client masks confidential values before upload. Select up to four files and mark any additional fields to mask.</p>
+    <div id="reporting-files"></div>
+    <div class="reporting-actions">
+      <button class="btn primary" type="submit">Save reporting settings</button>
+      <button class="btn" type="button" id="reporting-reload">Refresh snapshots</button>
+      <span id="reporting-save-status" role="status"></span>
+    </div>
+  </form>
+</main>
+<script src="/common.js"></script>
+<script src="/reporting-configs.js"></script>
+</body>
+</html>

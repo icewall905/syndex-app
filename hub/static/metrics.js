@@ -66,7 +66,7 @@ async function loadMetricAgents() {
       return new Option(item.value[1] === '1' ? agent : agent + ' (stale)', agent, false, agent === selected);
     }));
     if (agents.length) await refreshMetrics();
-    else statusText.textContent = 'No resource probes enrolled.';
+    else statusText.textContent = 'No Reporting Clients enrolled.';
   } catch (error) {
     statusText.textContent = error.message;
   }

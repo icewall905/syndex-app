@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,6 +22,7 @@ import urllib.request
 
 SNAPSHOT = Path("/var/lib/syndex-resource-probe/snapshot.json")
 METRICS_CONFIG = Path("/etc/syndex-resource-probe/metrics.json")
+REPORTING_POLICY = METRICS_CONFIG.with_name("reporting.json")
 SCHEMA_VERSION = 1
 COMMAND_ENV = {**os.environ, "LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
 PVE_QUERY_LOCK = threading.Lock()
@@ -593,20 +595,47 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send_metrics(config, payload):
+def hub_credentials(config):
     settings = json.loads(config.read_text())
     origin, token, agent = (settings[key] for key in ("url", "token", "agent"))
     url = urllib.parse.urlsplit(origin)
-    if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment or url.path not in ("", "/"):
+    if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+            or url.query or url.fragment or url.path not in ("", "/")):
         raise ValueError("use the HTTPS origin of the Syndex hub")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", agent) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise ValueError("invalid agent credential")
-    request = urllib.request.Request(origin.rstrip("/") + "/api/metrics/ingest", payload.encode(), {
+    return origin.rstrip("/"), {
         "Authorization": "Bearer " + token, "X-Syndex-Agent": agent, "Content-Type": "application/json",
-    })
+    }
+
+
+def send_metrics(config, payload):
+    origin, headers = hub_credentials(config)
+    request = urllib.request.Request(origin + "/api/metrics/ingest", payload.encode(), headers)
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=8) as response:
         if response.status != 202:
             raise ValueError(f"Syndex returned HTTP {response.status}")
+
+
+def send_config_reports(config, policy):
+    from syndex_reporting import MAX_BODY, collect_changes, discover
+
+    origin, headers = hub_credentials(config)
+    candidates = discover(policy) if policy.exists() else {}
+    opener = urllib.request.build_opener(NoRedirect())
+
+    def exchange(reports=None):
+        body = {"candidates": candidates}
+        if reports:
+            body["reports"] = reports
+        request = urllib.request.Request(origin + "/api/reporting/client", json.dumps(body).encode(), headers)
+        with opener.open(request, timeout=5) as response:
+            return json.loads(response.read(MAX_BODY))
+
+    plan = exchange()["files"]
+    changes = collect_changes(candidates, plan)
+    if changes:
+        exchange(changes)
 
 
 def main():
@@ -633,6 +662,17 @@ def main():
                 parser.exit(1, f"metrics delivery failed: Syndex returned HTTP {error.code}\n")
             except (OSError, ValueError, TypeError, KeyError) as error:
                 parser.exit(1, f"metrics delivery failed ({type(error).__name__})\n")
+            # Preserve the old metrics-only protocol until the owner opts in on this host.
+            reporting_marker = SNAPSHOT.with_name("reporting-enabled")
+            if REPORTING_POLICY.exists() or reporting_marker.exists():
+                try:
+                    if REPORTING_POLICY.exists():
+                        reporting_marker.touch()
+                    send_config_reports(METRICS_CONFIG, REPORTING_POLICY)
+                    if not REPORTING_POLICY.exists():
+                        reporting_marker.unlink(missing_ok=True)
+                except (OSError, ValueError, TypeError, KeyError, ImportError) as error:
+                    print(f"configuration reporting failed ({type(error).__name__})", file=sys.stderr)
     else:
         print(payload, end="")
     return int(data["host"]["status"] != "ok")

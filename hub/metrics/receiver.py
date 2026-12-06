@@ -249,12 +249,14 @@ class Receiver(BaseHTTPRequestHandler):
         return self.send_body(200, scrape(time.time()), "text/plain; version=0.0.4; charset=utf-8")
 
     def do_POST(self):
-        if self.path != "/ingest":
+        if self.path not in ("/ingest", "/authorize"):
             return self.send_body(404, b"")
         agent = self.headers.get("X-Syndex-Agent", "")
         try:
             if not authenticate(agent, self.headers.get("Authorization", "")):
                 return self.send_body(401, b'{"error":"unknown agent or token"}')
+            if self.path == "/authorize":
+                return self.send_body(200, b'{"ok":true}')
             count = int(self.headers.get("Content-Length", "0"))
             if not 0 < count <= MAX_BODY:
                 return self.send_body(413, b'{"error":"invalid snapshot size"}')

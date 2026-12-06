@@ -8,6 +8,7 @@ services:
     env_file: .env
     volumes:
       - ./server.py:/app/server.py:ro
+      - ./syndex_reporting.py:/app/syndex_reporting.py:ro
       - ./native_agents.py:/app/native_agents.py:ro
       - ./run_story.py:/app/run_story.py:ro
       - ./ssh_guard.py:/app/ssh_guard.py:ro
