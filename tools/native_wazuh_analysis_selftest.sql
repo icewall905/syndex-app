@@ -160,3 +160,36 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  t timestamptz := date_trunc('hour',clock_timestamp()) + interval '5 minutes';
+  a jsonb := jsonb_build_object('lease',repeat('a',32),'ready',true);
+  b jsonb := jsonb_build_object('lease',repeat('b',32),'ready',true);
+  result jsonb;
+BEGIN
+  INSERT INTO lab_settings(key,value) VALUES ('wazuh.runtime','native')
+    ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+  DELETE FROM lab_settings WHERE key='wazuh.native_hourly_at';
+  INSERT INTO wazuh_alert_group(fingerprint,agent,rule_id,rule_level,max_level,status)
+    SELECT 'digest-test-' || i,'fixture','1',9,9,'needs_action' FROM generate_series(1,9) AS i;
+  result := wazuh_native_digest_action('native_wazuh_digest_claim',a || '{"ready":false}',t);
+  IF (result->>'claimed')::boolean OR (SELECT count(*) FROM wazuh_native_digest WHERE hour=t-interval '5 minutes') <> 1 THEN
+    RAISE EXCEPTION 'Digest must schedule once without claiming when disabled: %', result;
+  END IF;
+  result := wazuh_native_digest_action('native_wazuh_digest_claim',a,t);
+  IF result->>'claimed' IS DISTINCT FROM 'true' OR (result->'counts'->>'needs_action')::int < 9 THEN
+    RAISE EXCEPTION 'Claim must include every pending group: %', result;
+  END IF;
+  IF wazuh_native_digest_action('native_wazuh_digest_finish',b,t)->>'ok' IS DISTINCT FROM 'false'
+     OR wazuh_native_digest_action('native_wazuh_digest_retry',a,t)->>'ok' IS DISTINCT FROM 'true'
+     OR wazuh_native_digest_action('native_wazuh_digest_claim',b,t+interval '10 seconds')->>'claimed' IS DISTINCT FROM 'false'
+     OR wazuh_native_digest_action('native_wazuh_digest_claim',b,t+interval '61 seconds')->>'claimed' IS DISTINCT FROM 'true'
+     OR wazuh_native_digest_action('native_wazuh_digest_finish',a,t+interval '61 seconds')->>'ok' IS DISTINCT FROM 'false'
+     OR wazuh_native_digest_action('native_wazuh_digest_finish',b,t+interval '61 seconds')->>'ok' IS DISTINCT FROM 'true'
+     OR wazuh_native_digest_action('native_wazuh_digest_claim',a,t+interval '62 seconds')->>'claimed' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Digest retry or lease ownership failed';
+  END IF;
+END $$;
+ROLLBACK;

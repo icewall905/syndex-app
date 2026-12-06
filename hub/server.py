@@ -52,20 +52,25 @@ SITE_OWNER = site("site.owner", "") or OWNER
 HUB_URL = site("site.hub_url", "").rstrip("/")
 N8N = os.environ.get("N8N_BASE") or (site("n8n.url", "").rstrip("/") + "/webhook" if site("n8n.url", "") else "http://n8n:5678/webhook")
 N8N = N8N.rstrip("/")
+N8N_EXIT = os.environ.get("SYNDEX_N8N_EXIT") == "1"
 DB_DSN = os.environ.get("SYNDEX_DB_DSN")
 HEALTH_WORKER_IP = os.environ.get("SYNDEX_HEALTH_WORKER_IP")
 SCOUT_WORKER_IP = site("jumphost.scout_worker_ip", "") or urllib.parse.urlsplit("ssh://" + site("jumphost.ssh", "")).hostname
 # /internal/labagent-view|action: the CMDB worker, patch agent and topology timers (replaces the n8n webhooks).
 LAB_WORKER_IPS = frozenset(filter(None, (os.environ.get("SYNDEX_LAB_WORKER_IPS", "").replace(" ", "").split(",")
                                          if os.environ.get("SYNDEX_LAB_WORKER_IPS") else (HEALTH_WORKER_IP, SCOUT_WORKER_IP))))
-LAB_WORKER_VIEWS = frozenset(("inventory", "health_due", "health_keys", "cmdb_cis", "cmdb_operations", "topology"))
+LAB_WORKER_VIEWS = frozenset(("inventory", "health_due", "health_keys", "health_edits", "health_coverage", "health",
+                              "cmdb_cis", "cmdb_operations", "topology"))
 LAB_WORKER_ACTIONS = frozenset(("cmdb_claim", "cmdb_finish", "cmdb_discover", "cmdb_health_result", "health_results",
                                 "cmdb_refresh_start", "cmdb_rel_import", "cmdb_refresh_finish", "patch_status", "patch_tls",
                                 "patch_view", "patch_run", "patch_plan", "patch_poll"))
 LAB_WORKER_ACTORS = frozenset(("worker", "patch", "refresh"))
+LAB_HEALTH_DEPLOY_ACTIONS = frozenset(("health_sync_batch", "health_sync_finish"))
 # /hooks/*: inbound webhooks from the Wazuh manager and Matrix hookshot. Syndex is the address the senders use; until
 # the native agents take over, the hub hands each accepted request to the existing n8n webhook unchanged.
 MATRIX_HOOK_SECRET = os.environ.get("SYNDEX_MATRIX_HOOK_SECRET", "")
+MATRIX_NATIVE = os.environ.get("SYNDEX_NATIVE_MATRIX") == "1"
+_matrix_client = None
 HOOK_FORWARD = {"wazuh": os.environ.get("SYNDEX_WAZUH_HOOK_FORWARD", "wazuh-alert-agent"),
                 "matrix": os.environ.get("SYNDEX_MATRIX_HOOK_FORWARD", "")}
 _hook_slots = threading.BoundedSemaphore(8)
@@ -529,6 +534,8 @@ def is_timeout(e):
 
 
 def n8n(path, method="GET", body=None, headers=None, timeout=40):
+    if N8N_EXIT:
+        raise OSError("Legacy n8n transport is disabled")
     req = urllib.request.Request(f"{N8N}/{path}", data=body, method=method,
                                  headers={"Content-Type": "application/json", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -597,6 +604,7 @@ SSH_GATE_DIR = os.environ.get("SYNDEX_SSH_GATE_DIR", os.path.join(os.path.dirnam
 REPAIR_SHADOW = os.environ.get("SYNDEX_REPAIR_SHADOW") == "1"
 REPAIR_EXEC = os.environ.get("SYNDEX_REPAIR_EXEC") == "1"
 NATIVE_AGENTS = os.environ.get("SYNDEX_NATIVE_AGENTS") == "1"
+NATIVE_COLLECTOR = os.environ.get("SYNDEX_NATIVE_COLLECTOR") == "1"
 
 
 def ssh_output(out, limit=4000, head=2400):
@@ -744,7 +752,7 @@ def run_scout_nightly(manual=False):
     return {"ok": True, "start": True, "runtime": "native", "id": claim["exec_id"]}
 
 
-def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=None, wazuh_run=None):
+def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=None, wazuh_run=None, matrix_run=None):
     import subprocess
     from repair_templates import build_repair_preview, repair_target_allowed
 
@@ -754,6 +762,8 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         return {"ok": False, "error": "Native Dispatcher repair proposals are unavailable"}
     if wazuh_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
         return {"ok": False, "error": "Native Wazuh repair proposals are unavailable"}
+    if matrix_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+        return {"ok": False, "error": "Native Matrix repair proposals are unavailable"}
     plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []))
     if plan is None:
         return {"ok": False, "error": "Select a standard repair template and a permitted target"}
@@ -782,6 +792,8 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         payload.update(action="native_dispatch_propose", id=dispatch["id"], report=dispatch["report"])
     if wazuh_run is not None:
         payload.update(action="native_wazuh_propose", slug="wazuh", id=wazuh_run)
+    if matrix_run is not None:
+        payload.update(matrix_run, action="native_matrix_propose")
     return lab_act(payload)
 
 
@@ -1147,7 +1159,7 @@ def syndex_ready():
 
 # ---- ntfy notifications for new Inbox items
 NTFY_FILE = os.path.join(os.path.dirname(USERS_FILE), "ntfy.json")
-NTFY_DEFAULTS = {"server": "", "topic": "", "token": "", "enabled": False, "seen": None}
+NTFY_DEFAULTS = {"server": "", "topic": "", "token": "", "enabled": False, "wazuh_digest": False, "seen": None}
 _ntfy_lock = threading.Lock()
 
 INBOX_LINKS = {"/app/inbox": "/#inbox", "/app/inbox/approvals": "/#approvals"}
@@ -1194,7 +1206,9 @@ def save_ntfy(config):
 
 
 def public_ntfy(config):
-    return {k: config[k] for k in ("server", "topic", "enabled")} | {"has_token": bool(config["token"])}
+    return {k: config[k] for k in ("server", "topic", "enabled")} | {
+        "wazuh_digest": config.get("wazuh_digest", False), "has_token": bool(config["token"])
+    }
 
 
 # ---- resource alert mutes set from the UI (one alert series on one probe, e.g. a guest Proxmox misreads)
@@ -1270,9 +1284,13 @@ def validate_ntfy(j):
         valid = False
     if not valid:
         raise ValueError("Use an http:// or https:// server URL, including the port if needed.")
-    if (topic or enabled) and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+    if "wazuh_digest" in j and not isinstance(j["wazuh_digest"], bool):
+        raise ValueError("Choose whether to enable the Wazuh digest.")
+    if (topic or enabled or j.get("wazuh_digest")) and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
         raise ValueError("Enter a topic of 1–64 letters, digits, underscores or hyphens.")
     config = {"server": server, "topic": topic, "enabled": enabled}
+    if "wazuh_digest" in j:
+        config["wazuh_digest"] = j["wazuh_digest"]
     if "token" in j:
         token = j["token"]
         if not isinstance(token, str) or not re.fullmatch(r"[!-~]{0,512}", token.strip()):
@@ -1332,12 +1350,17 @@ def ntfy_op(j):
             config.update(changes)
             save_ntfy(config)
         return 200, public_ntfy(config)
-    if j.get("op") == "test":
+    if j.get("op") in ("test", "test_wazuh_digest"):
         config = load_ntfy()
         if not config["server"] or not config["topic"]:
             return 400, {"error": "Save an ntfy server URL and topic before sending a test."}
         try:
-            publish_ntfy(config, "Syndex test notification", "Syndex can publish to this ntfy topic.", inbox_url())
+            if j["op"] == "test_wazuh_digest":
+                publish_ntfy(config, "Wazuh digest test", wazuh_digest_message({
+                    "needs_action": 2, "events": 30, "suppressed": 1, "false_positive": 4, "stuck": 0
+                }), inbox_url())
+            else:
+                publish_ntfy(config, "Syndex test notification", "Syndex can publish to this ntfy topic.", inbox_url())
         except ValueError as e:
             return 502, {"error": str(e)}
         return 200, {"ok": True, "server": config["server"], "topic": config["topic"]}
@@ -1465,19 +1488,53 @@ def events_loop():
                     pass
 
 
+def wazuh_digest_message(counts):
+    keys = ("needs_action", "events", "suppressed", "false_positive", "stuck")
+    if not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0 for k in keys):
+        raise ValueError("Invalid Wazuh digest counts.")
+    return (f"{counts['needs_action']} findings need action. Last hour: {counts['events']} alerts, "
+            f"{counts['suppressed']} suppressed, {counts['false_positive']} known false positives, "
+            f"{counts['stuck']} stalled analyses reset.")
+
+
+def check_ntfy_wazuh_digest():
+    if not DB_DSN or os.environ.get("SYNDEX_NATIVE_WAZUH") != "1":
+        return
+    config = load_ntfy()
+    lease = secrets.token_hex(16)
+    ready = bool(config.get("wazuh_digest") and config["server"] and config["topic"])
+    job = lab_act({"action": "native_wazuh_digest_claim", "lease": lease, "ready": ready})
+    if not ready or not job.get("claimed"):
+        return
+    try:
+        with _ntfy_lock:
+            current = load_ntfy()
+            keys = ("server", "topic", "token", "wazuh_digest")
+            if any(config.get(k) != current.get(k) for k in keys):
+                raise ValueError("Wazuh digest destination changed before delivery.")
+            publish_ntfy(config, "Wazuh hourly digest", wazuh_digest_message(job["counts"]), inbox_url())
+    except (OSError, ValueError, KeyError, TypeError):
+        lab_act({"action": "native_wazuh_digest_retry", "lease": lease})
+        raise
+    if not lab_act({"action": "native_wazuh_digest_finish", "lease": lease}).get("ok"):
+        raise ValueError("Wazuh digest was sent but its delivery lease could not be acknowledged.")
+
+
 def ntfy_poll():
-    last_error = None
+    checks = {"Inbox": check_ntfy_inbox, "recovery": check_ntfy_resource_recoveries,
+              "Wazuh digest": check_ntfy_wazuh_digest}
+    errors = {}
     while True:
-        try:
-            check_ntfy_inbox()
-            check_ntfy_resource_recoveries()
-        except (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException) as e:
-            error = str(e)
-            if error != last_error:
-                print(f"ntfy Inbox check: {error}", file=sys.stderr, flush=True)
-            last_error = error
-        else:
-            last_error = None
+        for label, check in checks.items():
+            try:
+                check()
+            except (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException) as e:
+                error = str(e)
+                if error != errors.get(label):
+                    print(f"ntfy {label} check: {error}", file=sys.stderr, flush=True)
+                errors[label] = error
+            else:
+                errors.pop(label, None)
         time.sleep(60)
 
 
@@ -2099,7 +2156,7 @@ def token_op(me, j):
 READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monitor", "kuma_stats"},
                 "/wazuh/api/action": {"detail", "events"}}
 # never for tokens, whatever the scope: a human approves repair plans and manages accounts/settings
-# only the health worker / tools/health.py sync / the patch agent (lab token straight to n8n) may write these; never through the hub
+# Only machine-authorized health deployment and worker routes may write these.
 WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
 WORKER_ONLY_PREFIX = ("patch_", "native_")   # Worker-only SQL APIs.
 
@@ -2891,6 +2948,91 @@ def native_host_diagnostics(agent, exec_id, request):
     return {"result": result}
 
 
+def matrix_native_intake(raw, content_type):
+    from matrix_native import parse_hookshot_event
+
+    client = _matrix_client
+    ready = client is not None
+    event = None
+    invalid = False
+    if ready:
+        try:
+            ignored = site("matrix.ignored_senders", [])
+            event = parse_hookshot_event(raw, room_id=client.room_id, content_type=content_type,
+                                         ignored_senders={client.user_id, *ignored})
+        except (ValueError, TypeError):
+            invalid = True
+    try:
+        result = lab_act({"action": "native_matrix_ingest", "ready": ready, "event": event})
+    except (OSError, ValueError):
+        return 503, b'{"error":"Matrix intake unavailable"}'
+    if result.get("runtime") == "n8n":
+        return None
+    if invalid or result.get("invalid"):
+        return 400, b'{"error":"bad Matrix event"}'
+    if result.get("ok"):
+        return 202, b'{"ok":true}'
+    return 503, b'{"error":"Matrix intake unavailable"}'
+
+
+def matrix_client_config():
+    from matrix_native import MatrixClient
+
+    return MatrixClient(site("matrix.homeserver_url", ""), site("matrix.room_id", ""),
+                        site("matrix.bot_user_id", ""), os.environ.get("SYNDEX_MATRIX_ACCESS_TOKEN", ""))
+
+
+def native_exit_preflight():
+    if not (DB_DSN and NATIVE_AGENTS and NATIVE_COLLECTOR and MATRIX_NATIVE
+            and ASSIST_NATIVE_SAY and SSH_GATE and REPAIR_EXEC
+            and os.environ.get("SYNDEX_NATIVE_WAZUH") == "1"
+            and os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1"):
+        raise ValueError("Required native hub settings are missing")
+    pending = []
+    for slug in ("assistant", "dispatcher", "matrix", "scout", "wazuh"):
+        record = lab_view("agent", slug).get("agent") or {}
+        if (record.get("meta") or {}).get("runtime") != "native":
+            pending.append(slug)
+    if pending:
+        raise ValueError("Agents still awaiting native ownership: " + ", ".join(pending))
+    matrix_client_config().verify_identity()
+
+
+def matrix_native_tick():
+    from matrix_native import run_matrix_turn
+    from wazuh_native import search_results
+
+    global _matrix_client
+    if _matrix_client is None:
+        client = matrix_client_config()
+        client.verify_identity()
+        _matrix_client = client
+    search_url = site("matrix.search_url", "")
+    search_cache = {}
+
+    def read(run, name, value):
+        if name == "propose_repair":
+            return repair_shadow_request(value, native=True, matrix_run=run)
+        if name == "host_diagnostics":
+            return native_host_diagnostics("matrix", run["id"], value)
+        if name == "howto":
+            return howto(value)
+        if name == "web_search":
+            if not search_url or (value not in search_cache and len(search_cache) >= 2):
+                return {"error": "Matrix search is unavailable or its query budget has been used"}
+            if value not in search_cache:
+                status, result = wazuh_fetch(search_url.rstrip("/") + "/search?" +
+                                             urllib.parse.urlencode({"format": "json", "q": value}))
+                search_cache[value] = search_results(status, result)
+            items = search_cache[value]
+            return {"results": items} if items is not None else {"error": "Matrix search provider unavailable"}
+        return lab_view(name, value)
+
+    return run_matrix_turn(lab_act, _matrix_client, lambda messages, tools: local_agent_completion(
+        "matrix", messages, 60, tools, extra={"parallel_tool_calls": False} if tools else None
+    ), read, web_search=bool(search_url))
+
+
 def dispatcher_investigation_tick():
     from native_agents import run_dispatcher_investigation
 
@@ -2912,7 +3054,9 @@ def dispatcher_investigation_tick():
             return reconciled
         retry = (run, reconciled["retry"])
     return run_dispatcher_investigation(
-        lab_act, lambda messages, tools: local_agent_completion("dispatcher", messages, 60, tools),
+        lab_act, lambda messages, tools: local_agent_completion(
+            "dispatcher", messages, 60, tools, extra={"parallel_tool_calls": False} if tools else None
+        ),
         read, propose, retry=retry)
 
 
@@ -2991,7 +3135,9 @@ def assist_native_reply(job, messages, text):
                for m in messages[:-1] if m["role"] in ("user", "assistant") and not m.get("hidden")][-9:]
     history.append({"role": "user", "content": text})
     chat = assistant_approval_chat if approval_mode else assistant_readonly
-    return chat(history, lambda msgs, tools: local_agent_completion("assistant", msgs, 45, tools), read, step)
+    return chat(history, lambda msgs, tools: local_agent_completion(
+        "assistant", msgs, 45, tools, extra={"parallel_tool_calls": False} if approval_mode and tools else None
+    ), read, step)
 
 
 def assist_wiki_proposal(job, text):
@@ -3077,10 +3223,8 @@ def _assist_run(job, cid, text):
                        else "No monitoring summary is attached. Use the live tools for lab facts.")
             body = {"chat_id": cid, "assistant_turn": job["id"], "context": context, "text": text, "user": c.get("user"),
                     "now": time.strftime("%A %Y-%m-%d %H:%M %Z")}
-            req = urllib.request.Request(f"{N8N}/syndex-assistant", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json", "X-Lab-Token": LAB_TOKEN})
-            with urllib.request.urlopen(req, timeout=ASSIST_TIMEOUT) as r:
-                out = json.loads(r.read() or b"{}")
+            out = json.loads(n8n("syndex-assistant", "POST", json.dumps(body).encode(),
+                                 {"X-Lab-Token": LAB_TOKEN}, timeout=ASSIST_TIMEOUT) or b"{}")
             out = (out[0] if out else {}) if isinstance(out, list) else out
             reply = str(out.get("reply") or out.get("output") or "").strip()
             if not reply:
@@ -3694,9 +3838,16 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json(400, b'{"error":"bad body"}')
                 raw = self.rfile.read(size)
                 body = json.loads(raw)
-                if len(raw) != size or not isinstance(body, dict) or body.get("action") not in LAB_WORKER_ACTIONS:
+                if len(raw) != size or not isinstance(body, dict):
                     return self.send_json(400, b'{"error":"unsupported worker action"}')
-                if body.get("actor") not in LAB_WORKER_ACTORS:
+                operation = body.get("action")
+                if not isinstance(operation, str):
+                    return self.send_json(400, b'{"error":"unsupported worker action"}')
+                if operation in LAB_HEALTH_DEPLOY_ACTIONS and self.client_address[0] == HEALTH_WORKER_IP:
+                    body["actor"] = "deploy"
+                elif operation not in LAB_WORKER_ACTIONS:
+                    return self.send_json(400, b'{"error":"unsupported worker action"}')
+                elif body.get("actor") not in LAB_WORKER_ACTORS:
                     body["actor"] = "worker"
                 out = lab_action_reply(json.dumps(body).encode(), timeout=120)
             else:
@@ -3721,7 +3872,7 @@ class Handler(SimpleHTTPRequestHandler):
             secret = self.path.rsplit("/", 1)[-1].encode()
             ok = len(MATRIX_HOOK_SECRET) >= 24 and hmac.compare_digest(secret, MATRIX_HOOK_SECRET.encode())
         target = HOOK_FORWARD[kind]
-        if not ok or not target:
+        if not ok or (not target and not N8N_EXIT and not (kind == "matrix" and MATRIX_NATIVE)):
             return self.send_json(404, b'{"error":"not found"}')
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -3736,6 +3887,16 @@ class Handler(SimpleHTTPRequestHandler):
             native = wazuh_native_intake(raw)
             if native is not None:
                 return self.send_json(*native)
+        if kind == "matrix" and MATRIX_NATIVE:
+            if not DB_DSN:
+                return self.send_json(503, b'{"error":"Matrix intake unavailable"}')
+            native = matrix_native_intake(raw, self.headers.get("Content-Type", "application/json"))
+            if native is not None:
+                return self.send_json(*native)
+        if N8N_EXIT:
+            return self.send_json(503, b'{"error":"Native intake unavailable"}')
+        if not target:
+            return self.send_json(404, b'{"error":"not found"}')
         if not _hook_slots.acquire(blocking=False):
             return self.send_json(503, b'{"error":"busy"}')
         method = self.command
@@ -3873,11 +4034,11 @@ class Handler(SimpleHTTPRequestHandler):
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"Admins only"}')
             base = HUB_URL or f"https://{self.headers.get('Host', '')}"
-            matrix = {"method": "PUT", "forward": bool(HOOK_FORWARD["matrix"]), "configured": len(MATRIX_HOOK_SECRET) >= 24}
+            matrix = {"method": "PUT", "forward": not N8N_EXIT and bool(HOOK_FORWARD["matrix"]), "configured": len(MATRIX_HOOK_SECRET) >= 24}
             if matrix["configured"]:
                 matrix |= {"url": f"{base}/hooks/matrix/{MATRIX_HOOK_SECRET}", "secret": MATRIX_HOOK_SECRET}
             out = {"matrix": matrix, "wazuh": {"method": "POST", "url": f"{base}/hooks/wazuh-alert", "header": "X-Wazuh-Token",
-                                               "forward": bool(HOOK_FORWARD["wazuh"]), "configured": bool(WAZUH_TOKEN)}}
+                                               "forward": not N8N_EXIT and bool(HOOK_FORWARD["wazuh"]), "configured": bool(WAZUH_TOKEN)}}
             return self.send_json(200, json.dumps(out).encode())
         if u.path == "/api/tokens":
             if role != "admin" or me.startswith("token:"):
@@ -3929,7 +4090,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, out, compress=not s and v in ("cmdb_cis", "inventory", "health"))
             if u.path == "/api/lab/live":
                 args = {"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]}
-                if native_execution(args["id"]):
+                if (NATIVE_COLLECTOR or N8N_EXIT) and not DB_DSN:
+                    return self.send_json(503, b'{"ok":false,"error":"Execution history unavailable"}')
+                if NATIVE_COLLECTOR or N8N_EXIT or native_execution(args["id"]):
                     return self.send_json(200, lab_action_reply(json.dumps({"action": "run", **args}).encode()))
                 qs = urllib.parse.urlencode(args)
                 return self.send_json(200, n8n("labagent-live?" + qs, headers={"X-Lab-Token": LAB_TOKEN}))
@@ -4308,6 +4471,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
+        if self.path == "/api/lab/action" and isinstance(a, str) and a.startswith("native_wazuh_digest_"):
+            return self.send_json(403, b'{"ok":false,"error":"Wazuh digest delivery is internal to the hub"}')
+        if N8N_EXIT and self.path == "/api/lab/action" and a == "kuma_run_late":
+            return self.send_json(409, b'{"ok":false,"error":"Saved legacy plans cannot run. Request a fresh investigation."}')
         if self.path == "/api/lab/action" and a in ("native_repair_shadow_request", "native_repair_shadow_cancel",
                                                     "native_repair_submit", "native_repair_status", "native_repair_cancel",
                                                     "native_repair_close"):
@@ -4354,6 +4521,8 @@ class Handler(SimpleHTTPRequestHandler):
             if cancel_run:
                 if native_execution(j["id"]):
                     raw = json.dumps({**j, "action": "native_cancel"}).encode()
+                elif NATIVE_COLLECTOR or N8N_EXIT:
+                    return self.send_json(409, b'{"ok":false,"error":"Legacy execution cancellation is retired"}')
                 else:
                     path = "labagent-cancel"
             elif self.path == "/api/lab/action" and a == "scout_run":
@@ -4473,7 +4642,7 @@ def assistant_shadow_cli(args):
     parser.parse_args(args)
     try:
         report = assistant_shadow(json.load(sys.stdin), lambda messages, tools: local_agent_completion(
-            "assistant", messages, 45, tools))
+            "assistant", messages, 45, tools, extra={"parallel_tool_calls": False} if tools else None))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
         print("Assistant shadow could not use the saved evidence or model response.", file=sys.stderr)
         return 2
@@ -4602,6 +4771,25 @@ def wiki_shadow_cli(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["n8n-exit-preflight"]:
+        try:
+            native_exit_preflight()
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            sys.exit(1)
+        except (OSError, AttributeError):
+            print("Could not verify native exit prerequisites", file=sys.stderr)
+            sys.exit(1)
+        print("Native agent ownership and Matrix bot verified")
+        sys.exit(0)
+    if sys.argv[1:] == ["matrix-preflight"]:
+        try:
+            matrix_client_config().verify_identity()
+        except (OSError, ValueError, AttributeError):
+            print("Matrix bot identity, room membership or encryption check failed", file=sys.stderr)
+            sys.exit(1)
+        print("Matrix bot identity and unencrypted room membership verified")
+        sys.exit(0)
     if sys.argv[1:2] == ["assistant-shadow"]:
         sys.exit(assistant_shadow_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["scout-shadow"]:
@@ -4646,6 +4834,9 @@ if __name__ == "__main__":
         if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and SSH_GATE and REPAIR_EXEC:
             threading.Thread(target=run_agent_loop, args=("dispatcher", dispatcher_investigation_tick, 15),
                              daemon=True, name="native-dispatcher").start()
+        if MATRIX_NATIVE:
+            threading.Thread(target=run_agent_loop, args=("matrix", matrix_native_tick, 5),
+                             daemon=True, name="native-matrix").start()
         if os.environ.get("SYNDEX_NATIVE_WAZUH") == "1":   # the SQL switch wazuh.runtime decides who analyses
             threading.Thread(target=run_agent_loop, args=("wazuh", wazuh_analysis_tick, 1),
                              daemon=True, name="native-wazuh").start()

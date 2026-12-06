@@ -14,7 +14,7 @@ class ApiException(val code: Int, message: String) : IOException(message)
 
 /**
  * Client for the agents hub (hub/server.py). Uses HTTP basic auth, which the hub accepts next to
- * its session cookie. The hub holds the n8n tokens; the phone only knows the dashboard login.
+ * its session cookie. The phone authenticates to the Syndex hub.
  */
 class Api(private val prefs: Prefs) {
 
@@ -28,7 +28,7 @@ class Api(private val prefs: Prefs) {
         val c = URL(prefs.baseUrl + path).openConnection() as HttpURLConnection
         try {
             c.connectTimeout = 15_000
-            c.readTimeout = 45_000 // n8n webhooks take up to 40 s
+            c.readTimeout = 45_000 // allow time for hub requests
             c.instanceFollowRedirects = false
             c.setRequestProperty("Authorization", auth())
             c.setRequestProperty("Accept", "application/json")

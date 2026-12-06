@@ -362,6 +362,30 @@ $$;
 
 -- Collector: which agents to poll. have = runs already stored above the watermark (the watermark trails
 -- by an hour so long runs, which n8n's execution list hides while they run, are not skipped).
+CREATE OR REPLACE FUNCTION lab_agent_runtime_native(s text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT CASE s
+    WHEN 'wazuh' THEN wazuh_runtime() = 'native'
+    WHEN 'dispatcher' THEN lab_dispatch_runtime() = 'native'
+    WHEN 'assistant' THEN coalesce((SELECT value FROM lab_settings WHERE key='assistant.runtime') = 'native', false)
+    WHEN 'scout' THEN lab_scout_runtime() = 'native'
+    WHEN 'matrix' THEN lab_matrix_runtime() = 'native'
+    ELSE false END
+$$;
+
+CREATE OR REPLACE FUNCTION lab_agent_duty_meta(s text, metadata jsonb) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT CASE
+    WHEN s = 'scout' THEN lab_scout_agent_meta(metadata)
+    WHEN s = 'matrix' THEN lab_matrix_agent_meta(metadata)
+    WHEN lab_agent_runtime_native(s) THEN
+      (metadata - ARRAY['error','error_workflow','calls','webhooks','schedules'])
+        || jsonb_build_object('active',true,'runtime','native','running',
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.exec_id::text,'started',a.started_at)
+            ORDER BY a.started_at),'[]') FROM lab_activity a
+           WHERE a.slug=s AND a.runtime='native' AND a.status='running'))
+    ELSE metadata END
+$$;
+
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'lab_agents_due' AND NOT 'have' = ANY (coalesce(proargnames, '{}'))) THEN
     DROP FUNCTION lab_agents_due();
@@ -373,7 +397,7 @@ LANGUAGE sql STABLE AS $$
          coalesce((SELECT array_agg(a.exec_id) FROM lab_activity a WHERE a.slug = g.slug AND a.runtime = 'n8n' AND a.exec_id > g.last_exec_id), '{}')
   FROM lab_agent g WHERE g.enabled AND g.workflow_id NOT LIKE 'pending:%'
     AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug)
-    AND (g.slug <> 'scout' OR lab_scout_runtime() = 'n8n')
+    AND NOT lab_agent_runtime_native(g.slug)
   ORDER BY g.sort;   -- pending: workflow not pushed yet (tools/push_workflow.py --register)
 $$;
 
@@ -414,7 +438,7 @@ BEGIN
   UPDATE lab_agent SET last_sync = now(), meta = coalesce(p->'meta', meta),
     last_exec_id = greatest(last_exec_id, coalesce((p->>'watermark')::bigint, 0)) WHERE slug = s
     AND NOT EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = s)
-    AND (s <> 'scout' OR lab_scout_runtime() = 'n8n');
+    AND NOT lab_agent_runtime_native(s);
   DELETE FROM lab_activity WHERE started_at < now() - interval '180 days';
   RETURN jsonb_build_object('slug', s, 'stored', n);
 END $$;
@@ -936,7 +960,7 @@ BEGIN
     'agents', (SELECT jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'kind', g.kind, 'description', g.description, 'color', g.color, 'icon', g.icon,
         'workflow_id', g.workflow_id, 'last_sync', g.last_sync,
-        'meta', CASE WHEN g.slug = 'scout' THEN lab_scout_agent_meta(g.meta) ELSE g.meta END,
+        'meta', lab_agent_duty_meta(g.slug,g.meta),
         'runs_24h', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '24 hours'),
         'runs_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.started_at > now() - interval '7 days'),
         'errors_7d', (SELECT count(*) FROM lab_activity a WHERE a.slug = g.slug AND a.status IN ('error', 'crashed') AND a.started_at > now() - interval '7 days'),
@@ -1052,8 +1076,7 @@ CREATE OR REPLACE FUNCTION lab_header() RETURNS jsonb LANGUAGE sql STABLE AS $$
     'monitoring_pause', lab_health_monitoring_pause_state(),
     'agents', (SELECT coalesce(jsonb_agg(jsonb_build_object(
         'slug', g.slug, 'name', g.name, 'color', g.color, 'icon', g.icon,
-        'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running',
-          CASE WHEN g.slug = 'scout' THEN lab_scout_agent_meta(g.meta)->'running' ELSE g.meta->'running' END)
+        'workflow_id', g.workflow_id, 'meta', jsonb_build_object('running',lab_agent_duty_meta(g.slug,g.meta)->'running')
       ) ORDER BY g.sort), '[]') FROM lab_agent g WHERE g.enabled),
     'attention_by_slug', (SELECT coalesce(jsonb_object_agg(slug, n), '{}') FROM (
       SELECT coalesce(item->>'slug', 'null') AS slug, count(*) AS n
@@ -1084,8 +1107,8 @@ BEGIN
   IF NOT lab_token_ok(tok) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   SELECT jsonb_build_object(
     'generated', now(),
-    'agent', (SELECT to_jsonb(g) - 'last_exec_id' || CASE WHEN s = 'scout'
-      THEN jsonb_build_object('meta', lab_scout_agent_meta(g.meta)) ELSE '{}' END FROM lab_agent g WHERE g.slug = s),
+    'agent', (SELECT to_jsonb(g) - 'last_exec_id' || jsonb_build_object('meta',lab_agent_duty_meta(s,g.meta))
+      FROM lab_agent g WHERE g.slug = s),
     'kpi', (SELECT jsonb_build_object('runs', count(*) FILTER (WHERE runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma'), 'runs_24h', count(*) FILTER (WHERE (runtime = 'native' OR agent_ran OR status IN ('error', 'crashed') OR s = 'kuma') AND started_at > now() - interval '24 hours'),
         'tool_calls', coalesce(sum(tool_count), 0), 'tool_errors', coalesce(sum(tool_errors), 0),
         'failed', count(*) FILTER (WHERE status IN ('error', 'crashed')), 'failed_open', count(*) FILTER (WHERE status IN ('error', 'crashed') AND ack_at IS NULL),
@@ -1169,8 +1192,14 @@ BEGIN
     RETURN lab_fix_next_owned('native');
   ELSIF act = 'native_wazuh_ingest' THEN
     RETURN wazuh_native_ingest(a->'alert', a->>'token');
+  ELSIF act IN ('native_matrix_ingest','native_matrix_claim','native_matrix_stage','native_matrix_propose',
+                'native_matrix_retry','native_matrix_finish','native_matrix_fail')
+        OR (act = 'native_cancel' AND s = 'matrix') THEN
+    RETURN lab_matrix_native_action(act, e, a);
   ELSIF act = 'native_wazuh_claim' THEN
     RETURN wazuh_native_claim();
+  ELSIF act IN ('native_wazuh_digest_claim','native_wazuh_digest_finish','native_wazuh_digest_retry') THEN
+    RETURN wazuh_native_digest_action(act,a);
   ELSIF act = 'native_wazuh_check_claim' THEN
     RETURN wazuh_native_check_claim();
   ELSIF act IN ('native_wazuh_check', 'native_wazuh_cve_context', 'native_wazuh_cve_save', 'native_wazuh_step',

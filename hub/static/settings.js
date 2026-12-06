@@ -354,10 +354,12 @@ function ntfyBody() {
     <div class="ctl ntfyctl"><input id="nt-topic" name="topic" type="text" value="${esc(ntfy.topic || '')}" autocomplete="off" spellcheck="false" required></div>
     <div class="lbl"><label for="nt-enabled">Automatic notifications</label><p>Check for new approvals and Inbox items once a minute.</p></div>
     <div class="ctl ntfyctl"><label class="switch"><input id="nt-enabled" name="enabled" type="checkbox" role="switch" ${ntfy.enabled ? 'checked' : ''}><span aria-hidden="true"></span><b>${ntfy.enabled ? 'On' : 'Off'}</b></label></div>
+    <div class="lbl"><label for="nt-digest">Wazuh hourly digest</label><p>Send alert counts and a link to the Inbox.</p></div>
+    <div class="ctl ntfyctl"><input id="nt-digest" name="wazuh_digest" type="checkbox" ${ntfy.wazuh_digest ? 'checked' : ''}></div>
     <div class="lbl"><label for="nt-token">Access token <span class="tag">optional</span></label><p class="ntfy-token-help">${ntfy.has_token ? 'A token is saved.' : 'No token is saved.'} Leave blank to keep the current token for this server. Changing the server clears it unless you enter a replacement; explicitly remove it below.</p></div>
     <div class="ctl ntfyctl"><input id="nt-token" name="token" type="password" autocomplete="new-password" placeholder="Unchanged unless entered"><label class="nt-remove"><input id="nt-remove" type="checkbox"> Remove saved token</label></div>
     <div class="lbl"><label>Apply</label><p>Save first, then test uses this saved server, topic and token. Automatic notifications may stay off while testing.</p></div>
-    <div class="ctl ntfyctl ntfy-actions"><button class="btn primary" type="submit" id="nt-save">Save</button><button class="btn" type="button" id="nt-test">Send test notification</button><span class="sv" id="nt-status" role="status" aria-live="polite"></span></div>
+    <div class="ctl ntfyctl ntfy-actions"><button class="btn primary" type="submit" id="nt-save">Save</button><button class="btn" type="button" id="nt-test">Send test notification</button><button class="btn" type="button" id="nt-digest-test">Send test digest</button><span class="sv" id="nt-status" role="status" aria-live="polite"></span></div>
   </form>`;
 }
 function wireNtfy() {
@@ -370,7 +372,7 @@ function wireNtfy() {
   f.onsubmit = async e => {
     e.preventDefault();
     if (!f.reportValidity()) return;
-    const body = { op: 'save', server: server.value.trim(), topic: f.elements.topic.value.trim(), enabled: enabled.checked };
+    const body = { op: 'save', server: server.value.trim(), topic: f.elements.topic.value.trim(), enabled: enabled.checked, wazuh_digest: f.elements.wazuh_digest.checked };
     if (remove.checked) body.token = ''; else if (token.value) body.token = token.value;
     setBusy(true); status(st, '', 'Saving…');
     try {
@@ -379,20 +381,23 @@ function wireNtfy() {
       server.value = ntfy.server;
       f.elements.topic.value = ntfy.topic || '';
       enabled.checked = !!ntfy.enabled;
+      f.elements.wazuh_digest.checked = !!ntfy.wazuh_digest;
       f.querySelector('.switch b').textContent = enabled.checked ? 'On' : 'Off';
       f.querySelector('.ntfy-token-help').textContent = `${ntfy.has_token ? 'A token is saved.' : 'No token is saved.'} Leave blank to keep the current token for this server. Changing the server clears it unless you enter a replacement; explicitly remove it below.`;
       token.value = ''; remove.checked = false;
       setBusy(false);
     } catch (e) { status(st, 'bad', e.message); setBusy(false); }
   };
-  $('#nt-test').onclick = async () => {
+  const test = async op => {
     setBusy(true); status(st, '', 'Sending test…');
     try {
-      const r = await api('/api/ntfy', { op: 'test' });
+      const r = await api('/api/ntfy', { op });
       status(st, r.ok ? 'ok' : 'bad', `${r.ok ? 'Test sent' : 'Test failed'}${r.server && r.topic ? `. Destination: ${r.server}/${r.topic}` : ''}`);
     } catch (e) { status(st, 'bad', `Test failed: ${e.message}`); }
     setBusy(false);
   };
+  $('#nt-test').onclick = () => test('test');
+  $('#nt-digest-test').onclick = () => test('test_wazuh_digest');
 }
 
 /* ---------------------------------------------------------------- monitoring pause (common.js setMonitoringPause, hub header) */

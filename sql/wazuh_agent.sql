@@ -445,6 +445,16 @@ CREATE TABLE IF NOT EXISTS wazuh_native_analysis (
   claimed_at timestamptz
 );
 
+CREATE TABLE IF NOT EXISTS wazuh_native_digest (
+  hour timestamptz PRIMARY KEY,
+  counts jsonb NOT NULL,
+  available_at timestamptz NOT NULL,
+  attempts int NOT NULL DEFAULT 0,
+  lease text UNIQUE,
+  lease_until timestamptz,
+  delivered_at timestamptz
+);
+
 CREATE OR REPLACE FUNCTION wazuh_ingest_owned(p jsonb, p_exec text, p_token text) RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -623,13 +633,7 @@ BEGIN
      WHERE id = q.group_id AND status = 'analyzing' AND exec_id = q.exec_id::text;
     DELETE FROM wazuh_native_analysis WHERE exec_id = q.exec_id;
   END LOOP;
-  -- n8n's Hourly trigger at minute 5, once per hour
-  IF t >= date_trunc('hour', t) + interval '5 minutes' AND coalesce((SELECT value::timestamptz FROM lab_settings
-       WHERE key = 'wazuh.native_hourly_at'), '-infinity') < date_trunc('hour', t) + interval '5 minutes' THEN
-    PERFORM wazuh_hourly_owned();
-    INSERT INTO lab_settings (key, value) VALUES ('wazuh.native_hourly_at', t::text)
-      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
-  END IF;
+  PERFORM wazuh_native_hourly(t);
   -- n8n's Check Snoozes: one due snooze, patch check, requested re-check or failed-run retry per call
   IF NOT EXISTS (SELECT FROM wazuh_native_analysis WHERE claimed_at IS NULL) THEN
     e := nextval('lab_native_run_seq');
@@ -1063,9 +1067,11 @@ BEGIN
   UPDATE wazuh_remediation SET status = 'expired', finished_at = now(), summary = coalesce(summary, '') || ' (plan never approved)'
    WHERE status = 'awaiting_approval' AND requested_at < now() - interval '24 hours';
 
-  SELECT count(*), string_agg('• ' || upper(coalesce(severity,'?')) || ' ' || agent || ': ' || lab_left(coalesce(summary, description), 120), E'\n')
+  SELECT coalesce(max(total),0), string_agg('• ' || upper(coalesce(severity,'?')) || ' ' || agent || ': ' || lab_left(coalesce(summary, description), 120), E'\n')
     INTO v_pending, v_lines
-    FROM (SELECT * FROM wazuh_alert_group WHERE status = 'needs_action' AND notified_at IS NULL AND snoozed_until IS NULL ORDER BY wazuh_sev_rank(severity) DESC, last_seen DESC LIMIT 8) x;
+    FROM (SELECT *,count(*) OVER () AS total FROM wazuh_alert_group
+          WHERE status = 'needs_action' AND notified_at IS NULL AND snoozed_until IS NULL
+          ORDER BY wazuh_sev_rank(severity) DESC, last_seen DESC LIMIT 8) x;
   UPDATE wazuh_alert_group SET notified_at = now() WHERE status = 'needs_action' AND notified_at IS NULL AND snoozed_until IS NULL;
 
   SELECT count(*) FILTER (WHERE disposition = 'suppressed'),
@@ -1078,11 +1084,61 @@ BEGIN
 
   RETURN jsonb_build_object(
     'send', CASE WHEN v_pending > 0 OR v_supp >= 25 THEN 'yes' ELSE 'no' END,
+    'counts', jsonb_build_object('needs_action',v_pending,'events',v_events,'suppressed',v_supp,
+      'false_positive',v_fp,'stuck',v_stuck),
     'title', '🛡️ Wazuh digest: ' || v_pending || ' need action',
     'message', coalesce(v_lines || E'\n\n', '') || 'Last hour: ' || v_events || ' alerts, '
                || v_supp || ' suppressed (budget), ' || v_fp || ' known false positives, '
                || v_stuck || ' stuck analyses reset.' || E'\n' || wazuh_setting('dashboard_url'),
     'priority', 5);
+END $$;
+
+-- Schedule once under the Wazuh ownership lock. The hourly marker and outbox commit together.
+CREATE OR REPLACE FUNCTION wazuh_native_hourly(t timestamptz) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE h timestamptz := date_trunc('hour', t); digest jsonb;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' OR t < h + interval '5 minutes' OR
+     coalesce((SELECT value::timestamptz FROM lab_settings WHERE key='wazuh.native_hourly_at'),'-infinity')
+       >= h + interval '5 minutes' THEN
+    RETURN;
+  END IF;
+  digest := wazuh_hourly_owned();
+  IF digest->>'send' = 'yes' THEN
+    INSERT INTO wazuh_native_digest(hour,counts,available_at) VALUES (h,digest->'counts',t)
+      ON CONFLICT (hour) DO NOTHING;
+  END IF;
+  INSERT INTO lab_settings(key,value) VALUES ('wazuh.native_hourly_at',t::text)
+    ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+  DELETE FROM wazuh_native_digest WHERE hour < h - interval '7 days';
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_native_digest_action(act text, a jsonb, t timestamptz DEFAULT clock_timestamp())
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE row wazuh_native_digest; lease_key text := a->>'lease';
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' OR coalesce(lease_key,'') !~ '^[0-9a-f]{32}$' THEN
+    RETURN '{"ok":false,"claimed":false}'::jsonb;
+  END IF;
+  IF act = 'native_wazuh_digest_claim' THEN
+    PERFORM wazuh_native_hourly(t);
+    IF a->'ready' IS DISTINCT FROM 'true'::jsonb THEN
+      RETURN '{"ok":true,"claimed":false}'::jsonb;
+    END IF;
+    UPDATE wazuh_native_digest SET lease=lease_key,lease_until=t+interval '2 minutes',attempts=attempts+1
+      WHERE hour=date_trunc('hour',t) AND delivered_at IS NULL AND available_at<=t
+        AND (lease_until IS NULL OR lease_until<=t) AND attempts<4 RETURNING * INTO row;
+    IF NOT FOUND THEN RETURN '{"ok":true,"claimed":false}'::jsonb; END IF;
+    RETURN jsonb_build_object('ok',true,'claimed',true,'counts',row.counts);
+  ELSIF act IN ('native_wazuh_digest_finish','native_wazuh_digest_retry') THEN
+    UPDATE wazuh_native_digest SET
+      delivered_at=CASE WHEN act='native_wazuh_digest_finish' THEN t END,
+      available_at=t+interval '60 seconds',lease=NULL,lease_until=NULL
+      WHERE lease=lease_key AND lease_until>t AND delivered_at IS NULL;
+    RETURN jsonb_build_object('ok',FOUND);
+  END IF;
+  RETURN '{"ok":false}'::jsonb;
 END $$;
 
 -- ---------------------------------------------------------------- dashboard API

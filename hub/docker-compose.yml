@@ -13,6 +13,7 @@ services:
       - ./repair_templates.py:/app/repair_templates.py:ro
       - ./scout_nightly.py:/app/scout_nightly.py:ro
       - ./wazuh_native.py:/app/wazuh_native.py:ro
+      - ./matrix_native.py:/app/matrix_native.py:ro
       - ./scout_watch.py:/app/scout_watch.py:ro
       - ./static:/app/static:ro
       - ./data:/app/data   # users.json: accounts made on the Settings page

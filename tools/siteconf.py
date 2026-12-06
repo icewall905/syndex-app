@@ -66,6 +66,8 @@ def lab_base():
     hub = os.environ.get("SYNDEX_LAB_HUB", "").rstrip("/")
     if hub:
         return hub + "/internal"
+    if os.environ.get("SYNDEX_N8N_EXIT") == "1":
+        raise SystemExit("Set SYNDEX_LAB_HUB for native worker transport")
     return (os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook").rstrip("/")
 
 

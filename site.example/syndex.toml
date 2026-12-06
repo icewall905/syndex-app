@@ -126,6 +126,13 @@ apex_labels = { "example.edu" = "examplehome" }  # status page component name fo
 
 [matrix]
 hookshot_webhook = ""                    # hookshot webhook id the chat agent answers through (shown on the Agents page)
+# Native Matrix client API; leave empty until a bot account can post to the configured room.
+homeserver_url = ""
+room_id = ""
+bot_user_id = ""
+ignored_senders = []
+# Optional HTTPS SearXNG base URL for Matrix web search.
+search_url = ""
 
 [watchdog]                               # tools/offsite_watchdog.py (runs outside the lab)
 kuma_db = "/var/lib/uptime-kuma/kuma.db"

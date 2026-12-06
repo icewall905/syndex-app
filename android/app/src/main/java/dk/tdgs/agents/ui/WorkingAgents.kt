@@ -158,7 +158,7 @@ internal fun CancelRunButton(vm: AppVm, slug: String, id: String, name: String, 
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text("Cancel run #$id?") },
-        text = { Text("Stop this $name execution in n8n?") },
+        text = { Text("Stop this $name run?") },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Keep running") } },
         confirmButton = {
             TextButton(onClick = {
@@ -170,7 +170,7 @@ internal fun CancelRunButton(vm: AppVm, slug: String, id: String, name: String, 
                     busy = false
                     onStopped()
                     result.optString("warning").ifBlank {
-                        if (status == "canceled") "Run #$id canceled in n8n" else "Run #$id had already ended"
+                        if (status == "canceled") "Run #$id canceled" else "Run #$id had already ended"
                     }
                 }, onFail = { busy = false }, body = arrayOf("action" to "cancel_run", "slug" to slug, "id" to id))
             }) { Text("Cancel run", color = MaterialTheme.colorScheme.error) }

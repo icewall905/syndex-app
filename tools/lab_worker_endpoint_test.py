@@ -58,6 +58,18 @@ request("/internal/labagent-action", {"action": "patch_poll", "plan_id": 1, "act
 request("/internal/labagent-action", {"action": "patch_poll", "plan_id": 1, "actor": "admin"})
 assert [c[1]["actor"] for c in calls[-2:]] == ["patch", "worker"]
 
+# Autosave uses the configured hub. Only the health worker may apply check files.
+import health
+health.view("health_edits")
+assert calls[-1][:2] == ("view", "view=health_edits&slug=")
+configured_worker = server.HEALTH_WORKER_IP
+server.HEALTH_WORKER_IP = "192.0.2.10"
+assert request("/internal/labagent-action", {"action": "health_sync_batch"})[0] == 400
+server.HEALTH_WORKER_IP = "127.0.0.1"
+assert request("/internal/labagent-action", {"action": "health_sync_batch", "actor": "operator"})[0] == 200
+assert calls[-1][1]["actor"] == "deploy"
+server.HEALTH_WORKER_IP = configured_worker
+
 # Refusals never reach the database.
 before = len(calls)
 assert request("/internal/labagent-action", {"action": "cmdb_claim"}, token="wrong")[0] == 403
@@ -73,6 +85,7 @@ assert len(calls) == before
 # Inbound webhooks: checked here, answered 202, handed to the n8n webhook in the background.
 forwarded = threading.Event()
 sent = []
+legacy_n8n_transport = server.n8n
 server.n8n = lambda path, method="GET", body=None, headers=None, timeout=40: (
     sent.append((path, method, body, headers)), forwarded.set(), b"{}")[-1]
 
@@ -132,6 +145,31 @@ def broken(raw, timeout=40):
 server.lab_action_reply = broken   # no database: n8n's wazuh_ingest still takes the native path after takeover
 assert hook("/hooks/wazuh-alert", alert, headers=headers) == 202 and forwarded.wait(5)
 forwarded.clear()
+server.lab_action_reply = legacy_reply
+
+# Native Matrix decodes Hookshot's multipart event and fails closed if SQL is unavailable.
+server.MATRIX_NATIVE = True
+server._matrix_client = types.SimpleNamespace(room_id="!room:example.net", user_id="@bot:example.net")
+matrix_path = "/hooks/matrix/" + "m" * 32
+matrix_event = {"event_id": "$fixture", "room_id": "!room:example.net", "sender": "@reader:example.net",
+                "type": "m.room.message", "content": {"msgtype": "m.text", "body": "Hello"}}
+matrix_body = b'--x\r\nContent-Disposition: form-data; name="event"\r\n\r\n' + json.dumps(matrix_event).encode() + b'\r\n--x--\r\n'
+replies = iter([{"runtime": "native", "ok": True}, {"runtime": "native", "ok": True}, {"runtime": "n8n"}])
+server.lab_action_reply = lambda raw, timeout=40: calls.append(("action", json.loads(raw), timeout)) or json.dumps(next(replies)).encode()
+before = len(sent)
+assert hook(matrix_path, matrix_body, "PUT", {"Content-Type": kind}) == 202
+assert calls[-1][1]["event"]["event_id"] == "$fixture"
+assert hook(matrix_path, event, "PUT", {"Content-Type": kind}) == 202  # Valid JSON event that is not for this room.
+assert calls[-1][1]["event"] is None
+assert len(sent) == before
+assert hook(matrix_path, matrix_body, "PUT", {"Content-Type": kind}) == 202
+assert forwarded.wait(5) and sent[-1][:3] == ("matrix-example", "PUT", matrix_body)
+forwarded.clear()
+server.lab_action_reply = broken
+assert hook(matrix_path, matrix_body, "PUT", {"Content-Type": kind}) == 503
+assert not forwarded.is_set()
+server.MATRIX_NATIVE = False
+server._matrix_client = None
 server.lab_action_reply = legacy_reply
 
 # Settings > Inbound webhooks: admins see the Matrix address with its secret; others do not.
@@ -203,9 +241,91 @@ assert pilot({"action": "native_repair_shadow_cancel", "id": -1}) == 400
 assert pilot({"action": "native_repair_shadow_cancel", "id": 12}) == 200
 assert calls[-1][1] == {"action": "native_repair_shadow_cancel", "id": 12}
 
+# The retired collector leaves stored legacy Replay reachable and only native runs cancelable.
+server.NATIVE_COLLECTOR = True
+sent.clear()
+req = urllib.request.Request(hub + "/api/lab/live?slug=dispatcher&id=23", headers={"Authorization": admin})
+with urllib.request.urlopen(req, timeout=5) as response:
+    assert response.status == 200
+assert calls[-1][1] == {"action": "run", "slug": "dispatcher", "id": "23"}
+assert pilot({"action": "cancel_run", "slug": "dispatcher", "id": "23"}) == 409
+assert pilot({"action": "cancel_run", "slug": "dispatcher", "id": "8000000000000001"}) == 200
+assert calls[-1][1]["action"] == "native_cancel" and not sent
+server.NATIVE_COLLECTOR = False
+
+# Exiting installations cannot silently acknowledge an alert or Matrix event via a retired workflow.
+server.N8N_EXIT = True
+server.lab_action_reply = broken
+server.db_call = lambda *args: (_ for _ in ()).throw(OSError("fixture database unavailable"))
+forwarded.clear()
+assert hook("/hooks/wazuh-alert", alert, headers=headers) == 503
+assert hook(matrix_path, matrix_body, "PUT", {"Content-Type": kind}) == 503
+assert pilot({"action": "kuma_run_late", "command_id": 12}) == 409
+assert not forwarded.is_set()
+try:
+    legacy_n8n_transport("never-request-this")
+except OSError as error:
+    assert str(error) == "Legacy n8n transport is disabled"
+else:
+    raise AssertionError("Native-only mode allowed a legacy network request")
+server.N8N_EXIT = False
+
 # Without SYNDEX_LAB_HUB the workers keep the n8n webhook base.
 del os.environ["SYNDEX_LAB_HUB"]
 os.environ["N8N_BASE"] = "https://n8n.example.net/webhook/"
 assert siteconf.lab_base() == "https://n8n.example.net/webhook"
+os.environ["SYNDEX_N8N_EXIT"] = "1"
+try:
+    siteconf.lab_base()
+except SystemExit as error:
+    assert "SYNDEX_LAB_HUB" in str(error)
+else:
+    raise AssertionError("Native-only worker mode accepted N8N_BASE")
+# Delivery is independent of Inbox notifications and acknowledges only a confirmed publish.
+config = {
+    "server": "https://ntfy.example.net", "topic": "fixture", "token": "",
+    "enabled": False, "wazuh_digest": True,
+}
+counts = {"needs_action": 9, "events": 30, "suppressed": 1, "false_positive": 4, "stuck": 0}
+jobs = []
+messages = []
+os.environ["SYNDEX_NATIVE_WAZUH"] = "1"
+server.DB_DSN = "fixture"
+server.load_ntfy = lambda: config.copy()
+
+
+def digest_action(body):
+    jobs.append(body)
+    return {"ok": True, "claimed": body.get("ready", False), "counts": counts}
+
+
+def fail_digest(*args):
+    raise ValueError("fixture publish failed")
+
+
+server.lab_act = digest_action
+server.publish_ntfy = lambda *args: messages.append(args)
+server.check_ntfy_wazuh_digest()
+assert [j["action"] for j in jobs] == ["native_wazuh_digest_claim", "native_wazuh_digest_finish"]
+assert jobs[0]["lease"] == jobs[1]["lease"]
+assert messages[0][1] == "Wazuh hourly digest" and "9 findings" in messages[0][2]
+jobs.clear()
+config["wazuh_digest"] = False
+server.check_ntfy_wazuh_digest()
+assert len(jobs) == 1 and not jobs[0]["ready"] and len(messages) == 1
+jobs.clear()
+assert server.ntfy_op({"op": "test_wazuh_digest"})[0] == 200
+assert not jobs and messages[-1][1] == "Wazuh digest test"
+config["wazuh_digest"] = True
+server.publish_ntfy = fail_digest
+try:
+    server.check_ntfy_wazuh_digest()
+except ValueError as error:
+    assert str(error) == "fixture publish failed"
+else:
+    raise AssertionError("Digest publish failure was swallowed")
+assert [j["action"] for j in jobs] == ["native_wazuh_digest_claim", "native_wazuh_digest_retry"]
+assert jobs[0]["lease"] == jobs[1]["lease"]
+
 httpd.shutdown()
 print("Worker routes, inbound webhooks and Wazuh SQL routing: tokens, source IP, allowlists, actor, forwarding, and the SYNDEX_LAB_HUB switch.")

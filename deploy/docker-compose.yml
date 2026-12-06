@@ -95,8 +95,12 @@ services:
       N8N_BASE: http://n8n:5678/webhook
       SYNDEX_DB_DSN: host=postgres
       SYNDEX_NATIVE_AGENTS: ${SYNDEX_NATIVE_AGENTS:-0}
+      SYNDEX_NATIVE_COLLECTOR: ${SYNDEX_NATIVE_COLLECTOR:-0}
+      SYNDEX_N8N_EXIT: ${SYNDEX_N8N_EXIT:-0}
       SYNDEX_NATIVE_ASSISTANT: ${SYNDEX_NATIVE_ASSISTANT:-0}
       SYNDEX_NATIVE_ASSISTANT_SAY: ${SYNDEX_NATIVE_ASSISTANT_SAY:-0}
+      SYNDEX_NATIVE_MATRIX: ${SYNDEX_NATIVE_MATRIX:-0}
+      SYNDEX_MATRIX_ACCESS_TOKEN: ${SYNDEX_MATRIX_ACCESS_TOKEN:-}
       SYNDEX_NATIVE_DISPATCHER: ${SYNDEX_NATIVE_DISPATCHER:-0}
       PGUSER: ${POSTGRES_USER:-syndex}
       PGPASSWORD: ${POSTGRES_PASSWORD}
@@ -115,6 +119,7 @@ services:
       - ../hub/repair_templates.py:/app/repair_templates.py:ro
       - ../hub/scout_nightly.py:/app/scout_nightly.py:ro
       - ../hub/wazuh_native.py:/app/wazuh_native.py:ro
+      - ../hub/matrix_native.py:/app/matrix_native.py:ro
       - ../hub/scout_watch.py:/app/scout_watch.py:ro
       - ../hub/static:/app/static:ro
       - hub-data:/app/data

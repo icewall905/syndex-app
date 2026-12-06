@@ -109,7 +109,10 @@ fixed views and actions the workers use (`LAB_WORKER_VIEWS`, `LAB_WORKER_ACTIONS
 Switch a host by adding `SYNDEX_LAB_HUB` to its environment file (`/etc/agents-cmdb/worker.env` on the worker host,
 `/etc/agents-cmdb.env` on the jumphost) and run one service by hand (`systemctl start agents-cmdb-discover.service`,
 then check its journal). Roll back by removing the line; the next run uses n8n again. `tools/health.py` (deploy-time
-check sync from a workstation) still uses `N8N_BASE`.
+check sync and autosave) uses the same transport selection. Check-file sync actions use the lab token and are
+accepted on the internal route only from `SYNDEX_HEALTH_WORKER_IP`; browser requests cannot apply check files.
+An older autosave checkout can use a service-local `N8N_BASE` pointing at the hub's `/internal` base until its
+CLI supports `SYNDEX_LAB_HUB`.
 
 ### Inbound webhooks
 
@@ -128,6 +131,28 @@ Syndex its hook calls the native code instead; the sender keeps its address.
 
 Admins see both addresses, the Matrix one with its secret, under Settings → Operations → **Inbound webhooks**
 (`GET /api/hooks`, admin accounts only, never API tokens). The address uses `site.hub_url`.
+
+The optional native Matrix worker uses the same Hookshot ingress. Apply `sql/matrix_native.sql`
+before the updated `sql/lab_agent.sql` and `sql/native_agents.sql`. Mount `hub/matrix_native.py` and
+set the homeserver URL, room ID, bot user ID and ignored senders in `site/syndex.toml`. Keep the bot
+access token in the hub's private environment as `SYNDEX_MATRIX_ACCESS_TOKEN`. Set
+`SYNDEX_NATIVE_MATRIX=1` with `SYNDEX_NATIVE_AGENTS=1`, then recreate the hub.
+`python server.py matrix-preflight` inside the hub verifies the bot identity and membership of an
+unencrypted room without posting. With the old workflow drained and operator approval, set
+`matrix.runtime=native` in `lab_settings` under the `lab-native-matrix` advisory lock. Hold the
+legacy workflow for rollback and verify one authorized room message before retiring it.
+
+The worker stores a reply before sending it with a stable Matrix transaction ID. Retries reuse the
+same transaction ID and bot token. Drain in-flight deliveries before rotating the token or rolling
+back ownership. The worker keeps up to five recent turns in model context and clears stored message
+and reply text after 24 hours. Event IDs remain for deduplication. Separate Qdrant memory tools are
+still pending migration.
+
+After all Syndex-owned agents have moved, run `python server.py n8n-exit-preflight` inside the hub.
+`SYNDEX_N8N_EXIT=1` disables the hub's n8n fallback transport and legacy saved-plan execution. Native
+ingress returns 503 when it cannot accept an event. Set `SYNDEX_LAB_HUB` on workers before enabling
+their equivalent native-only mode. Restart the hub to apply its flag. Shared n8n workflows can stay
+published for their own callers.
 
 ### Native SSH executor (read-only)
 
@@ -685,6 +710,10 @@ enter an ntfy access token with publish permission. The hub stores the token in 
 Enable automatic notifications to receive a summary of new approvals and Inbox items with a link to the hub. The hub
 checks once a minute and uses the first successful check as its starting point. Test notifications work while
 automatic delivery is off.
+
+With native Wazuh, enable **Wazuh hourly digest** to send alert counts and an Inbox link to the same topic
+when the hourly sweep finds activity. This setting is off by default and independent of Inbox notifications.
+Save the ntfy destination, then select **Send test digest** to send sample counts.
 
 ## API and MCP for shell agents
 

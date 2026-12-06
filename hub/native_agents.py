@@ -517,7 +517,7 @@ could not be verified. Do not invent actions, approvals, or results."""
 
 
 def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_PROMPT,
-                       catalog=ASSISTANT_READ_TOOLS, max_calls=4, max_turns=4):
+                       catalog=ASSISTANT_READ_TOOLS, max_calls=4, max_turns=4, serial_tools=False):
     tools = []
     for name, (_, arg, description) in catalog.items():
         parameters = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -533,7 +533,13 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
         step()  # Check the durable run state before starting another operation.
         started = time.monotonic()
         model_at = round(time.time() * 1000)
-        completion = complete(conversation, tools if turn < max_turns - 1 and len(steps) < max_calls else None)
+        offered = tools if turn < max_turns - 1 and len(steps) < max_calls else None
+        if serial_tools:
+            remaining = min(max_calls - len(steps), max_turns - turn - 1)
+            budget = (f"Call one tool at a time. {remaining} calls remain."
+                      if offered else "Answer from the available evidence. List anything you could not verify.")
+            conversation[0] = {"role": "system", "content": prompt + "\n" + budget}
+        completion = complete(conversation, offered)
         message = completion["choices"][0]["message"]
         usage = completion.get("usage") or {}
         step({"n": "Answer question", "type": "lmChatOpenAi", "t": model_at,
@@ -592,7 +598,7 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
     raise ValueError("The Assistant exceeded its model budget")
 
 
-def assistant_approval_chat(messages, complete, view, step):
+def assistant_approval_chat(messages, complete, view, step, *, extra_tools=None):
     tools = ASSISTANT_READ_TOOLS
     prompt = (
         "You are the Syndex Assistant in approval mode. Use read-only tools for current evidence. "
@@ -611,7 +617,10 @@ def assistant_approval_chat(messages, complete, view, step):
         "such as container_restart:workload or unit_start:workload.service, the observed workload invocation "
         "for a restart (empty for start), and a brief description of the observed issue.",
     )}
-    return assistant_readonly(messages, complete, view, step, prompt=prompt, catalog=tools)
+    if extra_tools:
+        tools.update(extra_tools)
+    return assistant_readonly(messages, complete, view, step, prompt=prompt, catalog=tools,
+                              max_turns=5, serial_tools=True)
 
 
 DISPATCH_PROMPT = """Investigate a Syndex Inbox dispatch using the current exact-check evidence and
@@ -652,9 +661,24 @@ def investigate_dispatch(context, complete, view, step):
     tools = {name: ASSISTANT_READ_TOOLS[name] for name in ("cmdb_search", "cmdb_item", "wiki_search", "wiki_page")}
     tools["host_diagnostics"] = ("host_diagnostics", ("host", "check"),
         "Read uptime, disk_usage, failed_units or running_containers on a known host IPv4.")
+    original = context.get("context")
+    siblings = original.get("other_checks_of_this_ci") if isinstance(original, dict) else None
+    if isinstance(siblings, list):
+        fields = ("id", "kind", "name", "status", "real_status", "enabled", "muted",
+                  "target", "observed_at", "checked_at", "fails", "detail")
+        checks = sorted((check for check in siblings if isinstance(check, dict)),
+                        key=lambda check: check.get("status") == "up")
+        compact = [{key: value[:700] if isinstance(value, str) else value
+                    for key in fields if (value := check.get(key)) is not None}
+                   for check in checks[:12]]
+        context = {**context, "context": {**original, "other_checks_of_this_ci": compact,
+            "omitted_sibling_checks": len(checks) - len(compact)}}
     messages = [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
-    answer, reads = assistant_readonly(messages, complete, view, step, prompt=DISPATCH_PROMPT,
-                                      catalog=tools, max_calls=12, max_turns=10)
+    prompt = (DISPATCH_PROMPT + "\nStart with the exact-check evidence already provided. "
+              "Use a tool only to resolve a specific missing fact. If a tool reports unavailable evidence, "
+              "explain the limitation instead of repeating that lookup.")
+    answer, reads = assistant_readonly(messages, complete, view, step, prompt=prompt,
+                                      catalog=tools, max_calls=12, max_turns=10, serial_tools=True)
     try:
         report = dispatch_report(answer)
     except ValueError:

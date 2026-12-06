@@ -27,7 +27,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import health_engine as he  # noqa: E402
-from siteconf import get  # noqa: E402
+from siteconf import get, lab_base  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / "site" / "health" / "checks"   # real checks: private site repo (README: Site data)
@@ -43,7 +43,7 @@ def paint(status):
     return f"\033[{PAINT.get(status, '0')}m{status}\033[0m" if COLOR else status
 
 
-# ------------------------------------------------------------------ hub access (same webhook + token as cmdb_worker)
+# ------------------------------------------------------------------ hub access (same transport + token as cmdb_worker)
 
 def _token():
     tok = os.environ.get("LAB_TOKEN")
@@ -56,7 +56,7 @@ def _token():
 
 
 def _call(path, body=None):
-    base = os.environ.get("N8N_BASE", get("n8n.url").rstrip("/") + "/webhook").rstrip("/")
+    base = lab_base()
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
     req = Request(base + path, data=data, headers={"X-Lab-Token": _token(), "Content-Type": "application/json"})
     with urlopen(req, timeout=30) as r:

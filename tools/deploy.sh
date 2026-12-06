@@ -27,8 +27,8 @@ site_conf() { ssh $HUB "mkdir -p $DIR/data"; scp -q "$CONF" $HUB:$DIR/data/site.
               [ -f site/n8n/ids.json ] && scp -q site/n8n/ids.json $HUB:$DIR/data/n8n_ids.json
               ssh $HUB "chmod 644 $DIR/data/site.toml"; }   # no secrets in it
 # public schema, in apply order (tools/sql_selftest.sh reads this line)
-SQL_FILES=(sql/patching.sql sql/health.sql sql/wazuh_agent.sql sql/lab_agent.sql sql/kuma_agent.sql sql/incidents.sql sql/cmdb_operations.sql sql/cmdb_topology.sql sql/overseer.sql sql/scout.sql sql/scout_inventory.sql sql/status.sql sql/wiki.sql sql/wiki_shadow.sql sql/native_agents.sql sql/wiki_native.sql sql/assistant_native.sql sql/agent_api.sql sql/ssh_native.sql sql/repair_native.sql)
-HUB_MODULES=(hub/server.py hub/native_agents.py hub/ssh_guard.py hub/repair_templates.py hub/scout_nightly.py hub/scout_watch.py hub/wazuh_native.py)
+SQL_FILES=(sql/patching.sql sql/health.sql sql/wazuh_agent.sql sql/matrix_native.sql sql/lab_agent.sql sql/kuma_agent.sql sql/incidents.sql sql/cmdb_operations.sql sql/cmdb_topology.sql sql/overseer.sql sql/scout.sql sql/scout_inventory.sql sql/status.sql sql/wiki.sql sql/wiki_shadow.sql sql/native_agents.sql sql/wiki_native.sql sql/assistant_native.sql sql/agent_api.sql sql/ssh_native.sql sql/repair_native.sql)
+HUB_MODULES=(hub/server.py hub/native_agents.py hub/ssh_guard.py hub/repair_templates.py hub/scout_nightly.py hub/scout_watch.py hub/wazuh_native.py hub/matrix_native.py)
 psql_q() { echo "$1" | ssh $DB "su - postgres -c 'psql -d $DB_NAME -X -q -At -v ON_ERROR_STOP=1'"; }
 # syndex.toml values the SQL functions read (lab_site() in sql/patching.sql); idempotent upsert, also before every apply
 site_settings() { python3 tools/siteconf.py sql | ssh $DB "su - postgres -c 'psql -d $DB_NAME -X -q -v ON_ERROR_STOP=1'" >/dev/null

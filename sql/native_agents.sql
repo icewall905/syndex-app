@@ -9,6 +9,10 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
              {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0}],
     "edges":[["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
              ["Await repair review","Investigate retry","main"],["Investigate retry","Await repair review","main"]]
+  }'::jsonb WHEN s = 'matrix' THEN '{
+    "nodes":[{"name":"Stage reply","type":"postgres","x":0,"y":0},
+             {"name":"Deliver reply","type":"httpRequest","x":240,"y":0}],
+    "edges":[["Stage reply","Deliver reply","main"]]
   }'::jsonb WHEN s = 'scout' THEN '{
     "nodes":[{"name":"Collect inventory evidence","type":"ssh","x":0,"y":0},
              {"name":"Polish inventory","type":"lmChatOpenAi","x":240,"y":0}],

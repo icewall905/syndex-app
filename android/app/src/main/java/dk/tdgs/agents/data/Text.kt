@@ -197,11 +197,11 @@ fun describe(x: Attention): Described {
         return Described(if (up) Tone.Ok else Tone.Warn, short(x.title, 160) + if (up) " $mon is up again." else " $mon is still down.", null, null,
             if (up) listOf(Btn.Ack, Btn.Dispatch, Btn.Mute, Btn.Open) else listOf(Btn.Dispatch, Btn.Ack, Btn.Mute, Btn.Open))
     }
-    // a crashed execution (n8n restart, out of memory) has no failing node and no error text
+    // A crashed execution can lack a failing node and error text.
     val err = x.error?.takeIf { it.isNotBlank() }
     val how = when {
         x.errorNode != null -> "failed in “${x.errorNode}”" + (err?.let { ": " + short(it, 180) } ?: "") + "."
-        x.raw.optString("run_status") == "crashed" -> "crashed: n8n stopped it without an error, which usually means n8n restarted or ran out of memory."
+        x.raw.optString("run_status") == "crashed" -> "The run stopped without an error report."
         else -> "stopped without an error" + (err?.let { ": " + short(it, 180) } ?: "") + "."
     }
     val what = x.raw.optString("working_on").takeIf { it.isNotBlank() && it != "null" }?.let { " It was working on “${short(it, 120)}”." } ?: ""

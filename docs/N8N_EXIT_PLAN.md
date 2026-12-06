@@ -115,8 +115,45 @@ The pattern proven by Status, Overseer, Wiki and Scout Watch:
 Items 1 and 2 can start now and are independent. Items 3–5 are one track; agents 6–10 follow it in order of
 blast radius, with one agent in shadow at a time.
 
+## Remaining work (check of 2026-12-06)
+
+Syndex no longer needs n8n at runtime. Every agent runtime switch (`assistant`, `dispatcher`, `matrix`,
+`scout`, `wazuh`) is `native`. The hub runs with `SYNDEX_N8N_EXIT=1`, and `server.py n8n-exit-preflight`
+passes. Every dedicated Syndex workflow is unpublished. The worker and topology timers call the hub. The
+following work remains before the exit is complete in source and in its records:
+
+| # | what | why | approval |
+|---|---|---|---|
+| R1 | Commit and push the native work in the shared checkout (Matrix worker, collector, digest, guard and judge fixes, Android text) | production runs code that is not in git; a redeploy from a clean checkout would regress it | — |
+| R2 | Make the health autosave transport permanent: deploy the updated worker CLI (`tools/deploy.sh worker`) and remove the service-local override | the worker currently depends on a temporary override | — |
+| R3 | Deploy the staged guard fixes (API-key files, recursive deletion flags in any order) to the hub and jumphost gate (`tools/deploy.sh server`, `gate`) | production still has the known gaps | — |
+| R4 | Verify the first scheduled Wazuh hourly digest delivery | only a sample digest has been delivered | — |
+| R5 | Matrix parity: native Qdrant save/delete (call Qdrant directly, same payload as the shared workflows) and wiki/runbook writes, or decide to drop them | Matrix went live with reduced functionality | operator decision |
+| R6 | Release the Android wording changes (no n8n in cancel and crash texts) | they are unreleased | — |
+| R7 | Item 13 source cleanup: remove the `n8n()` fallbacks and `N8N_BASE` / `n8n.url` paths, the n8n webhook rows in Settings and `meta.webhooks`, then move the builders, `push_workflow.py`, `sanitize_workflow.py` and `n8n/` to an archive folder; update README, OPERATIONS and CLAUDE.md | Definition of done: `grep "n8n(" hub/server.py` and `N8N_BASE` in `tools/` find nothing | — |
+| R8 | Records: retire the hub's `depends_on` n8n link in the CMDB and fix wiki pages that still name n8n as a dependency | the CMDB still shows the hub depending on n8n | — |
+| R9 | After the two-week rollback window (about 2026-12-20), delete or archive the unpublished Syndex workflows and their credentials in n8n, and drop their entries from the private id map | n8n should keep no Syndex workflow or credential | each deletion approved |
+
+Not Syndex work: the shared raw jumphost SSH tool, the two Qdrant helper workflows and the n8n error handler
+stay published for their other callers.
+
 ## Status
 
+- **Item 9 cutover (2026-12-06):** the Wazuh shadow matched all 11 verdicts across the valid samples,
+  with zero native errors and one severity difference on a false positive. The hub was recreated with
+  `SYNDEX_NATIVE_WAZUH=1` and passed readiness. `wazuh.runtime` switched to `native` at 06:12 UTC under
+  the `wazuh-alert-agent` advisory lock after confirming no analysis was active. The native hourly SQL
+  sweep recorded its first tick at 06:13 UTC. At cutover, the native claim discarded the digest payload,
+  so that tick verifies scheduled database work only. An operator-requested reanalysis completed
+  successfully with runtime `native` and a benign verdict. Natural snooze analyses then succeeded
+  in History runs `8000000000005044` and `8000000000005058`. With operator approval, `wazuh-alert-agent` was unpublished and
+  verified inactive through API readback. Its rollback copy remains in the private workflow archive.
+  The snooze claim interrupted during Dispatcher’s hub recreation expired as `crashed`; six other
+  natural snooze analyses completed successfully.
+- **Item 6 live verification (2026-12-06):** the 05:30 UTC scheduled Scout run completed successfully
+  with runtime `native` (History execution `8000000000004098`). With separate operator approval,
+  `syndex-scout` was unpublished and verified inactive through API readback. Its rollback copy remains
+  in the private workflow archive.
 - **Done and live:** ingress (Wazuh and Matrix senders post to the hub), items 1–4. The native `ssh_check` (guard,
   safety judge, jumphost gate) exists but no agent calls it yet: agents switch to it in items 6–10.
 - **Checks for items 3–4:** `tools/ssh_guard_test.py`, `tools/guard_shadow.py` (JS and Python guards and safety
@@ -289,6 +326,32 @@ blast radius, with one agent in shadow at a time.
   agreement on whether to propose a repair, and exact host/script matches. The replay has no database
   or SSH tool transport and holds proposed repairs in memory. Prepare live-derived fixtures and run
   the model comparison after the preceding Scout shadow.
+- **Item 7 production shadow started (2026-12-06):** the deployed Assistant shadow CLI replayed two
+  retained n8n turns using saved evidence. The no-tool turn matched the legacy no-proposal decision.
+  The diagnostic turn exceeded the native tool budget and produced no comparison. Validate bounded
+  diagnostic behavior and a repair-proposal case before requesting the approval-mode cutover.
+- **Item 7 candidate replay (2026-12-06):** approval mode requests one tool call at a time, tells the
+  model how many calls remain, and reserves a final answer turn after four calls. The saved diagnostic
+  turn completed with two evidence calls, zero misses and no proposal, matching the legacy decision.
+  A synthetic enrolled-service replay matched the expected proposal exactly. Candidate code ran in a
+  one-off shadow process. The live approval worker and repair executor are disabled, the live
+  enrollment catalog is empty, and approval mode still routes to n8n. A live proposal-only pilot
+  requires operator approval for a disposable enrollment and the worker configuration.
+- **Item 7 production proposal-only pilot passed (2026-12-06):** the authenticated Assistant chat
+  completed native run `8000000000004866` and returned repair request `314`. PostgreSQL recorded it
+  as pending and unclaimed, then canceled it. The first attempt missed the database enrollment.
+  The retry matched the temporary hub, gate and PostgreSQL enrollments. The fixture unit was absent
+  and the gate used an unreachable execution claim endpoint. Cleanup restored n8n ownership,
+  removed the pilot chat and enrollment, disabled both pilot flags, and passed hub readiness.
+  Candidate code remains deployed in standby. Permanent approval-mode ownership is still open.
+- **Item 7 permanent cutover (2026-12-06):** the hub now runs Assistant approval mode with
+  `SYNDEX_NATIVE_ASSISTANT_SAY=1`, `SYNDEX_REPAIR_EXEC=1`, and `assistant.runtime=native` under
+  the `lab-native-assistant` lock. The initial repair catalog has one start-only systemd template
+  behind manual approval and pinned SSH. Native chat diagnostics passed (History `8000000000004888`),
+  the gate preview matched, and the workload's independent HTTP check and systemd invocation passed.
+  The operator separately approved unpublishing `syndex-assistant`. API readback verified it inactive
+  and the private workflow archive retains its rollback copy. Rollback to n8n now also requires
+  approval to republish the workflow.
 - **Item 8 local queue groundwork:** `dispatcher.runtime` defaults to n8n. The collector and
   future native worker claim from the same FIFO under the existing `lab-fix-queue` lock. Switch
   ownership under that lock. An already-claimed job can finish, and neither runtime skips a queue
@@ -311,6 +374,105 @@ blast radius, with one agent in shadow at a time.
   for the same host, with separate manual approval. The optional hub loop requires
   `SYNDEX_NATIVE_DISPATCHER=1`, native agents, the SSH gate and native repair execution enabled.
   Runtime ownership still defaults to n8n. Live shadow and cutover remain open.
+- **Item 8 saved-run shadow (2026-12-06):** replayed three retained n8n claim snapshots without
+  claiming jobs, opening target SSH, or submitting repairs. The first two baseline replays hit the
+  tool budget. The local candidate requests serial tools and summarizes sibling checks without
+  their historical buckets. The candidate still hit the model deadline on two cases at the live
+  deadline. The recovery case completed with a longer shadow-only deadline and returned
+  `needs_human`; the saved exact check was down when n8n claimed it. The native policy also returned
+  `needs_human` for a legacy agent-written repair outside the enrolled catalog. Cutover remains open.
+- **Item 8 synthetic controls (2026-12-06):** the candidate reported `not_needed` with a fresh up sample
+  and produced the exact expected enrolled start template for a stopped fixture. Each completed in
+  three model calls and requested two unavailable supplemental reads. The replay submitted no repair
+  and made no queue claims. A gated production pilot remains open.
+- **Item 8 temporary production pilot passed (2026-12-06):** the candidate claimed disposable
+  dispatch `171` on the live queue and completed native History run `8000000000005028` with
+  `needs_human`. No repair request was created. Cleanup restored n8n ownership under
+  `lab-fix-queue`, disabled `SYNDEX_NATIVE_DISPATCHER`, and verified an empty queue and hub readiness.
+  The updated code remains installed in standby. Permanent ownership is still open.
+- **Item 8 permanent cutover (2026-12-06):** the hub passed readiness with
+  `SYNDEX_NATIVE_DISPATCHER=1`. `dispatcher.runtime=native` was set under `lab-fix-queue` with an
+  empty queue. Disposable dispatch `172` completed native History run `8000000000005046` with
+  `needs_human` and no repair request. The published collector still references the legacy
+  workflow in its direct and queued Dispatcher nodes. SQL keeps those paths on standby under
+  native ownership. With separate operator approval, `labagent-dispatcher` was unpublished and
+  verified inactive. The private rollback archive was refreshed from the published graph first.
+- **Item 10 Matrix ingress and reply shadow (2026-12-06):** the hub already receives Hookshot PUTs
+  and forwards them to the published workflow. The new local parser and reply formatter matched five
+  retained intake decisions, both accepted inputs, and both saved reply texts. A no-tools replay
+  generated two nonempty replies through the configured Matrix model role. Native intake will scope
+  messages to the configured room, ignore bot notices and edits, and use Matrix event IDs to deduplicate
+  deliveries. The legacy graph uses a shared conversation window and explicit Qdrant save/delete tools.
+  Nine retained executions included four replies and one SSH change call, with no Qdrant calls in that
+  sample. Preserve the memory tool contract for Matrix and keep the shared workflows available to other
+  agents. Durable event handling, conversation history, typing, reply delivery, and tool parity are open.
+  The shadow sent no Matrix messages and changed no live settings or workflows.
+- **Item 10 native worker candidate:** accepts Hookshot multipart events, deduplicates by event ID,
+  serializes turns in PostgreSQL, and stages the reply before sending by Matrix transaction ID.
+  Includes a five-turn room history, typing indication, manual standard-repair proposals, optional
+  SearXNG search and native History. The bot must belong to the configured unencrypted room.
+  The live hub has no native Matrix bot token or room settings. The legacy Matrix wiki tool exposes
+  `wiki_save` and `howto_note`; the candidate exposes wiki and runbook reads. Those writes and shared
+  Qdrant save/delete parity remain open. See OPERATIONS “Inbound webhooks” for installation and preflight.
+- **Item 10 rollout decision (2026-12-06):** the operator approved going live with reduced Matrix
+  functionality. The initial native release includes replies, typing, room history, read tools and
+  manual standard-repair proposals. Matrix chat will temporarily omit shared Qdrant mutations and
+  wiki/runbook writes. Those gaps can be completed independently of ownership cutover.
+- **Item 10 live cutover (2026-12-06):** the existing typing bot passed read-only identity, room
+  membership, encryption and send-permission checks. The hub passed readiness with the native
+  worker enabled, then `matrix.runtime=native` was set under `lab-native-matrix`. An authenticated
+  ignored event returned 202 and created no queue row. A natural room message completed native
+  History run `8000000000005406`; the room contained exactly one matching bot reply. The existing
+  Hookshot route stayed in place. With separate approval, `Matrix-agent-webhook` was unpublished
+  and verified inactive. The private rollback copy matches the published graph.
+- **Item 11 collector preflight (2026-12-06):** the shared fix queue was empty, with no recent
+  running legacy executions. The current retained collector webhook calls were health autosave
+  reads. The local candidate routes health CLI calls through the worker's native hub setting,
+  restricts check-file sync to the configured health worker, and stops polling agents whose SQL
+  owner is native. Behind `SYNDEX_NATIVE_COLLECTOR=1`, saved Replay reads PostgreSQL and cancellation
+  applies to native runs. Deploy the candidate, move autosave, and verify a timer cycle before
+  separately unpublishing `labagent-hub`.
+- **Item 11 transport cutover (2026-12-06):** the hub serves stored Replay from PostgreSQL with
+  `SYNDEX_NATIVE_COLLECTOR=1`. The native-owner polling fence left zero agents for the collector.
+  The autosave worker uses a temporary service-local native transport override for its installed
+  CLI. Its 10:47 CET timer run succeeded and n8n recorded zero collector webhook executions after
+  the switch. No legacy runs or eligible saved late plans were active. The collector workflow
+  was separately approved for retirement and verified inactive via API readback. The private archive
+  was refreshed first. Stored Replay, hub readiness, and a native autosave read passed afterward.
+- **Item 12 published caller check:** `wazuh-ssh-guard` has no published callers. It is the only
+  published caller of `lab-ssh-guard`, and both guards reference `syndex-judge`. Retire in that order
+  with separate approvals. The raw jumphost SSH tool still has active callers outside this migration.
+- **Item 12 Wazuh guard retired (2026-12-06):** the operator approved unpublishing `wazuh-ssh-guard`
+  after a fresh check found zero published callers. API readback verified it inactive. The private
+  rollback archive was refreshed from the published graph first. The native SSH gate remains configured.
+- **Item 12 change guard retired (2026-12-06):** the operator separately approved unpublishing
+  `lab-ssh-guard` after a fresh check found zero published callers. API readback verified it
+  inactive. The private rollback archive was refreshed first. Native repair and the SSH gate
+  remained configured, and hub readiness passed.
+- **Item 12 judge retired (2026-12-06):** no published callers remained. `syndex-judge` was
+  unpublished and verified inactive with operator approval. Its private rollback copy was refreshed.
+  The only registered workflows still published are the shared jumphost SSH tool, the two Qdrant
+  helpers, and the n8n error handler. All four have active callers outside this migration.
+- **Item 13 native-only candidate:** `SYNDEX_N8N_EXIT=1` disables every hub fallback to n8n and
+  fails closed on unsupported or unavailable native ingress. It also rejects legacy saved-plan
+  execution and keeps PostgreSQL Replay. New worker invocations in native-only mode require the
+  native hub base. `python server.py n8n-exit-preflight` checks production ownership and bot identity
+  before activation. Legacy source and private archives remain available for other installations
+  and rollback. The candidate is local and Android wording changes are unreleased.
+- **Item 13 native-only mode live (2026-12-06):** the hub now runs with `SYNDEX_N8N_EXIT=1`.
+  The preflight verified all five migrated agents and Matrix bot identity. Stored Replay, Wazuh
+  stats, hub readiness, and the native autosave read passed. A legacy fallback attempt was blocked
+  before a network request. No dedicated Syndex workflow remains published. The four registered
+  shared workflows are still published for other consumers. Android wording changes are unreleased;
+  Matrix Qdrant and wiki write parity remain open.
+- **Wazuh digest deployed (2026-12-06):** the hub and scoped SQL support opt-in hourly ntfy counts
+  and a sample test in Settings. Hub health and the dry digest claim passed with delivery off.
+  Hourly delivery was then enabled and ntfy accepted one sample digest. The first scheduled
+  notification remains unverified.
+- **Items 11–12 published caller check:** the collector, Matrix workflow, both guards and the judge
+  are still published. Matrix is the remaining published caller of the Wazuh guard. The collector
+  and Matrix still call the change guard. Other published workflows call the raw jumphost SSH tool,
+  shared Qdrant tools and n8n error handler. Those shared workflows have callers outside this exit.
 - **Item 9 local intake groundwork:** `wazuh.runtime` defaults to n8n. With native ownership,
   the SQL intake reuses the existing suppression, deduplication and analysis budgets. It stores
   the exact analysis input in the same transaction as the alert. Even an in-flight legacy

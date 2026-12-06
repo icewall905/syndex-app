@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from siteconf import lab_base
+
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / "site" / "health" / "checks"
 TEMPLATE = '''
@@ -37,14 +39,14 @@ def _token():
 
 
 def hub_view(name):
-    base = os.environ.get("N8N_BASE", "https://n8n.example.net/webhook").rstrip("/")
+    base = lab_base()
     with urlopen(Request(f"{base}/labagent-view?view={name}", headers={"X-Lab-Token": _token()}), timeout=20) as r:
         return json.load(r)
 
 
 def hub(body):
     token = _token()
-    base = os.environ.get("N8N_BASE", "https://n8n.example.net/webhook").rstrip("/")
+    base = lab_base()
     req = Request(base + "/labagent-action", data=json.dumps({**body, "actor": "deploy"}).encode(),
                   headers={"X-Lab-Token": token, "Content-Type": "application/json"})
     with urlopen(req, timeout=20) as r:

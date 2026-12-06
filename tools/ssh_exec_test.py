@@ -327,6 +327,22 @@ with patch.object(server, "SITE", shadow_site), patch.object(server, "lab_act") 
     assert "192.0.2." not in output.call_args.args[0]
 print("Assistant approval shadow compares exact plan decisions without calling the database or SSH.")
 
+from native_agents import assistant_approval_chat
+
+budget_prompts = []
+def diagnostic_model(messages, tools):
+    budget_prompts.append(messages[0]["content"])
+    message = {"content": "Diagnostic summary."}
+    if tools is not None:
+        message = {"tool_calls": [{"id": str(len(budget_prompts)), "function": {
+            "name": "health_summary", "arguments": "{}"}}]}
+    return {"choices": [{"message": message}]}
+
+reply, diagnostics = assistant_approval_chat([], diagnostic_model, lambda *args: {}, lambda *args: None)
+assert reply == "Diagnostic summary." and len(diagnostics) == 4
+assert all(f"{remaining} calls remain" in prompt for remaining, prompt in zip(range(4, 0, -1), budget_prompts))
+assert "Answer from the available evidence" in budget_prompts[-1]
+
 # Native Dispatcher produces a bounded report and cannot claim stale recovery.
 from datetime import datetime, timedelta, timezone
 from native_agents import investigate_dispatch
@@ -339,10 +355,17 @@ for observed_at, expected_status in (
         {"choices": [{"message": {"content": "not JSON"}}]},
         {"choices": [{"message": {"content": '{"summary":"The endpoint responds.","fix_status":"not_needed"}'}}]},
     ]) as model:
-        result = investigate_dispatch({"evidence": {"interval_s": 60,
+        result = investigate_dispatch({"context": {"other_checks_of_this_ci": [
+            {"id": "sibling", "status": "down", "detail": "Connection refused", "hourly": [0] * 1000}
+        ]}, "evidence": {"interval_s": 60,
             "current": {"status": "up", "at": observed_at.isoformat()}}},
             model, lambda *args: {}, lambda *args: None)
         assert result["fix_status"] == expected_status
+        assert "Call one tool at a time. 9 calls remain." in model.call_args_list[0].args[0][0]["content"]
+        replay_context = json.loads(model.call_args_list[0].args[0][1]["content"])
+        assert replay_context["context"]["other_checks_of_this_ci"] == [
+            {"id": "sibling", "status": "down", "detail": "Connection refused"}
+        ]
         assert model.call_args.args[1] is None
 print("Dispatcher retries report formatting without tools and requires fresh recovery evidence.")
 
