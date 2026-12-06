@@ -117,6 +117,7 @@ done = w.run_wazuh_analysis(lab.action, model({"content": "I think it is fine."}
                             search_url="https://search.example.net")
 assert fetched == [] and lab.finish["result"]["verdict"] == "error" and lab.finish["result"]["parse_failed"]
 assert "cve_lookups" not in lab.finish["result"]
+assert [s["n"] for s in lab.steps][:2] == ["Build prompt", "CVE research"] and lab.steps[1]["cached"] == "2026-12-04T10:00"
 
 # 3. A model failure: the error verdict names it; a non-CVE alert skips research.
 plain = {**PAYLOAD, "description": "sshd: brute force", "fingerprint": "edge|5712|203.0.113.9", "alert": {"rule": {"id": "5712"}}}
