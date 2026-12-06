@@ -652,9 +652,10 @@ eligible read-only commands stopped by the parser. The jumphost independently ap
 Only `{"verdict": "allow", "risk": "low"}` passes; errors and timeouts deny. `kuma_judge_eligible` and
 `kuma_judge_record` enforce the hard limits whatever the model says: hard-denied commands (`kuma_hard_deny`),
 protected hosts for changes, never rules, the six-per-hour repair limit, and that the row is still pending. Every
-decision is in `kuma_judge_log`. Allowed commands, rule approvals and standard plans show in the Inbox under
-**Handled automatically** (`kuma_auto_actions`, last 7 days; Seen / Mark all seen sets `seen_at`), with Always allow /
-Never automatic on judge decisions. There is no push notification for them.
+decision is in `kuma_judge_log`. Open **Handled automatically** next to **Full history** in the Syndicate page's
+Recent activity section to see the last seven days of allowed commands, rule approvals and standard plans
+(`kuma_auto_actions`). **Seen** and **Mark all seen** set `seen_at`. Judge decisions include **Always allow**
+and **Never automatic** controls. These decisions have no push notification.
 
 ## Wazuh vulnerability alerts without an LLM run
 

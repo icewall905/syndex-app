@@ -41,7 +41,13 @@
 .overview .now { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 6px; }
 .overview .nowitem { border: 0; border-right: 1px solid var(--grid); border-radius: 0; min-width: 185px; }
 .overview .nowitem:last-child { border-right: 0; }
-.overview #feedcard > h2 { justify-content: space-between; flex-wrap: wrap; }
+.activity-header, .activity-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.activity-header { justify-content: space-between; }
 @media (max-width: 640px) {
   #kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #kpis .kpi:nth-child(3) { border-left: 0; }
@@ -55,7 +61,22 @@
   .overview .nowitem .ab svg { flex: none; }
 }
 
-#autosect .sect-title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+#autosect {
+  box-sizing: border-box;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: min(540px, 100%);
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  padding: clamp(14px, 3vw, 24px);
+  overflow: auto;
+}
+.auto-panel-header, .auto-panel-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.auto-panel-header { justify-content: space-between; }
+.auto-panel-header h2 { margin: 0; font-size: 18px; }
+.auto-panel-tools { margin: 12px 0; }
 #autosect #autoseen { margin-left: auto; }
 .autolist { display: grid; gap: 8px; }
 .autorow { border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; min-width: 0; }

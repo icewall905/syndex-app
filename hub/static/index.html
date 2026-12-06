@@ -37,10 +37,6 @@
 
   <section class="card" id="acknowledged-health" hidden></section>
   <div class="actions" id="run-outcomes" aria-label="Investigation outcomes, last 7 days"></div>
-  <section id="autosect" hidden>
-    <div class="sect-title"><h2 id="handled">Handled automatically</h2><span class="sub" id="autosub"></span><button class="btn" type="button" id="autoseen" hidden>Mark all seen</button></div>
-    <div id="auto" class="autolist" style="margin-top:12px"></div>
-  </section>
 
   <section>
     <div class="sect-title"><h2 id="agentsh">Agents</h2><a class="small" href="/agents.html">Triggers and schedules</a></div>
@@ -48,7 +44,13 @@
   </section>
 
   <div class="card" id="feedcard">
-    <h2>Recent activity <a class="small" href="/history.html" style="font-weight:500;margin-left:8px">Full history</a></h2>
+    <div class="activity-header">
+      <h2>Recent activity</h2>
+      <div class="activity-links">
+        <button class="btn" type="button" id="autoopen" aria-haspopup="dialog" aria-controls="autosect" hidden>Handled automatically</button>
+        <a class="small" href="/history.html">Full history</a>
+      </div>
+    </div>
     <div class="toolbar"><div class="chips" id="feedchips"></div><input class="search" id="feedq" type="search" aria-label="Search recent activity" placeholder="Search triggers, answers, tools…"></div>
     <div class="list" id="feed"></div>
   </div>
@@ -67,6 +69,17 @@
   </div>
 
   </details>
+  <dialog id="autosect" aria-labelledby="handled">
+    <header class="auto-panel-header">
+      <h2 id="handled">Handled automatically</h2>
+      <form method="dialog"><button class="btn" autofocus>Close</button></form>
+    </header>
+    <div class="auto-panel-tools">
+      <span class="sub" id="autosub"></span>
+      <button class="btn" type="button" id="autoseen" hidden>Mark all seen</button>
+    </div>
+    <div id="auto" class="autolist"></div>
+  </dialog>
 </main>
 <script defer src="/common.js"></script>
 <script defer src="/replay.js"></script>

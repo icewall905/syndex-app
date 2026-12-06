@@ -260,7 +260,7 @@ function autoIncident(c, kind, why, judged, plan) {
 }
 function renderAuto(a) {
   const rows = a.rows || [], unseen = Number(a.unseen || 0);
-  $('#autosect').hidden = !rows.length;
+  $('#autoopen').hidden = !rows.length;
   $('#autosub').innerHTML = rows.length ? `${unseen ? `<b>${unseen} new</b> · ` : ''}${rows.length} in the last 7 days` : '';
   $('#autoseen').hidden = !unseen;
   $('#auto').innerHTML = rows.map(c => {
@@ -279,15 +279,19 @@ function renderAuto(a) {
         ${judged ? `<button class="btn" data-a="allow">Always allow</button><button class="btn" data-a="never">Never automatic</button>` : ''}
         ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
       </div></details>`;
-  }).join('');
+  }).join('') || '<div class="empty">No automatic activity in the last 7 days.</div>';
 }
+$('#autoopen').onclick = () => $('#autosect').showModal();
 $('#autoseen').onclick = async () => {
   try { await act({ action: 'command_seen' }); refresh(true); } catch (e) { toast('Failed: ' + e.message, { err: true }); }
 };
 $('#auto').onclick = async ev => {
   const b = ev.target.closest('button[data-a]'), row = b?.closest('.autorow');
   if (!b || !row) return;
-  if (b.dataset.a === 'ctx') return openContext(b.dataset.agent, b.dataset.exec);
+  if (b.dataset.a === 'ctx') {
+    $('#autosect').close();
+    return openContext(b.dataset.agent, b.dataset.exec);
+  }
   const id = Number(row.dataset.id);
   const body = b.dataset.a === 'seen' ? { action: 'command_seen', id }
     : { action: 'command_allow', id, kind: b.dataset.a === 'never' ? 'never' : undefined, by: LAB.me?.user };
