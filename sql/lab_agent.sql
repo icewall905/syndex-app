@@ -1193,7 +1193,7 @@ BEGIN
   ELSIF act = 'native_wazuh_ingest' THEN
     RETURN wazuh_native_ingest(a->'alert', a->>'token');
   ELSIF act IN ('native_matrix_ingest','native_matrix_claim','native_matrix_stage','native_matrix_propose',
-                'native_matrix_retry','native_matrix_finish','native_matrix_fail')
+                'native_matrix_write','native_matrix_retry','native_matrix_finish','native_matrix_fail')
         OR (act = 'native_cancel' AND s = 'matrix') THEN
     RETURN lab_matrix_native_action(act, e, a);
   ELSIF act = 'native_wazuh_claim' THEN

@@ -517,7 +517,8 @@ could not be verified. Do not invent actions, approvals, or results."""
 
 
 def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_PROMPT,
-                       catalog=ASSISTANT_READ_TOOLS, max_calls=4, max_turns=4, serial_tools=False):
+                       catalog=ASSISTANT_READ_TOOLS, max_calls=4, max_turns=4, serial_tools=False, limits=None):
+    limits = limits or {}
     tools = []
     for name, (_, arg, description) in catalog.items():
         parameters = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -572,7 +573,8 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
                     fields = key if isinstance(key, tuple) else (key,) if key else ()
                     if not isinstance(parsed, dict) or set(parsed) != set(fields):
                         raise ValueError("Unexpected arguments")
-                    if any(not isinstance(value, str) or len(value) > 200 for value in parsed.values()):
+                    if any(not isinstance(value, str) or len(value) > limits.get(field, 200)
+                           for field, value in parsed.items()):
                         raise ValueError("Invalid value")
                     value = parsed if isinstance(key, tuple) else parsed.get(key, "")
                     if isinstance(key, str) and key and not value.strip():
@@ -586,7 +588,11 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
             else:
                 output = "This tool is unavailable in read-only mode."
             label, type_ = ({"propose_repair": ("Queue repair proposal", "postgres"),
-                             "host_diagnostics": ("Check host", "ssh")}.get(name, ("Read Syndex data", "postgres"))
+                             "host_diagnostics": ("Check host", "ssh"),
+                             "memory_save": ("Save memory", "postgres"),
+                             "memory_delete": ("Delete memory", "postgres"),
+                             "wiki_save": ("Save wiki page", "postgres"),
+                             "howto_note": ("Save runbook note", "postgres")}.get(name, ("Read Syndex data", "postgres"))
                             if entry else ("Read Syndex data", "postgres"))
             step({"n": label, "type": type_, "t": tool_at,
                   "ms": round((time.monotonic() - started) * 1000), "s": "success" if ok else "error",
@@ -598,7 +604,7 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
     raise ValueError("The Assistant exceeded its model budget")
 
 
-def assistant_approval_chat(messages, complete, view, step, *, extra_tools=None):
+def assistant_approval_chat(messages, complete, view, step, *, extra_tools=None, extra_prompt="", limits=None):
     tools = ASSISTANT_READ_TOOLS
     prompt = (
         "You are the Syndex Assistant in approval mode. Use read-only tools for current evidence. "
@@ -619,8 +625,8 @@ def assistant_approval_chat(messages, complete, view, step, *, extra_tools=None)
     )}
     if extra_tools:
         tools.update(extra_tools)
-    return assistant_readonly(messages, complete, view, step, prompt=prompt, catalog=tools,
-                              max_turns=5, serial_tools=True)
+    return assistant_readonly(messages, complete, view, step, prompt=prompt + extra_prompt, catalog=tools,
+                              max_turns=5, serial_tools=True, limits=limits)
 
 
 DISPATCH_PROMPT = """Investigate a Syndex Inbox dispatch using the current exact-check evidence and

@@ -2486,6 +2486,28 @@ def wiki_pages_for(keys, name):
         if pages else f"no wiki page links this CI: wiki_search('{name}'); write one with wiki_save when you learn how it works"
 
 
+def howto_note_write(target, field, text, me):
+    if field not in ("code", "deploy", "compose_dir", "notes"):
+        raise ValueError("field is code, deploy, compose_dir or notes")
+    target = str(target).strip()
+    if not target:
+        raise ValueError("target is a CMDB key")
+    with _ulock:
+        try:
+            with open(HOWTO_FILE) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        e = data.setdefault(target, {})
+        e[field] = str(text)[:2000]
+        e["updated_by"], e["updated_at"] = me, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        tmp = HOWTO_FILE + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, HOWTO_FILE)
+    return {"ok": True, "target": target, field: e[field]}
+
+
 def mcp_call(name, a, me):
     a = a or {}
     if name == "lab_brief":
@@ -2665,22 +2687,7 @@ def mcp_call(name, a, me):
             raise ValueError("op is resolve, mark_known or reopen")
         return wazuh_act({"action": a["op"], "group_id": n, "note": f"{tag} {a.get('note') or ''}".strip(), "by": me})
     if name == "howto_note":
-        if a["field"] not in ("code", "deploy", "compose_dir", "notes"):
-            raise ValueError("field is code, deploy, compose_dir or notes")
-        with _ulock:
-            try:
-                with open(HOWTO_FILE) as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
-                data = {}
-            e = data.setdefault(str(a["target"]).strip(), {})
-            e[a["field"]] = str(a["text"])[:2000]
-            e["updated_by"], e["updated_at"] = me, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            tmp = HOWTO_FILE + ".tmp"
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                json.dump(data, f, indent=1, sort_keys=True)
-            os.replace(tmp, HOWTO_FILE)
-        return {"ok": True, "target": a["target"], a["field"]: e[a["field"]]}
+        return howto_note_write(a["target"], a["field"], a["text"], me)
     if name == "cmdb_note":
         d = {k: str(a[k]) for k in ("name", "description", "troubleshooting") if a.get(k) is not None}
         life = a.get("lifecycle")
@@ -3009,8 +3016,14 @@ def matrix_native_tick():
         _matrix_client = client
     search_url = site("matrix.search_url", "")
     search_cache = {}
-
     def read(run, name, value):
+        if name in ("memory_search", "memory_save", "memory_delete", "wiki_save", "howto_note"):
+            fields = {"memory_search": "query", "memory_save": "note", "memory_delete": "note_id"}  # "id" is the run id
+            args = {fields[name]: value} if name in fields else dict(value)
+            result = lab_act({**run, "action": "native_matrix_write", "op": name, **args})
+            if name == "howto_note" and result.get("ok"):
+                return howto_note_write(value["target"], value["field"], value["text"], "matrix-agent")
+            return result
         if name == "propose_repair":
             return repair_shadow_request(value, native=True, matrix_run=run)
         if name == "host_diagnostics":
@@ -4471,8 +4484,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
-        if self.path == "/api/lab/action" and isinstance(a, str) and a.startswith("native_wazuh_digest_"):
-            return self.send_json(403, b'{"ok":false,"error":"Wazuh digest delivery is internal to the hub"}')
+        if self.path == "/api/lab/action" and isinstance(a, str) and a.startswith(("native_wazuh_digest_", "native_matrix_")):
+            return self.send_json(403, b'{"ok":false,"error":"This action is internal to the hub"}')
         if N8N_EXIT and self.path == "/api/lab/action" and a == "kuma_run_late":
             return self.send_json(409, b'{"ok":false,"error":"Saved legacy plans cannot run. Request a fresh investigation."}')
         if self.path == "/api/lab/action" and a in ("native_repair_shadow_request", "native_repair_shadow_cancel",

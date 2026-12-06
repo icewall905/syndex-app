@@ -85,4 +85,26 @@ except ValueError as error:
     assert "encrypted room" in str(error)
 else:
     raise AssertionError("Native Matrix bot must refuse encrypted rooms")
+from matrix_native import matrix_reply, memory_context
+assert memory_context([]) is None
+assert "#7 (2026-12-06): Backups run at 02:00" in memory_context(
+    [{"id": 7, "note": "Backups run at 02:00", "saved": "2026-12-06T10:00:00Z"}])["content"]
+calls = []
+
+
+def fake_model(messages, tools):
+    calls.append((messages, tools))
+    if len(calls) == 1:
+        return {"choices": [{"message": {"content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "memory_save", "arguments": json.dumps({"note": "Long note " + "x" * 400})}}]}}]}
+    return {"choices": [{"message": {"content": "Saved."}}]}
+
+
+seen = []
+memory_job = dict(job, query="Remember this", memories=[{"id": 7, "note": "Backups run at 02:00", "saved": "2026-12-06"}])
+assert matrix_reply(memory_job, fake_model, lambda name, value: seen.append((name, value)) or {"ok": True, "id": 8}) == "Saved."
+assert seen[0][0] == "memory_save" and len(seen[0][1]) > 400
+assert "Backups run at 02:00" in calls[0][0][1]["content"]
+assert {"memory_save", "memory_search", "memory_delete", "wiki_save", "howto_note"} <= {
+    tool["function"]["name"] for tool in calls[0][1]}
 print("Matrix Hookshot parsing, room and sender boundaries, edit suppression, and reply formatting passed.")
