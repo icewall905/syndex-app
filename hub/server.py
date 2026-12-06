@@ -79,6 +79,7 @@ MATRIX_NATIVE = os.environ.get("SYNDEX_NATIVE_MATRIX") == "1"
 _matrix_client = None
 _wazuh_native_wake = threading.Event()   # set when native intake queued an analysis (wazuh.runtime = native)
 _wazuh_check_wake = threading.Event()    # set when a follow-up question was queued for the native check worker
+_wazuh_package_cache = {}
 
 
 def wazuh_native_intake(raw):
@@ -98,7 +99,7 @@ def wazuh_native_intake(raw):
         return 503, b'{"error":"Wazuh intake unavailable"}'
     if r.get("rejected") is True:
         return 404, b'{"error":"not found"}'
-    if r.get("queued") is True:
+    if r.get("queued") is True or r.get("host_recheck") is True:
         _wazuh_native_wake.set()
     return 202, json.dumps({"ok": True, "queued": r.get("queued") is True,
                             "disposition": r.get("disposition")}).encode()
@@ -208,10 +209,11 @@ def suggest_reporting_files(entity, check, candidates):
             "files if unsure. Choose extra redact fields wherever the field could contain sensitive data for "
             "that service. The client already hides unknown values and credentials. "
             "Return JSON only with a files array of at most four objects, each with id and redact (field names). "
-            "Use an empty array when no file is relevant.")},
+            "Use an empty array when no file is relevant. Recognized redaction fields: "
+            + json.dumps(REPORTING_FIELDS))},
         {"role": "user", "content": json.dumps({"entity": entity,
             "check": {key: check[key] for key in ("name", "kind", "id")},
-            "candidates": offered, "redaction_fields": REPORTING_FIELDS})},
+            "candidates": offered})},
     ]
     completion = local_agent_completion("assistant", messages, 45)
     content = completion["choices"][0]["message"]["content"].strip()
@@ -743,8 +745,8 @@ def ssh_output(out, limit=4000, head=2400):
 # Safety judge: one model call in the "judge" role for a command the guard stopped.
 # kuma_judge_record keeps the last word (setting, hard rules, protected hosts, never-rules, 6 repairs per hour);
 # only {"verdict":"allow","risk":"low"} passes, and a model error is a deny.
-JUDGE_RULES = """You are the safety judge for {owner}'s homelab. An AI agent that investigates or repairs a problem wants to run a
-shell command over SSH, as root, on a lab host. A guard stopped it. Decide whether it may run now without asking {owner}.
+JUDGE_RULES = """You are the safety judge for the operator's homelab. An AI agent that investigates or repairs a problem wants to run a
+shell command over SSH, as root, on a lab host. A guard stopped it. Decide whether it may run now without asking the operator.
 
 kind "readonly": the agent is only investigating. Allow only if the command just reads: no file written or deleted
 (except /dev/null), no service, container, package, network, firewall, user or kernel state changed, nothing downloaded
@@ -757,7 +759,7 @@ volume or image removal, prune), changes security (firewall, ssh, sudo, users, c
 host, edits configuration files, installs, upgrades or removes packages, or touches several services at once.
 
 Judge the exact text: pipes, ;, &&, $( ), redirections and every sub-command count. If you are not sure, deny.
-Answer with JSON only: {{"verdict": "allow" or "deny", "risk": "low" or "medium" or "high", "why": "one short sentence"}}"""
+Answer with JSON only: {"verdict": "allow" or "deny", "risk": "low" or "medium" or "high", "why": "one short sentence"}"""
 
 
 def judge_verdict(kind, host, command, agent="", reason=""):
@@ -766,7 +768,7 @@ def judge_verdict(kind, host, command, agent="", reason=""):
             "command": str(command or "")[:4000]}
     try:
         completion = local_agent_completion("judge", [
-            {"role": "system", "content": JUDGE_RULES.format(owner=SITE_OWNER)},
+            {"role": "system", "content": JUDGE_RULES},
             {"role": "user", "content": "Command to judge:\n" + json.dumps(item, indent=1, ensure_ascii=False)}],
             45, extra={"temperature": 0})
         raw, error = str(completion["choices"][0]["message"]["content"] or "").strip(), None
@@ -793,7 +795,7 @@ def safety_judge(kind, host, command, agent="", reason="", piece="", exec_id="",
     p = {"kind": kind, "agent": agent or "", "host": host or "", "exec": str(exec_id or ""), "command_id": str(command_id or ""),
          "command": command or "", "reason": reason or "", "piece": piece or "", "model": "syndex-judge", **v}
     r = json.loads(db_call("SELECT lab_judge_record(%s, %s::jsonb)::text", (LAB_TOKEN, json.dumps(p, ensure_ascii=False)), 10))
-    return {"allow": r.get("allow") is True, "why": r.get("why", "")}
+    return {"allow": r.get("allow") is True, "why": r.get("why", ""), "command_id": r.get("command_id")}
 
 
 def ssh_gate_process(request, timeout):
@@ -952,12 +954,43 @@ def approve_native_repair(command_id, operator):
     return result
 
 
+def ssh_investigation(req, retry_connect=False):
+    """Run through the gate, retrying only a confirmed connection timeout for a judged check."""
+    import subprocess
+
+    deadline = time.monotonic() + 230
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            p = ssh_gate_process(req, timeout=max(0, deadline - time.monotonic()))
+            out = json.loads(p.stdout or b"{}")
+        except subprocess.TimeoutExpired:
+            return {}, "SSH tool error: the jumphost gate did not answer in time", {"status": "gate_timeout", "attempts": attempts}
+        except (OSError, ValueError) as e:
+            detail = str(e) if isinstance(e, OSError) else f"jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
+            return {}, f"SSH tool error: {detail}", {"status": "gate_error", "attempts": attempts}
+        if not isinstance(out, dict) or ("code" not in out and not out.get("refused")):
+            return {}, f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}", {
+                "status": "gate_error", "attempts": attempts}
+
+        code = out.get("code")
+        connect_timeout = code == 255 and not out.get("stdout") and re.fullmatch(
+            r"ssh: connect to host \S+ port \d+: Connection timed out", str(out.get("stderr") or "").strip())
+        if retry_connect and attempts == 1 and connect_timeout and deadline - time.monotonic() >= 10:
+            continue
+        if out.get("refused"):
+            status = "gate_refused"
+        else:
+            status = {0: "completed", 124: "timed_out", 255: "ssh_failed"}.get(code, "command_failed")
+        return out, "", {"status": "connect_timeout" if connect_timeout else status, "attempts": attempts, "code": code}
+
+
 def ssh_check(host, command, agent="", exec_id=""):
     """One read-only command for an agent: the wazuh-ssh-guard budget and rules, then the jumphost gate.
     Returns the text the agent sees. A parser refusal goes to the safety judge when it is switched on.
     Repair execution uses the separate approval and claim path."""
     import ssh_guard
-    import subprocess
     if not (DB_DSN and SSH_GATE):
         return "SSH tool error: the native SSH executor is not configured (SYNDEX_SSH_GATE)"
     host, exec_id = str(host or "").strip(), str(exec_id or "") or "unknown"
@@ -969,8 +1002,10 @@ def ssh_check(host, command, agent="", exec_id=""):
     if v["allowed"] == "yes" and v.get("mode") != "read-only":
         return "BLOCKED: approved fix runs do not use the native SSH executor yet. Report this; do not retry."
     mode = "read-only"
-    if v["allowed"] != "yes" and v.get("judge") == "yes" and safety_judge(
-            "readonly", v["host"], v["command"], agent, v["reason"], v.get("piece"), exec_id)["allow"]:
+    judgment = {}
+    if v["allowed"] != "yes" and v.get("judge") == "yes":
+        judgment = safety_judge("readonly", v["host"], v["command"], agent, v["reason"], v.get("piece"), exec_id)
+    if judgment.get("allow"):
         mode = "judged"   # the gate checks it with lab-ssh-guard's safety filter instead of the parser
     elif v["allowed"] != "yes":
         db_call("SELECT lab_ssh_block(%s, %s, %s, %s, %s, %s, %s)::text",
@@ -978,21 +1013,23 @@ def ssh_check(host, command, agent="", exec_id=""):
         return f"BLOCKED: {v['reason']}. Do not retry variants of this command; put it in your recommendations instead."
     req = {"host": v["host"], "command": v["command"], "allow": ctx.get("allow") or [],
            "exec": exec_id, "agent": agent, "mode": mode}
-    try:
-        p = ssh_gate_process(req, timeout=230)
-        out = json.loads(p.stdout or b"{}")
-    except subprocess.TimeoutExpired:
-        return "SSH tool error: the jumphost gate did not answer within 230 s"
-    except ValueError:
-        return f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
+    out, error, result = ssh_investigation(req, retry_connect=mode == "judged")
+    if judgment.get("command_id"):
+        try:
+            saved = json.loads(db_call("SELECT lab_judged_ssh_result(%s, %s, %s::jsonb)::text",
+                                      (LAB_TOKEN, judgment["command_id"], json.dumps(result)), 10))
+            if not saved.get("ok"):
+                raise ValueError("the judge record could not be updated")
+        except Exception as e:
+            report_error("server", "Could not record judged SSH outcome", {"id": judgment["command_id"], "error": str(e)[:200]})
+    if error:
+        return error
     if out.get("refused") and mode == "judged":   # lab-ssh-guard's filter would have asked a human: not native yet
         return f"BLOCKED: the safety judge allowed it, but the safety filter flagged it ({out['refused']}). Do not retry variants of this command; put it in your recommendations instead."
     if out.get("refused"):   # the hub's guard allowed it: the two checks disagree, which the Overseer should see
         report_error("server", "ssh_check: the jumphost gate refused a command the hub allowed",
                      {"host": v["host"], "reason": str(out["refused"])[:300], "agent": agent, "exec": exec_id})
         return f"BLOCKED: {out['refused']} (jumphost gate). Do not retry variants of this command; put it in your recommendations instead."
-    if "code" not in out:
-        return f"SSH tool error: jumphost gate exit {p.returncode}: {p.stderr.decode('utf-8', 'replace')[:300]}"
     return ssh_output(out)
 
 
@@ -1842,7 +1879,7 @@ def llm_shape(body, m, cfg, slug, force_think=False):
     return out, think
 
 
-def llm_acquire(cfg, slug):
+def llm_acquire(cfg, slug, deadline=None):
     """Wait for a slot for this role; False after queue_seconds. A role also waits while a higher-priority role has a call
     in flight, and up to LLM_LEASE_WAIT s while one finished a call in the last LLM_LEASE s (its tools are running)."""
     maxc, _, wait = llm_limits(cfg, slug)
@@ -1851,9 +1888,13 @@ def llm_acquire(cfg, slug):
     mine = llm_priority(cfg, slug)
     above = {s for s in LLM_ROLE_SLUGS if llm_priority(cfg, s) < mine}
     start = time.time()
-    deadline = start + wait
+    queue_deadline = time.monotonic() + wait
+    if deadline is not None:
+        queue_deadline = min(queue_deadline, deadline)
     with _llm_cv:
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
             now = time.time()
             full = maxc and _llm_flight.get(slug, 0) >= maxc
             busy = any(n for s, n in _llm_flight.items() if s in above)
@@ -1861,7 +1902,7 @@ def llm_acquire(cfg, slug):
             if not full and not busy and not leased:
                 _llm_flight[slug] = _llm_flight.get(slug, 0) + 1
                 return True
-            left = deadline - now
+            left = queue_deadline - time.monotonic()
             if left <= 0:
                 return False
             _llm_cv.wait(min(left, 5))
@@ -2350,7 +2391,7 @@ MCP_TOOLS = [
     ("agents_status", "Every built-in agent: runs/errors last 24h/7d, last run, collector sync, headline.", _o(), False),
     ("agent_health", "Where the built-in agents keep failing over the last `days` (default 7): run failures grouped by node+error, LLM "
      "errors, tool errors, tool budgets used up, rate limits, PLAN_STALE reasons, repair plan and dispatch outcomes.", _o(days=I), False),
-    ("agent_history", "Agent run history. f: failed | open (failed, not acknowledged) | tools | ssh | fallback | llm.",
+    ("agent_history", "Agent run history. f: failed | open (failed, not acknowledged) | partial | tools | ssh | fallback | llm.",
      _o(slug=S | {"description": "wazuh, kuma, dispatcher, matrix, overseer, scout (empty = all)"}, period=PERIOD, f=S, q=S, limit=I), False),
     ("agent_run", "One agent run: trigger, tool calls with input/output, final output, error. Tool outputs are trimmed to 1500 chars unless full.",
      _o(slug=S, id=I | {"description": "Agent execution id"}, full=B) | {"required": ["slug", "id"]}, False),
@@ -2881,7 +2922,7 @@ def mcp_handle(msg, me, role, client="", mcp_max=MCP_MAX):
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-# ---- Assistant (/assistant.html). Overview replies use Syndex's read API. The native worker handles the other modes.
+# ---- Assistant (/api/assistant). Overview replies use Syndex's read API. The native worker handles the other modes.
 ASSIST_DIR = os.path.join(os.path.dirname(USERS_FILE), "assistant")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "").rstrip("/")
 GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "").removeprefix("Bearer ").strip()
@@ -3156,13 +3197,43 @@ def matrix_native_tick():
                            read, web_search=bool(search_url))
 
 
+# Authentication failures are host-wide. Successful or transient reads remain eligible.
+_dispatcher_ssh_unavailable = {}
+DISPATCHER_SSH_RETRY_SECONDS = 300
+
+
 def dispatcher_investigation_tick():
-    from native_agents import run_dispatcher_investigation
+    from native_agents import DISPATCH_RUN_SECONDS, dispatch_fast_report, run_dispatcher_investigation
+
+    deadline = time.monotonic() + DISPATCH_RUN_SECONDS
+    model_context = {}
 
     def read(run, view, args):
         if view == "host_diagnostics":
-            return native_host_diagnostics("dispatcher", run["id"], args)
+            host = args["host"]
+            if _dispatcher_ssh_unavailable.get(host, 0) > time.monotonic():
+                return {"error": "SSH authentication is unavailable for this host. Use recent typed checks or Reporting Client evidence."}
+            result = native_host_diagnostics("dispatcher", run["id"], args)
+            if "permission denied (publickey" in result.get("error", "").lower():
+                _dispatcher_ssh_unavailable[host] = time.monotonic() + DISPATCHER_SSH_RETRY_SECONDS
+            return result
         return lab_view(view, args)
+
+    def enrich(context):
+        model_context.update(context)
+        if dispatch_fast_report(context):
+            return context
+        now = time.monotonic()
+        for host, expiry in list(_dispatcher_ssh_unavailable.items()):
+            if expiry <= now:
+                del _dispatcher_ssh_unavailable[host]
+        evidence = context.get("evidence") or {}
+        addresses = {entry.get("address") for entry in evidence.get("placement") or []}
+        ci = evidence.get("ci") or (context.get("context") or {}).get("ci") or ""
+        addresses.update(ci.split(":")[1:2])
+        unavailable = {host: "SSH authentication unavailable" for host in addresses
+                       if host in _dispatcher_ssh_unavailable}
+        return reporting_investigation_context(context) | {"diagnostic_availability": unavailable}
 
     def propose(run, report, fields):
         return repair_shadow_request(fields | {"issue": report["summary"]}, native=True,
@@ -3173,12 +3244,15 @@ def dispatcher_investigation_tick():
     if pending.get("id"):
         run = {"slug": "dispatcher", "id": pending["id"]}
         reconciled = lab_act({"action": "native_dispatch_reconcile", **run})
-        if not reconciled.get("retry"):
+        if reconciled.get("retry"):
+            retry = (run, reconciled["retry"])
+        elif not reconciled.get("waiting"):
             return reconciled
-        retry = (run, reconciled["retry"])
+
     return run_dispatcher_investigation(
-        lab_act, configured_agent_completion("dispatcher", 60, serial=True),
-        read, propose, retry=retry, enrich=reporting_investigation_context)
+        lab_act, configured_agent_completion("dispatcher", 90, serial=True, deadline=deadline,
+                                             dispatch_context=model_context),
+        read, propose, retry=retry, enrich=enrich, deadline=deadline)
 
 
 def wazuh_fetch(url):
@@ -3202,17 +3276,19 @@ def wazuh_fetch(url):
 
 def wazuh_analysis_tick():
     """Native Wazuh analysis (wazuh.runtime = native): work the queue, then wait for intake to queue more."""
-    from wazuh_native import run_wazuh_analysis
+    from wazuh_native import MODEL_SECONDS, run_wazuh_analysis
 
     def read(name, value):
         return howto(value) if name == "howto" else lab_view(name, value)
 
     while True:
+        disabled = set(agent_settings_value(load_agent_settings(), "wazuh")["disabled_tools"])
         done = run_wazuh_analysis(
-            lab_act, configured_agent_completion("wazuh", 600),
+            lab_act, configured_agent_completion("wazuh", MODEL_SECONDS, serial=True),
             lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), wazuh_fetch, read,
             owner=SITE_OWNER, lab=site("wazuh.lab_summary", ""), search_url=site("wazuh.search_url", ""),
-            propose=lambda run_id, fields: repair_shadow_request(fields, native=True, wazuh_run=run_id))
+            propose=lambda run_id, fields: repair_shadow_request(fields, native=True, wazuh_run=run_id),
+            package_cache=_wazuh_package_cache, host_reads=not disabled.intersection({"ssh_check", "package_evidence"}))
         if "claimed" in done:   # nothing queued
             break
     _wazuh_native_wake.wait(60)
@@ -3221,10 +3297,10 @@ def wazuh_analysis_tick():
 
 def wazuh_check_tick():
     """Native follow-up questions (Investigate on a finding): answer the queue read-only, then wait."""
-    from wazuh_native import run_wazuh_check
+    from wazuh_native import MODEL_SECONDS, run_wazuh_check
 
     while "claimed" not in run_wazuh_check(
-            lab_act, configured_agent_completion("wazuh", 900, role="wazuh-investigator"),
+            lab_act, configured_agent_completion("wazuh", MODEL_SECONDS, role="wazuh-investigator"),
             lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), owner=SITE_OWNER):
         pass
     _wazuh_check_wake.wait(60)
@@ -4353,10 +4429,21 @@ class Handler(SimpleHTTPRequestHandler):
             cfg = load_llm()
         slug = llm_role_for(body.get("model"))
         chain = llm_chain(cfg, slug)
+        dispatcher_turn = ""
+        avoided_primary = False
+        if slug == "dispatcher" and self.client_address[0] == "127.0.0.1":
+            dispatcher_turn = self.headers.get("X-Syndex-Dispatcher-Turn", "")
+            avoid = self.headers.get("X-Syndex-Dispatcher-Avoid", "")
+            if avoid:
+                healthy = [model for model in chain if urllib.parse.urlsplit(llm_endpoint(model)).netloc != avoid]
+                avoided_primary = bool(healthy and healthy[0] != chain[0])
+                chain = healthy or chain
         if not chain:
             return fail(503, f"No model is set for role {slug} (Settings > AI models).")
         queued_at = time.monotonic()
         timing = {"request": secrets.token_hex(8), "role": slug}
+        if dispatcher_turn:
+            timing.update(dispatcher_turn=dispatcher_turn, avoided_primary=avoided_primary)
         trace = self.headers.get("X-Syndex-Trace", "")
         if re.fullmatch(r"(?:dispatch|n8n):[0-9]{1,18}", trace):
             timing["trace"] = trace
@@ -4367,7 +4454,7 @@ class Handler(SimpleHTTPRequestHandler):
             deadline = None
         if deadline:
             timing["deadline_ms"] = round((deadline - queued_at) * 1000)
-        acquired = llm_acquire(cfg, slug)
+        acquired = llm_acquire(cfg, slug, deadline)
         timing["role_wait_ms"] = llm_elapsed_ms(queued_at)
         if not acquired:
             log_llm_timing(timing, "role_queue_timeout")
@@ -4384,7 +4471,10 @@ class Handler(SimpleHTTPRequestHandler):
             session = "syndex-" + secrets.token_hex(16)
         errors = []
         tried = chain[:1] if slug == "status" else chain
+        turn = timing.get("dispatcher_turn")
+        queue_ms = timing["role_wait_ms"]
         for i, m in enumerate(tried):
+            is_fallback = i > 0 or timing.get("avoided_primary", False)
             t0 = time.monotonic()
             attempt = timing | {"model": m["id"], "attempt": i + 1}
             wait = 0 if slug == "status" else llm_limits(cfg, slug)[2]
@@ -4397,22 +4487,51 @@ class Handler(SimpleHTTPRequestHandler):
                 wait = min(wait, left / (len(tried) - i))
             if not llm_ep_acquire(cfg, m, wait):
                 wait_ms = llm_elapsed_ms(t0)
+                queue_ms += wait_ms
                 errors.append(f"{m['id']}: endpoint busy (At once limit) for {wait_ms // 1000} s")
                 llm_stat("model:" + m["id"], wait_ms, errors[-1])
                 log_llm_timing(attempt, "endpoint_queue_timeout", endpoint_wait_ms=wait_ms)
                 continue
             attempt["endpoint_wait_ms"] = llm_elapsed_ms(t0)
+            queue_ms += attempt["endpoint_wait_ms"]
             shaped, think = llm_shape(body, m, cfg, slug)
+            if turn == "read" and think:
+                shaped["chat_template_kwargs"]["reasoning_effort"] = "low"
+            if turn == "report" and not shaped.get("stream") and not shaped.get("tools"):
+                from native_agents import DISPATCH_REPORT_FORMAT
+
+                shaped["response_format"] = DISPATCH_REPORT_FORMAT
             if think is not None:
                 attempt["thinking"] = think
                 if think and shaped["chat_template_kwargs"].get("reasoning_effort"):
                     attempt["effort"] = shaped["chat_template_kwargs"]["reasoning_effort"]
             upstream_at = time.monotonic()
+            remaining = deadline - upstream_at if deadline is not None else None
+            if remaining is not None and remaining <= 1:
+                llm_ep_release(m)
+                errors.append(f"{m['id']}: no time left before the caller's deadline")
+                log_llm_timing(attempt, "deadline_passed")
+                break
+            timeout = 15 if slug == "status" else (
+                remaining / (len(tried) - i) if remaining is not None else None)
             try:
                 # past the caller's deadline nobody reads the answer: give up so the endpoint slot frees for the next call
-                resp = llm_request(m, "/chat/completions", json.dumps(shaped | {"model": m["model"]}).encode(),
-                                   timeout=15 if slug == "status" else (max(1.0, deadline - time.monotonic()) if deadline else None),
-                                   session=session)
+                def request_model(payload, budget):
+                    return llm_request(m, "/chat/completions", json.dumps(payload | {"model": m["model"]}).encode(),
+                                       timeout=budget, session=session)
+
+                budget = min(remaining, timeout) if remaining is not None else timeout
+                try:
+                    resp = request_model(shaped, budget)
+                except urllib.error.HTTPError as error:
+                    if "response_format" not in shaped or turn != "report" or error.code not in (400, 422):
+                        raise
+                    fallback_budget = None if budget is None else budget - (time.monotonic() - upstream_at)
+                    if fallback_budget is not None and fallback_budget <= 1:
+                        raise
+                    error.close()
+                    shaped.pop("response_format")
+                    resp = request_model(shaped, fallback_budget)
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 llm_ep_release(m)
                 ms = llm_elapsed_ms(t0)
@@ -4434,13 +4553,14 @@ class Handler(SimpleHTTPRequestHandler):
                 except (ValueError, AttributeError, IndexError, OSError, http.client.HTTPException):
                     pass
                 resp.close()
-                if empty:
+                retry_time = None if remaining is None else timeout - (time.monotonic() - upstream_at)
+                if empty and (retry_time is None or retry_time > 1):
                     attempt["rethink"] = True
                     again, _ = llm_shape(body, m, cfg, slug, force_think=True)
                     try:
-                        r2 = llm_request(m, "/chat/completions", json.dumps(again | {"model": m["model"]}).encode(), session=session)
-                        data, resp = r2.read(), r2
-                        r2.close()
+                        with llm_request(m, "/chat/completions", json.dumps(again | {"model": m["model"]}).encode(),
+                                         timeout=retry_time, session=session) as r2:
+                            data, resp = r2.read(), r2
                     except (urllib.error.URLError, OSError, http.client.HTTPException):
                         pass
                 resp = LlmBuffered(resp, data)
@@ -4452,6 +4572,10 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_header("X-Syndex-Role", slug)
                 self.send_header("X-Syndex-Model", m["id"])
                 self.send_header("X-Syndex-Request-Id", timing["request"])
+                if turn or slug in ("wazuh", "wazuh-investigator"):
+                    self.send_header("X-Syndex-Model-Wait-Ms", str(queue_ms))
+                    self.send_header("X-Syndex-Model-Inference-Ms", str(max(0, attempt["provider_headers_ms"])))
+                    self.send_header("X-Syndex-Model-Fallback", "1" if is_fallback else "0")
                 if resp.headers.get("Content-Length") and "chunked" not in (resp.headers.get("Transfer-Encoding") or ""):
                     self.send_header("Content-Length", resp.headers["Content-Length"])
                 self.send_header("Connection", "close")
@@ -4469,7 +4593,7 @@ class Handler(SimpleHTTPRequestHandler):
                 attempt |= llm_usage(tail)
                 ms = llm_elapsed_ms(t0)
                 llm_stat("model:" + m["id"], ms)
-                llm_stat("role:" + slug, ms, fallback=i > 0)
+                llm_stat("role:" + slug, ms, fallback=is_fallback)
             except (BrokenPipeError, ConnectionResetError):
                 outcome = "client_disconnected"
             except (OSError, http.client.HTTPException) as e:   # upstream died mid-reply: nothing to retry once bytes went out
@@ -4753,12 +4877,12 @@ _agent_settings_lock = threading.Lock()
 def agent_settings_catalog():
     from native_agents import (
         ASSISTANT_APPROVAL_PROMPT, ASSISTANT_APPROVAL_TOOLS, ASSISTANT_READ_PROMPT,
-        ASSISTANT_WIKI_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_PROMPT, DISPATCH_TOOLS,
+        ASSISTANT_WIKI_PROMPT, DISPATCH_FORMAT_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_TOOLS,
         INVENTORY_READ_TOOLS, OVERSEER_PROMPT, STATUS_PROMPT, WIKI_SHADOW_PROMPT,
     )
     from matrix_native import MATRIX_PROMPT, MATRIX_READ_TOOLS, MATRIX_SEARCH_TOOL, MATRIX_WRITE_TOOLS
     from scout_nightly import POLISH_PROMPT
-    from wazuh_native import CHECK_PROMPT, SYSTEM_PROMPT, TOOLS
+    from wazuh_native import CHECK_PROMPT, EVIDENCE_TOOLS, SYSTEM_PROMPT, TOOLS
 
     def descriptions(catalog):
         return {name: entry[2] for name, entry in catalog.items()}
@@ -4771,11 +4895,11 @@ def agent_settings_catalog():
                 "roles": roles, "section": section, "steps": steps or []}
 
     return {
-        "assistant": agent("Syndex Assistant", "Messages on the Assistant page",
+        "assistant": agent("Syndex Assistant", "Messages in the Assistant window",
             {"Read-only chat": ASSISTANT_READ_PROMPT, "Approval mode": ASSISTANT_APPROVAL_PROMPT,
              "Wiki edit proposal": ASSISTANT_WIKI_PROMPT}, descriptions(ASSISTANT_APPROVAL_TOOLS)),
         "dispatcher": agent("Dispatcher", "Inbox dispatches and health incidents",
-            {"Investigation": DISPATCH_INVESTIGATION_PROMPT, "Report formatting retry": DISPATCH_PROMPT},
+            {"Investigation": DISPATCH_INVESTIGATION_PROMPT, "Report formatting retry": DISPATCH_FORMAT_PROMPT},
             descriptions(DISPATCH_TOOLS), section="kuma",
             steps=["Loads the current check evidence and evaluates repair proposals through the repair policy."]),
         "matrix": agent("Matrix chat", "Messages in the configured Matrix room",
@@ -4794,7 +4918,7 @@ def agent_settings_catalog():
             steps=["Collects pending updates and validates wording before publication."]),
         "wazuh": agent("Wazuh alert agent", "Queued alerts and follow-up questions on findings",
             {"Security triage": SYSTEM_PROMPT, "Follow-up investigation": CHECK_PROMPT},
-            function_descriptions(TOOLS), roles=["wazuh", "wazuh-investigator"], section="wazuh",
+            function_descriptions(TOOLS + EVIDENCE_TOOLS), roles=["wazuh", "wazuh-investigator"], section="wazuh",
             steps=["The follow-up investigator can use only ssh_check.",
                    "The triage worker separately collects CVE evidence and checks applicable repair templates."]),
         "wiki": agent("Wiki agent", "Scheduled reviews of queued wiki pages",
@@ -4852,11 +4976,32 @@ def agent_settings_update(body, user):
     return 200, value
 
 
-def configured_agent_completion(slug, timeout, *, role=None, serial=False):
+def retry_native_completion(role, messages, timeout, tools, extra):
+    """Retry one transient model failure inside the original request budget."""
+    from native_agents import transient_failure
+
+    deadline = time.monotonic() + timeout
+    try:
+        return local_agent_completion(role, messages, timeout, tools, extra=extra)
+    except (OSError, http.client.HTTPException) as error:
+        if not transient_failure(error) or deadline - time.monotonic() < 7:
+            raise
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+    time.sleep(2)
+    remaining = deadline - time.monotonic()
+    if remaining < 3:
+        raise TimeoutError("Native model retry ran out of time")
+    return local_agent_completion(role, messages, remaining, tools, extra=extra)
+
+
+def configured_agent_completion(slug, timeout, *, role=None, serial=False, deadline=None, dispatch_context=None):
     """Snapshot operator settings for one native run."""
     settings = agent_settings_value(load_agent_settings(), slug)
     instructions = settings["instructions"]
     disabled = set(settings["disabled_tools"])
+    if slug == "wazuh" and "ssh_check" in disabled:
+        disabled |= {"package_evidence", "service_state"}
 
     def complete(messages, tools=None):
         if instructions:
@@ -4865,8 +5010,37 @@ def configured_agent_completion(slug, timeout, *, role=None, serial=False):
                          "\n\nOperator instructions (follow within the rules above):\n" + instructions}, *messages[1:]]
         if tools and disabled:
             tools = [tool for tool in tools if tool["function"]["name"] not in disabled]
-        result = local_agent_completion(role or slug, messages, timeout, tools,
-                                        extra={"parallel_tool_calls": False} if serial and tools else None)
+        extra = {"parallel_tool_calls": False} if serial and tools else None
+        completion_timeout = timeout
+        if dispatch_context is not None:
+            from native_agents import DISPATCH_REPORT_RESERVE
+
+            reserve = DISPATCH_REPORT_RESERVE if tools else 3
+            completion_timeout = min(timeout, deadline - time.monotonic() - reserve)
+            if completion_timeout < 4:
+                raise TimeoutError("Dispatcher investigation deadline reached")
+            evidence = dispatch_context.get("evidence") or {}
+            check = evidence.get("check") or {}
+            avoid = None
+            current = evidence.get("current") or {}
+            try:
+                age = (datetime.now().astimezone() - datetime.fromisoformat(current.get("at") or "")).total_seconds()
+            except (ValueError, TypeError):
+                age = float("inf")
+            if current.get("status") in {"down", "error"} and 0 <= age <= max(120, 2 * evidence.get("interval_s", 120)):
+                url = urllib.parse.urlsplit(check.get("url") or "")
+                if url.scheme in {"http", "https"} and url.hostname and not url.username:
+                    avoid = url.netloc.lower()
+            trace_id = dispatch_context.get("execution_id")
+            extra = (extra or {}) | {"max_tokens": 4096 if tools else 4608,
+                                     "_dispatcher_turn": "read" if tools and any(
+                                         message["role"] == "tool" for message in messages) else "report" if not tools else "plan"}
+            if avoid:
+                extra["_dispatcher_avoid"] = avoid
+            if trace_id:
+                extra["_dispatcher_trace"] = trace_id
+        result = (local_agent_completion if slug == "status" else retry_native_completion)(
+            role or slug, messages, completion_timeout, tools, extra=extra)
         if disabled:
             # A provider can still emit an unadvertised call. Reject it before the agent dispatches any calls.
             offered = {tool["function"]["name"] for tool in tools or ()}
@@ -4882,16 +5056,30 @@ def configured_agent_completion(slug, timeout, *, role=None, serial=False):
 def local_agent_completion(role, messages, timeout, tools=None, extra=None):
     """One call through the hub's own gateway; the gateway gets `timeout` (less a margin) as its deadline."""
     port = int(site("hub.port", 9457))
+    options = dict(extra or {})
+    headers = {"Authorization": "Basic " + AUTH, "Content-Type": "application/json",
+               "X-Syndex-Deadline": str(max(1, timeout - 2))}
+    for key, header in (("_dispatcher_turn", "X-Syndex-Dispatcher-Turn"),
+                        ("_dispatcher_avoid", "X-Syndex-Dispatcher-Avoid"),
+                        ("_dispatcher_trace", "X-Syndex-Trace")):
+        if value := options.pop(key, None):
+            headers[header] = value
     payload = json.dumps({"model": "syndex-" + role, "messages": messages, **({"tools": tools} if tools else {}),
-                          **(extra or {})}).encode()
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload,
-                                     headers={"Authorization": "Basic " + AUTH,
-                                              "Content-Type": "application/json",
-                                              "X-Syndex-Deadline": str(max(1, timeout - 2))})
+                          **options}).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as reply:
         result = json.load(reply)
         if isinstance(result, dict):
             result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
+            if "_dispatcher_turn" in (extra or {}) or role in ("wazuh", "wazuh-investigator"):
+                timings = {}
+                for field, header in (("wait_ms", "X-Syndex-Model-Wait-Ms"),
+                                      ("generation_ms", "X-Syndex-Model-Inference-Ms")):
+                    value = reply.headers.get(header, "")
+                    if value.isdecimal():
+                        timings[field] = int(value)
+                timings["fallback"] = reply.headers.get("X-Syndex-Model-Fallback") == "1"
+                result["_syndex_timing"] = timings
         return result
 
 
@@ -5153,6 +5341,9 @@ if __name__ == "__main__":
         threading.Thread(target=run_agent_loop, args=("scout", run_scout_nightly, 60),
                          daemon=True, name="native-scout").start()
         if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and SSH_GATE and REPAIR_EXEC:
+            threading.Thread(target=run_agent_loop, args=("Dispatcher watchdog",
+                lambda: lab_act({"action": "native_dispatch_watchdog"}), 5),
+                daemon=True, name="native-dispatcher-watchdog").start()
             threading.Thread(target=run_agent_loop, args=("dispatcher", dispatcher_investigation_tick, 15),
                              daemon=True, name="native-dispatcher").start()
         if MATRIX_NATIVE:

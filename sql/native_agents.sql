@@ -36,7 +36,9 @@ BEGIN
       agent_ran = true, llm_calls = llm_calls + model::int,
       models = CASE WHEN model THEN coalesce(models, '[]') || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
         'node', step->>'n', 'model', step->>'model', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int,
-        'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int, 'text', lab_left(step->>'text', 2000),
+        'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int,
+        'wait_ms', (step->>'wait_ms')::int, 'generation_ms', (step->>'generation_ms')::int,
+        'text', lab_left(step->>'text', 2000),
         'calls', CASE WHEN jsonb_typeof(step->'calls') = 'array' THEN step->'calls' END))) ELSE models END,
       model_ms = model_ms + CASE WHEN model THEN coalesce((step->>'ms')::int, 0) ELSE 0 END,
       fallback = fallback OR coalesce((step->>'fallback')::boolean, false),
@@ -54,8 +56,10 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
              {"name":"Await repair review","type":"postgres","x":480,"y":0},
              {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0},
              {"name":"Read Syndex data","type":"postgres","x":240,"y":-120},
-             {"name":"Check host","type":"ssh","x":240,"y":120}],
-    "edges":[["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
+             {"name":"Check host","type":"ssh","x":240,"y":120},
+             {"name":"Verify checks","type":"postgres","x":240,"y":240}],
+    "edges":[["Collect evidence","Verify checks","main"],
+             ["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
              ["Investigate","Read Syndex data","main"],["Investigate","Check host","main"],
              ["Await repair review","Investigate retry","main"],["Investigate retry","Await repair review","main"]]
   }'::jsonb WHEN s = 'matrix' THEN '{

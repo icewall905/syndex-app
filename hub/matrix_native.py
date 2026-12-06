@@ -156,12 +156,12 @@ def memory_context(memories):
 def matrix_reply(job, complete, view, step=lambda *_: None, *, web_search=False):
     from native_agents import assistant_approval_chat
     messages = []
-    saved = memory_context(job.get("memories"))
-    if saved:
-        messages.extend((saved, {"role": "assistant", "content": "Noted."}))
     for turn in job["history"]:
         messages.extend(({"role": "user", "content": turn["query"][:3000]},
                          {"role": "assistant", "content": turn["reply"][:3000]}))
+    saved = memory_context(job.get("memories"))
+    if saved:
+        messages.extend((saved, {"role": "assistant", "content": "Noted."}))
     messages.append({"role": "user", "content": job["query"]})
     tools = MATRIX_READ_TOOLS | MATRIX_WRITE_TOOLS | (MATRIX_SEARCH_TOOL if web_search else {})
     reply, _ = assistant_approval_chat(messages, complete, view, step, extra_tools=tools,

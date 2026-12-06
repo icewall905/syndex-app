@@ -403,6 +403,7 @@ CREATE INDEX IF NOT EXISTS kuma_command_assistant_turn ON kuma_command (assistan
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 -- expired repair plans the Inbox offers to run later: NULL (available for approval) | running | ok | failed | dismissed
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_status text;
+ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS ssh_result jsonb;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_at timestamptz;
 ALTER TABLE kuma_command ADD COLUMN IF NOT EXISTS late_output text;
 CREATE TABLE IF NOT EXISTS kuma_repair_shadow (
@@ -800,7 +801,7 @@ BEGIN
     CASE WHEN split_part(p->>'exec', ':', 1) ~ '^[0-9]{1,18}$' THEN split_part(p->>'exec', ':', 1)::bigint END, cid,
     lab_left(coalesce(p->>'command', ''), 4000), lab_left(p->>'reason', 1000), lab_left(p->>'verdict', 20), lab_left(p->>'risk', 20),
     why, lab_left(p->>'model', 120), coalesce(ok, false));
-  RETURN jsonb_build_object('allow', coalesce(ok, false), 'why', why);
+  RETURN jsonb_build_object('allow', coalesce(ok, false), 'why', why, 'command_id', cid);
 END $$;
 
 -- Inbox "Handled automatically": what the agents ran without asking (templates, rules, judge), newest first.
@@ -812,7 +813,8 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
                                          AND (note LIKE 'auto:%' OR note LIKE 'judge:%')),
     'rows', coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.id DESC), '[]'::jsonb))
   FROM (SELECT c.id, c.agent, c.host, c.service, c.exec_id, c.class, c.status, lab_left(c.command, 2000) AS command,
-          lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.seen_at IS NOT NULL AS seen,
+          lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.ssh_result,
+          c.seen_at IS NOT NULL AS seen,
           o.ticket, o.title,
           lab_left(coalesce(nullif(o.rep->>'root_cause', ''), substring(c.reason FROM E'\nIssue: ([^\n]+)'), o.title), 600) AS wrong,
           lab_left(coalesce(substring(c.reason FROM E'\nChange: ([^\n]+)'), split_part(c.command, E'\n', 1)), 400) AS did,

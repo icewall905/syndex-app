@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import types
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,13 @@ fake.write_text(f"""#!/bin/sh
 for a; do last=$a; done
 case " $* " in *" -T "*) SYNDEX_SSH_GATE_CONF={tmp}/gate.json exec {sys.executable} {ROOT}/tools/ssh_gate.py;; esac
 echo "$*" > {tmp}/remote.txt
+if [ "${{SSH_TEST_CONNECT_TIMEOUT:-}}" = always ] || {{
+  [ "${{SSH_TEST_CONNECT_TIMEOUT:-}}" = once ] && [ ! -e {tmp}/connect-attempt ];
+}}; then
+  touch {tmp}/connect-attempt
+  echo 'ssh: connect to host 192.0.2.5 port 22: Connection timed out' >&2
+  exit 255
+fi
 echo "$last" | sed 's/ | sudo -n -H sh$//; s/ | sh$//' | sh | sh
 """)
 fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -47,7 +55,8 @@ def db_call(query, params, timeout):
         return json.dumps({"ok": judge["eligible"]}).encode()
     if "lab_judge_record" in query:   # kuma_judge_record: only allow + low passes
         p = json.loads(params[1]); judge["seen"].append(p)
-        return json.dumps({"allow": p["verdict"] == "allow" and p["risk"] == "low", "why": p["why"]}).encode()
+        allow = p["verdict"] == "allow" and p["risk"] == "low"
+        return json.dumps({"allow": allow, "why": p["why"], "command_id": 17 if allow else None}).encode()
     return json.dumps({"ok": True, "blocked": 1}).encode()
 
 
@@ -97,11 +106,24 @@ assert r.startswith('BLOCKED: "touch" is not on the read-only allowlist') and "(
 ctx["judge_mode"] = "readonly"
 calls.clear()
 assert check("192.0.2.5", "python3 -c 'print(6*7)'", "wazuh", "42") == "42"
-assert [c[0] for c in calls] == ["SELECT lab_ssh_begin", "SELECT lab_judge_eligible", "SELECT lab_judge_record"]
+assert [c[0] for c in calls] == ["SELECT lab_ssh_begin", "SELECT lab_judge_eligible", "SELECT lab_judge_record", "SELECT lab_judged_ssh_result"]
+assert calls[-1][1][1] == 17 and json.loads(calls[-1][1][2]) == {"status": "completed", "attempts": 1, "code": 0}
 p = judge["seen"][-1]
 assert p["kind"] == "readonly" and p["verdict"] == "allow" and p["piece"] == "python3 -c 'print(6*7)'" and p["exec"] == "42"
+os.environ["SSH_TEST_CONNECT_TIMEOUT"] = "once"
+calls.clear()
+assert check("192.0.2.5", "python3 -c 'print(6*7)'", "wazuh", "42") == "42"
+assert [c[0] for c in calls].count("SELECT lab_judge_record") == 1
+assert json.loads(calls[-1][1][2]) == {"status": "completed", "attempts": 2, "code": 0}
+os.environ["SSH_TEST_CONNECT_TIMEOUT"] = "always"
+assert "Connection timed out" in check("192.0.2.5", "python3 -V", "wazuh", "42")
+assert json.loads(calls[-1][1][2]) == {"status": "connect_timeout", "attempts": 2, "code": 255}
+del os.environ["SSH_TEST_CONNECT_TIMEOUT"]
+assert "exit code 1" in check("192.0.2.5", "python3 -V; false", "wazuh", "42")
+assert json.loads(calls[-1][1][2]) == {"status": "command_failed", "attempts": 1, "code": 1}
 # the gate's safety filter still stops what it flags, and the judge never sees hard-denied commands
 assert "safety filter flagged it" in check("192.0.2.5", "python3 -V; docker volume prune -f")
+assert json.loads(calls[-1][1][2])["status"] == "gate_refused"
 calls.clear()
 assert check("192.0.2.5", "reboot").startswith("BLOCKED: hard-denied") and "SELECT lab_judge_eligible" not in [c[0] for c in calls]
 # deny, medium risk, garbage and a model error all block (and count)
@@ -333,9 +355,11 @@ print("Assistant approval shadow compares exact plan decisions without calling t
 
 from native_agents import assistant_approval_chat
 
-budget_prompts = []
+budget_prompts, transcripts = [], []
 def diagnostic_model(messages, tools):
-    budget_prompts.append(messages[0]["content"])
+    transcripts.append(messages[:-1])
+    assert messages[-1]["role"] == "user"
+    budget_prompts.append(messages[-1]["content"])
     message = {"content": "Diagnostic summary."}
     if tools is not None:
         message = {"tool_calls": [{"id": str(len(budget_prompts)), "function": {
@@ -346,6 +370,59 @@ reply, diagnostics = assistant_approval_chat([], diagnostic_model, lambda *args:
 assert reply == "Diagnostic summary." and len(diagnostics) == 4
 assert all(f"{remaining} calls remain" in prompt for remaining, prompt in zip(range(4, 0, -1), budget_prompts))
 assert "Answer from the available evidence" in budget_prompts[-1]
+assert "Call one tool at a time." in transcripts[0][0]["content"]
+assert all(current[:len(previous)] == previous for previous, current in zip(transcripts, transcripts[1:]))
+
+from native_agents import assistant_readonly
+
+batch = [{"id": str(i), "function": {"name": "health_summary", "arguments": "{}"}} for i in range(3)]
+with patch.object(server, "local_agent_completion", side_effect=[
+    {"choices": [{"message": {"tool_calls": batch}}]},
+    {"choices": [{"message": {"content": "Diagnostic summary."}}]},
+]) as complete, patch.object(server, "lab_view", return_value={}) as read:
+    reply, diagnostics = assistant_readonly([], complete, read, lambda *args: None, max_calls=1)
+    assert reply == "Diagnostic summary." and len(diagnostics) == 1
+    read.assert_called_once()
+    messages, offered = complete.call_args.args
+    assert offered is None
+    assert [message["tool_call_id"] for message in messages if message["role"] == "tool"] == ["0", "1", "2"]
+
+# A queued background request must honor its caller deadline even with a long queue setting.
+config = {"roles": {"overseer": {"queue_seconds": 600}}}
+with patch.object(server, "_llm_flight", {"assistant": 1}), patch.object(server, "llm_priority",
+        side_effect=lambda cfg, slug: 0 if slug == "assistant" else 3), patch.object(
+        server._llm_cv, "wait") as wait:
+    clock = [0]
+
+    def advance(seconds):
+        assert 0 < seconds <= 2
+        clock[0] += seconds
+
+    wait.side_effect = advance
+    with patch.object(server.time, "monotonic", side_effect=lambda: clock[0]):
+        assert not server.llm_acquire(config, "overseer", deadline=2)
+    wait.assert_called_once_with(2)
+
+# Native model retries share one time budget and only retry transient errors.
+from urllib.error import HTTPError
+
+for code, calls in ((503, 2), (403, 1)):
+    with patch.object(server, "local_agent_completion", side_effect=[
+        HTTPError("https://example.net", code, "", {}, None), {"choices": []},
+    ]) as model, patch.object(server.time, "sleep") as pause:
+        if code == 503:
+            assert server.retry_native_completion("dispatcher", [], 30, None, None) == {"choices": []}
+            pause.assert_called_once_with(2)
+            assert 0 < model.call_args.args[2] <= 30
+        else:
+            try:
+                server.retry_native_completion("dispatcher", [], 30, None, None)
+            except HTTPError as error:
+                assert error.code == 403
+            else:
+                raise AssertionError("A forbidden request must fail")
+            pause.assert_not_called()
+        assert model.call_count == calls
 
 # Native Dispatcher produces a bounded report and cannot claim stale recovery.
 from datetime import datetime, timedelta, timezone
@@ -361,17 +438,50 @@ for observed_at, expected_status in (
     ]) as model:
         result = investigate_dispatch({"context": {"other_checks_of_this_ci": [
             {"id": "sibling", "status": "down", "detail": "Connection refused", "hourly": [0] * 1000}
-        ]}, "evidence": {"interval_s": 60,
+        ], "checks": [{"id": "direct", "status": "down", "hourly": [0] * 1000,
+                       "uptime_24h": 99.3, "spec": {"port": 8080, "internal_token": "fixture"}}]},
+            "evidence": {"interval_s": 60,
             "current": {"status": "up", "at": observed_at.isoformat()}}},
             model, lambda *args: {}, lambda *args: None)
         assert result["fix_status"] == expected_status
-        assert "Call one tool at a time. 9 calls remain." in model.call_args_list[0].args[0][0]["content"]
-        replay_context = json.loads(model.call_args_list[0].args[0][1]["content"])
+        initial = model.call_args_list[0].args[0]
+        assert "Call one tool at a time." in initial[0]["content"] and initial[-1]["content"] == "9 calls remain."
+        replay_context = json.loads(initial[1]["content"])
         assert replay_context["context"]["other_checks_of_this_ci"] == [
             {"id": "sibling", "status": "down", "detail": "Connection refused"}
         ]
+        assert replay_context["context"]["checks"] == [
+            {"id": "direct", "status": "down", "uptime_24h": 99.3, "spec": {"port": 8080}}
+        ]
         assert model.call_args.args[1] is None
+        assert "Format the investigation" in model.call_args.args[0][0]["content"]
 print("Dispatcher retries report formatting without tools and requires fresh recovery evidence.")
+
+# A gateway failure after a read gets one compact, tool-free report attempt.
+for final in (
+    {"choices": [{"message": {"content": json.dumps({
+        "summary": "The uptime check was unavailable.", "fix_status": "needs_fix",
+        "proposed_fix": {"host": "192.0.2.5", "template": "unit_start:fixture.service"},
+    })}}]},
+    urllib.error.HTTPError("http://example.net", 502, "Bad Gateway", {}, None),
+):
+    with patch.object(server, "local_agent_completion", side_effect=[
+        {"choices": [{"message": {"tool_calls": [{"id": "uptime", "function": {
+            "name": "host_diagnostics", "arguments": '{"host":"192.0.2.5","check":"uptime"}',
+        }}]}}]},
+        urllib.error.HTTPError("http://example.net", 502, "Bad Gateway", {}, None),
+        final,
+    ]) as model:
+        report = investigate_dispatch({"title": "Fixture", "context": {"history": "x" * 50_000}},
+                                      model, lambda *args: {"error": "Permission denied"}, lambda *args: None)
+        assert report["fix_status"] == "needs_human"
+        assert "proposed_fix" not in report
+        assert "HTTP 502" in report["summary"]
+        assert report["checks"] == ["host_diagnostics failed and its evidence was unavailable."]
+        messages, offered = model.call_args.args
+        assert offered is None and len(messages[1]["content"]) < 2000
+        assert "Permission denied" in messages[1]["content"]
+print("Dispatcher preserves its evidence when both model attempts fail and cannot send a repair.")
 
 # A Dispatcher worker publishes its proposal once and leaves the run for review.
 from native_agents import run_dispatcher_investigation
@@ -398,9 +508,123 @@ with patch.object(server, "local_agent_completion", return_value={
     propose.assert_called_once()
 print("Dispatcher worker leaves a successfully queued plan waiting for manual review.")
 
-with patch.object(server, "lab_act", side_effect=[{"id": scout_id}, {"ok": True, "waiting": True}]) as dispatch:
-    assert server.dispatcher_investigation_tick()["waiting"]
+with patch.object(server, "lab_act", side_effect=[
+    {"id": scout_id}, {"ok": True, "waiting": True}, {"kind": "none", "why": "empty"},
+]) as dispatch:
+    assert server.dispatcher_investigation_tick()["kind"] == "none"
     assert [call.args[0]["action"] for call in dispatch.call_args_list] == [
-        "native_dispatch_pending", "native_dispatch_reconcile",
+        "native_dispatch_pending", "native_dispatch_reconcile", "native_dispatch_claim",
     ]
-print("Dispatcher tick resumes repair review from persisted state before claiming another job.")
+print("Dispatcher tick checks persisted approval and claims available investigation work independently.")
+
+# These fixtures reproduce the evidence shapes found in route recovery and smoke checks.
+from native_agents import DISPATCH_CONTEXT_BYTES, DISPATCH_CONVERSATION_BYTES, dispatch_context, dispatch_json_size, dispatch_turn
+
+now = datetime.now(timezone.utc)
+route_check = {
+    "check_id": "group:route:192.0.2.5:fixture#route",
+    "ci": "group:route:192.0.2.5:fixture",
+    "kind": "http",
+    "enabled": True,
+    "interval_s": 120,
+    "check": {"url": "https://example.net/", "expect_status": [200, 404]},
+    "current": {"status": "up", "at": now.isoformat(), "detail": "HTTP 404 in 38 ms"},
+}
+with patch.object(server, "local_agent_completion", return_value={"choices": [{"message": {
+    "content": '{"summary":"The route is fine.","fix_status":"not_needed"}',
+}}]}) as model:
+    report = investigate_dispatch({"source": "health", "evidence": route_check}, model, None, lambda *_: None)
+    assert report["recovery"] == "reachable" and report["fix_status"] == "needs_human"
+    assert "still needs confirmation" in report["summary"]
+    intermittent = {**route_check, "recent_outages": 3}
+    report = investigate_dispatch({"source": "health", "evidence": intermittent}, model, None, lambda *_: None)
+    assert report["recovery"] == "intermittent" and report["fix_status"] == "needs_human"
+
+verification = {
+    **route_check,
+    "ci": "service:192.0.2.5:fixture",
+    "check_id": "service:192.0.2.5:fixture#http",
+    "check": {"url": "https://example.net/ready"},
+    "current": {**route_check["current"], "detail": "HTTP 200 in 5 ms"},
+}
+with patch.object(server, "local_agent_completion") as model:
+    report = investigate_dispatch({"source": "ci", "instructions": "Verification only",
+                                   "verification": [verification]}, model, None, lambda *_: None)
+    assert report["fast_path"] and report["verified_checks"] == {verification["check_id"]: now.isoformat()}
+    model.assert_not_called()
+
+oversized = dispatch_context({
+    "evidence": verification, "title": "Résumé", "context": {f"entry{i}": "é" * 50_000 for i in range(20)},
+})
+assert dispatch_json_size(oversized) <= DISPATCH_CONTEXT_BYTES and oversized["evidence"]["current"] == verification["current"]
+base = [{"role": "system", "content": "System"}, {"role": "user", "content": json.dumps(oversized, ensure_ascii=False)}]
+exchanges = []
+for index in range(12):
+    identifier = f"call-{index}"
+    exchanges += [{"role": "assistant", "tool_calls": [{"id": identifier}]},
+                  {"role": "tool", "tool_call_id": identifier, "content": "é" * 1300}]
+guidance = {"role": "user", "content": "Answer from the available evidence."}
+trimmed = dispatch_turn(base + exchanges + [guidance])
+assert dispatch_json_size(trimmed) <= DISPATCH_CONVERSATION_BYTES
+assert trimmed[:2] == base and trimmed[-2]["tool_call_id"] == "call-11" and trimmed[-1] == guidance
+assert [m["tool_calls"][0]["id"] for m in trimmed if m["role"] == "assistant"] == [
+    m["tool_call_id"] for m in trimmed if m["role"] == "tool"]
+print("Dispatcher uses a bounded transcript and distinguishes verified smoke checks, HTTP 404 and intermittent failures.")
+
+# Test the real worker adapter, including authorization failure caching across runs and deadline propagation.
+def dispatch_health_action(body):
+    return {"native_dispatch_pending": {}, "native_dispatch_claim": {"kind": "dispatch", "exec_id": scout_id},
+            "native_dispatch_context": {"ok": True, "evidence": {
+                "source": "health", "evidence": {**route_check, "check": {"url": "https://example.net:8443/chat"},
+                                                "current": {**route_check["current"], "status": "down"}},
+            }}, "native_dispatch_check": {"ok": True}, "native_dispatch_step": {"ok": True},
+            "native_dispatch_finish": {"ok": True}}[body["action"]]
+
+
+def read_uptime_once():
+    return {"choices": [{"message": {"tool_calls": [{"id": "test-auth", "function": {
+        "name": "host_diagnostics", "arguments": '{"host":"192.0.2.5","check":"uptime"}',
+    }}]}}]}
+
+
+with patch.object(server, "lab_act", side_effect=dispatch_health_action), \
+        patch.object(server, "reporting_investigation_context", side_effect=lambda context: context), \
+        patch.object(server, "_dispatcher_ssh_unavailable", {}), \
+        patch.object(server, "native_host_diagnostics", return_value={
+            "error": "Permission denied (publickey,password)",
+        }) as diagnostic, \
+        patch.object(server, "local_agent_completion", side_effect=[
+            read_uptime_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
+            read_uptime_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
+        ]) as model:
+    assert server.dispatcher_investigation_tick()["ok"]
+    assert server.dispatcher_investigation_tick()["ok"]
+    diagnostic.assert_called_once()
+    assert model.call_args_list[1].kwargs["extra"]["_dispatcher_turn"] == "read"
+    assert model.call_args.kwargs["extra"]["_dispatcher_avoid"] == "example.net:8443"
+    assert model.call_args.kwargs["extra"]["_dispatcher_trace"] == f"dispatch:{scout_id}"
+    assert model.call_args.args[2] <= 90
+
+print("Dispatcher reuses authentication failures and passes deadline, model routing, and trace options to the gateway.")
+
+# The gateway negotiates structured output and drops it for providers that reject it.
+from unittest.mock import Mock
+
+provider = {"id": "fixture", "model": "fixture", "thinking_switch": True}
+gateway = Mock()
+gateway.headers = {}
+provider_reply = server.LlmBuffered(types.SimpleNamespace(status=200, headers={}), b'{"choices":[]}')
+with patch.object(server, "llm_ep_acquire", return_value=True), \
+        patch.object(server, "llm_ep_release"), patch.object(server, "llm_stat"), \
+        patch.object(server, "log_llm_timing"), \
+        patch.object(server, "llm_request", side_effect=[
+            urllib.error.HTTPError("https://example.net", 422, "Unsupported schema", {}, None),
+            provider_reply,
+        ]) as upstream:
+    server.Handler._llm_forward(gateway, {"messages": []}, "dispatcher", [provider], Mock(), {"roles": {}},
+                                {"request": "fixture", "role_wait_ms": 8, "dispatcher_turn": "report", "avoided_primary": True})
+    assert json.loads(upstream.call_args_list[0].args[2])["response_format"]["type"] == "json_schema"
+    assert "response_format" not in json.loads(upstream.call_args_list[1].args[2])
+    gateway.send_header.assert_any_call("X-Syndex-Model-Fallback", "1")
+    assert any(call.args[0] == "X-Syndex-Model-Wait-Ms" for call in gateway.send_header.call_args_list)
+print("Dispatcher gateway falls back from an unsupported report schema and reports fallback and wait timing.")

@@ -228,7 +228,7 @@ refresh();
 setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#dlg').open && !$('#mdlg').open && !$('#theater')) refresh(); }, 10000);
 
 // ---------------------------------------------------------------- handled automatically (kuma_auto_actions)
-// Commands the agents ran without asking in the last 7 days: standard plans, Robin's rules and the safety judge.
+// Automatic decisions and execution outcomes from the last 7 days.
 function autoKind(c) {
   const n = String(c.note || '');
   return n.startsWith('judge:') || n.startsWith('auto: judge') ? ['Safety judge', n.replace(/^(judge:|auto: judge)\s*/, '')]
@@ -237,6 +237,16 @@ function autoKind(c) {
 }
 // A repair the agents ran on their own, as three plain answers: what was wrong, what was done, how it ended.
 const AUTO_RESULT = { ok: 'Solved', warn: 'Not run', bad: 'Not solved', running: 'Running', unknown: 'Unknown' };
+const JUDGED_SSH_RESULT = {
+  completed: 'Completed on host',
+  command_failed: 'Command returned an error',
+  connect_timeout: 'SSH connection to host timed out',
+  ssh_failed: 'SSH connection or sign-in failed',
+  timed_out: 'SSH or command timed out',
+  gate_refused: 'Blocked by the jumphost safety check',
+  gate_timeout: 'Jumphost did not respond in time',
+  gate_error: 'Jumphost returned an error',
+};
 function autoIncident(c, kind, why, judged, plan) {
   const st = AUTO_RESULT[c.result_state] ? c.result_state : 'unknown';
   const cap = s => { s = String(s || '').trim(); return s ? s[0].toUpperCase() + s.slice(1) : '—'; };
@@ -267,16 +277,20 @@ function renderAuto(a) {
     const [kind, why] = autoKind(c), judged = kind === 'Safety judge';
     const plan = String(c.reason || '').startsWith('Repair plan\n');
     if (c.class === 'repair_plan') return autoIncident(c, kind, why, judged, plan);
-    const what = c.class === 'investigation_judged' ? 'read-only check' : plan ? 'repair plan' : 'command';
+    const readOnly = c.class === 'investigation_judged';
+    const action = readOnly ? 'allowed a read-only check on' : plan ? 'ran a repair plan on' : 'ran a command on';
+    const outcome = readOnly ? JUDGED_SSH_RESULT[c.ssh_result?.status] || 'Execution outcome unavailable' : '';
     return `<details class="autorow${c.seen ? '' : ' new'}" data-id="${c.id}">
-      <summary>${badge(c.agent || 'kuma')}<b>${esc(kind)}</b> ran a ${what} on <span class="mono">${esc(c.host || '?')}</span>
-        <span class="small">${ago(c.requested_at)}${c.late_status ? ' · ' + esc(c.late_status) : ''}</span></summary>
-      ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : c.reason ? `<div class="why">Stopped first because: ${esc(c.reason)}</div>` : ''}
-      <div class="why">${judged ? 'Judge: ' : ''}${esc(why)}</div>
+      <summary>${badge(c.agent || 'kuma')}<b>${esc(kind)}</b> ${action} <span class="mono">${esc(c.host || '?')}</span>
+        <span class="small">${ago(c.requested_at)}${outcome ? ' · ' + esc(outcome) : ''}${c.late_status ? ' · ' + esc(c.late_status) : ''}</span></summary>
+      ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : c.reason ? `<div class="why">${readOnly ? 'Initial allowlist refusal' : 'Stopped first because'}: ${esc(c.reason)}</div>` : ''}
+      <div class="why">${readOnly ? 'Why the judge allowed it: ' : judged ? 'Judge: ' : ''}${esc(why)}</div>
+      ${c.ssh_result?.attempts > 1 ? '<div class="why">Retried once after the SSH connection timed out.</div>' : ''}
       <div class="term"><span class="p">${sshPrompt(c.host)}</span> ${esc(c.command)}</div>
       <div class="btns">
         ${c.exec_id ? `<button class="btn ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : ''}
-        ${judged ? `<button class="btn" data-a="allow">Always allow</button><button class="btn" data-a="never">Never automatic</button>` : ''}
+        ${judged ? `<button class="btn" data-a="allow">${readOnly ? 'Add rule for future checks' : 'Always allow'}</button><button class="btn" data-a="never">${readOnly ? 'Prevent future judge approvals' : 'Never automatic'}</button>` : ''}
+        ${readOnly ? '<div class="why">Adding a rule lets future checks use the blocked subcommand on any host without asking the judge.</div>' : ''}
         ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
       </div></details>`;
   }).join('') || '<div class="empty">No automatic activity in the last 7 days.</div>';

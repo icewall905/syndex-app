@@ -19,7 +19,7 @@ DOCS.scout = { does: 'The quiet network scout. It keeps a list of every device o
   steps: ['Every 5 min syndex-scout-watch reads the router\'s ARP table, DHCP leases and WireGuard handshakes (read-only, no scanning); a new device or a known address with another MAC goes to the Inbox at once', 'Each new or changed device gets one careful scan from the jumphost: TCP ports with versions, OS guess, NetBIOS/mDNS/UPnP names, capped at the scan rate in Settings; known devices are rescanned a few per night', 'Every 15 min syndex-scout checks the start time from Settings (default 01:00) and runs once a night; Run now starts it at once', 'Nightly ARP ping sweep of the LAN from the jumphost (nmap -sn, rate-capped); the WireGuard overlay is read from handshakes, never scanned', 'New devices go into the CMDB and the Inbox; a device silent for 3 nights shows up as quiet, after 14 the Scout asks to remove it', 'Its AI identifies new devices and writes missing names and descriptions, using read-only tools only', 'Edits are checked in the database: names and descriptions only, never over text you wrote', 'Removal is soft: Restore on the CMDB item brings it back, and a device that answers again comes back on its own'] };
 
 DOCS.wiki = { does: 'Keeps the wiki correct. A few pages at a time, when the other agents are quiet, it checks what each page says (hosts, addresses, routes, containers, paths, backup and health state) against the CMDB and the live lab, and corrects what is wrong. Every change is a revision you can revert; pages you lock are only flagged.',
-  steps: ['Every 15 min lab_wiki_next decides: on in Settings, allowed hours, interval, daily cap, and no other agent busy', 'Picks the pages checked longest ago (or edited since)', 'Checks each page with read-only Syndex tools (CMDB, howto, routes, containers, health)', 'Verdict per page: ok, updated (new revision by wiki-agent) or flagged with a note', 'Its model calls wait for every other agent at the hub gateway (Settings > AI models)'] };
+  steps: ['Every 15 min lab_wiki_next decides: on in Settings, allowed hours, interval, daily cap, and no other agent busy', 'Picks the pages checked longest ago (or edited since)', 'Checks each page with read-only Syndex tools (CMDB, howto, routes, containers, health)', 'Verdict per page: ok, updated (new revision by wiki-agent) or flagged with a note', 'Its model calls wait for every other agent at the hub gateway (Agent settings > AI models)'] };
 
 async function refresh(fresh) {
   $('#refresh').disabled = true;
@@ -46,7 +46,7 @@ function render() {
   A.forEach(a => ((a.meta || {}).running || []).forEach(r => now.push(`<a class="nowitem running" href="#live=${esc(a.slug)}:${r.id}" style="--c:var(${a.color})">${badge(a.slug)}<div class="t" data-run-since="${r.started}">${dur((Date.now() - new Date(r.started)) / 1000)}</div><div class="l">running now · execution #${r.id}</div></a>`)));
   A.forEach(a => ((a.meta || {}).schedules || []).forEach(s => {
     if (a.slug === 'scout') {  // the 15-min trigger only checks the start time from Settings
-      if (sc) now.push(`<a class="nowitem" href="/settings.html#f=scout">${badge(a.slug)}<div class="t">${sc.next_run ? clock(sc.next_run) : 'off'}</div><div class="l">nightly sweep · start time in Settings</div></a>`);
+      if (sc) now.push(`<a class="nowitem" href="/agent-settings.html#f=scout">${badge(a.slug)}<div class="t">${sc.next_run ? clock(sc.next_run) : 'off'}</div><div class="l">nightly sweep · start time in Settings</div></a>`);
       return;
     }
     const n = a.meta.native_next ? new Date(a.meta.native_next) : nextRun(s);
@@ -167,7 +167,7 @@ function renderScout() {
   if (!sc || !$('#skpis')) return;
   const r = sc.last_run;
   $('#srun').innerHTML = `${!r ? 'The Scout has not run yet.' : r.status === 'running' ? `Running since ${clock(r.started_at)}.` : `Last run ${ago(r.started_at)}: ${r.status === 'error' ? 'failed' : `${r.swept ?? '?'} addresses answered`}.`}
-    ${sc.next_run ? `Next run ${clock(sc.next_run)}.` : 'Nightly run is off.'} <a href="/settings.html#f=scout">Settings</a>
+    ${sc.next_run ? `Next run ${clock(sc.next_run)}.` : 'Nightly run is off.'} <a href="/agent-settings.html#f=scout">Settings</a>
     <button class="btn" id="srunnow" type="button" ${sc.running ? 'disabled' : ''}>${sc.running ? 'Running…' : 'Run now'}</button>`;
   $('#srunnow').onclick = async e => { e.target.disabled = true; try { await act({ action: 'scout_run' }); toast('Scout started; it takes a minute or two'); setTimeout(() => refresh(true), 5000); } catch (x) { toast('Failed: ' + x.message, { err: true }); e.target.disabled = false; } };
   $('#skpis').innerHTML = [

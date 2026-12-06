@@ -1,4 +1,5 @@
 shell('settings');
+bootAgents();
 
 const endpoint = '/api/reporting/configs';
 const assetForm = $('#reporting-asset'), checkBox = $('#reporting-check'), editor = $('#reporting-editor');

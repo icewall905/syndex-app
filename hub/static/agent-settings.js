@@ -1,15 +1,15 @@
-shell('settings');
-
 const agentSettingsApi = '/api/agent-settings';
 const agentList = $('#agent-list'), panels = $('#agent-panels'), pageStatus = $('#agent-settings-status');
 let agents = [];
 
 function selectAgent() {
+  const showAgent = !location.hash.startsWith('#f=') && !$('#q').value.trim();
   const selected = agents.find(agent => '#' + agent.slug === location.hash) || agents[0];
   if (!selected) return;
   for (const link of agentList.querySelectorAll('a')) {
-    link.setAttribute('aria-current', link.hash === '#' + selected.slug ? 'true' : 'false');
+    link.setAttribute('aria-current', showAgent && link.hash === '#' + selected.slug ? 'true' : 'false');
   }
+  panels.hidden = !showAgent;
   for (const panel of panels.children) panel.hidden = panel.id !== 'panel-' + selected.slug;
 }
 
@@ -24,34 +24,16 @@ function toolList(agent) {
   </fieldset>`;
 }
 
-function roleForm(config, slug) {
-  const role = config?.roles.find(item => item.slug === slug);
-  if (!role) return '<p>Model settings are unavailable.</p>';
-  if (!config.models.length) return '<p>Add a model in AI models to assign it here.</p>';
-  const options = (selected, placeholder) =>
-    `<option value="">${placeholder}</option>` + config.models.map(model =>
-      `<option value="${esc(model.id)}" ${selected === model.id ? 'selected' : ''}>${esc(model.name || model.model)}</option>`).join('');
-  return `<form class="agent-model" data-role="${esc(role.slug)}" aria-label="${esc(role.label)} model assignment">
-    <label>${esc(role.label)} primary<select name="primary" required>${options(role.primary, 'Select a model')}</select></label>
-    <label>Fallback<select name="fallback">${options(role.fallback, 'None')}</select></label>
-    <button class="btn" type="submit">Save models</button><span class="sv" role="status"></span>
-  </form>`;
-}
-
-function panel(agent, limit, config) {
+function panel(agent, limit) {
   return `<section class="card setsec agent-panel" id="panel-${esc(agent.slug)}" aria-labelledby="name-${esc(agent.slug)}" hidden>
     <header>
       <div><h2 id="name-${esc(agent.slug)}">${esc(agent.name)}</h2><p>${esc(agent.trigger)}</p></div>
       <div class="agentlinks">
+        <a class="btn sm" href="#f=llm">Model assignment</a>
         <a class="btn sm" href="/history.html#agent=${encodeURIComponent(agent.slug)}">Run history</a>
-        ${agent.section ? `<a class="btn sm" href="/settings.html#f=${encodeURIComponent(agent.section)}">Operational settings</a>` : ''}
+        ${agent.section ? `<a class="btn sm" href="#f=${encodeURIComponent(agent.section)}">Operational settings</a>` : ''}
       </div>
     </header>
-    <div class="agent-block">
-      <h3>Built-in prompts</h3>
-      <div class="agent-prompts">${Object.entries(agent.prompts).map(([name, prompt]) =>
-        `<details><summary>${esc(name)}</summary><pre>${esc(prompt)}</pre></details>`).join('')}</div>
-    </div>
     <form class="agent-config">
       <div class="agent-block agent-instructions">
         <label for="instructions-${esc(agent.slug)}">Custom instructions</label>
@@ -73,9 +55,9 @@ function panel(agent, limit, config) {
       </div>
     </form>
     <div class="agent-block">
-      <h3>Models</h3>
-      <p><a href="/settings.html#f=llm">Manage providers and model tuning</a></p>
-      ${agent.roles.map(role => roleForm(config, role)).join('')}
+      <h3>Built-in prompts</h3>
+      <div class="agent-prompts">${Object.entries(agent.prompts).map(([name, prompt]) =>
+        `<details><summary>${esc(name)}</summary><pre>${esc(prompt)}</pre></details>`).join('')}</div>
     </div>
   </section>`;
 }
@@ -117,40 +99,22 @@ function wirePanel(agent) {
     }
   };
 
-  for (const modelForm of panel.querySelectorAll('.agent-model')) {
-    modelForm.onsubmit = async event => {
-      event.preventDefault();
-      const { primary, fallback } = modelForm.elements;
-      const button = modelForm.querySelector('button'), result = modelForm.querySelector('.sv');
-      const body = { op: 'set_role', role: modelForm.dataset.role, primary: primary.value, fallback: fallback.value };
-      button.disabled = primary.disabled = fallback.disabled = true;
-      result.textContent = 'Saving…';
-      try {
-        const config = await api('/api/llm', body);
-        const role = config.roles.find(item => item.slug === body.role);
-        primary.value = role.primary;
-        fallback.value = role.fallback || '';
-        result.textContent = 'Model assignment saved.';
-      } catch (error) {
-        result.textContent = error.message;
-      } finally {
-        button.disabled = primary.disabled = fallback.disabled = false;
-      }
-    };
-  }
 }
 
 async function loadAgentSettings() {
   try {
     const me = await LAB.meP;
     if (me?.role === 'viewer') {
-      pageStatus.textContent = 'Agent settings are available to admins.';
+      if (!location.hash.startsWith('#f=')) history.replaceState(null, '', '#f=scout');
+      await window.loadAgentControls();
+      pageStatus.textContent = 'Operational settings are read-only for your account.';
+      $('#agent-layout').hidden = false;
       return;
     }
-    const [settings, llm] = await Promise.all([api(agentSettingsApi), api('/api/llm').catch(() => null)]);
+    const [settings] = await Promise.all([api(agentSettingsApi), window.loadAgentControls()]);
     agents = settings.agents;
     agentList.innerHTML = agents.map(agent => `<a href="#${esc(agent.slug)}">${esc(agent.name)}</a>`).join('');
-    panels.innerHTML = agents.map(agent => panel(agent, settings.instructions_limit, llm)).join('');
+    panels.innerHTML = agents.map(agent => panel(agent, settings.instructions_limit)).join('');
     agents.forEach(wirePanel);
     selectAgent();
     pageStatus.hidden = true;
@@ -161,4 +125,6 @@ async function loadAgentSettings() {
 }
 
 window.addEventListener('hashchange', selectAgent);
+$('#q').addEventListener('input', selectAgent);
+$('#q').addEventListener('keydown', event => { if (event.key === 'Escape') selectAgent(); });
 loadAgentSettings();

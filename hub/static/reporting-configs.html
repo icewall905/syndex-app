@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reporting Client · Syndex</title>
 <link rel="stylesheet" href="/common.css">
@@ -10,10 +11,15 @@
 </head>
 <body>
 <main class="settings reporting-settings">
-  <div class="sethead">
+  <nav class="settings-tabs" aria-label="Settings pages">
+    <a href="/settings.html">General</a>
+    <a href="/agent-settings.html">Agent settings</a>
+    <a href="/reporting-configs.html" aria-current="page">Reporting Client</a>
+    <a href="/statistics.html">Statistics</a>
+  </nav>
+  <header class="sethead">
     <div><h1>Reporting Client</h1><p class="sub">Choose which config files to include in a health check’s investigation.</p></div>
-    <a class="btn" href="/settings.html">Settings</a>
-  </div>
+  </header>
   <div class="card reporting-card">
     <form id="reporting-asset">
       <label>CMDB item<input name="entity" list="reporting-assets" placeholder="server:192.0.2.10" required autocomplete="off"></label>

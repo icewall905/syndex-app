@@ -96,7 +96,7 @@ DECLARE
 BEGIN
   INSERT INTO lab_cmdb_relation (child, parent, kind, source) VALUES (route, backend, 'exposed_by', 'test');
   INSERT INTO lab_health_check (id, entity, name, kind, spec, hash)
-    VALUES (route || '#route', route, 'route', 'http', '{"host_header":"sample.example.net"}', 'test');
+    VALUES (route || '#route', route, 'route', 'http', '{"host_header":"sample.example.net","url":"https://sample.example.net/healthz"}', 'test');
   INSERT INTO lab_health_state (check_id, status, detail, observed_at) VALUES (route || '#route', 'down', '502', now());
   INSERT INTO lab_cmdb_health (entity, status, detail) VALUES (route, 'down', 'HTTP 502');
   INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail)
@@ -123,7 +123,11 @@ BEGIN
     RAISE EXCEPTION 'Failing route without an open incident was not dispatched: %', response;
   END IF;
   UPDATE lab_dispatch SET status = 'running', exec_id = 123 WHERE id = job.id;
-  UPDATE lab_health_state SET status = 'up' WHERE check_id = route || '#route';
+  UPDATE lab_health_state SET status = 'up', detail = 'HTTP 404 in 38 ms' WHERE check_id = route || '#route';
+  IF lab_dispatch_probe(job.id, 123, now()) IS NOT NULL THEN
+    RAISE EXCEPTION 'A route accepting HTTP 404 was treated as application recovery';
+  END IF;
+  UPDATE lab_health_state SET detail = 'HTTP 200 in 5 ms' WHERE check_id = route || '#route';
   IF lab_dispatch_probe(job.id, 123, now())->>'status' IS DISTINCT FROM 'up'
     OR lab_dispatch_probe(job.id, 123, now() + interval '1 second') IS NOT NULL THEN
     RAISE EXCEPTION 'Repair should verify the route using a fresh scheduled result';
@@ -131,6 +135,14 @@ BEGIN
   UPDATE lab_cmdb_health SET status = 'up' WHERE entity = route;
   IF lab_health_action(request)->>'ok' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'Recovered Service health check was dispatched';
+  END IF;
+  UPDATE lab_dispatch SET status = 'done' WHERE id = job.id;
+  INSERT INTO lab_settings (key, value) VALUES ('dispatcher.runtime', 'native')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  response := lab_health_action(request || '{"verification_only":true}');
+  SELECT * INTO job FROM lab_dispatch WHERE id = (response->>'dispatch_id')::int;
+  IF job.instructions IS DISTINCT FROM 'Verification only' OR job.source_slug IS DISTINCT FROM 'ci' THEN
+    RAISE EXCEPTION 'Healthy CI could not be queued for verification: %', response;
   END IF;
 END $$;
 

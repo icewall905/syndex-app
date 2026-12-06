@@ -5,9 +5,11 @@ Run: python3 tools/wazuh_native_test.py
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hub"))
 import wazuh_native as w  # noqa: E402
+from ssh_guard import decide  # noqa: E402
 
 PAYLOAD = {"group_id": 7, "agent": "192.0.2.20", "rule_id": "23505", "level": 13, "srcip": "",
            "description": "CVE-2026-1234 affects openssl", "fingerprint": "192.0.2.20|23505||CVE-2026-1234",
@@ -39,7 +41,8 @@ class Lab:
             return {"ok": True, "context": self.context}
         if act == "native_wazuh_finish":
             self.finish = body
-            return {"ok": True, "status": "error" if "error" in body else "success"}
+            result = body.get("result") or {}
+            return {"ok": True, "status": "error" if "error" in body else "partial" if result.get("triage") else "success"}
         return {"ok": True}
 
 
@@ -105,7 +108,10 @@ assert saved["variant"] == "full" and saved["entries"][0]["references"] == [{"ur
 assert len(saved["entries"][1]["results"]) == 1, "duplicate links are dropped"
 assert ssh_calls == [("192.0.2.20", "dpkg -l openssl", "8000000000000001")]
 system, user = complete.seen[0][0][0]["content"], complete.seen[0][0][1]["content"]
-assert "Robin's homelab (test lab)" in system and "Use the affected host: 192.0.2.20" in system and "{{.ID}}" in system
+assert system == w.build_prompt(dict(PAYLOAD, agent="192.0.2.21"), "Other operator", "Other lab")["system"]
+assert all(messages[0]["content"] == system for messages, _ in complete.seen)
+assert "Use the Affected host field" in system and "{{.ID}}" in system
+assert "Operator: Robin\nLab: test lab\nAffected host: 192.0.2.20" in user
 assert "ROBIN'S NOTES" in user and "EARLIER ANALYSES OF THIS CVE" in user and "CVE research results (external data" in user
 assert '"decoder"' not in user
 assert complete.seen[-1][1] is not None
@@ -117,22 +123,89 @@ assert lab.steps[2]["calls"] == ["ssh_check"]   # Replay: the tool the model cho
 assert [s["n"] for s in lab.running] == [s["n"] for s in lab.steps[1:]], lab.running
 assert lab.running[2]["input"] == {"host": "192.0.2.20", "command": "dpkg -l openssl"}
 
-# 2. Cached full research: no fetch; a broken answer becomes an error verdict, still stored.
+# 2. Cached full research: no fetch; a broken answer becomes a partial report.
 fetched.clear()
 lab = Lab(context={"research": [{"source": "CVE record", "status": "published"}], "research_variant": "full",
                    "research_fetched_at": "2026-12-04T10:00:00Z"})
 done = w.run_wazuh_analysis(lab.action, model({"content": "I think it is fine."}), ssh, fetch, read, owner="Robin",
                             search_url="https://search.example.net")
-assert fetched == [] and lab.finish["result"]["verdict"] == "error" and lab.finish["result"]["parse_failed"]
+assert fetched == [] and done["status"] == "partial" and lab.finish["result"]["verdict"] == "needs_action"
 assert "cve_lookups" not in lab.finish["result"]
 assert [s["n"] for s in lab.steps][:2] == ["Build prompt", "CVE research"] and lab.steps[1]["cached"] == "2026-12-04T10:00"
 
-# 3. A model failure: the error verdict names it; a non-CVE alert skips research.
+# 3. A model failure: the partial report names it; a non-CVE alert skips research.
 plain = {**PAYLOAD, "description": "sshd: brute force", "fingerprint": "edge|5712|203.0.113.9", "alert": {"rule": {"id": "5712"}}}
 lab = Lab(payload=plain)
 w.run_wazuh_analysis(lab.action, model(TimeoutError("timed out")), ssh, fetch, read, owner="Robin")
-assert lab.finish["result"]["summary"].startswith("Agent failed: TimeoutError") and fetched == []
+assert lab.finish["result"]["summary"].startswith("Investigation incomplete. TimeoutError") and fetched == []
 assert not any(c["action"] == "native_wazuh_cve_context" for c in lab.calls)
+
+# Two distinct CVEs on the same host reuse one package read while checking each advisory independently.
+deb = {**PAYLOAD, "alert": {"agent": {"ip": "192.0.2.20"}, "data": {"vulnerability": {
+    "cve": "CVE-2026-1234", "severity": "High", "package": {"name": "openssl", "version": "3.5.9-1", "type": "deb"},
+}}}}
+fixture_stamp = ("ID=debian\nVERSION_ID=13\nVERSION_CODENAME=trixie\n6.12.1\n"
+                 "12345678-1234-1234-1234-123456789abc\n1:2:3:4\n5:6:7:8")
+reads, advisories, cache = [], [], {}
+
+
+def fixture_ssh(host, command, run_id):
+    gate = decide(host, command, {"calls": 1, "max_calls": 15, "blocked": 0, "max_blocked": 5,
+                                   "max_minutes": 20, "allow": []}, ["192.0.2.0/24"])
+    assert gate["allowed"] == "yes", gate
+    reads.append(command)
+    if "os-release" in command:
+        return fixture_stamp
+    if command.startswith("dpkg --compare-versions"):
+        assert "'3.5.10-1~deb13u1' ge '3.5.10-1~deb13u1'" in command
+        return "verified"
+    return ("installed|3.5.10-1~deb13u1|openssl|3.5.10-1~deb13u1\n  Candidate: 3.5.10-1~deb13u1\n"
+            " *** 3.5.10-1~deb13u1 500\n        500 http://security.debian.org/debian-security trixie-security/main amd64 Packages\n"
+            "        100 /var/lib/dpkg/status")
+
+
+def fixture_osv(url):
+    advisories.append(url)
+    return 200, {"id": url.rsplit("/", 1)[-1], "affected": [{
+        "package": {"name": "openssl", "ecosystem": "Debian:13"},
+        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.5.10-1~deb13u1"}]}],
+    }]}
+
+
+for cve, freshness in (("CVE-2026-1234", "live"), ("CVE-2026-1235", "cached")):
+    deb["alert"]["data"]["vulnerability"]["cve"] = cve
+    lab = Lab(payload=deb)
+    w.run_wazuh_analysis(lab.action, model(), fixture_ssh, fixture_osv, read, owner="Robin", package_cache=cache)
+    result = lab.finish["result"]
+    assert result["policy"] == "verified_distro_fix" and result["evidence_freshness"] == freshness
+    assert not result.get("false_positive_rule") and cve in result["summary"]
+assert len(advisories) == 2 and sum(command.startswith("dpkg-query") for command in reads) == 1
+# Package state change invalidates the snapshot. A booted kernel must match before the deterministic verdict.
+fixture_stamp = fixture_stamp.replace("1:2:3:4", "1:2:3:5")
+lab = Lab(payload=deb)
+w.run_wazuh_analysis(lab.action, model(), fixture_ssh, fixture_osv, read, owner="Robin", package_cache=cache)
+assert lab.finish["result"]["evidence_freshness"] == "live"
+assert w.verified_package({"mitigation_applied": ""}, {"source": "linux", "package": "linux-image-6.12.0",
+    "kernel": "6.12.1", "archive_version": True}, {"fixed": "6.12.0"}, None, None) is None
+
+# The first affected-host transport failure defers the finding and preserves the timestamped observation.
+last_verified = lab.finish["result"]["package_evidence"]
+lab = Lab(payload={**deb, "previous_package_evidence": last_verified})
+w.run_wazuh_analysis(lab.action, model(), lambda *_: "ssh: connect to host: Connection timed out", fixture_osv, read, owner="Robin")
+result = lab.finish["result"]
+assert result["triage"] == "awaiting_host" and result["last_verified_package"] == last_verified
+assert result["verdict"] == "needs_action" and not result.get("false_positive_rule") and len(lab.steps) == 2
+
+# A duplicate model request reuses the bounded evidence in context, with the original output available in Replay.
+lab = Lab(payload=plain)
+same = tool_call("ssh_check", host="192.0.2.20", command="uptime")
+complete = model(same, same, {"content": json.dumps(VERDICT)})
+calls_before = len(ssh_calls)
+w.run_wazuh_analysis(lab.action, complete, lambda *args: (ssh_calls.append(args), "observed " + "x" * 8000)[1],
+                     fetch, read, owner="Robin")
+assert len(ssh_calls) == calls_before + 1 and len(lab.steps[2]["output"]) >= 4000
+assert "Remaining guarded SSH calls" in complete.seen[-1][0][-1]["content"]
+assert all(len(message["content"]) < 4000 for message in complete.seen[-1][0][2:])
 
 # 4. web_search: at most four searches, and none after a provider error; no search_url means no search.
 calls = [tool_call("web_search", query=f"q{i}") for i in range(6)] + [{"content": json.dumps({**VERDICT, "severity": "low"})}]
@@ -146,6 +219,28 @@ assert len(fetched) == 1
 lab, fetched[:] = Lab(payload=plain), []
 w.run_wazuh_analysis(lab.action, model(*calls), ssh, fetch, read, owner="Robin")
 assert fetched == []
+
+# A slow read consumes the investigation window. Finish with its results and skip the rest of the batch.
+first = tool_call("ssh_check", host="192.0.2.20", command="uptime")
+second = tool_call("ssh_check", host="192.0.2.20", command="df -h")["tool_calls"][0]
+first["tool_calls"].append({**second, "id": "c2"})
+complete = model(first, {"content": "The host is reachable."})
+clock = [0]
+commands = []
+
+
+def slow_read(host, command):
+    commands.append(command)
+    clock[0] = 300
+    return "host responded"
+
+
+with patch.object(w.time, "monotonic", side_effect=lambda: clock[0]):
+    answer, error = w.analyst({"system": "Use the tools.", "user": "Check the host."}, complete,
+                             lambda step: None, slow_read, None, None, "", deadline=600)
+assert (answer, error) == ("The host is reachable.", None) and commands == ["uptime"]
+messages, offered = complete.seen[-1]
+assert offered is None and any("TIME LIMIT" in message["content"] for message in messages if message["role"] == "tool")
 
 # 5. Parse Verdict edge cases.
 p = {"cve": None}
@@ -234,7 +329,7 @@ check, m = Check(QUESTION), model(tool_call("ssh_check", host="192.0.2.20", comm
                                    {"content": "<think>x</think>Answer: no.\nFindings: active.\nNext: nothing."})
 w.run_wazuh_check(check.action, m, ssh, owner="Robin")
 system, user = m.seen[0][0][0]["content"], m.seen[0][0][1]["content"]
-assert "SENTINEL-CHECK" in system and "Robin" in system and "{owner}" not in system
+assert "SENTINEL-CHECK" in system and system == w.build_check_prompt(QUESTION, "Other operator")["system"]
 assert "Question from Robin: Is nginx still failing?" in user and 'try "192.0.2.20"' in user and "EARLIER READ-ONLY CHECKS" in user
 assert [t["function"]["name"] for t in m.seen[0][1]] == ["ssh_check"]
 assert ssh_calls == [("192.0.2.20", "systemctl status nginx", "8000000000000009")]

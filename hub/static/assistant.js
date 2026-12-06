@@ -1,55 +1,3 @@
-/* Syndex Assistant chat and monitoring overview. */
-shell('assistant');
-bootAgents();
-
-const AS = { chats: [], chat: null, poll: null };
-const AAPI = '/api/assistant';
-
-function asHashId() { const m = location.hash.match(/c=([a-z0-9]{12})/); return m ? m[1] : null; }
-function asSetHash(id) { history.replaceState(null, '', id ? '#c=' + id : location.pathname); }
-
-async function asLoadList() {
-  const r = await api(AAPI);
-  AS.chats = r.chats || [];
-  asRenderList();
-  return AS.chats;
-}
-
-function asRenderList() {
-  const cur = AS.chat && AS.chat.id;
-  $('#chats').innerHTML = AS.chats.length ? AS.chats.map(c => `<a href="#c=${c.id}" data-id="${c.id}" ${c.id === cur ? 'aria-current="true"' : ''}>
-      <b>${esc(c.title || 'New chat')}</b><span>${ago(c.updated)} · ${c.messages} message${c.messages === 1 ? '' : 's'}</span></a>`).join('')
-    : '<div class="empty">No chats yet.</div>';
-  $('#chatsel').innerHTML = AS.chats.map(c => `<option value="${c.id}" ${c.id === cur ? 'selected' : ''}>${esc(c.title || 'New chat')} · ${ago(c.updated)}</option>`).join('');
-}
-
-async function asOpen(id) {
-  clearInterval(AS.poll);
-  try {
-    AS.chat = await api(`${AAPI}?id=${id}`);
-  } catch (e) {
-    asSetHash(null); AS.chat = null; asRender(); return;
-  }
-  asSetHash(id);
-  asRenderList();
-  asRender();
-  if (AS.chat.job) asWatch(AS.chat.job);
-}
-
-async function asNew() {
-  clearInterval(AS.poll);
-  $('#newchat').disabled = true;
-  try {
-    AS.chat = await api(AAPI, { op: 'start' });
-    asSetHash(AS.chat.id);
-    AS.chats.unshift({ id: AS.chat.id, title: AS.chat.title, updated: AS.chat.updated, messages: 0 });
-    asRenderList(); asRender();
-  } catch (e) { toast('Could not start a chat: ' + e.message, { err: true }); }
-  finally { $('#newchat').disabled = false; }
-}
-
-function asBusy() { const j = AS.chat && AS.chat.job; return !!(j && !['done', 'error', 'gone', 'canceled'].includes(j.status)); }
-
 function asWikiProposal(p) {
   if (!p) return '';
   const pending = p.status === 'pending';
@@ -79,181 +27,380 @@ function asMsgHTML(m) {
 
 function asPendingHTML(job) {
   if (!job) return '';
-  return `<div class="msg bot" id="pending"><div class="bub"><span class="typing"><i></i><i></i><i></i></span> <span class="small" id="stage">${job.status === 'checking' ? 'Checking monitoring' : 'Working on your question'}</span></div><div id="chat-approvals"></div>
-    </div>`;
+  return `<div class="msg bot"><div class="bub"><span class="typing" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="small" id="as-stage">${job.status === 'checking' ? 'Checking monitoring' : 'Working on your question'}</span></div>
+    <div id="as-approvals"></div></div>`;
 }
 
-function asRender() {
-  const c = AS.chat, busy = asBusy();
-  const tools = ['#overview', '#rename', '#del'];
-  tools.forEach(s => $(s).hidden = !c);
-  $('#title').textContent = c ? c.title || 'New chat' : 'Assistant';
-  $('#overview').disabled = busy;
-  $('#mode-row').hidden = !c?.native;
-  asModeHint();
-  $('#assistant-mode').disabled = busy;
-  $('#native-stop').hidden = !(busy && c.job?.run_id);
-  if (!c) {
-    $('#log').innerHTML = '<div class="as-empty"><button class="btn primary" type="button" onclick="asNew()">Start a chat</button></div>';
-  } else {
-    const msgs = c.messages.map(asMsgHTML).join('');
-    $('#log').innerHTML = msgs + asPendingHTML(busy ? c.job : null);
-  }
-  $('#text').disabled = !c || busy;
-  $('#send').disabled = $('#text').disabled;
-  if (c && !busy && !$('#text').disabled) $('#text').focus({ preventScroll: true });
-  const log = $('#log'); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
-}
 
-function asModeHint() {
-  const wikiEdit = AS.chat?.native && $('#assistant-mode').value === 'wiki_edit';
-  $('#wiki-edit-page').hidden = !wikiEdit;
-  $('#wiki-edit-page').disabled = asBusy();
-  const readOnly = AS.chat?.native && $('#assistant-mode').value === 'read_only';
-  $('#text').placeholder = wikiEdit ? 'Describe the edit you want…' : readOnly ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
-  $('#mode-hint').textContent = wikiEdit ? 'Review the proposed edit before saving.' : readOnly ? 'Reads Syndex data. Switch modes to request a change.' : 'Review requested host changes here or on your phone.';
-}
-
-function asApprovals(requests) {
-  const panel = $('#chat-approvals');
-  if (!panel) return;
-  const signature = JSON.stringify(requests);
-  if (panel.dataset.requests === signature) return;
-  panel.dataset.requests = signature;
-  panel.innerHTML = requests.map(r => `<section class="bub as-approval" aria-label="Change approval">
-    <strong>Approval required</strong>
-    <div>${esc(r.host || 'Host change')}</div>
-    ${r.reason ? `<p>${esc(r.reason)}</p>` : ''}
-    <pre>${esc(r.command)}</pre>
-    <div class="actions">
-      <button class="btn primary" type="button" data-request="${r.id}" data-decision="approve">Approve</button>
-      <button class="btn" type="button" data-request="${r.id}" data-decision="deny">Deny</button>
-    </div>
-  </section>`).join('');
-  if (requests.length) panel.scrollIntoView({ block: 'nearest' });
-  panel.onclick = async e => {
-    const button = e.target.closest('button[data-decision]');
-    if (!button) return;
-    const chat = AS.chat;
-    const buttons = button.closest('section').querySelectorAll('button');
-    buttons.forEach(b => { b.disabled = true; });
-    try {
-      await api(AAPI, { op: 'approval', id: chat.id, request: Number(button.dataset.request),
-        decision: button.dataset.decision });
-      toast(button.dataset.decision === 'approve' ? 'Change approved' : 'Change denied');
-    } catch (err) {
-      toast(err.message, { err: true });
-      buttons.forEach(b => { b.disabled = false; });
+/* The shared shell loads this for accounts that can use /api/assistant. */
+(() => {
+  const endpoint = '/api/assistant';
+  const storageKey = 'syndex-assistant:' + LAB.me.user;
+  const launcher = $('#assistant-launcher');
+  const desktop = matchMedia('(min-width: 1000px)');
+  const terminal = ['done', 'error', 'gone', 'canceled'];
+  let state = readState(), chats = [], chat = null, working = false, poll, drag;
+  const url = new URL(location.href);
+  const requested = url.searchParams.get('assistant');
+  if (requested !== null) {
+    state.open = true;
+    if (/^[a-z0-9]{12}$/.test(requested) && requested !== state.chat) {
+      state.chat = requested;
+      delete state.draft;
     }
+    url.searchParams.delete('assistant');
+    history.replaceState(history.state, '', url);
+    saveState();
+  }
+
+  document.body.insertAdjacentHTML('beforeend', `
+    <section class="assistant-window" id="assistant-window" aria-labelledby="as-heading" hidden>
+      <header class="as-head">
+        <h2 id="as-heading">${ICONS.bot} Assistant</h2>
+        <button class="btn sm" id="as-dock" type="button"></button>
+        <button class="iconbtn" id="as-close" type="button" aria-label="Minimize Assistant" title="Minimize Assistant">−</button>
+      </header>
+      <div class="as-chats">
+        <select id="as-chats" aria-label="Open a chat"></select>
+        <button class="btn sm" id="as-new" type="button">New chat</button>
+      </div>
+      <div class="as-tools">
+        <button class="btn sm" id="as-status" type="button">Lab status</button>
+        <button class="iconbtn" id="as-rename" type="button" aria-label="Rename chat" title="Rename chat">✎</button>
+        <button class="iconbtn" id="as-delete" type="button" aria-label="Delete chat" title="Delete chat">🗑</button>
+        <button class="btn sm" id="as-cancel" type="button" hidden>Cancel turn</button>
+      </div>
+      <div class="as-error small err" id="as-error" role="status" hidden></div>
+      <div class="as-log" id="as-log" role="log" aria-label="Conversation"></div>
+      <form class="as-composer" id="as-form" hidden>
+        <div class="as-mode" id="as-mode-row">
+          <label for="as-mode">Mode</label>
+          <select id="as-mode">
+            <option value="read_only">Read-only</option>
+            <option value="wiki_edit">Propose wiki edit</option>
+            <option value="approvals">With approvals</option>
+          </select>
+          <input id="as-wiki-page" aria-label="Wiki page title or slug" placeholder="Wiki page title or slug" hidden>
+        </div>
+        <div class="as-input">
+          <textarea id="as-text" rows="2" aria-label="Message"></textarea>
+          <button class="btn primary" id="as-send" type="submit">Send</button>
+        </div>
+        <p class="small as-foot" id="as-hint"></p>
+      </form>
+    </section>`);
+  const panel = $('#assistant-window');
+  const el = name => $('#as-' + name, panel);
+  const log = el('log'), composer = el('text'), mode = el('mode'), wikiPage = el('wiki-page');
+  const header = $('.as-head', panel);
+
+  function readState() {
+    try { return JSON.parse(sessionStorage.getItem(storageKey)) || {}; }
+    catch (e) { return {}; }
+  }
+  function saveState() {
+    try { sessionStorage.setItem(storageKey, JSON.stringify(state)); }
+    catch (e) { /* the window still works without browser storage */ }
+  }
+  function rememberDraft() {
+    if (!chat) return;
+    state.draft = { text: composer.value, mode: mode.value, page: wikiPage.value };
+    saveState();
+  }
+  function restoreDraft() {
+    composer.value = state.draft?.text || '';
+    mode.value = state.draft?.mode || 'read_only';
+    wikiPage.value = state.draft?.page || '';
+    grow();
+  }
+  function busy() { return !!chat?.job && !terminal.includes(chat.job.status); }
+  function message(text = '') {
+    el('error').textContent = text;
+    el('error').hidden = !text;
+  }
+
+  function place(left, top) {
+    const { width, height } = panel.getBoundingClientRect();
+    const root = document.documentElement;
+    const clamp = (n, limit) => Math.max(12, Math.min(n, limit - 12));
+    panel.style.setProperty('--as-left', clamp(left, root.clientWidth - width) + 'px');
+    panel.style.setProperty('--as-top', clamp(top, root.clientHeight - height) + 'px');
+  }
+  function layout() {
+    panel.classList.toggle('as-docked', !!state.docked);
+    document.body.classList.toggle('assistant-docked', state.open && !!state.docked);
+    el('dock').textContent = state.docked ? 'Undock' : 'Dock';
+    panel.style.removeProperty('--as-left');
+    panel.style.removeProperty('--as-top');
+    if (state.open && !state.docked && desktop.matches && state.position) place(...state.position);
+  }
+  function visibility(focus = false) {
+    panel.hidden = !state.open;
+    launcher.hidden = !!state.open;
+    launcher.setAttribute('aria-expanded', String(!!state.open));
+    layout();
+    if (focus) (state.open ? el('close') : launcher).focus({ preventScroll: true });
+  }
+  function open(focus = false) {
+    state.open = true;
+    saveState();
+    visibility(focus);
+    reload();
+  }
+  function close() {
+    state.open = false;
+    saveState();
+    stopPolling();
+    visibility(true);
+  }
+
+  function renderChats() {
+    el('chats').innerHTML = chats.length ? chats.map(c =>
+      `<option value="${esc(c.id)}" ${c.id === chat?.id ? 'selected' : ''}>${esc(c.title || 'New chat')} · ${ago(c.updated)}</option>`).join('')
+      : '<option>No chats yet</option>';
+    if (!chat && chats.length) el('chats').selectedIndex = -1;
+  }
+  function renderControls() {
+    const disabled = !chat || working || busy();
+    el('new').disabled = working;
+    el('chats').disabled = working || !chats.length;
+    $('.as-tools', panel).hidden = !chat;
+    el('status').disabled = disabled;
+    el('rename').disabled = disabled;
+    el('delete').disabled = disabled;
+    el('cancel').hidden = !(busy() && chat.job.run_id);
+    el('cancel').disabled = working;
+    el('form').hidden = !chat;
+    el('mode-row').hidden = !chat?.native;
+    for (const control of [composer, mode, wikiPage, el('send')]) control.disabled = disabled;
+    renderMode();
+  }
+  function renderMode() {
+    const wiki = chat?.native && mode.value === 'wiki_edit';
+    const readOnly = chat?.native && mode.value === 'read_only';
+    wikiPage.hidden = !wiki;
+    wikiPage.required = !!wiki;
+    composer.placeholder = wiki ? 'Describe the edit you want…' : readOnly
+      ? 'Ask about health, incidents, inventory, or the wiki…' : 'Ask about the lab or request a fix…';
+    el('hint').textContent = wiki ? 'Review the proposed edit before saving.' : readOnly
+      ? 'Reads Syndex data. Switch modes to request a change.' : 'Review requested host changes here or on your phone.';
+  }
+  function render() {
+    renderChats();
+    renderControls();
+    log.innerHTML = chat ? chat.messages.map(asMsgHTML).join('') + asPendingHTML(busy() ? chat.job : null)
+      : `<div class="as-empty">${working ? 'Loading chats…' : 'Start a new chat or open a conversation.'}</div>`;
+    requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
+  }
+  function select(current) {
+    stopPolling();
+    if (current?.id !== state.chat) delete state.draft;
+    chat = current;
+    state.chat = chat?.id;
+    saveState();
+    restoreDraft();
+    render();
+  }
+
+  async function loadChats() {
+    chats = (await api(endpoint)).chats || [];
+    renderChats();
+  }
+  async function fetchChat(id) { return api(endpoint + '?id=' + encodeURIComponent(id)); }
+
+  // Keep selection and chat mutations in order, even while a turn is finishing.
+  async function run(action) {
+    if (working) return;
+    working = true;
+    message();
+    renderControls();
+    try { await action(); }
+    catch (e) { message(e.message); renderChats(); }
+    finally {
+      working = false;
+      if (!chat) render();
+      else renderControls();
+      if (state.open && busy() && !poll) watch();
+    }
+  }
+
+  function reload() {
+    run(async () => {
+      if (!chat) render();
+      await loadChats();
+      const id = chats.find(c => c.id === state.chat)?.id || chats[0]?.id;
+      select(id ? await fetchChat(id) : null);
+    });
+  }
+  function stopPolling() {
+    clearInterval(poll);
+    poll = null;
+  }
+  function watch() {
+    const job = chat.job;
+    let fetching = false;
+    const timer = poll = setInterval(tick, 750);
+    tick();
+    async function tick() {
+      if (fetching || working || poll !== timer) return;
+      fetching = true;
+      let status;
+      try { status = await api(endpoint + '?job=' + encodeURIComponent(job.id)); }
+      catch (e) { return; }
+      finally { fetching = false; }
+      if (working || poll !== timer || chat?.job?.id !== job.id) return;
+      if (terminal.includes(status.status)) {
+        await run(async () => {
+          select(await fetchChat(chat.id));
+          await loadChats();
+        });
+        return;
+      }
+      approvals(status.approvals || []);
+      const stage = el('stage');
+      if (stage) {
+        const label = status.status === 'checking' ? 'Checking monitoring' : 'Working on your question';
+        stage.textContent = `${label} · ${dur(Math.max(0, Date.now() / 1000 - status.started))}`;
+      }
+    }
+  }
+  function approvals(requests) {
+    const target = el('approvals');
+    if (!target) return;
+    const signature = JSON.stringify(requests);
+    if (target.dataset.requests === signature) return;
+    target.dataset.requests = signature;
+    target.innerHTML = requests.map(r => `<section class="bub as-approval" aria-label="Change approval">
+      <strong>Approval required</strong>
+      <div>${esc(r.host || 'Host change')}</div>
+      ${r.reason ? `<p>${esc(r.reason)}</p>` : ''}
+      <pre>${esc(r.command)}</pre>
+      <div class="actions">
+        <button class="btn primary" type="button" data-request="${r.id}" data-decision="approve">Approve</button>
+        <button class="btn" type="button" data-request="${r.id}" data-decision="deny">Deny</button>
+      </div>
+    </section>`).join('');
+    if (requests.length) log.scrollTop = log.scrollHeight;
+  }
+
+  const update = (op, fields) => api(endpoint, { op, id: chat.id, ...fields });
+  function send(e) {
+    e.preventDefault();
+    const text = composer.value.trim();
+    if (!text || !chat || busy() || !el('form').reportValidity()) return;
+    run(async () => {
+      const updated = await update('say', { text, page: wikiPage.value.trim(), ...(chat.native ? { mode: mode.value } : {}) });
+      if (state.draft) state.draft.text = '';
+      select(updated);
+    });
+  }
+  function grow() {
+    composer.style.height = 'auto';
+    if (composer.clientWidth) composer.style.height = composer.scrollHeight + 2 + 'px';
+  }
+
+  launcher.onclick = () => open(true);
+  el('close').onclick = close;
+  el('dock').onclick = () => {
+    state.docked = !state.docked;
+    saveState();
+    layout();
+    grow();
   };
-}
+  panel.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  });
 
-function asWatch(job) {
-  clearInterval(AS.poll);
-  if (!job) return;
-  let fetching = false;
-  const tick = async () => {
-    if (fetching) return;
-    fetching = true;
-    let j;
-    try { j = await api(`${AAPI}?job=${job.id}`); } catch (e) { return; }
-    finally { fetching = false; }
-    if (!AS.chat || AS.chat.job?.id !== job.id) return;
-    if (['done', 'error', 'gone', 'canceled'].includes(j.status)) {
-      clearInterval(AS.poll);
-      await asOpen(job.chat);
-      asLoadList().catch(() => {});
-      return;
-    }
-    asApprovals(j.approvals || []);
-    const secs = Math.max(0, Date.now() / 1000 - j.started);
-    const label = j.status === 'checking' ? 'Checking monitoring' : 'Working on your question';
-    if ($('#stage')) $('#stage').textContent = `${label} · ${dur(secs)}`;
+  header.addEventListener('pointerdown', e => {
+    if (state.docked || !desktop.matches || e.button !== 0 || !e.isPrimary || e.target.closest('button')) return;
+    const { left, top } = panel.getBoundingClientRect();
+    drag = { x: e.clientX - left, y: e.clientY - top };
+    header.setPointerCapture(e.pointerId);
+  });
+  header.addEventListener('pointermove', e => {
+    if (!drag || !header.hasPointerCapture(e.pointerId)) return;
+    place(e.clientX - drag.x, e.clientY - drag.y);
+  });
+  header.addEventListener('lostpointercapture', () => {
+    if (!drag) return;
+    drag = null;
+    const { left, top } = panel.getBoundingClientRect();
+    state.position = [left, top];
+    saveState();
+  });
+  window.addEventListener('resize', () => {
+    if (!state.open) return;
+    layout();
+    grow();
+  });
+
+  el('form').onsubmit = send;
+  composer.addEventListener('input', () => { grow(); rememberDraft(); });
+  composer.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) send(e);
+  });
+  wikiPage.addEventListener('input', rememberDraft);
+  mode.onchange = () => { renderMode(); rememberDraft(); };
+  el('chats').onchange = e => {
+    const id = e.target.value;
+    run(async () => select(await fetchChat(id)));
   };
-  AS.poll = setInterval(tick, 750);
-  tick();
-}
-
-async function asSend(e) {
-  e && e.preventDefault();
-  const t = $('#text').value.trim();
-  if (!t || !AS.chat || asBusy()) return;
-  $('#send').disabled = true;
-  try {
-    const mode = $('#assistant-mode').value;
-    const page = $('#wiki-edit-page').value.trim();
-    if (mode === 'wiki_edit' && !page) {
-      $('#wiki-edit-page').focus(); $('#send').disabled = false; return;
+  el('new').onclick = () => run(async () => {
+    const created = await api(endpoint, { op: 'start' });
+    chats.unshift({ id: created.id, title: created.title, updated: created.updated });
+    select(created);
+  });
+  el('status').onclick = () => run(async () => select(await update('refresh')));
+  el('cancel').onclick = () => run(async () => select(await update('cancel')));
+  el('rename').onclick = () => run(async () => {
+    const title = await ask('Rename chat', '', chat.title, 'Rename', true);
+    if (title) {
+      select(await update('rename', { title }));
+      await loadChats();
     }
-    AS.chat = await api(AAPI, { op: 'say', id: AS.chat.id, text: t, page,
-      ...(AS.chat.native ? { mode: $('#assistant-mode').value } : {}) });
-    $('#text').value = ''; asGrow();
-    asRender(); asWatch(AS.chat.job);
-  } catch (err) { toast(err.message, { err: true }); $('#send').disabled = false; }
-}
+  });
+  el('delete').onclick = () => run(async () => {
+    const confirmed = await ask('Delete this chat?', `“${chat.title}” and its messages are removed from the hub.`, '', 'Delete', false, '', true);
+    if (confirmed === null) return;
+    await update('delete');
+    chats = chats.filter(c => c.id !== chat.id);
+    select(null);
+    if (chats.length) select(await fetchChat(chats[0].id));
+  });
+  log.addEventListener('click', e => {
+    const button = e.target.closest('button[data-decision], button[data-wiki-decision]');
+    if (!button || !chat || working) return;
+    run(async () => {
+      const buttons = button.closest('section').querySelectorAll('button');
+      buttons.forEach(b => { b.disabled = true; });
+      try {
+        if (button.dataset.wikiDecision) {
+          await api(endpoint, { op: 'wiki_decision', id: chat.id, proposal: button.dataset.proposal,
+            decision: button.dataset.wikiDecision });
+          select(await fetchChat(chat.id));
+        } else {
+          await api(endpoint, { op: 'approval', id: chat.id, request: Number(button.dataset.request),
+            decision: button.dataset.decision });
+          toast(button.dataset.decision === 'approve' ? 'Change approved' : 'Change denied');
+        }
+      } catch (e) {
+        buttons.forEach(b => { b.disabled = false; });
+        throw e;
+      }
+    });
+  });
 
-function asGrow() { const t = $('#text'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 2, 220) + 'px'; }
-
-$('#log').addEventListener('click', async e => {
-  const button = e.target.closest('button[data-wiki-decision]');
-  if (!button || !AS.chat) return;
-  const chat = AS.chat;
-  button.disabled = true;
-  try {
-    await api(AAPI, { op: 'wiki_decision', id: chat.id, proposal: button.dataset.proposal,
-      decision: button.dataset.wikiDecision });
-    if (AS.chat?.id === chat.id) await asOpen(chat.id);
-  } catch (err) {
-    toast(err.message, { err: true });
-    button.disabled = false;
-  }
-});
-
-$('#form').onsubmit = asSend;
-$('#assistant-mode').onchange = asModeHint;
-$('#native-stop').onclick = async () => {
-  const c = AS.chat;
-  if (!c?.job?.run_id) return;
-  $('#native-stop').disabled = true;
-  try {
-    const updated = await api(AAPI, { op: 'cancel', id: c.id });
-    if (AS.chat?.id === c.id) { clearInterval(AS.poll); AS.chat = updated; asRender(); }
-  } catch (e) { toast(e.message, { err: true }); }
-  finally { $('#native-stop').disabled = false; }
-};
-$('#text').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) asSend(e); });
-$('#text').addEventListener('input', asGrow);
-$('#newchat').onclick = asNew;
-$('#chats').onclick = e => { const a = e.target.closest('a[data-id]'); if (!a) return; e.preventDefault(); asOpen(a.dataset.id); };
-$('#chatsel').onchange = e => asOpen(e.target.value);
-$('#overview').onclick = async () => {
-  if (!AS.chat || asBusy()) return;
-  const button = $('#overview');
-  button.disabled = true;
-  try { AS.chat = await api(AAPI, { op: 'refresh', id: AS.chat.id }); asRender(); asWatch(AS.chat.job); }
-  catch (e) { toast(e.message, { err: true }); }
-  finally { button.disabled = asBusy(); }
-};
-$('#rename').onclick = async () => {
-  const t = await ask('Rename chat', '', AS.chat.title, 'Rename', true);
-  if (!t) return;
-  try { AS.chat = await api(AAPI, { op: 'rename', id: AS.chat.id, title: t }); asRender(); asLoadList(); } catch (e) { toast(e.message, { err: true }); }
-};
-$('#del').onclick = async () => {
-  const ok = await ask('Delete this chat?', `"${AS.chat.title}" and its messages are removed from the hub.`, '', 'Delete', false, '', true);
-  if (ok === null) return;
-  try { await api(AAPI, { op: 'delete', id: AS.chat.id }); AS.chat = null; asSetHash(null); await asLoadList(); AS.chats.length ? asOpen(AS.chats[0].id) : asRender(); }
-  catch (e) { toast(e.message, { err: true }); }
-};
-
-(async () => {
-  try {
-    const chats = await asLoadList();
-    const id = asHashId();
-    if (id) return asOpen(id);
-    if (chats.length) return asOpen(chats[0].id);
-    asNew();
-  } catch (e) {
-    $('#err').hidden = false; $('#err').textContent = 'Could not load the assistant: ' + e.message; oops(e, 'assistant boot');
-  }
+  window.addEventListener('pageshow', e => {
+    if (!e.persisted) return;
+    state = readState();
+    stopPolling();
+    visibility();
+    if (state.open) reload();
+  });
+  if (state.open) open();
+  else visibility();
 })();

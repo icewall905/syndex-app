@@ -48,12 +48,12 @@ BEGIN
      (lab_action(tok, run || '{"action":"run"}') #>> '{run,path,1,s}') IS DISTINCT FROM 'success' THEN
     RAISE EXCEPTION 'Native Dispatcher did not close its Replay entry';
   END IF;
-  IF lab_action(tok, action)->>'kind' IS DISTINCT FROM 'none'
-     OR lab_fix_next()->>'id' IS DISTINCT FROM fix_id::text THEN
-    RAISE EXCEPTION 'Native Dispatcher took or bypassed the legacy Wazuh queue head';
+  claim := lab_action(tok, action);
+  IF claim->>'id' IS DISTINCT FROM last_id::text OR
+     (SELECT status FROM wazuh_remediation WHERE id = fix_id) IS DISTINCT FROM 'queued' THEN
+    RAISE EXCEPTION 'Native Dispatcher did not bypass the legacy Wazuh queue head';
   END IF;
   UPDATE wazuh_remediation SET status = 'fixed' WHERE id = fix_id;
-  claim := lab_action(tok, action);
   run := jsonb_build_object('slug', 'dispatcher', 'id', claim->>'exec_id');
   IF claim->>'id' IS DISTINCT FROM last_id::text
      OR lab_action(tok, run || '{"action":"native_cancel"}')->>'status' IS DISTINCT FROM 'canceled'
@@ -86,6 +86,51 @@ BEGIN
   DELETE FROM lab_settings WHERE key = 'dispatcher.runtime';
   IF lab_fix_next()->>'id' IS DISTINCT FROM last_id::text THEN
     RAISE EXCEPTION 'Rollback did not restore Dispatcher claims to the legacy collector';
+  END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  run jsonb; eid bigint; did int; retried bigint;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('dispatcher.runtime', 'native');
+  INSERT INTO lab_dispatch (source_slug, ref) VALUES ('fixture', 'idle-investigation') RETURNING id INTO did;
+  eid := (lab_action(tok, '{"action":"native_dispatch_claim"}')->>'exec_id')::bigint;
+  run := jsonb_build_object('slug', 'dispatcher', 'id', eid);
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_context"}');
+  UPDATE lab_dispatch SET started_at = now() - interval '10 minutes',
+    evidence_ready_at = now() - interval '9 minutes' WHERE id = did;
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_step","step":{"n":"Investigate","s":"running","t":1}}');
+  PERFORM lab_fix_sweep();
+  IF (SELECT status FROM lab_dispatch WHERE id = did) IS DISTINCT FROM 'running' THEN
+    RAISE EXCEPTION 'Recent native investigation progress did not keep its claim alive';
+  END IF;
+  UPDATE lab_dispatch SET investigation_progress_at = now() - interval '9 minutes',
+    report = '{"repair_request":1}' WHERE id = did;
+  PERFORM lab_fix_sweep();
+  IF (SELECT status FROM lab_dispatch WHERE id = did) IS DISTINCT FROM 'running' THEN
+    RAISE EXCEPTION 'Idle investigation cleanup interrupted a Dispatcher repair review';
+  END IF;
+  UPDATE lab_dispatch SET report = NULL WHERE id = did;
+  PERFORM lab_fix_sweep();
+  IF (SELECT status FROM lab_dispatch WHERE id = did) IS DISTINCT FROM 'queued'
+    OR (SELECT status FROM lab_activity WHERE slug = 'dispatcher' AND exec_id = eid) IS DISTINCT FROM 'crashed'
+    OR lab_action(tok, run || '{"action":"native_dispatch_finish","error":"late"}')->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Idle native investigation was not closed, fenced and requeued';
+  END IF;
+  IF lab_action(tok, '{"action":"native_dispatch_claim"}')->>'kind' IS DISTINCT FROM 'none' THEN
+    RAISE EXCEPTION 'Dispatcher claimed a retry during its backoff';
+  END IF;
+  UPDATE lab_dispatch SET investigation_retry_at = now() - interval '1 second' WHERE id = did;
+  retried := (lab_action(tok, '{"action":"native_dispatch_claim"}')->>'exec_id')::bigint;
+  IF retried IS NULL OR retried = eid THEN RAISE EXCEPTION 'Retry did not get a fresh execution'; END IF;
+  PERFORM lab_action(tok, jsonb_build_object('action', 'native_dispatch_finish', 'id', retried, 'slug', 'dispatcher',
+    'error', 'fixture network failure', 'retryable', true));
+  IF (SELECT status FROM lab_dispatch WHERE id = did) IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'Dispatcher exceeded its retry budget';
   END IF;
 END $$;
 ROLLBACK;
@@ -131,6 +176,76 @@ BEGIN
      OR (SELECT ack_at FROM lab_health_incident WHERE id = incident) IS NULL
      OR lab_action(tok, run)->>'ok' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'Dispatcher did not close the verified repair exactly once: %', result;
+  END IF;
+END $$;
+ROLLBACK;
+
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  eid bigint; did int; waiting int; waiting_exec bigint := 8000000000090000;
+  run jsonb; result jsonb;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('dispatcher.runtime', 'native')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime)
+    VALUES ('dispatcher', waiting_exec, now(), 'running', 'native');
+  INSERT INTO lab_dispatch (source_slug, ref, status, started_at, exec_id, report)
+    VALUES ('fixture', 'waiting', 'running', now(), waiting_exec, '{"repair_request":1}')
+    RETURNING id INTO waiting;
+  INSERT INTO lab_dispatch (source_slug, ref) VALUES ('fixture', 'watchdog') RETURNING id INTO did;
+  eid := (lab_action(tok, '{"action":"native_dispatch_claim"}')->>'exec_id')::bigint;
+  run := jsonb_build_object('slug', 'dispatcher', 'id', eid);
+  IF eid IS NULL OR eid = waiting_exec OR
+     lab_action(tok, '{"action":"native_dispatch_claim"}')->>'why' IS DISTINCT FROM 'busy' THEN
+    RAISE EXCEPTION 'Native investigation queue is blocked by approvals or allows overlapping claims';
+  END IF;
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_context"}');
+  UPDATE lab_dispatch SET started_at = now() - interval '5 minutes' WHERE id = did;
+  IF lab_action(tok, '{"action":"native_dispatch_watchdog"}')->>'expired' IS DISTINCT FROM '1'
+     OR (SELECT status FROM lab_dispatch WHERE id = waiting) IS DISTINCT FROM 'running'
+     OR lab_action(tok, run || '{"action":"native_dispatch_finish","report":{"summary":"late"}}')->>'ok'
+        IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Watchdog did not fence the expired run or interfered with approval';
+  END IF;
+  result := lab_action(tok, run || '{"action":"run"}');
+  IF result #>> '{run,outcome}' IS DISTINCT FROM 'partial' THEN
+    RAISE EXCEPTION 'Watchdog report was not surfaced as partial: %', result;
+  END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  did int; eid bigint; retry_id bigint; run jsonb; step_at bigint; evidence jsonb;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('dispatcher.runtime', 'native')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  INSERT INTO lab_dispatch (source_slug, ref) VALUES ('fixture', 'checkpoint') RETURNING id INTO did;
+  eid := (lab_action(tok, '{"action":"native_dispatch_claim"}')->>'exec_id')::bigint;
+  run := jsonb_build_object('slug', 'dispatcher', 'id', eid);
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_context"}');
+  step_at := round(extract(epoch FROM clock_timestamp()) * 1000);
+  PERFORM lab_action(tok, run || jsonb_build_object('action', 'native_dispatch_step', 'step',
+    jsonb_build_object('n', 'Read Syndex data', 's', 'success', 't', step_at, 'ms', 40,
+      'tool', 'cmdb_item', 'input', '{"key":"fixture"}'::jsonb, 'output', 'snapshot')));
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_finish","error":"transient","retryable":true}');
+  UPDATE lab_dispatch SET investigation_retry_at = now() - interval '1 second' WHERE id = did;
+  retry_id := (lab_action(tok, '{"action":"native_dispatch_claim"}')->>'exec_id')::bigint;
+  run := run || jsonb_build_object('id', retry_id);
+  evidence := lab_action(tok, run || '{"action":"native_dispatch_context"}')->'evidence';
+  IF evidence #>> '{recorded_reads,0,output}' IS DISTINCT FROM 'snapshot'
+     OR lab_dispatch_timing(retry_id)->>'previous_run_id' IS DISTINCT FROM eid::text THEN
+    RAISE EXCEPTION 'Retry did not receive its checkpoint or timing link: %', evidence;
+  END IF;
+  PERFORM lab_action(tok, run || '{"action":"native_dispatch_finish","error":"still unavailable","retryable":true}');
+  IF lab_run_outcome((SELECT a FROM lab_activity a WHERE a.slug = 'dispatcher' AND a.exec_id = retry_id))
+       IS DISTINCT FROM 'partial' THEN
+    RAISE EXCEPTION 'Failed retry with current evidence did not leave a partial report';
   END IF;
 END $$;
 ROLLBACK;

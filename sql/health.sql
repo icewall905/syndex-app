@@ -900,8 +900,13 @@ BEGIN
        OR lab_cmdb_is_parked(k) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'This item is not actively monitored');
     END IF;
+    IF a->'verification_only' = 'true'::jsonb AND lab_dispatch_runtime() <> 'native' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Verify health requires the native Dispatcher');
+    END IF;
     st := (SELECT status FROM lab_cmdb_health WHERE entity = k);
-    IF st IS NULL OR st NOT IN ('degraded', 'down') THEN
+    IF st IS NULL OR (st NOT IN ('degraded', 'down')
+        AND NOT (coalesce(a->'verification_only', 'false') = 'true'::jsonb AND st = 'up'
+                 AND lab_dispatch_runtime() = 'native')) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'It is ' || coalesce(st, 'not checked') || ', not degraded or down');
     END IF;
     PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
@@ -913,7 +918,8 @@ BEGIN
     END IF;
     SELECT i.id::text INTO iid FROM lab_health_incident i WHERE i.entity = k AND i.resolved_at IS NULL
     ORDER BY i.suppressed_by IS NULL DESC, i.opened_at LIMIT 1;
-    r := CASE WHEN iid IS NULL THEN lab_dispatch_create('ci', k, a->>'instructions') ELSE lab_dispatch_create('health', iid, a->>'instructions') END;
+    r := lab_dispatch_create(CASE WHEN iid IS NULL THEN 'ci' ELSE 'health' END, coalesce(iid, k),
+      CASE WHEN a->'verification_only' = 'true'::jsonb THEN 'Verification only' ELSE a->>'instructions' END);
     IF r->>'dispatch_id' IS NOT NULL THEN
       IF k LIKE 'group:route:%' THEN
         SELECT lab_health_route_service(k, route.spec->>'host_header'), route.id INTO backend, route_check
@@ -1026,7 +1032,7 @@ BEGIN
         CROSS JOIN (SELECT coalesce(array_agg(entity), '{}') AS a FROM lab_health_suspended) sus
         WHERE s = '' OR coalesce(x.st, 'pending') = s OR (s = 'muted' AND x.st = 'ignored')), '[]'));
   ELSIF v = 'health_ci' THEN
-    RETURN jsonb_build_object('entity', s,
+    RETURN jsonb_build_object('entity', s, 'can_verify', lab_dispatch_runtime() = 'native',
       'monitoring_suspended', EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=s),
       'monitoring_suspended_here', EXISTS (SELECT 1 FROM lab_health_suspension p WHERE p.entity=s),
       'checks', coalesce((SELECT jsonb_agg(lab_health_row(c) || jsonb_build_object(

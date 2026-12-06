@@ -246,6 +246,8 @@ LANGUAGE sql STABLE AS $$
     'display_description', g.display_description, 'srcip', g.srcip,
     'group_count', g.count, 'first_seen', g.first_seen,
     'previous_status', p_prev_status, 'previous_summary', p_prev_summary,
+    'previous_package_evidence', CASE WHEN g.analysis#>>'{package_evidence,observed_at}' IS NOT NULL
+      THEN g.analysis->'package_evidence' ELSE g.analysis->'last_verified_package' END,
     'mitigation_applied_at', g.mitigation_applied_at,
     'mitigation', g.mitigation,
     'events_24h', (SELECT count(*) FROM wazuh_alert_event WHERE group_id = g.id AND received_at > now() - interval '24 hours'),
@@ -299,13 +301,17 @@ BEGIN
           AND (snoozed_until IS NULL OR snoozed_until <= now()))
       OR (NOT maintenance AND (
             (snoozed_until <= now() AND status IN ('needs_action', 'error'))
+         OR (wazuh_runtime() = 'native' AND status = 'needs_action' AND snoozed_until IS NULL
+             AND analysis->>'patch_available' = 'false' AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+             AND analyzed_at <= now() - interval '7 days')
          OR (status = 'error' AND analyzed_at < now() - interval '30 minutes' AND wazuh_retry_pending(id))
          OR (maintenance_deferred_at IS NOT NULL AND snoozed_until IS NULL
              AND status NOT IN ('analyzing', 'remediating', 'known')
              AND (resolved_at IS NULL OR resolved_at < maintenance_deferred_at))))
    -- a re-check of an open finding (Inbox / bulk re-investigate) goes before re-checks of closed ones and snooze expiries
    ORDER BY (recheck_requested_at IS NOT NULL AND status IN ('needs_action', 'error')) DESC,
-            coalesce(recheck_requested_at, snoozed_until, maintenance_deferred_at, analyzed_at + interval '30 minutes'), id LIMIT 1 FOR UPDATE;
+            coalesce(recheck_requested_at, snoozed_until, maintenance_deferred_at,
+              analyzed_at + CASE WHEN status = 'error' THEN interval '30 minutes' ELSE interval '7 days' END), id LIMIT 1 FOR UPDATE;
   IF NOT FOUND THEN RETURN NULL; END IF;
   v_retry := g.status = 'error' AND g.recheck_requested_at IS NULL AND g.snoozed_until IS NULL AND g.maintenance_deferred_at IS NULL;
 
@@ -329,6 +335,8 @@ BEGIN
     CASE WHEN g.recheck_requested_at IS NOT NULL THEN 'Re-investigation requested from Incidents started.'
          WHEN g.maintenance_deferred_at IS NOT NULL AND g.snoozed_until IS NULL THEN 'Investigation deferred by the maintenance window started.'
          WHEN v_retry THEN 'The last investigation failed (' || lab_left(coalesce(g.summary, '?'), 120) || '). Automatic retry started.'
+         WHEN g.analysis->>'triage' = 'awaiting_host' THEN 'Host evidence recheck started.'
+         WHEN g.analysis->>'patch_available' = 'false' THEN 'Scheduled patch recheck started.'
          ELSE 'Snooze expired. Scheduled recheck started.' END, p_exec,
     CASE WHEN v_retry THEN '{"auto_retry":true}'::jsonb END);
   RETURN wazuh_group_payload(g.id, v_alert, g.status, g.summary);
@@ -444,6 +452,8 @@ CREATE TABLE IF NOT EXISTS wazuh_native_analysis (
   queued_at timestamptz NOT NULL DEFAULT now(),
   claimed_at timestamptz
 );
+ALTER TABLE wazuh_native_analysis ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE wazuh_native_analysis ADD COLUMN IF NOT EXISTS recovery_attempt integer NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS wazuh_native_digest (
   hour timestamptz PRIMARY KEY,
@@ -474,6 +484,9 @@ DECLARE
   v_analyzed_hour int;
   v_running int;
   v_eligible boolean;
+  v_package_changed boolean;
+  v_host_recheck boolean := false;
+  v_fim_path text := p#>>'{syscheck,path}';
   v_short jsonb;
 BEGIN
   IF NOT wazuh_token_ok(p_token) THEN
@@ -497,6 +510,40 @@ BEGIN
         display_description = coalesce(EXCLUDED.display_description, t.display_description)
   RETURNING * INTO g;
 
+  v_package_changed := wazuh_runtime() = 'native' AND g.status IN ('needs_action','benign','false_positive','known')
+    AND v_ts >= g.analyzed_at AND nullif(p#>>'{data,vulnerability,package,version}', '') IS NOT NULL
+    AND p#>>'{data,vulnerability,package,version}' IS DISTINCT FROM
+        wazuh_latest_group_alert(g.id)#>>'{data,vulnerability,package,version}'
+    AND p#>>'{data,vulnerability,package,name}' = wazuh_latest_group_alert(g.id)#>>'{data,vulnerability,package,name}';
+
+  -- A fresh event from the same enrolled agent is a reason to try an offline host again.
+  IF wazuh_runtime() = 'native' AND coalesce(p#>>'{agent,id}', '') ~ '^[0-9]+$'
+     AND p#>>'{agent,id}' <> '000' AND v_ts BETWEEN now() - interval '5 minutes' AND now() + interval '1 minute' THEN
+    UPDATE wazuh_alert_group SET snoozed_until = now()
+     WHERE agent = v_agent AND status = 'needs_action' AND analysis->>'triage' = 'awaiting_host'
+       AND analyzed_at < v_ts - interval '2 minutes' AND snoozed_until > now()
+       AND snoozed_until <= analyzed_at + interval '6 hours 1 minute'
+       AND wazuh_latest_group_alert(id)#>>'{agent,id}' = p#>>'{agent,id}';
+    v_host_recheck := FOUND;
+    -- For open package findings, a matching configuration event invalidates the old exposure assessment.
+    IF p#>>'{syscheck,event}' IN ('added', 'modified', 'deleted') AND starts_with(v_fim_path, '/etc/') THEN
+      WITH packages AS (
+        SELECT id, split_part(analysis#>>'{package_evidence,package}', ':', 1) pkg
+        FROM wazuh_alert_group
+        WHERE agent = v_agent AND status = 'needs_action' AND snoozed_until IS NULL
+          AND analyzed_at < v_ts - interval '2 minutes' AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+          AND wazuh_latest_group_alert(id)#>>'{agent,id}' = p#>>'{agent,id}'
+      )
+      UPDATE wazuh_alert_group c SET snoozed_until = now(),
+        analysis = c.analysis || '{"evidence_freshness":"unverified","local_exposure":"unknown"}'::jsonb
+       FROM packages x WHERE x.id = c.id AND nullif(x.pkg, '') IS NOT NULL AND (
+         v_fim_path IN ('/etc/' || x.pkg || '.conf', '/etc/systemd/system/' || x.pkg || '.service')
+         OR starts_with(v_fim_path, '/etc/' || x.pkg || '/')
+         OR starts_with(v_fim_path, '/etc/systemd/system/' || x.pkg || '.service.d/'));
+      v_host_recheck := v_host_recheck OR FOUND;
+    END IF;
+  END IF;
+
   -- 1. known false positive?
   SELECT * INTO f FROM wazuh_false_positive
    WHERE active AND rule_id = v_rule
@@ -516,6 +563,7 @@ BEGIN
     v_disp := 'false_positive'; v_reason := 'matches false-positive rule #' || f.id;
   ELSE
     v_eligible := CASE
+      WHEN v_package_changed THEN true
       WHEN g.snoozed_until IS NOT NULL THEN false
       WHEN g.status = 'known' AND g.analysis->>'policy' = 'covered_by' THEN true
       WHEN g.status IN ('remediating','known') THEN false
@@ -526,7 +574,7 @@ BEGIN
       WHEN g.analyzed_at < now() - make_interval(hours => wazuh_setting('reanalyze_after_hours')::int)
            AND g.status IN ('benign','false_positive') THEN true
       ELSE false END;
-    IF v_eligible THEN v_short := wazuh_vuln_shortcut(g.id, p); END IF;
+    IF v_eligible AND NOT coalesce(v_package_changed, false) THEN v_short := wazuh_vuln_shortcut(g.id, p); END IF;
     IF NOT v_eligible THEN
       v_disp := 'deduped'; v_reason := 'group ' || g.id || ' already ' || g.status;
     ELSIF v_short IS NOT NULL THEN
@@ -551,7 +599,8 @@ BEGIN
          WHERE id = g.id AND status IN ('new','error','resolved','suppressed');
       ELSE
         UPDATE wazuh_alert_group SET status = 'analyzing', analysis_started_at = now(), exec_id = p_exec,
-               resolved_at = NULL, maintenance_deferred_at = NULL
+               resolved_at = NULL, maintenance_deferred_at = NULL,
+               snoozed_until = CASE WHEN v_package_changed THEN NULL ELSE snoozed_until END
          WHERE id = g.id;
       END IF;
     END IF;
@@ -562,6 +611,7 @@ BEGIN
 
   RETURN jsonb_build_object(
     'analyze', CASE WHEN v_disp = 'analyzed' THEN 'yes' ELSE 'no' END,
+    'host_recheck', v_host_recheck,
     'disposition', v_disp, 'reason', v_reason) || wazuh_group_payload(g.id, p, g.status, g.summary);
 END $$;
 
@@ -583,6 +633,7 @@ BEGIN
       VALUES (e, (result->>'group_id')::bigint, result);
   END IF;
   RETURN jsonb_strip_nulls(jsonb_build_object('runtime', 'native', 'queued', result->>'analyze' = 'yes',
+    'host_recheck', result->'host_recheck',
     'rejected', coalesce(result->'rejected', 'false'), 'disposition', result->'disposition'));
 END $$;
 
@@ -598,8 +649,7 @@ BEGIN
 END $$;
 
 -- Native analysis worker (hub/native_agents.py run_wazuh_analysis): claim one queued group, replay its steps
--- in History, store the verdict through wazuh_store_verdict. A claim older than 30 minutes is a dead worker:
--- its run is marked crashed and its group goes to error, as wazuh_hourly does for a stuck n8n run.
+-- in History, store the verdict through wazuh_store_verdict. Expired claims are fenced by execution ID.
 CREATE OR REPLACE FUNCTION wazuh_native_claim() RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE q wazuh_native_analysis; t timestamptz := clock_timestamp(); e bigint; p jsonb; g wazuh_alert_group; rr jsonb;
 BEGIN
@@ -624,14 +674,35 @@ BEGIN
   DELETE FROM wazuh_native_analysis w USING wazuh_alert_group ag
    WHERE ag.id = w.group_id AND (ag.status <> 'analyzing' OR ag.exec_id IS DISTINCT FROM w.exec_id::text)
      AND NOT EXISTS (SELECT FROM lab_activity x WHERE x.slug = 'wazuh' AND x.exec_id = w.exec_id AND x.status = 'running');
-  FOR q IN SELECT * FROM wazuh_native_analysis WHERE claimed_at < t - interval '30 minutes' LOOP
+  FOR q IN SELECT * FROM wazuh_native_analysis
+           WHERE coalesce(lease_until, claimed_at + interval '30 minutes') <= t LOOP
     UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = 'Worker lease expired',
-      path = lab_native_terminal_path(path, 'crashed', t)
+      path = lab_native_terminal_path(path, 'crashed', t),
+      native_trace = lab_native_terminal_trace(native_trace, 'crashed', 'Worker lease expired')
      WHERE slug = 'wazuh' AND exec_id = q.exec_id AND status = 'running';
+    DELETE FROM wazuh_native_analysis WHERE exec_id = q.exec_id;
+    -- A pending proposal may already be visible. Cancel it before giving another attempt ownership.
+    PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', c.id))
+      FROM kuma_command c WHERE c.exec_id = q.exec_id AND c.class = 'repair_native' AND c.status = 'pending';
+    IF q.recovery_attempt = 0 AND q.lease_until IS NOT NULL AND NOT EXISTS (
+      SELECT FROM kuma_command WHERE exec_id = q.exec_id AND class = 'repair_native'
+        AND status <> 'canceled'
+    ) THEN
+      e := nextval('lab_native_run_seq');
+      UPDATE wazuh_alert_group SET exec_id = e::text, analysis_started_at = t
+       WHERE id = q.group_id AND status = 'analyzing' AND exec_id = q.exec_id::text;
+      IF FOUND THEN
+        INSERT INTO wazuh_native_analysis (exec_id, group_id, payload, queued_at, recovery_attempt)
+        VALUES (e, q.group_id, q.payload || jsonb_build_object('previous_run_id', q.exec_id::text), t, 1);
+        INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+        VALUES (q.group_id, 'snooze_recheck', 'agent', 'Worker lease expired. One automatic retry was queued.',
+                e::text, '{"auto_retry":true,"lease_recovery":true}');
+        CONTINUE;
+      END IF;
+    END IF;
     UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
       analyzed_at = now(), analyzed_level = max_level
      WHERE id = q.group_id AND status = 'analyzing' AND exec_id = q.exec_id::text;
-    DELETE FROM wazuh_native_analysis WHERE exec_id = q.exec_id;
   END LOOP;
   PERFORM wazuh_native_hourly(t);
   -- n8n's Check Snoozes: one due snooze, patch check, requested re-check or failed-run retry per call
@@ -644,15 +715,18 @@ BEGIN
   END IF;
   SELECT * INTO q FROM wazuh_native_analysis WHERE claimed_at IS NULL ORDER BY queued_at, exec_id LIMIT 1;
   IF NOT FOUND THEN RETURN '{"ok":true,"claimed":false}'::jsonb; END IF;
-  UPDATE wazuh_native_analysis SET claimed_at = t WHERE exec_id = q.exec_id;
+  UPDATE wazuh_native_analysis SET claimed_at = t, lease_until = t + interval '3 minutes' WHERE exec_id = q.exec_id;
   -- the 30-minute stuck limit counts from the claim, not from the time the alert waited in the queue
   UPDATE wazuh_alert_group SET analysis_started_at = t WHERE id = q.group_id;
   INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_trace, native_graph)
   VALUES ('wazuh', q.exec_id, t, 'running', 'native',
           lab_left(format('Wazuh alert group #%s: %s', q.group_id, q.payload->>'description'), 300),
-          '[]', '{}', lab_native_graph('wazuh'))
+          '[]', jsonb_build_object('timing', jsonb_strip_nulls(jsonb_build_object(
+            'queue_s', greatest(0, extract(epoch FROM t - q.queued_at)),
+            'previous_run_id', q.payload->>'previous_run_id'))), lab_native_graph('wazuh'))
   ON CONFLICT (slug, exec_id) DO NOTHING;
-  RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', q.exec_id::text, 'payload', q.payload);
+  RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', q.exec_id::text, 'payload', q.payload,
+    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 15));
 END $$;
 
 -- One recorded step of a native Wazuh run (analysis or check) on its History row.
@@ -669,10 +743,15 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   SELECT * INTO q FROM wazuh_native_analysis WHERE exec_id = e AND claimed_at IS NOT NULL;
   SELECT * INTO run FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e AND runtime = 'native' FOR UPDATE;
-  IF q.exec_id IS NULL OR run.status IS DISTINCT FROM 'running' THEN
+  IF q.exec_id IS NULL OR run.status IS DISTINCT FROM 'running' OR
+     (act <> 'native_cancel' AND coalesce(q.lease_until, q.claimed_at + interval '30 minutes') <= t) THEN
     RETURN '{"ok":false,"error":"Native Wazuh run is no longer active"}'::jsonb;
   END IF;
-  IF act = 'native_wazuh_check' THEN
+  IF act = 'native_wazuh_heartbeat' THEN
+    UPDATE wazuh_native_analysis SET lease_until = least(t + interval '3 minutes', claimed_at + interval '22 minutes')
+     WHERE exec_id = e;
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_check' THEN
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_wazuh_cve_context' THEN
     RETURN jsonb_build_object('ok', true, 'context', wazuh_cve_context(a->>'cve', q.group_id));
@@ -711,6 +790,8 @@ BEGIN
     result := wazuh_store_verdict(q.group_id, e::text, a->'result');
     IF result->>'accepted' IS DISTINCT FROM 'true' THEN
       terminal := 'error'; why := 'The verdict was not accepted: the group changed during the analysis';
+    ELSIF a->'result'->>'triage' IN ('partial', 'awaiting_host') THEN
+      terminal := 'partial';
     END IF;
   ELSIF terminal = 'error' THEN
     why := lab_left(a->>'error', 300);
@@ -725,14 +806,16 @@ BEGIN
   END IF;
   DELETE FROM wazuh_native_analysis WHERE exec_id = e;
   UPDATE lab_activity SET status = terminal, stopped_at = t,
-    path = CASE WHEN terminal = 'success' THEN path || jsonb_build_array(jsonb_build_object('n', 'Store verdict',
+    path = CASE WHEN terminal IN ('success', 'partial') THEN lab_native_terminal_path(path, 'success', t) || jsonb_build_array(jsonb_build_object('n', 'Store verdict',
              'type', 'postgres', 't', round(extract(epoch FROM t) * 1000),
              'ms', round(extract(epoch FROM clock_timestamp() - t) * 1000), 's', 'success'))
            ELSE lab_native_terminal_path(path, terminal, t) END,
-    output = CASE WHEN terminal = 'success' THEN lab_left(concat_ws(': ', result->>'verdict', a->'result'->>'summary'), 2000) END,
+    output = CASE WHEN terminal IN ('success', 'partial') THEN lab_left(concat_ws(': ', result->>'verdict', a->'result'->>'summary'), 2000) END,
     error = CASE WHEN terminal = 'error' THEN why END,
     error_node = CASE WHEN terminal = 'error' THEN coalesce(a->>'stage', 'Store verdict') END,
-    native_trace = coalesce(native_trace, '{}') || jsonb_strip_nulls(jsonb_build_object('verdict', result, 'end', why))
+    native_trace = coalesce(native_trace, '{}') || jsonb_strip_nulls(jsonb_build_object(
+      'verdict', result, 'end', why, 'timing', coalesce(native_trace->'timing', '{}') || jsonb_build_object(
+        'finalize_s', greatest(0, extract(epoch FROM clock_timestamp() - t)))))
    WHERE slug = 'wazuh' AND exec_id = e;
   RETURN jsonb_build_object('ok', true, 'status', terminal) || coalesce(result - 'ok', '{}');
 END $$;
@@ -947,7 +1030,9 @@ BEGIN
     analysis = r, analyzed_at = now(), analyzed_level = g.max_level, exec_id = p_exec,
     fp_rule_id = CASE WHEN r->>'cve_false_positive_blocked' = 'true' THEN NULL ELSE coalesce(v_fp_id, fp_rule_id) END,
     notified_at = CASE WHEN v_notify THEN now() ELSE notified_at END,
-    snoozed_until = CASE WHEN (g.mitigation_applied_at IS NOT NULL OR v_waiting) AND NOT v_approval
+    snoozed_until = CASE WHEN r->>'triage' = 'awaiting_host' AND NOT v_approval THEN
+                           now() + CASE WHEN g.analysis->>'triage' = 'awaiting_host' THEN interval '6 hours' ELSE interval '30 minutes' END
+                         WHEN (g.mitigation_applied_at IS NOT NULL OR v_waiting) AND NOT v_approval
                          THEN now() + interval '7 days' ELSE snoozed_until END
   WHERE id = g.id;
 
@@ -1036,7 +1121,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
          analyzed_at = now(), analyzed_level = max_level
-   WHERE status = 'analyzing' AND analysis_started_at < now() - interval '30 minutes';
+   WHERE status = 'analyzing' AND analysis_started_at < now() - interval '30 minutes'
+     AND NOT EXISTS (SELECT FROM wazuh_native_analysis q WHERE q.group_id = wazuh_alert_group.id
+       AND q.exec_id::text = wazuh_alert_group.exec_id);
   GET DIAGNOSTICS v_stuck = ROW_COUNT;
   PERFORM wazuh_finish_guarded_plan(id, exec_id, false, 'Repair outcome unavailable. Verify the target before making changes.')
     FROM wazuh_alert_group

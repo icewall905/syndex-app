@@ -297,7 +297,10 @@ function shell(current, pickCI) {
     <div class="search-results"></div>
     <div class="search-footer">↑ ↓ Select · Enter Open · Shift Enter Map · Alt Enter Blast radius · Esc Close</div>
   </dialog>
-  <div id="toast"></div>`);
+  <div id="toast"></div>
+  <button class="btn assistant-launcher" id="assistant-launcher" type="button" aria-controls="assistant-window" aria-expanded="false" hidden>
+    ${ICONS.bot} Assistant
+  </button>`);
   if (!document.querySelector('link[rel=icon]')) document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/syndex.svg" type="image/svg+xml">');
   LAB.current = current;
   $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
@@ -316,6 +319,13 @@ function shell(current, pickCI) {
       document.documentElement.dataset.role = m.role;
       document.querySelector('a[href="/logout"]')?.setAttribute('title', `Sign out ${m.user}`);
       if (m.role === 'viewer') $('.top-actions').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
+    }
+    if (m?.role === 'admin' && !m.user?.startsWith('token:')) {
+      const style = document.createElement('link'), script = document.createElement('script');
+      style.rel = 'stylesheet'; style.href = '/assistant.css';
+      script.src = '/assistant.js';
+      style.onload = () => document.head.append(script);
+      document.head.append(style);
     }
     setMonitoringPause();
     nowRunning(LAB.runningSnapshot);
@@ -489,8 +499,7 @@ function tabs(agents, attentionBySlug) {
   const n = Object.values(attentionBySlug || {}).reduce((s, x) => s + x, 0);
   $('#tabs').innerHTML =
     `<div class="navgrp syn" role="group" aria-label="Syndicate"><a href="/" class="navlbl" data-nav="overview" ${cur('overview')} title="Overview: approvals, Inbox and activity">Syndicate${n ? `<span class="cnt">${n}</span>` : ''}</a>`
-    + `<a href="/agents.html" data-nav="agents" ${cur('agents')} title="What every agent does and which workflows it triggers">Agents</a>`
-    + `<a href="/assistant.html" data-nav="assistant" ${cur('assistant')} title="Chat with an agent that has the whole lab loaded">Assistant</a></div>`
+    + `<a href="/agents.html" data-nav="agents" ${cur('agents')} title="What every agent does and which workflows it triggers">Agents</a></div>`
     + `<div class="navgrp idx" role="group" aria-label="Index"><a href="/cmdb.html#/" class="navlbl" data-nav="cmdb" ${cur('cmdb')} title="CMDB: every host, service and how they connect">Index</a>`
     + `<a href="/cmdb.html#/health" data-nav="health" id="nav-health" ${cur('health')} title="Every CI with a health check">Service health<span class="cnt" id="nav-health-n" hidden></span></a>`
     + `<a href="/cmdb.html#/incidents" data-nav="incidents" ${cur('incidents')}>Incidents</a>`
@@ -523,7 +532,7 @@ function healthBadgeShow(h) {
 setInterval(() => { if (!document.hidden) healthBadge(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) healthBadge(); });
 /* the CMDB page hosts Incidents too: its hash decides which Index tab is lit */
-const NAV_KEYS = ['overview', 'agents', 'assistant', 'cmdb', 'health', 'incidents', 'history', 'wiki'];
+const NAV_KEYS = ['overview', 'agents', 'cmdb', 'health', 'incidents', 'history', 'wiki'];
 function navCurrent() {
   const h = LAB.current === 'cmdb' && (location.hash.match(/^#\/?(incidents|health|wiki)\b/) || [])[1];
   const c = h || LAB.current;
@@ -775,12 +784,14 @@ function stepHTML(t, i, t0, animate) {
       <div class="term"><span class="cmdline">${prompt}<span class="cmd" data-full="${esc(l.cmd)}">${animate ? '' : esc(l.cmd)}</span></span><span class="outp" ${animate ? 'style="display:none"' : ''}>\n<span class="${t.ok ? 'dim' : 'err'}">${esc(out.length > 1400 ? out.slice(0, 1400) + '…' : out)}</span></span></div>
     </div></div>`;
 }
-const RUN_OUTCOMES = { failed: 'Failed', approval: 'Awaiting approval', verified: 'Verified fix',
-  budget: 'Tool budget exhausted', incomplete: 'Incomplete evidence', reported: 'Report delivered', no_work: 'No agent work' };
+const RUN_OUTCOMES = { failed: 'Failed', approval: 'Awaiting approval', verified: 'Verified fix', recovered: 'Verified recovery',
+  budget: 'Tool budget exhausted', incomplete: 'Incomplete evidence', partial: 'Partial report', reported: 'Report delivered', no_work: 'No agent work' };
 function runTimingHTML(run) {
   const t = run.timing || {};
   const spans = [['Queue', t.queue_s], ['Evidence', t.evidence_s],
-    ['First decision', t.decision_s], ['After decision', t.after_decision_s], ['Approval wait', t.approval_s]];
+    ['First decision', t.decision_s], ['After decision', t.after_decision_s], ['Approval wait', t.approval_s],
+    ['Model queue', t.model_wait_s], ['Model inference', t.generation_s], ['Tools', t.tool_s], ['Finalize', t.finalize_s],
+    ['Prior attempt', t.previous_run_s], ['Retry wait', t.retry_s]];
   // A model interval can include gateway wait. Merge overlaps before displaying the total.
   const calls = (run.models || []).filter(m => Number.isFinite(m.t) && m.ms > 0)
     .map(m => [m.t, m.t + m.ms]).sort((a, b) => a[0] - b[0]);
@@ -992,8 +1003,9 @@ function describeAttention(x) {
     buttons: [B('reanalyze', 'Re-investigate', true), B('open', 'Open finding'), B('w_fp', 'Not an issue')] };
   if (x.slug === 'wazuh') {
     const rec = x.recommendation || {};
+    const facts = wazuhEvidenceLabels(x);
     return { tone: /high|critical/.test(x.severity || '') ? 'crit' : 'warn',
-      need: `${x.fixing ? 'A fix agent is working on it now. ' : ''}${esc(short(x.detail, 260))}${rec.action ? `<div class="sugg"><b>Suggested:</b> ${esc(short(rec.action, 220))}${rec.command ? ` <code>${esc(short(rec.command, 120))}</code>` : ''}</div>` : ''}`,
+      need: `${x.fixing ? 'A fix agent is working on it now. ' : ''}${esc(short(x.detail, 260))}${facts ? `<div class="small">${esc(facts)}</div>` : ''}${rec.action ? `<div class="sugg"><b>Suggested:</b> ${esc(short(rec.action, 220))}${rec.command ? ` <code>${esc(short(rec.command, 120))}</code>` : ''}</div>` : ''}`,
       raw: true, hint: x.patch_available === false && !x.can_prepare_repair ? `<b>Watch for a patch:</b> no fix is attempted; the finding stays open and is re-checked for a patched package every week. <b>Re-investigate:</b> the agent looks again and may propose a mitigation you can approve.` : '',
       buttons: x.patch_available === false && !x.can_prepare_repair
         ? [B('snooze_week', 'Watch for a patch', true), B('reanalyze', 'Re-investigate'), B('w_known', 'Known issue'), B('w_fp', 'Not an issue'), B('open', 'Open finding')]
@@ -1045,18 +1057,26 @@ function describeAttention(x) {
     return { tone: 'warn', need: `${txt} The Scout keeps watching; it proposes removal if the device stays quiet.`, buttons: [B('scout_no', 'Keep watching', true), B('scout_ok', 'Remove now'), B('ci', 'Open in CMDB')] };
   }
   // a crashed execution (n8n restart, out of memory) has no failing node and no error text
-  const err = x.error ? ': ' + short(runErrorText(x.error), 180) : '';
-  const how = x.error_node ? `failed in “${x.error_node}”${err}.`
-    : x.run_status === 'crashed' ? 'crashed: n8n stopped it without an error, which usually means n8n restarted or ran out of memory.'
-    : `stopped without an error${err}.`;
+  const err = short(runErrorText(x.error || ''), 180).trim();
+  const state = x.error_node ? `failed in “${x.error_node}”`
+    : x.run_status === 'crashed' ? 'crashed'
+    : err ? 'failed' : 'stopped without an error';
+  const how = err ? `${state}: ${err}${/[.!?…]$/.test(err) ? '' : '.'}` : `${state}.`;
   const what = x.working_on ? ` It was working on “${short(x.working_on, 120)}”.` : '';
   if (x.later_ok) return { tone: 'ok', need: `The run ${how}${what} Later runs succeeded, so nothing is left to do.`, buttons: [B('ack', 'Acknowledge', true), B('replay', 'Replay')] };
   return { tone: 'crit', need: `The run ${how}${what}`, buttons: [B('ack', 'Acknowledge', true), B('replay', 'Replay'), B('dispatch', 'Send agent')] };
 }
+function wazuhEvidenceLabels(analysis) {
+  if (!analysis?.evidence_freshness) return '';
+  const freshness = { live: 'Live', cached: 'Recent verified snapshot', unverified: 'Unverified' };
+  const exposure = { exposed: 'Confirmed', limited: 'Limited', not_affected: 'Not affected', unknown: 'Unknown' };
+  const patch = analysis.patch_available === true ? 'Available' : analysis.patch_available === false ? 'Unavailable' : 'Unknown';
+  return `Patch ${patch.toLowerCase()} · Host exposure ${(exposure[analysis.local_exposure] || 'Unknown').toLowerCase()} · Evidence ${(freshness[analysis.evidence_freshness] || 'Unverified').toLowerCase()}`;
+}
 function dispatchLine(x) {
   const d = x.dispatch; if (!d) return '';
-  const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''} - starts when the running fix agent finishes`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}</div>`;
+  const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}</div>`;
 }
 function inboxHTML(items) {
   if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';
@@ -1143,11 +1163,11 @@ function wireInbox(root, items) {
         r => ({ action: 'kuma_unmute', monitor: x.monitor || x.host, ids: r.ids }));
     }
     if (a === 'dispatch') {
-      const t = await ask('Dispatch an agent', `The Dispatcher gets this item's full context (alert, previous agent's report, tool calls, notes) and works it over SSH: it diagnoses, fixes simple things, verifies and reports back in Agents. Dangerous commands still wait for your approval.`, 'Optional instructions, e.g. "check only, change nothing" or "restart the app container if it is unhealthy"', 'Dispatch');
+      const t = await ask('Dispatch an agent', `The Dispatcher reads current checks and relevant evidence, then reports its findings in Agents. Repairs require approval.`, 'Optional instructions, e.g. "verification only"', 'Dispatch');
       if (t === null) return;
       b.disabled = true;
       return doAct({ action: 'dispatch', slug: x.slug, ref: x.ref, instructions: t }, r => r.run === 'queued'
-        ? `Queued as #${r.position || '?'} - another fix agent is working; this one starts when it finishes`
+        ? `Queued as #${r.position || '?'} - waiting for an investigation slot`
         : 'Dispatcher sent - watch it here; it reports in a few minutes');
     }
     if (a === 'reanalyze') {

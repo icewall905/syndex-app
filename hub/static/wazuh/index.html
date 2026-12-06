@@ -49,7 +49,7 @@ td.log { font: 11px/1.4 var(--mono); color: var(--ink-2); overflow-wrap: anywher
 <script src="/replay.js"></script>
 <script>
 shell('wazuh');
-const STATUS = { snoozed: ['Snoozed', '--s4'], recheck: ['Re-check queued', '--s1'], needs_action: ['Needs action', '--critical'], remediating: ['Fix running', '--s5'], queued: ['Fix queued', '--s4'], analyzing: ['Analysing', '--s1'], known: ['Known issue', '--s4'],
+const STATUS = { snoozed: ['Snoozed', '--s4'], awaiting_host: ['Awaiting host evidence', '--s4'], recheck: ['Re-check queued', '--s1'], needs_action: ['Needs action', '--critical'], remediating: ['Fix running', '--s5'], queued: ['Fix queued', '--s4'], analyzing: ['Analysing', '--s1'], known: ['Known issue', '--s4'],
   benign: ['Benign', '--good'], false_positive: ['Not an issue', '--s3'], resolved: ['Resolved', '--s7'], suppressed: ['Suppressed', '--neutral'], error: ['Error', '--serious'], new: ['New', '--neutral'] };
 const DISP = { analyzed: ['Analysed by agent', '--s1'], deduped: ['Added to known issue', '--s2'], false_positive: ['Filtered by rule', '--s3'], suppressed: ['Suppressed (budget)', '--s4'] };
 const SEV = { critical: '--critical', high: '--serious', medium: '--warning', low: '--s1', info: '--neutral' };
@@ -116,7 +116,8 @@ function render() {
   renderGroups();
 }
 
-const displayStatus = g => g.snoozed_until ? 'snoozed' : g.recheck_requested_at && ['needs_action', 'error'].includes(g.status) ? 'recheck' : g.status;
+const displayStatus = g => g.snoozed_until ? g.analysis?.triage === 'awaiting_host' ? 'awaiting_host' : 'snoozed'
+  : g.recheck_requested_at && ['needs_action', 'error'].includes(g.status) ? 'recheck' : g.status;
 
 function renderGroups() {
   const q = $('#q').value.toLowerCase(), counts = {};
@@ -190,7 +191,8 @@ function renderDetail() {
   $('#dbody').innerHTML = `
     <div class="card"><dl class="kv"><dt>Host</dt><dd><b>${esc(g.agent)}</b>${g.srcip ? ' ← ' + esc(g.srcip) : ''}</dd><dt>Rule</dt><dd>${esc(g.rule_id)} · level ${g.max_level} · ${esc(g.description)}</dd>
       <dt>Alerts</dt><dd><a class="dlink" id="dev">${num(g.count)} alerts</a> · first ${clock(g.first_seen)} · last ${ago(g.last_seen)}</dd>${g.exec_id ? `<dt>Triage run</dt><dd>${replayLink(g.exec_id, g.replay)} · analysed ${ago(g.analyzed_at)}${g.confidence != null ? ` · ${Math.round(g.confidence * 100)}% confident` : ''}</dd>` : ''}</dl>
-      ${g.snoozed_until ? `<p class="small">${g.analysis?.awaiting_patch ? 'Watching for a patch (none for this host yet)' : 'Snoozed'} · recheck scheduled for ${clock(g.snoozed_until)}</p>` : ''}
+      ${g.analysis?.evidence_freshness ? `<p class="small">${esc(wazuhEvidenceLabels(g.analysis))}${g.analysis.last_verified_package?.observed_at ? ` · Last package observation ${clock(g.analysis.last_verified_package.observed_at)}` : ''}</p>` : ''}
+      ${g.snoozed_until ? `<p class="small">${g.analysis?.triage === 'awaiting_host' ? 'Awaiting host evidence' : g.analysis?.awaiting_patch ? 'Watching for a patch' : 'Snoozed'} · recheck scheduled for ${clock(g.snoozed_until)}</p>` : ''}
       <div class="actions" style="margin-top:12px">
         ${['needs_action', 'error'].includes(g.status) ? B('snooze_day', 'Snooze 1 day') + B('snooze_week', 'Snooze 1 week') : ''}
         ${g.can_prepare_repair ? B('prepare_repair', 'Send fix agent', 'primary', 'Check the target and prepare one repair approval') : settled ? B('reanalyze', 'Run a new investigation', '', 'Use when you have new evidence or context') : ''}
@@ -200,7 +202,7 @@ function renderDetail() {
         ${closed || g.status === 'known' ? B('reopen', 'Reopen') : ''}
         ${g.status === 'queued' ? '<span class="small">Fix agent queued behind another fix - starts automatically.</span>' : ''}
       </div></div>
-    ${g.root_cause ? `<div class="wsec"><h3>🧠 What the agent found</h3><div class="md">${md(g.root_cause)}</div>${ev.length ? `<details><summary class="small" style="cursor:pointer">Evidence - ${ev.length} commands it ran</summary><div class="term">${ev.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}</div>` : ''}
+    ${g.root_cause || ev.length ? `<div class="wsec"><h3>🧠 What the agent found</h3>${g.root_cause ? `<div class="md">${md(g.root_cause)}</div>` : ''}${ev.length ? `<details><summary class="small" style="cursor:pointer">Evidence · ${ev.length} observations</summary><div class="term">${ev.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}</div>` : ''}
     ${recs ? `<div class="wsec"><h3>Recommendations</h3>${recs}</div>` : ''}
     ${detail.fp_rule ? `<div class="wsec"><h3>Not-an-issue rule</h3><div class="small">${esc(detail.fp_rule.reason || '')} · ${detail.fp_rule.agent ? 'on ' + esc(detail.fp_rule.agent) : 'all hosts'} · ${num(detail.fp_rule.hits)} alerts filtered <button class="btn" data-a="unfp" style="margin-left:6px">Remove rule</button></div></div>` : ''}
     <div class="wsec"><h3>Ask the agent <span class="tag">read-only</span></h3>

@@ -1,15 +1,12 @@
-main.statistics { max-width: 1200px; }
-.stats-back { display: inline-block; margin-bottom: 12px; color: var(--syn); font-weight: 600; }
-.stats-head, .stats-controls, .stats-panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.stats-head, .stats-panel-head { justify-content: space-between; }
-.stats-head h1, .stats-panel h2 { margin: 0; }
-.stats-head h1 { font-size: 28px; }
+.stats-controls, .stats-panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.stats-panel-head { justify-content: space-between; }
+.stats-panel h2 { margin: 0; }
 .stats-controls label, .stats-status, .stats-note { color: var(--muted); font-size: 13px; }
 .stats-controls select {
   border: 1px solid var(--border); border-radius: 8px; padding: 7px 8px; background: var(--surface);
   color: var(--ink); font: inherit;
 }
-.stats-status { margin: 8px 0 16px; min-height: 1.4em; }
+.stats-status { margin: 0; min-height: 1.4em; }
 .stats-status.failed { color: var(--critical); }
 .stats-panel h2 { font-size: 17px; }
 .stats-panel-head a { font-size: 13px; }

@@ -39,7 +39,7 @@ def test_native_polish():
     calls = []
 
     def complete(messages, tools):
-        calls.append((messages[-1]['role'], tools))
+        calls.append((messages, tools))
         if len(calls) == 1:
             return {'choices': [{'message': {'tool_calls': [{
                 'id': 'lookup', 'type': 'function',
@@ -53,7 +53,11 @@ def test_native_polish():
 
     ops, summary = polish_nightly(worklist, 1, complete, lambda view, key: {'key': key}, lambda *args: None)
     assert ops == [{'action': 'cmdb_edit', 'entity': 'server:192.0.2.5', 'details': {'name': 'fixture'}}]
-    assert summary == 'Identified the device.' and calls[-1] == ('tool', None)
+    assert summary == 'Identified the device.'
+    first, final = calls[0][0], calls[-1][0]
+    assert final[:len(first)] == first and final[-2]['role'] == 'tool'
+    assert final[-1]['role'] == 'user' and 'Answer from the available evidence' in final[-1]['content']
+    assert calls[-1][1] is None
 
 def test_native_sweep():
     xml = """<?xml version="1.0"?>

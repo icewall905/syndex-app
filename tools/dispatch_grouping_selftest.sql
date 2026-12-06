@@ -80,7 +80,7 @@ BEGIN
     VALUES (host, host || '#storm', 'correlated', 'storm', 'down', 'down') RETURNING id INTO storm;
   INSERT INTO lab_health_check (id, entity, name, kind, spec, hash) VALUES
     (app || '#container', app, 'container', 'container', '{}', 'test'),
-    (route || '#route', route, 'route', 'http', '{}', 'test'),
+    (route || '#route', route, 'route', 'http', '{"url":"https://sample.example.net/healthz"}', 'test'),
     (api || '#web', api, 'web', 'http', '{}', 'test');
   INSERT INTO lab_cmdb_relation (child, parent, kind, source) VALUES (route, app, 'exposed_by', 'test');
   INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail, suppressed_by)

@@ -1,43 +1,65 @@
-/* Settings page: search on top, a side list of sections (chips on phones), the sections */
-main.settings { max-width: 1120px; }
+/* Shared layout for the four settings pages. */
+main.settings { max-width: 1200px; gap: 16px; }
+.settings [hidden] { display: none; }
+.settings-tabs {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+.settings-tabs a {
+  display: grid; place-items: center; min-height: 42px; padding: 6px 10px;
+  border: 1px solid transparent; border-radius: 8px; color: var(--ink-2);
+  font-size: 14px; font-weight: 600; text-decoration: none; text-align: center;
+}
+.settings-tabs a:hover { background: var(--surface-2); color: var(--ink); }
+.settings-tabs a[aria-current="page"] {
+  color: var(--ink); background: color-mix(in srgb, var(--syn) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--syn) 42%, var(--border)); box-shadow: inset 0 -2px var(--syn);
+}
+.settings-tabs a:focus-visible, .settings-rail a:focus-visible { outline: 2px solid var(--syn); outline-offset: -2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.sethead { display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: end; justify-content: space-between; }
-.sethead h1 { margin: 0; font-size: 26px; letter-spacing: -.01em; }
-.sethead .sub { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
-.setsearch { position: relative; flex: 0 1 360px; min-width: 220px; }
+.sethead { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; padding: 8px 0 0; }
+.sethead h1 { margin: 0; font-size: clamp(25px, 3vw, 32px); line-height: 1.15; letter-spacing: -.025em; }
+.sethead .sub { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.setsearch { position: relative; display: block; min-width: 0; }
 .setsearch svg { position: absolute; left: 12px; top: 50%; width: 17px; height: 17px; transform: translateY(-50%); fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; }
-.setsearch input { width: 100%; box-sizing: border-box; font: inherit; font-size: 15px; padding: 10px 40px 10px 38px; border-radius: 11px;
-  border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
+.setsearch input { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 9px 28px 9px 34px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--page); color: var(--ink); }
 .setsearch input:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
 .setsearch kbd { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font: 600 11px var(--mono); color: var(--muted);
   border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; }
 .setsearch input:focus + kbd, .setsearch input:not(:placeholder-shown) + kbd { display: none; }
 
-.setlayout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 28px; align-items: start; margin-top: 18px; }
-.setside { position: sticky; top: 72px; display: grid; gap: 18px; }
+.setlayout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start; }
+.settings-rail {
+  position: sticky; top: 72px; max-height: calc(100dvh - 90px); overflow: auto;
+  display: grid; gap: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+}
+.setside { display: grid; gap: 14px; }
 .setgrp h2 { margin: 0 0 6px 10px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .setgrp a { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px;
   color: var(--ink-2); text-decoration: none; font-size: 14px; border-left: 3px solid transparent; }
 .setgrp a:hover { background: var(--surface-2); color: var(--ink); }
-.setgrp a[aria-current="true"] { background: var(--surface); color: var(--ink); font-weight: 600; border-left-color: var(--syn); box-shadow: 0 0 0 1px var(--border); }
+.setgrp a[aria-current="true"] {
+  background: color-mix(in srgb, var(--syn) 12%, var(--surface)); color: var(--ink); font-weight: 600; border-left-color: var(--syn);
+}
 .setgrp a.none { opacity: .4; }
 .setgrp small { font: 600 11px var(--mono); color: var(--muted); }
 .setempty { margin: 0; padding: 28px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 14px; }
 .roinfo { padding: 12px 16px; font-size: 13.5px; color: var(--ink-2); }
-.setsec[hidden], .setrow[hidden], .runbar[hidden], .setempty[hidden] { display: none; }
 @media (max-width: 860px) {
   .setlayout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  .setside { top: 0; z-index: 2; display: flex; gap: 6px; overflow-x: auto; padding: 8px 0; background: var(--page); scrollbar-width: none; }
-  .setgrp { display: contents; }
-  .setgrp h2 { display: none; }
+  .settings-rail { position: static; max-height: none; gap: 10px; }
+  .setside { display: flex; gap: 6px; overflow-x: auto; padding: 2px; }
+  .setside .setgrp { display: contents; }
+  .settings-rail .setgrp h2 { display: none; }
   .setgrp a { flex: none; border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; font-size: 13px; background: var(--surface); }
-  .setgrp a[aria-current="true"] { background: var(--ink); color: var(--surface); box-shadow: none; }
-  .setsearch { flex-basis: 100%; }
+  .setgrp a[aria-current="true"] { border-color: var(--syn); }
 }
-#sections { display: grid; gap: 18px; }
-.setsec { border-left: 4px solid var(--c); border-radius: 6px 14px 14px 6px; padding: 0; overflow: hidden; scroll-margin-top: 56px; }
-.setsec > header { display: flex; gap: 14px; align-items: flex-start; padding: 18px 20px 14px; }
-.setsec h2 { margin: 0; font-size: 18px; }
+@media (max-width: 460px) { .settings-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+#sections:not([hidden]) { display: grid; gap: 18px; }
+.setsec { border: 1px solid var(--border); border-radius: 12px; padding: 0; overflow: hidden; scroll-margin-top: 56px; }
+.setsec > header { display: flex; gap: 14px; align-items: center; padding: 18px 20px; background: var(--surface-2); }
+.setsec h2 { margin: 0; font-size: 20px; letter-spacing: -.015em; }
 .setsec > header p { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-2); max-width: 70ch; line-height: 1.45; }
 .secav { flex: none; width: 34px; height: 38px; display: grid; place-items: center; color: var(--c);
   background: color-mix(in srgb, var(--c) 16%, var(--surface)); clip-path: polygon(50% 0, 96% 25%, 96% 75%, 50% 100%, 4% 75%, 4% 25%); }

@@ -1,5 +1,6 @@
 shell('settings');
 bootAgents();
+bootAgents();
 
 const period = $('#stats-period');
 const statsContent = $('#stats-content');

@@ -1,5 +1,4 @@
-.reporting-settings [hidden] { display: none; }
-.reporting-card { margin-top: 18px; padding: 18px 20px; }
+.reporting-card { padding: 18px 20px; }
 .reporting-card form, .reporting-card header, .reporting-actions {
   display: flex; align-items: end; gap: 10px 16px; flex-wrap: wrap;
 }

@@ -35,7 +35,7 @@
 shell('history');
 const F = { agent: '', period: '7d', f: 'all', q: '', limit: 200 };
 const PERIODS = [['24h', 'Last 24 h'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time']];
-const SHOWS = [['all', 'All runs'], ['llm', 'Agent did work'], ['tools', 'Used tools'], ['ssh', 'Ran commands'], ['failed', 'Failed'], ['open', 'Failed, not acknowledged'], ['fallback', 'Fallback model'], ['guard', 'Guard denials'], ['budget', 'Tool budget exhausted'], ['verification', 'Failed verification'], ['verified', 'Verified fix'], ['approval', 'Awaiting approval'], ['incomplete', 'Incomplete evidence']];
+const SHOWS = [['all', 'All runs'], ['llm', 'Agent did work'], ['tools', 'Used tools'], ['ssh', 'Ran commands'], ['failed', 'Failed'], ['open', 'Failed, not acknowledged'], ['fallback', 'Fallback model'], ['guard', 'Guard denials'], ['budget', 'Tool budget exhausted'], ['verification', 'Failed verification'], ['verified', 'Verified fix'], ['approval', 'Awaiting approval'], ['incomplete', 'Incomplete evidence'], ['partial', 'Partial reports']];
 let data = null, seq = 0;
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
@@ -71,6 +71,7 @@ function render() {
   chips('#fPeriod', PERIODS, F.period, 'period');
   chips('#fShow', SHOWS, F.f, 'f', d.counts);
   const pl = PERIODS.find(p => p[0] === F.period)[1].toLowerCase();
+  const quality = d.wazuh_quality;
   $('#kpis').innerHTML = [
     ['Runs', num(total), pl, 'all'],
     ['Agent did work', num(d.counts.llm), 'called the local model or a tool', 'llm'],
@@ -78,6 +79,10 @@ function render() {
     ['Failed', num(d.counts.failed), num(d.counts.open) + ' not acknowledged', 'failed', d.counts.open > 0],
     ['Tokens', num(d.tokens), 'processed on the local GPU (this filter)', null],
     ['Tool calls', num(d.tool_calls), 'this filter', 'tools'],
+    ...(quality?.finished ? [
+      ['Complete Wazuh reports', `${num(quality.reported)} / ${num(quality.finished)}`, 'finished native runs', null],
+      ['Wazuh duration', dur(quality.p50_s), `median · p95 ${dur(quality.p95_s)}`, null],
+    ] : []),
   ].map(([l, v, n, k, al]) => `<a class="kpi ${al ? 'alert' : ''}" ${k ? `href="#" data-f="${k}"` : ''}><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
   $('#kpis').querySelectorAll('[data-f]').forEach(a => a.onclick = e => { e.preventDefault(); F.f = a.dataset.f; writeHash(); load(); });
   const slugs = LAB.agents.map(a => a.slug).filter(s => d.daily.some(x => x.agents[s]));
@@ -90,8 +95,8 @@ function render() {
     <td><div class="what">${esc(short(what(r), 170))}</div>${r.output ? `<div class="out">${esc(short(agentOutput(r.output), 170))}</div>` : ''}${(r.tools_used || []).length ? `<div class="toolpills">${r.tools_used.slice(0, 5).map(t => `<span>${esc(t)}</span>`).join('')}</div>` : ''}</td>
     <td class="num hide-sm">${r.tool_count || ''}${r.tool_errors ? ` <span style="color:var(--critical)">(${r.tool_errors}✕)</span>` : ''}</td>
     <td class="num mono hide-sm">${r.tokens_in + r.tokens_out ? num(r.tokens_in + r.tokens_out) : ''}</td>
-    <td class="num mono">${dur(r.secs)}${r.timing?.decision_s >= 0 && r.timing?.decision_s != null ? `<div class="small">Decision ${dur(Math.round(r.timing.decision_s))}</div>` : ''}</td>
-    <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : '--critical'})">${esc(r.status)}</span>${r.outcome && !['failed', 'no_work'].includes(r.outcome) ? ` <span class="tag">${esc(RUN_OUTCOMES[r.outcome])}</span>` : ''}${r.fallback ? ' <span class="tag">fallback</span>' : ''}${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" data-th="1" title="Replay on the workflow graph">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No runs match this filter.</td></tr>';
+    <td class="num mono">${dur(r.secs)}${Number.isFinite(r.timing?.decision_s) ? `<div class="small">Decision ${dur(Math.round(r.timing.decision_s))}</div>` : r.slug === 'wazuh' && Number.isFinite(r.timing?.queue_s) ? `<div class="small">Queue ${dur(Math.round(r.timing.queue_s))}</div>` : ''}</td>
+    <td><span class="st" style="--c:var(${r.status === 'success' ? '--good' : r.status === 'partial' ? '--s3' : '--critical'})">${esc(r.status)}</span>${r.outcome && !['failed', 'no_work'].includes(r.outcome) ? ` <span class="tag">${esc(RUN_OUTCOMES[r.outcome])}</span>` : ''}${r.fallback ? ' <span class="tag">fallback</span>' : ''}${r.ack ? ' <span class="tag">ack</span>' : ''} ${r.tool_count || r.has_path ? '<button class="thmini" data-th="1" title="Replay on the workflow graph">▶</button>' : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">No runs match this filter.</td></tr>';
   $('#runs').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => e.target.closest('[data-th]') ? openTheater(tr.dataset.slug, tr.dataset.id, { diagnostic: F.f }) : openRun(tr.dataset.slug, tr.dataset.id));
   $('#more').innerHTML = d.total > d.runs.length ? `<button class="btn" id="morebtn">Show ${num(Math.min(d.total - d.runs.length, 200))} more</button>` : '';
   if ($('#morebtn')) $('#morebtn').onclick = async () => {   // cursor paging: the next 200 runs older than the last one shown

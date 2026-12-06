@@ -46,3 +46,12 @@ BEGIN
   IF NOT lab_token_ok(p_token) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
   RETURN kuma_judge_record(p);
 END $$;
+
+CREATE OR REPLACE FUNCTION lab_judged_ssh_result(p_token text, p_id int, p_result jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT lab_token_ok(p_token) THEN RETURN jsonb_build_object('error', 'unauthorized'); END IF;
+  UPDATE kuma_command SET ssh_result = p_result
+   WHERE id = p_id AND class = 'investigation_judged' AND ssh_result IS NULL;
+  RETURN jsonb_build_object('ok', FOUND);
+END $$;

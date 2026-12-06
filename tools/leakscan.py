@@ -32,7 +32,7 @@ ANDROID_IPS = {".".join(("10", "0", "2", "2"))}  # emulator alias for the host (
 OK_HOSTS = {
     "github.com", "api.github.com", "raw.githubusercontent.com", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com",
     "fonts.googleapis.com", "fonts.gstatic.com", "www.w3.org", "schemas.android.com", "services.gradle.org",
-    "www.apache.org", "opensource.org", "ubuntu.com", "security-tracker.debian.org", "cveawg.mitre.org", "nvd.nist.gov",
+    "www.apache.org", "opensource.org", "ubuntu.com", "security-tracker.debian.org", "security.debian.org", "cveawg.mitre.org", "nvd.nist.gov",
     "opencode.ai", "openrouter.ai", "api.openai.com", "ntfy.sh", "api.pushover.net", "catppuccin.com",
     "rosepinetheme.com", "draculatheme.com", "docs.n8n.io", "n8n.io", "docs.docker.com", "developer.android.com",
     "claude.ai", "docs.anthropic.com", "www.google.com", "www.cve.org", "cve.org", "osv.dev", "api.osv.dev", "www.debian.org", "localhost",

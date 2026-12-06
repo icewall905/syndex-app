@@ -101,10 +101,13 @@ def fake_model(messages, tools):
 
 
 seen = []
-memory_job = dict(job, query="Remember this", memories=[{"id": 7, "note": "Backups run at 02:00", "saved": "2026-12-06"}])
+memory_job = dict(job, query="Remember this", history=[{"query": "Earlier question", "reply": "Earlier reply"}],
+                  memories=[{"id": 7, "note": "Backups run at 02:00", "saved": "2026-12-06"}])
 assert matrix_reply(memory_job, fake_model, lambda name, value: seen.append((name, value)) or {"ok": True, "id": 8}) == "Saved."
 assert seen[0][0] == "memory_save" and len(seen[0][1]) > 400
-assert "Backups run at 02:00" in calls[0][0][1]["content"]
+messages = calls[0][0]
+assert [message["content"] for message in messages[1:3]] == ["Earlier question", "Earlier reply"]
+assert "Backups run at 02:00" in messages[3]["content"] and messages[5]["content"] == "Remember this"
 assert {"memory_save", "memory_search", "memory_delete", "wiki_save", "howto_note"} <= {
     tool["function"]["name"] for tool in calls[0][1]}
 print("Matrix Hookshot parsing, room and sender boundaries, edit suppression, and reply formatting passed.")

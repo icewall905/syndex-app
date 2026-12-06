@@ -1,4 +1,3 @@
-.agent-settings [hidden] { display: none; }
 .agentlinks { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .agent-panel { --c: var(--syn); }
 .agent-panel > header { justify-content: space-between; flex-wrap: wrap; align-items: center; }
@@ -16,13 +15,18 @@
 .agent-tool-list { margin: 0; padding: 0; border: 0; display: grid; gap: 8px; }
 .agent-tool { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px; cursor: pointer; }
 .agent-tool input { margin-top: 4px; accent-color: var(--syn); }
-.agent-tool small, .agent-model select { display: block; }
+.agent-tool small { display: block; }
 .agent-steps { margin: 12px 0 0; padding-inline-start: 18px; color: var(--muted); font-size: 13px; }
 .agent-steps li + li { margin-top: 4px; }
 .agent-saved { margin-block: 8px 0 !important; }
-.agent-model { display: flex; align-items: end; gap: 8px 12px; flex-wrap: wrap; }
-.agent-model + .agent-model { margin-top: 12px; }
-.agent-model label { flex: 1 1 140px; min-width: 0; }
-.agent-model select { max-width: 100%; width: 100%; margin-top: 4px; padding: 6px; font: inherit; color: var(--ink);
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; }
-.agent-model .sv { flex-basis: 100%; }
+.agent-settings .setside { padding-top: 12px; border-top: 1px solid var(--border); }
+.agent-tool-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px 14px; }
+.agent-tool-list > p { grid-column: 1 / -1; margin: 0; }
+.agent-tool { padding: 9px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; }
+.agent-tool code { overflow-wrap: anywhere; }
+.agent-settings :is(a, button, summary, textarea, input, select):focus-visible {
+  outline: 2px solid var(--ink); outline-offset: 3px;
+}
+@media (max-width: 860px) {
+  #agent-list { display: flex; gap: 6px; overflow-x: auto; padding: 2px; }
+}

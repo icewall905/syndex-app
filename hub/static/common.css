@@ -466,6 +466,7 @@ html.thopen { overflow: hidden; }
 .status-payload summary { cursor: pointer; font-weight: 600; }
 .status-payload summary:focus-visible { outline: 2px solid var(--s2); outline-offset: 3px; }
 .status-payload pre { background: var(--surface-2); padding: 10px; margin: 8px 0 0; font: 11.5px/1.5 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto; }
 .status-trace-end { margin: 0; color: var(--muted); }
 .thmini { grid-column: 1; grid-row: 2; justify-self: start; align-self: start; border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2); border-radius: 7px; font: 600 11px var(--mono); padding: 3px 8px; cursor: pointer; }
 .thmini:hover { background: var(--ink); color: var(--surface); }

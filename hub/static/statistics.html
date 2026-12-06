@@ -6,13 +6,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Statistics · Syndex</title>
 <link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/settings.css">
 <link rel="stylesheet" href="/statistics.css">
 </head>
 <body>
-<main class="statistics">
-  <a class="stats-back" href="/settings.html">← Settings</a>
-  <div class="stats-head">
-    <h1>Statistics</h1>
+<main class="settings statistics">
+  <nav class="settings-tabs" aria-label="Settings pages">
+    <a href="/settings.html">General</a>
+    <a href="/agent-settings.html">Agent settings</a>
+    <a href="/reporting-configs.html">Reporting Client</a>
+    <a href="/statistics.html" aria-current="page">Statistics</a>
+  </nav>
+  <header class="sethead">
+    <div><h1>Statistics</h1><p class="sub">Track incidents, agent runs, model usage, and health checks.</p></div>
     <div class="stats-controls">
       <label for="stats-period">Period</label>
       <select id="stats-period">
@@ -22,7 +28,7 @@
       </select>
       <button class="btn" type="button" id="stats-refresh">Refresh</button>
     </div>
-  </div>
+  </header>
   <p class="stats-status" id="stats-status" role="status">Loading statistics…</p>
   <div id="stats-content" hidden></div>
 </main>

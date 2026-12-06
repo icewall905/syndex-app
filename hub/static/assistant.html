@@ -2,49 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Assistant · Syndex</title>
-<link rel="stylesheet" href="/common.css">
-<link rel="stylesheet" href="/assistant.css">
+<title>Open Assistant · Syndex</title>
+<script>
+const chat = location.hash.match(/^#c=([a-z0-9]{12})$/)?.[1];
+location.replace('/?assistant=' + (chat || 'open'));
+</script>
 </head>
 <body>
-<main class="as">
-  <aside class="as-rail" aria-label="Chats">
-    <button class="btn primary" id="newchat" type="button">+ New chat</button>
-    <select id="chatsel" aria-label="Open a chat"></select>
-    <nav class="as-list" id="chats"></nav>
-  </aside>
-  <section class="as-main card">
-    <header class="as-head">
-      <h1 id="title">Assistant</h1>
-      <div class="as-tools">
-        <button class="iconbtn" id="native-stop" type="button" hidden>Cancel turn</button>
-        <button class="iconbtn" id="overview" type="button" hidden>Lab status</button>
-        <button class="iconbtn" id="rename" type="button" title="Rename chat" hidden>✎</button>
-        <button class="iconbtn" id="del" type="button" title="Delete chat" hidden>🗑</button>
-      </div>
-    </header>
-    <div id="err" class="card err" role="status" hidden></div>
-    <div class="as-log" id="log" aria-live="polite"></div>
-    <form class="as-input" id="form">
-      <textarea id="text" rows="2" placeholder="Ask about anything in the lab, or ask it to fix something…" aria-label="Message" disabled></textarea>
-      <button class="btn primary" id="send" type="submit" disabled>Send</button>
-    </form>
-    <div class="as-mode" id="mode-row" hidden>
-      <label for="assistant-mode">Mode</label>
-      <select id="assistant-mode">
-        <option value="read_only">Read-only</option>
-        <option value="wiki_edit">Propose wiki edit</option>
-        <option value="approvals">With approvals</option>
-      </select>
-      <input id="wiki-edit-page" aria-label="Wiki page title or slug" placeholder="Wiki page title or slug" hidden>
-    </div>
-    <p class="small as-foot" id="mode-hint">Review requested host changes here or on your phone.</p>
-  </section>
-</main>
-<script src="/common.js"></script>
-<script src="/replay.js"></script>
-<script src="/assistant.js"></script>
+<a href="/?assistant=open">Open Assistant in Syndex</a>
 </body>
 </html>

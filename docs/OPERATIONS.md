@@ -165,8 +165,10 @@ one call to the hub's model gateway as role `judge` (same rules text and JSON ve
 `lab_judge_record`, which logs every decision in `kuma_judge_log` and lets only `allow` + `low` through (a model
 error is a deny). An allowed command goes to the gate with `"mode": "judged"`: there, as in n8n, the second check is
 lab-ssh-guard's safety filter (`ssh_guard.dangerous`, catastrophic patterns) and the hard rules. A command that
-filter flags is answered BLOCKED (n8n would ask a human; approvals are item 5). `tools/judge_shadow.py` asks the
-native judge again about logged n8n decisions without recording anything.
+filter flags is answered BLOCKED. If SSH times out while connecting to the target, the hub retries the same
+judged check once within the existing SSH deadline. It records the result in the Inbox separately from the
+judge's decision. `tools/judge_shadow.py` asks the native judge again about logged n8n decisions without
+recording anything.
 
 **Repair dry runs.** Apply `sql/kuma_agent.sql` and `sql/lab_agent.sql` to the test database, mount
 `repair_templates.py` next to `server.py` in the test hub, and install the matching jumphost gate. On that
@@ -481,6 +483,16 @@ tools/deploy.sh static
 
 ## Patching
 
+Native Wazuh triage records patch availability, local exposure, and evidence freshness separately.
+It reads package versions through the guarded read-only SSH path and compares supported Debian and
+Ubuntu package versions against the corresponding distro OSV advisory. An offline host gets a partial
+report and a scheduled retry. Fresh events from that agent can bring the retry forward. A new
+package version or a forwarded file-integrity event for matching package configuration can also
+trigger a fresh assessment.
+History shows partial reports and Wazuh completion rate and duration percentiles. Replay shows queue,
+model, tool and finalization timing when recorded. An interrupted worker claim expires after three
+minutes without a heartbeat and gets one retry under a new execution ID.
+
 Collectors (end of the daily sweep on the worker host, also `cmdb_worker.py patches [HOST..]` / `certs`) store per
 host the pending apt updates split into security (from a `-security` pocket) and other, `/var/run/reboot-required`,
 running vs newest installed kernel (not for containers) and the age of the package lists; and per Traefik hostname
@@ -563,33 +575,28 @@ The Dispatcher (Inbox → Dispatch agent) works the same way: read-only `ssh_che
 approval, one retry after a failed run. Its report carries `plan_decided`; the Android app skips the "dispatch
 finished" notification for it. Native repair templates live in `hub/repair_templates.py`.
 
-### Dispatcher decision timing and fast-path trial
+### Native Dispatcher investigations
 
-In **Service health**, **Send agent** on a failing check opens a Dispatcher job under the current repair approval policy.
-It uses the **Default** model route for the first investigation and the existing retry route if it needs another pass.
-For a proxy route, the Dispatcher gets the backend CI when the CMDB identifies one, and checks for a fresh passing route probe after the repair.
+**Send agent** queues an investigation. **Verify health** on a healthy monitored CI asks for verification without
+a repair proposal. The request returns directly from fresh, consistent typed checks when they establish recovery.
+A route that accepts an HTTP error or only checks proxy reachability needs application evidence before Dispatcher
+can report recovery. Recent repeated outages remain visible as intermittent.
 
-The Dispatcher reads the latest typed check observation, related failures, verified placement, linked wiki revisions,
-and recent incident history at claim time. The dispatch row records `created_at`, `started_at` (queue reservation),
-`investigation_started_at`, `evidence_ready_at`, and `decision_at` (first Inbox report or prepared plan summary).
-Use `kuma_command.requested_at` and `decided_at` for the separate approval stage. The LLM gateway writes
-`llm_timing` records for role and endpoint wait, upstream headers and first byte, completion, and fallback attempts.
-Each gateway request has its own ID. Callers can supply `X-Syndex-Trace: n8n:<execution-id>` to attach an execution ID.
+The native worker accepts one investigation at a time. Manual instructions and escalated incidents get a bounded
+priority boost. Time spent waiting naturally brings earlier jobs forward. Pending approvals do not occupy the
+investigation slot. Native repair approval and execution keep their existing host lock and manual approval.
 
-The `lab_settings.dispatcher_health_fast_path` setting defaults to `off`. Set it to `shadow` to record a candidate in
-`lab_dispatch.fast_assessment` while the normal Dispatcher handles the incident. Candidates use only existing start
-templates for an exact, freshly observed failed systemd unit or an unexpectedly exited container. Conflicting,
-missing, stale, or recurring evidence goes through the normal investigation. Compare shadow candidates with the
-normal result before considering `on`. In `on` mode a matching candidate can publish an approval request using
-the template. The owner must approve it even if automatic repair is enabled. Set the value to `off` to disable it.
+Each investigation has four minutes, including time reserved for a partial report. An independent watchdog
+fences expired runs and preserves their Replay evidence. The first transient failure can requeue the investigation once.
+The new attempt refreshes exact checks and can reuse recent recorded reads. Repeated SSH authentication failures
+are cached for five minutes. Typed checks and Reporting Client snapshots can still provide evidence.
 
-The hub surfaces the requests and results. The Android app polls for notifications and opens the plan for review.
-The Wazuh, Dispatcher and shared approval workflows send no Gotify messages. Apply the SQL before activating
-new workflows, and update the Android app to get the plan review experience.
+History and Replay distinguish partial reports from completed decisions. The timing panel shows queueing,
+evidence collection, approval, model queue and inference, tool time, and the previous attempt when present.
+Gateway timing logs link to native executions through a `dispatch:<execution-id>` trace ID.
 
-Run `tools/dispatcher_shadow_report.sql` through psql with read-only database access to review recent candidates
-alongside the investigation outcome and evidence. Candidate lead is the observed time between the candidate
-and the recorded decision. Earlier assessments show an unrecorded mode and need manual review.
+The archived workflow's `dispatcher_health_fast_path` setting and `tools/dispatcher_shadow_report.sql` refer
+to the earlier repair-candidate trial. Native verification uses read-only evidence and produces a report.
 
 ### Automatic repair
 
@@ -653,9 +660,11 @@ Only `{"verdict": "allow", "risk": "low"}` passes; errors and timeouts deny. `ku
 `kuma_judge_record` enforce the hard limits whatever the model says: hard-denied commands (`kuma_hard_deny`),
 protected hosts for changes, never rules, the six-per-hour repair limit, and that the row is still pending. Every
 decision is in `kuma_judge_log`. Open **Handled automatically** next to **Full history** in the Syndicate page's
-Recent activity section to see the last seven days of allowed commands, rule approvals and standard plans
-(`kuma_auto_actions`). **Seen** and **Mark all seen** set `seen_at`. Judge decisions include **Always allow**
-and **Never automatic** controls. These decisions have no push notification.
+Recent activity section to see the last seven days of allowed commands, rule approvals and standard plans.
+**Seen** and **Mark all seen** set `seen_at` on those records (`kuma_auto_actions`). Judged
+read-only checks show the SSH outcome when it was recorded. **Add rule for future checks** allows the blocked
+subcommand prefix across hosts without another judge decision. **Prevent future judge approvals** applies to
+the exact command. There is no push notification for these decisions.
 
 ## Wazuh vulnerability alerts without an LLM run
 
@@ -991,6 +1000,12 @@ daily discovery sweeps and health flips do not count), and a server or guest see
 coding-agent, or retire them), as the MCP instructions tell them. `tools/wiki_ingest.py <docs dir>` is the one-time
 importer for a `<service>/notes/*.md` docs tree (one page per service, generated files skipped, matching CIs linked).
 
+## Assistant
+
+Admins can open Assistant from the lower-right corner of any dashboard page. Dock it to the side or undock it into
+a floating window. On smaller screens the dock opens from the bottom. Minimize the window to get back to the
+dashboard. The browser tab remembers the window layout, selected conversation, and draft as you navigate.
+
 ## Native agent settings
 
 Open Settings → Agent settings to inspect the built-in prompts, model tools and model assignments for each
@@ -999,6 +1014,11 @@ settings to new runs and stores them in `data/agent-settings.json` (mode 600). R
 instructions and re-enables the built-in tool set when saved. Model assignments use the same roles as
 Settings → AI models. Automated evidence collection and repair approval policies are controlled by the linked
 operational settings.
+
+Native model requests start with the built-in instructions and any configured operator instructions.
+Keep per-run inputs such as hosts, evidence, and questions in the following messages. Append per-turn
+budget notices after the tool transcript so earlier messages can be reused by provider prefix caches.
+Gateway timing logs report `tokens_cached` when the provider returns a cached-token count.
 
 ## Accounts
 

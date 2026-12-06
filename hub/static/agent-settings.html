@@ -11,17 +11,35 @@
 </head>
 <body>
 <main class="settings agent-settings">
-  <div class="sethead">
-    <div><h1>Agent settings</h1><p class="sub">Configure prompts, model tools, and model assignments for native agents.</p></div>
-    <div class="agentlinks"><a class="btn" href="/settings.html">General settings</a><a class="btn" href="/agents.html">Agent activity</a></div>
-  </div>
+  <nav class="settings-tabs" aria-label="Settings pages">
+    <a href="/settings.html">General</a>
+    <a href="/agent-settings.html" aria-current="page">Agent settings</a>
+    <a href="/reporting-configs.html">Reporting Client</a>
+    <a href="/statistics.html">Statistics</a>
+  </nav>
+  <header class="sethead">
+    <div><h1>Agent settings</h1><p class="sub">Choose models, tune investigations, and manage when agents run.</p></div>
+    <a class="btn" href="/agents.html">Agent activity</a>
+  </header>
   <p id="agent-settings-status" class="roinfo" role="status">Loading agents…</p>
+  <div id="err" class="card err" role="status" hidden></div>
   <div id="agent-layout" class="setlayout" hidden>
-    <nav class="setside" aria-label="Native agents"><div class="setgrp" id="agent-list"></div></nav>
-    <div id="agent-panels"></div>
+    <aside class="settings-rail">
+      <label class="setsearch"><span class="sr-only">Find an operational setting</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="q" placeholder="Find a setting" autocomplete="off"><kbd aria-hidden="true">/</kbd>
+      </label>
+      <nav class="setgrp" aria-label="Agent configuration"><h2>Agents</h2><div id="agent-list"></div></nav>
+      <nav class="setside" id="setnav" aria-label="Models and operations"></nav>
+    </aside>
+    <div class="agent-content">
+      <div id="agent-panels"></div>
+      <div id="sections" hidden><p id="noresult" class="setempty" hidden></p></div>
+    </div>
   </div>
 </main>
 <script src="/common.js"></script>
+<script src="/settings.js"></script>
 <script src="/agent-settings.js"></script>
 </body>
 </html>

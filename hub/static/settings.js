@@ -1,16 +1,19 @@
-/* Settings: every agent knob (lab_syndex_setting, sql/scout.sql), accounts (hub/server.py /api/users) and your own
-   account. Agent settings save on change. A search box filters everything; the side list jumps between sections. */
+/* Shared settings controls for the general and agent settings pages. */
 shell('settings');
+const agentPage = !!document.querySelector('.agent-settings');
+const AGENT_SECTIONS = new Set(['llm', 'scout', 'overseer', 'kuma', 'wazuh', 'wiki', 'maintenance', 'hooks']);
+const legacySection = location.hash.match(/^#f=(\w+)/)?.[1];
+if (!agentPage && AGENT_SECTIONS.has(legacySection)) location.replace('/agent-settings.html' + location.hash);
 let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null, hooks = null;
 
 const SECTIONS = {
   appearance: { group: 'You', title: 'Appearance', lede: 'Colors for this browser only. Pick a light and a dark theme; the ◐ button in the top bar switches between them.' },
-  llm: { group: 'Agents', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it here. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
-  scout: { group: 'Agents', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
-  overseer: { group: 'Agents', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
-  kuma: { group: 'Agents', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
-  wazuh: { group: 'Agents', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
-  wiki: { group: 'Agents', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
+  llm: { group: 'Models and runtime', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it here. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
+  scout: { group: 'Models and runtime', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
+  overseer: { group: 'Models and runtime', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
+  kuma: { group: 'Models and runtime', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
+  wazuh: { group: 'Models and runtime', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
+  wiki: { group: 'Models and runtime', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
   monitoring: { group: 'Operations', title: 'Monitoring pause', lede: 'Hold back new health alerts while you work on the lab, or resume them early.', admin: true },
   maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Use 24-hour time (HH:MM). The window can cross midnight.' },
   hooks: { group: 'Operations', title: 'Inbound webhooks', lede: 'Where outside senders deliver to Syndex. Give these addresses to the Matrix bridge and the Wazuh manager; keep the secret private.', admin: true },
@@ -31,16 +34,20 @@ const ICON_MONITORING = '<svg viewBox="0 0 24 24" fill="none" stroke="currentCol
 async function load(fresh) {
   try {
     me = await LAB.meP || { user: '?', role: 'viewer' };
-    const [d, o, u, t] = await Promise.all([view('settings', null, fresh), bootAgents(), me.role === 'admin' ? api('/api/users') : null,
-      me.role === 'admin' ? api('/api/tokens').catch(() => null) : null]);
+    const admin = me.role === 'admin';
+    const [d, o, u, t] = await Promise.all([view('settings', null, fresh), bootAgents(),
+      admin && !agentPage ? api('/api/users') : null, admin && !agentPage ? api('/api/tokens').catch(() => null) : null]);
     data = d; people = u && u.users; toks = t && t.tokens; LAB.last = Date.now(); LAB.failed = false; $('#err').hidden = true;
     ntfy = null; ntfyError = null;
-    if (me.role === 'admin') {
+    if (admin && !agentPage) {
       try { ntfy = await api('/api/ntfy'); }
       catch (e) { ntfyError = e; } // keep the rest of Settings usable if ntfy's GET fails
-      hooks = await api('/api/hooks').catch(() => null);
-      try { llm = await api('/api/llm'); llmError = null; }
-      catch (e) { llm = null; llmError = e; }
+    } else if (admin) {
+      [hooks, llm] = await Promise.all([api('/api/hooks').catch(() => null), api('/api/llm').catch(e => {
+        llmError = e;
+        return null;
+      })]);
+      if (llm) llmError = null;
     }
     render(o);
   } catch (e) {
@@ -568,7 +575,8 @@ function render(o) {
   const ro = me.role !== 'admin';
   const by = {};
   data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
-  const keys = Object.keys(SECTIONS).filter(k => k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k]));
+  const keys = Object.keys(SECTIONS).filter(k => AGENT_SECTIONS.has(k) === agentPage
+    && (k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k])));
   const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
   const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
   $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
@@ -736,7 +744,9 @@ function wire() {
       pf.reset(); status(pf.querySelector('.sv'), 'ok', 'Changed');
     }
   };
-  $('#setnav').querySelectorAll('a').forEach(a => a.onclick = e => { e.preventDefault(); history.replaceState(null, '', a.getAttribute('href')); focusSection(); });
+  if (!agentPage) $('#setnav').querySelectorAll('a').forEach(a => a.onclick = e => {
+    e.preventDefault(); history.replaceState(null, '', a.getAttribute('href')); focusSection();
+  });
 }
 
 function wireRun() {
@@ -751,8 +761,10 @@ function wireRun() {
 /* ---------------------------------------------------------------- find */
 function filter() {
   const q = $('#q').value.trim().toLowerCase(), words = q.split(/\s+/).filter(Boolean);
+  const section = agentPage ? location.hash.match(/^#f=(\w+)/)?.[1] : '';
+  if (agentPage) $('#sections').hidden = !section && !words.length;
   let total = 0;
-  document.querySelectorAll('.setsec').forEach(sec => {
+  $('#sections').querySelectorAll('.setsec').forEach(sec => {
     const head = (sec.querySelector('header').textContent || '').toLowerCase();
     const headHit = words.length && words.every(w => head.includes(w));
     let n = 0;
@@ -761,7 +773,8 @@ function filter() {
       r.hidden = !hit; if (hit) n++;
     });
     const rb = sec.querySelector('.runbar'); if (rb) rb.hidden = !!words.length && !headHit;
-    sec.hidden = !!words.length && !n; total += n;
+    sec.hidden = words.length ? !n && !headHit : !!section && section !== sec.dataset.sec;
+    total += n;
     const c = document.querySelector(`[data-n="${sec.dataset.sec}"]`);
     if (c) c.textContent = words.length ? n : '';
     document.querySelector(`#setnav a[data-sec="${sec.dataset.sec}"]`)?.classList.toggle('none', !!words.length && !n);
@@ -779,6 +792,11 @@ document.addEventListener('keydown', e => {
 /* the side list marks the section in view; #f=<section> jumps to it */
 function focusSection(initial) {
   const m = location.hash.match(/f=(\w+)/), k = m && m[1];
+  if (agentPage) {
+    filter();
+    mark($('#q').value.trim() ? null : k);
+    return;
+  }
   if (k) mark(k);
   if (k && $('#sec-' + k)) $('#sec-' + k).scrollIntoView({ block: 'start', behavior: initial || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 }
@@ -787,6 +805,12 @@ const spy = new IntersectionObserver(es => {
   const vis = es.filter(e => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
   if (vis) mark(vis.target.dataset.sec);
 }, { rootMargin: '-80px 0px -60% 0px' });
-new MutationObserver(() => document.querySelectorAll('.setsec').forEach(s => spy.observe(s))).observe($('#sections'), { childList: true });
-window.addEventListener('hashchange', () => focusSection());
-load();
+if (!agentPage) new MutationObserver(() => document.querySelectorAll('.setsec').forEach(s => spy.observe(s)))
+  .observe($('#sections'), { childList: true });
+window.addEventListener('hashchange', () => {
+  if (agentPage) $('#q').value = '';
+  else if (AGENT_SECTIONS.has(location.hash.match(/^#f=(\w+)/)?.[1])) location.replace('/agent-settings.html' + location.hash);
+  focusSection();
+});
+if (agentPage) window.loadAgentControls = load;
+else load();

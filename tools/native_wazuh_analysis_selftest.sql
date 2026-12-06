@@ -5,8 +5,8 @@ DO $$
 DECLARE
   lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
   tok text := wazuh_setting('webhook_token');
-  alert jsonb := '{"agent":{"name":"fixture-a"},"rule":{"id":"90011","level":10,"description":"Fixture A","groups":[]},"full_log":"a"}';
-  claim jsonb; r jsonb; e bigint; g wazuh_alert_group; run lab_activity; cid int;
+  alert jsonb := '{"agent":{"id":"042","name":"fixture-a"},"rule":{"id":"90011","level":10,"description":"Fixture A","groups":[]},"full_log":"a"}';
+  claim jsonb; r jsonb; e bigint; previous bigint; g wazuh_alert_group; run lab_activity; cid int;
 BEGIN
   DELETE FROM lab_settings WHERE key = 'wazuh.runtime';
   UPDATE lab_syndex_setting SET value = 'false' WHERE key = 'maintenance.enabled';
@@ -83,11 +83,27 @@ BEGIN
     RAISE EXCEPTION 'Cancellation was not recorded: %', r;
   END IF;
 
-  -- a dead worker: its claim expires, the run is crashed and the group goes to error
+  -- Heartbeat extends the lease, a dead worker gets one newly fenced attempt, and repeat expiry is terminal.
   UPDATE wazuh_alert_group SET status = 'resolved', resolved_at = now() - interval '1 minute' WHERE id = g.id;
   PERFORM wazuh_native_ingest(alert, tok);
   e := (lab_action(lab_tok, '{"action":"native_wazuh_claim"}')->>'id')::bigint;
-  UPDATE wazuh_native_analysis SET claimed_at = now() - interval '31 minutes' WHERE exec_id = e;
+  UPDATE wazuh_native_analysis SET lease_until = clock_timestamp() + interval '10 seconds' WHERE exec_id = e;
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_heartbeat', 'slug', 'wazuh', 'id', e::text));
+  IF r->>'ok' IS DISTINCT FROM 'true' OR NOT EXISTS (
+    SELECT FROM wazuh_native_analysis WHERE exec_id = e AND lease_until > clock_timestamp() + interval '2 minutes'
+  ) THEN RAISE EXCEPTION 'A live worker could not extend its lease: %', r; END IF;
+  UPDATE wazuh_native_analysis SET lease_until = now() - interval '1 second' WHERE exec_id = e;
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e::text,
+      'result', '{"verdict":"benign","summary":"Late result"}'::jsonb));
+  IF r->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'An expired worker stored its late verdict'; END IF;
+  previous := e;
+  claim := lab_action(lab_tok, '{"action":"native_wazuh_claim"}');
+  e := (claim->>'id')::bigint;
+  IF e IS NULL OR e = previous OR claim#>>'{payload,previous_run_id}' <> previous::text
+     OR (SELECT status FROM lab_activity WHERE slug = 'wazuh' AND exec_id = previous) <> 'crashed' THEN
+    RAISE EXCEPTION 'Dead worker did not leave a fenced retry: %', claim;
+  END IF;
+  UPDATE wazuh_native_analysis SET lease_until = now() - interval '1 second' WHERE exec_id = e;
   claim := lab_action(lab_tok, '{"action":"native_wazuh_claim"}');
   IF claim->>'claimed' IS DISTINCT FROM 'false'
      OR (SELECT status FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e) <> 'crashed'
@@ -95,8 +111,31 @@ BEGIN
     RAISE EXCEPTION 'An expired claim was not closed';
   END IF;
 
-  -- queued work whose group moved on before the claim is dropped
+  -- Offline partial results remain open, are counted as partial, and wake on a fresh enrolled-agent event.
   UPDATE wazuh_alert_group SET status = 'resolved', resolved_at = now() - interval '1 minute' WHERE id = g.id;
+  PERFORM wazuh_native_ingest(alert, tok);
+  e := (lab_action(lab_tok, '{"action":"native_wazuh_claim"}')->>'id')::bigint;
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e::text, 'result',
+    '{"verdict":"needs_action","triage":"awaiting_host","summary":"Awaiting host evidence","host_reachable":false}'::jsonb));
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = g.id;
+  SELECT * INTO run FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e;
+  IF r->>'status' IS DISTINCT FROM 'partial' OR g.status <> 'needs_action' OR g.snoozed_until IS NULL
+     OR lab_run_outcome(run) <> 'partial' OR lab_wazuh_timing(run)->>'queue_s' IS NULL
+     OR lab_wazuh_timing(run)->>'finalize_s' IS NULL OR lab_history('{"slug":"wazuh","f":"partial"}')#>>'{counts,partial}' <> '1' THEN
+    RAISE EXCEPTION 'Partial result or timing missing: %', r;
+  END IF;
+  UPDATE wazuh_alert_group SET analyzed_at = now() - interval '5 minutes' WHERE id = g.id;
+  r := wazuh_native_ingest(jsonb_set(alert, '{agent,id}', '"043"') || jsonb_build_object('timestamp', now()), tok);
+  IF r->>'host_recheck' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'A different agent woke the check: %', r; END IF;
+  -- The recorded event with the different ID must not replace the identity in this fixture.
+  DELETE FROM wazuh_alert_event WHERE group_id = g.id AND raw#>>'{agent,id}' = '043';
+  r := wazuh_native_ingest(alert || jsonb_build_object('timestamp', now()), tok);
+  IF r->>'host_recheck' IS DISTINCT FROM 'true' OR (SELECT snoozed_until FROM wazuh_alert_group WHERE id = g.id) > now() THEN
+    RAISE EXCEPTION 'Fresh host telemetry did not wake the deferred check: %', r;
+  END IF;
+
+  -- queued work whose group moved on before the claim is dropped
+  UPDATE wazuh_alert_group SET status = 'resolved', snoozed_until = NULL, resolved_at = now() - interval '1 minute' WHERE id = g.id;
   PERFORM wazuh_native_ingest(alert, tok);
   UPDATE wazuh_alert_group SET status = 'needs_action' WHERE id = g.id;
   claim := lab_action(lab_tok, '{"action":"native_wazuh_claim"}');
@@ -157,6 +196,50 @@ BEGIN
   IF extract(minute FROM clock_timestamp()) >= 5
      AND NOT EXISTS (SELECT FROM lab_settings WHERE key = 'wazuh.native_hourly_at') THEN
     RAISE EXCEPTION 'Native hourly housekeeping did not run';
+  END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  tok text := wazuh_setting('webhook_token');
+  alert jsonb := '{"agent":{"id":"051","name":"fixture-fim"},"rule":{"id":"23505","level":13,
+    "description":"CVE-2026-1234 affects fixture-pkg","groups":[]},"data":{"vulnerability":{
+    "cve":"CVE-2026-1234","severity":"High","package":{"name":"fixture-pkg","version":"1.0"}}}}';
+  fim jsonb := '{"agent":{"id":"051","name":"fixture-fim"},"rule":{"id":"550","level":10,
+    "description":"Fixture configuration changed","groups":["syscheck"]},
+    "syscheck":{"event":"modified","path":"/etc/other-pkg/config"}}';
+  gid bigint; r jsonb;
+BEGIN
+  INSERT INTO lab_settings(key,value) VALUES ('wazuh.runtime','native') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+  UPDATE lab_syndex_setting SET value = 'false' WHERE key = 'maintenance.enabled';
+  PERFORM wazuh_native_ingest(alert, tok);
+  SELECT id INTO STRICT gid FROM wazuh_alert_group WHERE fingerprint = 'fixture-fim|23505||CVE-2026-1234';
+  DELETE FROM wazuh_native_analysis WHERE group_id = gid;
+  UPDATE wazuh_alert_group SET status = 'needs_action', analyzed_at = now() - interval '1 day',
+    analysis = '{"package_evidence":{"package":"fixture-pkg"},"patch_available":false,
+                 "local_exposure":"limited","evidence_freshness":"live"}'
+    WHERE id = gid;
+  r := wazuh_native_ingest(fim || jsonb_build_object('timestamp', now()), tok);
+  IF r->>'host_recheck' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'Unrelated config triggered a CVE recheck: %', r; END IF;
+  r := wazuh_native_ingest(jsonb_set(fim, '{syscheck,path}', '"/etc/fixture-pkg/config"')
+    || jsonb_build_object('timestamp', now()), tok);
+  IF r->>'host_recheck' IS DISTINCT FROM 'true' OR NOT EXISTS (
+    SELECT FROM wazuh_alert_group WHERE id = gid AND snoozed_until <= now()
+      AND analysis->>'local_exposure' = 'unknown' AND analysis->>'evidence_freshness' = 'unverified'
+  ) THEN RAISE EXCEPTION 'Relevant configuration change did not invalidate exposure: %', r; END IF;
+  r := wazuh_native_ingest(jsonb_set(alert, '{data,vulnerability,package,version}', '"1.1"')
+    || jsonb_build_object('timestamp', now()), tok);
+  IF r->>'queued' IS DISTINCT FROM 'true' OR (SELECT snoozed_until FROM wazuh_alert_group WHERE id = gid) IS NOT NULL THEN
+    RAISE EXCEPTION 'Changed package version did not queue fresh analysis: %', r;
+  END IF;
+  DELETE FROM wazuh_native_analysis;
+  UPDATE wazuh_alert_group SET status = 'needs_action', analyzed_at = now() - interval '8 days',
+    severity = 'high', snoozed_until = NULL WHERE id = gid;
+  r := wazuh_native_claim();
+  IF r->>'claimed' IS DISTINCT FROM 'true' OR r#>>'{payload,group_id}' <> gid::text THEN
+    RAISE EXCEPTION 'Open high-severity patch check was not requeued: %', r;
   END IF;
 END $$;
 ROLLBACK;

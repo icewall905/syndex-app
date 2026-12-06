@@ -10,16 +10,23 @@
 </head>
 <body>
 <main class="settings">
-  <div class="sethead">
-    <div><h1>Settings</h1><p class="sub">Changes save as you make them and apply from the next run.</p></div>
-    <div><a class="btn" href="/agent-settings.html">Agent settings</a> <a class="btn" href="/reporting-configs.html">Reporting Client</a> <a class="btn" href="/statistics.html">Statistics</a></div>
-    <label class="setsearch"><span class="sr-only">Find a setting</span>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input type="search" id="q" placeholder="Find a setting" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd></label>
-  </div>
+  <nav class="settings-tabs" aria-label="Settings pages">
+    <a href="/settings.html" aria-current="page">General</a>
+    <a href="/agent-settings.html">Agent settings</a>
+    <a href="/reporting-configs.html">Reporting Client</a>
+    <a href="/statistics.html">Statistics</a>
+  </nav>
+  <header class="sethead">
+    <div><h1>General settings</h1><p class="sub">Manage appearance, accounts, monitoring, and notifications.</p></div>
+  </header>
   <div id="err" class="card err" role="status" hidden></div>
   <div class="setlayout">
-    <nav class="setside" id="setnav" aria-label="Settings sections"></nav>
+    <aside class="settings-rail">
+      <label class="setsearch"><span class="sr-only">Find a setting</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="q" placeholder="Find a setting" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd></label>
+      <nav class="setside" id="setnav" aria-label="General settings sections"></nav>
+    </aside>
     <div id="sections"><p class="setempty" id="noresult" hidden></p></div>
   </div>
 </main>

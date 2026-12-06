@@ -486,7 +486,11 @@ function cmSendBox(d, s) {
   const x = d.health_checks?.dispatch, busy = x && ['queued', 'running'].includes(x.status);
   const run = x?.exec_id ? `/agent.html?slug=dispatcher#run${x.exec_id}` : '';
   if (busy) return `<div class="cm-ign cm-send"><p><b>Dispatcher ${x.status === 'queued' ? 'queued' : 'working on this'}</b> since ${esc(ago(x.at))}.
-      ${x.status === 'queued' ? 'It starts when the running fix agent finishes.' : 'Repairs follow your approval settings.'}</p>${run ? `<div class="cm-btns"><a class="btn sm" href="${esc(run)}">Watch the run</a></div>` : ''}</div>`;
+      ${x.status === 'queued' ? 'It starts when an investigation slot opens.' : 'Repairs follow your approval settings.'}</p>${run ? `<div class="cm-btns"><a class="btn sm" href="${esc(run)}">Watch the run</a></div>` : ''}</div>`;
+  if (s === 'up' && d.health_checks?.can_verify && d.health_checks.checks.some(c => c.enabled)) {
+    return `<form class="cm-ign cm-send" id="cm-send"><div class="cm-btns"><button class="btn sm" type="submit"
+      name="verification_only" value="true">Verify health</button></div></form>`;
+  }
   if (!['degraded', 'down'].includes(s)) return '';
   const last = x?.finished_at && Date.now() - Date.parse(x.finished_at) < 7 * 864e5
     ? `<p class="cm-muted" style="font-size:12.5px">Last agent ${esc(ago(x.finished_at))}: ${esc(x.fix_status || x.status)}${x.summary ? ' · ' + esc(x.summary.slice(0, 220)) : ''}${run ? ` <a href="${esc(run)}">run</a>` : ''}</p>` : '';
@@ -494,9 +498,10 @@ function cmSendBox(d, s) {
     <label class="cm-field">Instructions (optional)<input class="cm-input" name="instructions" maxlength="600" placeholder="e.g. check only, change nothing"></label>
     <div class="cm-btns"><button class="btn primary sm" type="submit">Send agent</button></div></form>`;
 }
-async function cmSendAgent(entity, instructions) {
-  const r = await cmAct({ action: 'health_dispatch', entity, instructions: instructions.trim() });
-  toast((r.ticket ? r.ticket + ': ' : '') + (r.run === 'queued' ? `Queued as #${r.position || '?'} - starts when the running fix agent finishes` : 'Dispatcher sent - follow the run in Agents'));
+async function cmSendAgent(entity, instructions, verificationOnly = false) {
+  const r = await cmAct({ action: 'health_dispatch', entity, instructions: instructions.trim(),
+    verification_only: verificationOnly });
+  toast((r.ticket ? r.ticket + ': ' : '') + (r.run === 'queued' ? `Queued as #${r.position || '?'} - waiting for an investigation slot` : 'Dispatcher sent - follow the run in Agents'));
 }
 /* ignore a health check: for services you only start now and then (lab_cmdb_health_ignore) */
 function cmIgnoreBox(d) {
@@ -738,7 +743,7 @@ function cmTabHealth(body, d, key) {
   if (sb) sb.onsubmit = async e => {
     e.preventDefault(); const b = e.submitter; b.disabled = true;
     try {
-      await cmSendAgent(key, sb.elements.instructions.value);
+      await cmSendAgent(key, sb.elements.instructions?.value || "", !!sb.elements.verification_only);
       await cmInspReload();
     } catch (err) { toast(err.message, { err: true }); b.disabled = false; }
   };
@@ -1080,7 +1085,7 @@ CM.views.incidents = async (el, params) => {
       b.disabled = true;
       const ok = wz ? await wazuhAct({ action: 'reanalyze', group_id: +r.source_id, note }, 'Analysis started - the verdict lands on the finding in a few minutes')
         : await doAct({ action: 'dispatch', slug: r.source === 'health' ? 'health' : 'kuma', ref: r.source_id, instructions: note }, x => x.run === 'queued'
-          ? `Queued as #${x.position || '?'} - starts when the running fix agent finishes` : 'Dispatcher sent - it reports in Agents in a few minutes');
+          ? `Queued as #${x.position || '?'} - waiting for an investigation slot` : 'Dispatcher sent - it reports in Agents in a few minutes');
       if (!ok) b.disabled = false; else reload();
     });
     const queued = d.rechecks_queued || 0, perHour = d.budget_per_hour || 12;
