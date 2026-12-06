@@ -125,8 +125,8 @@ following work remains before the exit is complete in source and in its records:
 | # | what | why | approval |
 |---|---|---|---|
 | R1 | **Done 2026-12-06** (commit `b86873d`): the native work in the shared checkout is committed and pushed; it matches the deployed hub | — | — |
-| R2 | Make the health autosave transport permanent: deploy the updated worker CLI (`tools/deploy.sh worker`) and remove the service-local override | the worker currently depends on a temporary override | — |
-| R3 | Deploy the staged guard fixes (API-key files, recursive deletion flags in any order) to the hub and jumphost gate (`tools/deploy.sh server`, `gate`) | production still has the known gaps | — |
+| R2 | **Done 2026-12-06:** the autosave checkout on the worker host is a fresh clone of this repository (the old clone tracked the legacy private repository and never received the native transport), the worker files are redeployed and the service-local override is gone. Autosave, discovery and `health.py edits` reach the hub through `SYNDEX_LAB_HUB` | — | — |
+| R3 | **Done** (already live since `882ff51`): the hub and gate guards match git; the live hub refuses API-key files and flags `rm -fr` on critical paths; the gate self-test passes | — | — |
 | R4 | Verify the first scheduled Wazuh hourly digest delivery | only a sample digest has been delivered | — |
 | R5 | Matrix parity: native Qdrant save/delete (call Qdrant directly, same payload as the shared workflows) and wiki/runbook writes, or decide to drop them | Matrix went live with reduced functionality | operator decision |
 | R6 | Release the Android wording changes (no n8n in cancel and crash texts) | they are unreleased | — |
@@ -520,8 +520,8 @@ stay published for their other callers.
   only change SQL state (a bulk re-analysis queues re-checks for the claim loop), so they go straight to SQL
   under both runtimes. Tests: `tools/native_wazuh_followup_selftest.sql`, `tools/wazuh_native_test.py` case 9,
   `tools/lab_worker_endpoint_test.py`.
-- **Guard fixes staged locally:** the native and legacy guard sources now flag API-key files and check recursive
-  deletion flags regardless of order. Shared regression vectors passed. Production retains the deployed guards.
+- **Guard fixes (live since `882ff51`):** the native and legacy guard sources flag API-key files and check recursive
+  deletion flags regardless of order. Shared regression vectors pass; the hub and jumphost gate run this version.
 - The live `wazuh-ssh-guard` in n8n is older than `n8n/wazuh_guard.js` (no read-only rules or judge flag). The native
   port follows the repo file; n8n is not updated.
 
