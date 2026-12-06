@@ -533,6 +533,21 @@ def lab_view_reply(qs, timeout):
                    (LAB_TOKEN, args.get("view", ["overview"])[0], args.get("slug", [""])[0]), timeout)
 
 
+def with_story(out):
+    """Add the Replay story (hub/run_story.py) to a run reply; the web theater and the app render it."""
+    try:
+        from run_story import build_story
+        reply = json.loads(out)
+        if reply.get("ok") is False or not isinstance(reply.get("run"), dict):
+            return out
+        reply["story"] = build_story(reply["run"], reply.get("graph"), live=bool(reply.get("live")),
+                                     now_ms=round(time.time() * 1000))
+        return json.dumps(reply, ensure_ascii=False).encode()
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        print(f"Replay story failed ({type(error).__name__}: {error})", flush=True)
+        return out
+
+
 def lab_action_reply(raw, timeout=40):
     # SQL_ASCII accepts UTF-8 bytes but rejects non-ASCII JSON escape sequences in jsonb.
     payload = json.dumps(json.loads(raw), ensure_ascii=False)
@@ -4025,7 +4040,7 @@ class Handler(SimpleHTTPRequestHandler):
                 args = {"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]}
                 if not DB_DSN:
                     return self.send_json(503, b'{"ok":false,"error":"Execution history unavailable"}')
-                return self.send_json(200, lab_action_reply(json.dumps({"action": "run", **args}).encode()))
+                return self.send_json(200, with_story(lab_action_reply(json.dumps({"action": "run", **args}).encode())))
             if u.path == "/wazuh/api/stats":
                 return self.send_json(200, cached("wazuh", fresh, wazuh_stats_reply))
         except urllib.error.HTTPError as e:
@@ -4457,6 +4472,8 @@ class Handler(SimpleHTTPRequestHandler):
                 invalidate(self.path, a)
                 return self.send_json(200, json.dumps(scout).encode())
             out = routes[self.path](raw)
+            if self.path == "/api/lab/action" and a == "run":
+                out = with_story(out)
         except urllib.error.HTTPError as e:
             body = http_error(e)
             report_error("server", f"{self.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})

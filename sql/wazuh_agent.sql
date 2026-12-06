@@ -659,22 +659,7 @@ END $$;
 -- plpgsql: lab_activity comes from sql/lab_agent.sql, applied after this file
 CREATE OR REPLACE FUNCTION wazuh_native_trace(e bigint, step jsonb, model boolean) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
-  UPDATE lab_activity SET
-      path = path || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('n', step->>'n', 's', step->>'s',
-        'type', step->>'type', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int, 'tool', step->>'tool'))),
-      tools = CASE WHEN step ? 'tool' THEN tools || jsonb_build_array(jsonb_build_object('tool', step->>'tool',
-        'input', step->'input', 'output', lab_left(step->>'output', 4000), 'ok', step->>'s' = 'success')) ELSE tools END,
-      agent_ran = true, llm_calls = llm_calls + model::int,
-      models = CASE WHEN model THEN coalesce(models, '[]') || jsonb_build_array(jsonb_build_object('node', step->>'n',
-        'model', step->>'model', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int,
-        'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int)) ELSE models END,
-      model_ms = model_ms + CASE WHEN model THEN coalesce((step->>'ms')::int, 0) ELSE 0 END,
-      fallback = fallback OR coalesce((step->>'fallback')::boolean, false),
-      tool_count = tool_count + (step ? 'tool')::int,
-      tool_errors = tool_errors + (step ? 'tool' AND step->>'s' = 'error')::int,
-      tokens_in = tokens_in + coalesce((step->>'tokens_in')::int, 0),
-      tokens_out = tokens_out + coalesce((step->>'tokens_out')::int, 0)
-   WHERE slug = 'wazuh' AND exec_id = e;
+  PERFORM lab_native_trace('wazuh', e, step, model);
 END $$;
 
 CREATE OR REPLACE FUNCTION wazuh_native_action(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
@@ -697,7 +682,7 @@ BEGIN
     step := a->'step';
     IF coalesce(step->>'n', '') NOT IN ('Build prompt', 'CVE research', 'Analyze alert', 'Check host', 'Search web',
                                         'Read Syndex data', 'Queue repair proposal')
-       OR coalesce(step->>'s', '') NOT IN ('success', 'error') THEN
+       OR coalesce(step->>'s', '') NOT IN ('running', 'success', 'error') THEN
       RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
     END IF;
     PERFORM wazuh_native_trace(e, step, step->>'n' = 'Analyze alert');
@@ -823,7 +808,7 @@ BEGIN
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_wazuh_step' THEN
     IF coalesce(a->'step'->>'n', '') NOT IN ('Build check prompt', 'Investigate', 'Check host')
-       OR coalesce(a->'step'->>'s', '') NOT IN ('success', 'error') THEN
+       OR coalesce(a->'step'->>'s', '') NOT IN ('running', 'success', 'error') THEN
       RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
     END IF;
     PERFORM wazuh_native_trace(e, a->'step', a->'step'->>'n' = 'Investigate');

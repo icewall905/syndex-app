@@ -50,22 +50,10 @@ BEGIN
     step := a->'step';
     IF coalesce(step->>'n','') NOT IN ('Answer question','Read Syndex data','Queue repair proposal','Check host')
        OR (step->>'n' IN ('Queue repair proposal','Check host') AND run.trigger IS DISTINCT FROM 'Assistant chat with approvals')
-       OR coalesce(step->>'s','') NOT IN ('success','error') THEN
+       OR coalesce(step->>'s','') NOT IN ('running','success','error') THEN
       RETURN jsonb_build_object('ok',false,'error','Invalid Assistant step');
     END IF;
-    UPDATE lab_activity SET path=path || jsonb_build_array(jsonb_build_object(
-      'n',step->>'n','s',step->>'s','type',step->>'type','t',(step->>'t')::bigint,'ms',(step->>'ms')::int,
-      'tool',step->>'tool')),
-      agent_ran=true, llm_calls=llm_calls + (step->>'n'='Answer question')::int,
-      models=CASE WHEN step->>'n'='Answer question' THEN coalesce(models,'[]') || jsonb_build_array(
-        jsonb_build_object('node',step->>'n','model',step->>'model','t',(step->>'t')::bigint,'ms',(step->>'ms')::int,
-          'in',(step->>'tokens_in')::int,'out',(step->>'tokens_out')::int)) ELSE models END,
-      model_ms=model_ms+CASE WHEN step->>'n'='Answer question' THEN coalesce((step->>'ms')::int,0) ELSE 0 END,
-      tool_count=tool_count + (step->>'n' <> 'Answer question')::int,
-      tool_errors=tool_errors + (step->>'n' <> 'Answer question' AND step->>'s'='error')::int,
-      tokens_in=tokens_in+coalesce((step->>'tokens_in')::int,0),
-      tokens_out=tokens_out+coalesce((step->>'tokens_out')::int,0)
-      WHERE slug='assistant' AND exec_id=e;
+    PERFORM lab_native_trace('assistant', e, step, step->>'n'='Answer question');
     RETURN '{"ok":true}';
   ELSIF act NOT IN ('native_assistant_finish','native_cancel') THEN
     RETURN jsonb_build_object('ok',false,'error','Unsupported Assistant action');

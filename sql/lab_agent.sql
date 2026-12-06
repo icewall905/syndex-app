@@ -1215,8 +1215,8 @@ BEGIN
         AND d.report ? 'repair_request' AND coalesce(d.started_at, d.created_at) > now() - interval '90 minutes'
       ORDER BY d.started_at, d.id LIMIT 1
     ), '{}');
-  ELSIF act IN ('native_dispatch_check', 'native_dispatch_context', 'native_dispatch_finish', 'native_dispatch_propose',
-                'native_dispatch_reconcile')
+  ELSIF act IN ('native_dispatch_check', 'native_dispatch_step', 'native_dispatch_context', 'native_dispatch_finish',
+                'native_dispatch_propose', 'native_dispatch_reconcile')
       OR (act = 'native_cancel' AND s = 'dispatcher') THEN
     RETURN lab_dispatch_native_action(act, e, a);
   ELSIF act = 'native_cancel' AND s = 'scout' THEN
@@ -1271,7 +1271,13 @@ BEGIN
     SELECT * INTO r FROM lab_activity WHERE slug = s AND exec_id = e;
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
     RETURN jsonb_build_object('ok', true, 'live', r.status = 'running', 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
-      'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models, 'trace', r.native_trace),
+      'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models, 'trace', r.native_trace,
+      -- Replay labels hosts by their CMDB name
+      'hosts', (SELECT jsonb_object_agg(x.h, ent.details->>'name') FROM (
+          SELECT DISTINCT h FROM (SELECT t->'input'->>'host' FROM jsonb_array_elements(r.tools) t
+                                  UNION SELECT p->'in'->>'host' FROM jsonb_array_elements(coalesce(r.path, '[]')) p) y(h)
+          WHERE h IS NOT NULL) x
+        JOIN lab_cmdb_entity ent ON ent.entity = 'server:' || x.h WHERE ent.details->>'name' <> '')),
       'graph', CASE WHEN r.runtime = 'native' THEN coalesce(r.native_graph, lab_native_graph(s))
                     ELSE (SELECT meta->'graph' FROM lab_agent WHERE slug = s) END,
       'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
@@ -1606,6 +1612,13 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Dispatcher run is no longer active'); END IF;
   retry_waiting := coalesce(d.report ? 'retry_started_at' AND NOT d.report ? 'retry_repair_request', false);
   IF act = 'native_dispatch_check' THEN
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_dispatch_step' THEN   -- Replay: model turns and read-only tool calls of the investigation
+    IF d.evidence_ready_at IS NULL OR coalesce(a->'step'->>'n', '') NOT IN ('Investigate', 'Read Syndex data', 'Check host')
+       OR coalesce(a->'step'->>'s', '') NOT IN ('running', 'success', 'error') THEN
+      RETURN '{"ok":false,"error":"Invalid Dispatcher step"}'::jsonb;
+    END IF;
+    PERFORM lab_native_trace('dispatcher', e, a->'step', a->'step'->>'n' = 'Investigate');
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_dispatch_context' THEN
     IF d.evidence_ready_at IS NOT NULL THEN

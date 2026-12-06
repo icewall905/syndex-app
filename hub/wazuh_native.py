@@ -23,7 +23,7 @@ import re
 import time
 import urllib.parse
 
-from native_agents import trace_text
+from native_agents import model_turn, trace_text
 
 CVE_ID = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 HTTPS = re.compile(r"^https://[a-z0-9.-]+\.[a-z]{2,}(?:[/?#][^\s<>]*)?$", re.I)
@@ -385,22 +385,21 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
     conversation = [{"role": "system", "content": prompt["system"]}, {"role": "user", "content": prompt["user"]}]
     calls_used, searches, search_down = 0, 0, False
     for turn in range(MAX_TURNS):
-        step()
         offer = turn < MAX_TURNS - 1 and calls_used < MAX_TOOL_CALLS
         started, at = time.monotonic(), round(time.time() * 1000)
+        step({"n": model_step, "type": "lmChatOpenAi", "t": at, "s": "running"})   # Live shows the model working
         completion = complete(conversation, tools if offer else None)
         message = completion["choices"][0]["message"]
         usage = completion.get("usage") if isinstance(completion.get("usage"), dict) else {}
         step({"n": model_step, "type": "lmChatOpenAi", "t": at, "s": "success",
               "ms": round((time.monotonic() - started) * 1000), "model": completion.get("_syndex_model"),
-              **{k: v for k, v in (("tokens_in", usage.get("prompt_tokens")), ("tokens_out", usage.get("completion_tokens")))
+              **model_turn(message), **{k: v for k, v in (("tokens_in", usage.get("prompt_tokens")), ("tokens_out", usage.get("completion_tokens")))
                  if type(v) is int and 0 <= v <= 10_000_000}})
         calls = message.get("tool_calls") or []
         if not calls:
             return message.get("content") or "", None
         conversation.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
         for call in calls:
-            step()
             calls_used += 1
             fn = call.get("function") or {}
             name, started, at, ok = fn.get("name"), time.monotonic(), round(time.time() * 1000), False
@@ -409,6 +408,11 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                 args = args if isinstance(args, dict) else {}
             except ValueError:
                 args = {}
+            label = {"ssh_check": ("Check host", "ssh"), "web_search": ("Search web", "httpRequest")}.get(
+                name, ("Read Syndex data", "postgres"))
+            inputs = {k: trace_text(v, 2000) for k, v in args.items() if isinstance(v, str)}
+            step({"n": label[0], "type": label[1], "t": at, "s": "running", "tool": str(name or "unknown")[:60],
+                  "input": inputs})   # Live shows the command while it runs
             if calls_used > MAX_TOOL_CALLS:
                 output = budget
             elif name == "ssh_check" and isinstance(args.get("host"), str) and isinstance(args.get("command"), str):
@@ -440,11 +444,9 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
             else:
                 output = "Unknown tool or invalid arguments."
             output = trace_text(output, 12_000)
-            label = {"ssh_check": ("Check host", "ssh"), "web_search": ("Search web", "httpRequest")}.get(
-                name, ("Read Syndex data", "postgres"))
             step({"n": label[0], "type": label[1], "t": at, "ms": round((time.monotonic() - started) * 1000),
                   "s": "success" if ok else "error", "tool": str(name or "unknown")[:60],
-                  "input": {k: trace_text(v, 2000) for k, v in args.items() if isinstance(v, str)}, "output": output})
+                  "input": inputs, "output": output})
             conversation.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
     return "", "the analyst used its whole turn budget without an answer"
 
@@ -540,6 +542,7 @@ def run_wazuh_analysis(action, complete, ssh, fetch, read, *, owner, lab="", sea
             if not cached and (prompt["mitigation_applied"] or prompt["cve_severity"] not in ("low", "medium")):
                 stage = "CVE research"
                 at, started = round(time.time() * 1000), time.monotonic()
+                step({"n": "CVE research", "type": "httpRequest", "t": at, "s": "running", "input": {"cve": prompt["cve"]}})
                 requests = cve_lookups(prompt["cve"], prompt["mitigation_applied"], search_url)
                 entries = cve_research(prompt["cve"], requests, [fetch(r["url"]) for r in requests])
                 action({**run, "action": "native_wazuh_cve_save", "cve": prompt["cve"],
@@ -564,6 +567,8 @@ def run_wazuh_analysis(action, complete, ssh, fetch, read, *, owner, lab="", sea
 
         def recorded(name, label, kind, call, args):
             at, started = round(time.time() * 1000), time.monotonic()
+            step({"n": label, "type": kind, "t": at, "s": "running", "tool": name,
+                  "input": {k: v for k, v in args.items() if isinstance(v, str)}})
             out = call()
             ok = out.get("ok") is True if isinstance(out, dict) else not str(out).startswith(("BLOCKED:", "SSH tool error"))
             step({"n": label, "type": kind, "t": at, "ms": round((time.monotonic() - started) * 1000),
@@ -671,7 +676,7 @@ def shadow_analysis(item, complete, ssh, fetch, read, *, owner, lab="", search_u
             return {"ok": True, "claimed": True, "id": "shadow", "payload": item["payload"]}
         if act == "native_wazuh_cve_context":
             return {"ok": True, "context": item.get("cve_context") or {}}
-        if act == "native_wazuh_step":
+        if act == "native_wazuh_step" and body["step"].get("s") != "running":
             steps.append(body["step"])
         if act == "native_wazuh_finish":
             finish.update(body)

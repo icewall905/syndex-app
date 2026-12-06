@@ -91,6 +91,15 @@ class Api(private val prefs: Prefs) {
         return RunDetail.parse(result.getJSONObject("run")) to result.optBoolean("live")
     }
 
+    /** A run with its Replay story (hub/run_story.py). [live] reads /api/lab/live; the reply says whether it still runs. */
+    suspend fun runStory(slug: String, id: String, live: Boolean): RunWithStory {
+        val result = if (live) call("/api/lab/live?slug=${enc(slug)}&id=${enc(id)}")
+            else call("/api/lab/action", JSONObject().put("action", "run").put("slug", slug).put("id", id))
+        if (result.has("error") && !result.has("run")) throw ApiException(200, result.optString("error"))
+        return RunWithStory(RunDetail.parse(result.getJSONObject("run")), result.optJSONObject("story")?.let { Story.parse(it) },
+            result.optBoolean("live"))
+    }
+
     /** POST /api/lab/action: approvals, ack, dispatch, mute. */
     suspend fun act(vararg kv: Pair<String, Any?>): JSONObject = call("/api/lab/action", obj(*kv))
 

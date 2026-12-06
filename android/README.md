@@ -29,7 +29,7 @@ colours picks its own contrast (`onColor`, unit-tested across all palettes).
 | **Metrics** | Resource charts per probe host (`/api/metrics`): metric and 1 h / 24 h / 7 d choice, smooth line charts with axes; drag to read a value. |
 | **Map** | The CMDB topology (`topology`) as a zoomable graph: nodes by type with a health ring, unverified links dashed; tap opens the CI, long-press refocuses. |
 | **Settings** | Appearance (16 palettes, light / dark / system), notifications, hub sections as on the web, **ntfy** (server, topic, token, send test; admins), including **Wiki agent** and **AI models** (primary / fallback per role, concurrency: at once, low priority, wait; Test; per-model **At once** = endpoint cap across every role and model on one host:port, running now; gateway usage per role and model). |
-| **Run** | Trigger, the agent's answer (markdown), each tool call as a terminal step with its output, error + Acknowledge, tool calls as a timeline, link to the web Replay Theater. |
+| **Run** | Native Replay/Live theater from the hub's run story: phase strip, a stage map of who the agent is talking to (model, hosts, web, Syndex), a caption of the current step, play/pause/step controls, a timeline per actor and a card per step (the model's reasoning, commands with output, searches). Running runs poll live. Error + Acknowledge, link to the web theater. |
 
 ## Notifications
 

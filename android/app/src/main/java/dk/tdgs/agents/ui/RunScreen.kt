@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,11 +37,14 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -58,7 +62,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import dk.tdgs.agents.data.RunDetail
+import dk.tdgs.agents.data.RunWithStory
+import dk.tdgs.agents.data.stepDelay
+import dk.tdgs.agents.data.stepTime
 import dk.tdgs.agents.data.ToolCall
 import dk.tdgs.agents.data.agentOutput
 import dk.tdgs.agents.data.dur
@@ -74,24 +80,34 @@ import java.util.Date
 @Composable
 fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier, followLive: Boolean = false) {
     val ov by vm.overview.collectAsStateWithLifecycle()
-    var run by remember { mutableStateOf<RunDetail?>(null) }
+    var data by remember(slug, id) { mutableStateOf<RunWithStory?>(null) }
     var err by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
     var acked by remember { mutableStateOf(false) }
     var live by remember(slug, id, followLive) { mutableStateOf(followLive) }
+    // theater state: current step, how far a replay has revealed, playback, and the hub clock for running steps
+    var cur by remember(slug, id) { mutableIntStateOf(-1) }
+    var revealed by remember(slug, id) { mutableIntStateOf(0) }
+    var playing by remember(slug, id) { mutableStateOf(false) }
+    var speed by rememberSaveable { mutableFloatStateOf(1f) }
+    var stage by rememberSaveable { mutableStateOf(true) }
+    var skew by remember { mutableLongStateOf(0L) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val listState = rememberLazyListState()
     val ctx = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(slug, id, tick, followLive) {
         loading = true
         try {
-            if (live) {
-                val (detail, inProgress) = vm.api.liveRun(slug, id)
-                run = detail
-                live = inProgress
-            } else {
-                run = vm.api.run(slug, id)
-            }
+            val r = vm.api.runStory(slug, id, live)
+            val story = r.story
+            val follow = story != null && (cur < 0 || cur >= (data?.story?.steps?.lastIndex ?: 0))
+            data = r
+            if (r.live) live = true else if (live) live = false
+            story?.now?.let { skew = System.currentTimeMillis() - it }
+            now = System.currentTimeMillis() - skew
+            if (story != null && (cur < 0 || (live || r.live) && follow && !playing)) cur = if (r.live || followLive) story.steps.lastIndex else 0
             err = null
         } catch (e: CancellationException) {
             throw e
@@ -100,72 +116,118 @@ fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier, followLiv
         }
         loading = false
     }
-    val running = if (followLive) live else ov?.agent(slug)?.running?.any { it.id == id } == true
+    val story = data?.story
+    val running = data?.live == true || (if (followLive) live else ov?.agent(slug)?.running?.any { it.id == id } == true)
     LaunchedEffect(lifecycle, running, loading, tick) {
         if (running && !loading) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            delay(8_000)
+            delay(if (story != null) 3_000 else 8_000)
             tick++
         }
     }
+    // a running step counts its seconds between polls
+    LaunchedEffect(lifecycle, running) {
+        if (running) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) { now = System.currentTimeMillis() - skew; delay(500) }
+        }
+    }
+    LaunchedEffect(playing, cur, speed, story) {
+        val s = story?.steps?.getOrNull(cur) ?: return@LaunchedEffect
+        if (!playing) return@LaunchedEffect
+        delay((stepDelay(s) / speed).toLong())
+        if (cur < story.steps.lastIndex) cur++ else playing = false
+    }
+    val showLive = running && story != null
+    LaunchedEffect(cur) {
+        if (cur < 0 || story == null) return@LaunchedEffect
+        if (!showLive) revealed = maxOf(revealed, cur)
+        listState.animateScrollToItem(1 + cur)
+    }
+    val seek = { i: Int -> playing = false; if (story != null) cur = i.coerceIn(0, story.steps.lastIndex) }
 
     val agents = ov?.agents ?: emptyList()
     val h = LocalHub.current
-    val d = run
-    RefreshList(modifier, refreshing = loading, onRefresh = { tick++ }, empty = d == null && err == null,
-        error = err?.let { if (d != null) "Could not refresh - showing the last data. $it" else it }) {
-        if (d == null) return@RefreshList
-        val r = d.run
-        item(key = "head") {
-            SyndexCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AgentBadge(slug, agents); Spacer(Modifier.weight(1f)); StatusDot(if (running) "running" else r.status)
-                }
-                r.at?.let {
-                    Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)),
-                        style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
-                }
-                FlowRow(Modifier.padding(top = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    Fact(Icons.Outlined.Schedule, dur(r.secs))
-                    Fact(Icons.Outlined.Build, "${r.toolCount} tool calls")
-                    Fact(Icons.Outlined.SmartToy, "${d.llmCalls} model calls")
-                    if (d.tokensIn + d.tokensOut > 0) Fact(Icons.Outlined.Token, "${num(d.tokensIn)} in / ${num(d.tokensOut)} out")
-                    if (r.fallback) Fact(Icons.Outlined.Bolt, "fallback model", h.warn)
-                }
-            }
+    val d = data?.detail
+    Column(modifier) {
+        if (story != null && cur >= 0) Column(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+            TheaterPhases(story, cur)
+            if (stage) TheaterStage(story, cur, now, h.series(ov?.agent(slug)?.color ?: "--s1"), height = 180.dp)
+            TheaterCaption(story, cur)
+            TheaterControls(playing, speed, cur, story.steps.size, stage, onSeek = seek,
+                onPlay = { if (playing) playing = false else { if (cur >= story.steps.lastIndex) { revealed = 0; cur = 0 }; playing = true } },
+                onSpeed = { speed = when (speed) { 0.5f -> 1f; 1f -> 2f; 2f -> 4f; 4f -> 8f; else -> 0.5f } },
+                onStage = { stage = !stage })
+            TheaterTimeline(story, cur, now, onSeek = seek)
         }
-        if (r.trigger != null) item(key = "trigger") { SyndexCard { Overline("Trigger"); Markdown(r.trigger, Modifier.padding(top = Space.s)) } }
-        if (r.error != null) item(key = "error") {
-            SyndexCard(accent = MaterialTheme.colorScheme.error) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
-                    Spacer(Modifier.width(Space.m))
-                    Column(Modifier.weight(1f)) {
-                        Overline("Run failed", color = MaterialTheme.colorScheme.error)
-                        Text("in ${r.errorNode ?: "an unknown node"}", style = MaterialTheme.typography.titleSmall)
+        RefreshList(Modifier.weight(1f), refreshing = loading, onRefresh = { tick++ }, empty = d == null && err == null, state = listState,
+            error = err?.let { if (d != null) "Could not refresh - showing the last data. $it" else it }) {
+            if (d == null) return@RefreshList
+            val r = d.run
+            item(key = "head") {
+                SyndexCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AgentBadge(slug, agents); Spacer(Modifier.weight(1f)); StatusDot(if (running) "running" else r.status)
+                    }
+                    r.at?.let {
+                        Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)),
+                            style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
+                    }
+                    val totals = story?.totals(story.steps.lastIndex, now)
+                    FlowRow(Modifier.padding(top = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        Fact(Icons.Outlined.Schedule, totals?.let { stepTime(it.elapsedMs) } ?: dur(r.secs))
+                        Fact(Icons.Outlined.Build, "${r.toolCount} tool calls")
+                        Fact(Icons.Outlined.SmartToy, "${d.llmCalls} model calls" + (totals?.takeIf { it.elapsedMs > 0 && it.modelMs > 0 }
+                            ?.let { " · ${minOf(100, it.modelMs * 100 / it.elapsedMs)}% of the time" } ?: ""))
+                        if (d.tokensIn + d.tokensOut > 0) Fact(Icons.Outlined.Token, "${num(d.tokensIn)} in / ${num(d.tokensOut)} out")
+                        if (r.fallback) Fact(Icons.Outlined.Bolt, "fallback model", h.warn)
                     }
                 }
-                Terminal(buildAnnotatedString { withStyle(SpanStyle(color = h.crit)) { append(r.error) } }, Modifier.padding(top = Space.m))
-                if (!r.ack && !acked) FilledTonalButton(onClick = {
-                    acked = true
-                    vm.act({ "Acknowledged" }, undo = { arrayOf("action" to "unack", "slug" to slug, "id" to id) }, onFail = { acked = false },
-                        body = arrayOf("action" to "ack", "slug" to slug, "id" to id))
-                }, modifier = Modifier.padding(top = Space.m)) { Text("Acknowledge") }
             }
-        }
-        val out = agentOutput(r.output)
-        if (out.isNotBlank()) item(key = "answer") {
-            SyndexCard(accent = h.series(ov?.agent(slug)?.color ?: "--s1")) { Overline("Agent's answer"); Markdown(out, Modifier.padding(top = Space.s)) }
-        }
-        if (d.tools.isNotEmpty()) {
-            item(key = "tt") { SectionHeader("Tool calls", "Every tool call the agent made, in order, with what came back") }
-            val t0 = r.at ?: d.tools.firstOrNull()?.at
-            itemsIndexed(d.tools, key = { i, _ -> "step$i" }) { i, t -> Step(i, t, t0, last = i == d.tools.lastIndex) }
-        }
-        item(key = "links") {
-            OutlinedButton(onClick = {
-                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${vm.prefs.baseUrl}/history.html#replay=${Uri.encode(slug)}:$id")))
-            }, modifier = Modifier.padding(top = Space.s)) {
-                Icon(Icons.Outlined.OpenInBrowser, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Replay Theater (web)")
+            if (story != null) {
+                val upto = if (showLive) story.steps.lastIndex else maxOf(revealed, cur)
+                itemsIndexed(story.steps.take(upto + 1), key = { i, _ -> "story$i" }) { i, s ->
+                    StoryCard(story, s, current = i == cur, now = now, onClick = { seek(i) })
+                }
+                if (showLive && story.steps.lastOrNull()?.running != true) item(key = "waiting") { WaitingCard() }
+                if (!showLive && upto < story.steps.lastIndex) item(key = "more") {
+                    TextButton(onClick = { playing = false; revealed = story.steps.lastIndex }) { Text("Show all ${story.steps.size} steps") }
+                }
+            } else {
+                if (r.trigger != null) item(key = "trigger") { SyndexCard { Overline("Trigger"); Markdown(r.trigger, Modifier.padding(top = Space.s)) } }
+                val out = agentOutput(r.output)
+                if (out.isNotBlank()) item(key = "answer") {
+                    SyndexCard(accent = h.series(ov?.agent(slug)?.color ?: "--s1")) { Overline("Agent's answer"); Markdown(out, Modifier.padding(top = Space.s)) }
+                }
+                if (d.tools.isNotEmpty()) {
+                    item(key = "tt") { SectionHeader("Tool calls", "Every tool call the agent made, in order, with what came back") }
+                    val t0 = r.at ?: d.tools.firstOrNull()?.at
+                    itemsIndexed(d.tools, key = { i, _ -> "step$i" }) { i, t -> Step(i, t, t0, last = i == d.tools.lastIndex) }
+                }
+            }
+            if (r.error != null && !r.ack && !acked) item(key = "error") {
+                SyndexCard(accent = MaterialTheme.colorScheme.error) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(Space.m))
+                        Column(Modifier.weight(1f)) {
+                            Overline("Run failed", color = MaterialTheme.colorScheme.error)
+                            Text("in ${r.errorNode ?: "an unknown step"}", style = MaterialTheme.typography.titleSmall)
+                        }
+                    }
+                    if (story == null) Terminal(buildAnnotatedString { withStyle(SpanStyle(color = h.crit)) { append(r.error) } }, Modifier.padding(top = Space.m))
+                    FilledTonalButton(onClick = {
+                        acked = true
+                        vm.act({ "Acknowledged" }, undo = { arrayOf("action" to "unack", "slug" to slug, "id" to id) }, onFail = { acked = false },
+                            body = arrayOf("action" to "ack", "slug" to slug, "id" to id))
+                    }, modifier = Modifier.padding(top = Space.m)) { Text("Acknowledge") }
+                }
+            }
+            item(key = "links") {
+                OutlinedButton(onClick = {
+                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${vm.prefs.baseUrl}/history.html#${if (running) "live" else "replay"}=${Uri.encode(slug)}:$id")))
+                }, modifier = Modifier.padding(top = Space.s)) {
+                    Icon(Icons.Outlined.OpenInBrowser, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Open in the web theater")
+                }
             }
         }
     }

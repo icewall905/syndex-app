@@ -188,7 +188,7 @@ def run_matrix_turn(action, client, complete, view, *, web_search=False):
                 steps = []
 
                 def record_step(entry=None):
-                    if entry and entry.get("tool") in MATRIX_WRITE_TOOLS:
+                    if entry and entry.get("s") != "running" and entry.get("tool") in MATRIX_WRITE_TOOLS:
                         steps.append({key: entry[key] for key in ("n", "type", "t", "ms", "s")})
 
                 reply = matrix_reply(job, complete, lambda name, value: view(fields, name, value), record_step,

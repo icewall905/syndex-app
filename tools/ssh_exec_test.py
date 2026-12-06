@@ -386,7 +386,7 @@ def dispatch_action(body):
     dispatch_actions.append(body["action"])
     return {"native_dispatch_claim": {"kind": "dispatch", "exec_id": scout_id},
             "native_dispatch_context": {"ok": True, "evidence": dispatch_context},
-            "native_dispatch_check": {"ok": True}}[body["action"]]
+            "native_dispatch_check": {"ok": True}, "native_dispatch_step": {"ok": True}}[body["action"]]
 
 
 with patch.object(server, "local_agent_completion", return_value={

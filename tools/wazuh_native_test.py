@@ -20,6 +20,7 @@ PAYLOAD = {"group_id": 7, "agent": "192.0.2.20", "rule_id": "23505", "level": 13
 class Lab:
     def __init__(self, payload=PAYLOAD, context=None):
         self.payload, self.context, self.calls, self.steps, self.finish = payload, context or {}, [], [], None
+        self.running = []
 
     def action(self, body):
         self.calls.append(body)
@@ -30,7 +31,10 @@ class Lab:
             payload, self.payload = self.payload, None
             return {"ok": True, "claimed": True, "id": "8000000000000001", "payload": payload}
         if act == "native_wazuh_step":
-            self.steps.append(body["step"])
+            if body["step"]["s"] == "running":   # SQL keeps a running entry only until the step finishes
+                self.running.append(body["step"])
+            else:
+                self.steps.append(body["step"])
         if act == "native_wazuh_cve_context":
             return {"ok": True, "context": self.context}
         if act == "native_wazuh_finish":
@@ -108,6 +112,10 @@ assert complete.seen[-1][1] is not None
 assert [s["n"] for s in lab.steps] == ["Build prompt", "CVE research", "Analyze alert", "Check host", "Analyze alert",
                                        "Search web", "Analyze alert", "Read Syndex data", "Analyze alert"], lab.steps
 assert lab.steps[3]["tool"] == "ssh_check" and lab.steps[2]["tokens_in"] == 100
+assert lab.steps[2]["calls"] == ["ssh_check"]   # Replay: the tool the model chose
+# Live: every step was announced as running before it started, the command included
+assert [s["n"] for s in lab.running] == [s["n"] for s in lab.steps[1:]], lab.running
+assert lab.running[2]["input"] == {"host": "192.0.2.20", "command": "dpkg -l openssl"}
 
 # 2. Cached full research: no fetch; a broken answer becomes an error verdict, still stored.
 fetched.clear()
@@ -195,6 +203,7 @@ assert w.run_wazuh_analysis(Lab(payload=None).action, model(), ssh, fetch, read,
 class Check:
     def __init__(self, payload, stop=False):
         self.payload, self.stop, self.steps, self.answer = payload, stop, [], None
+        self.running = []
 
     def action(self, body):
         act = body["action"]
@@ -206,7 +215,10 @@ class Check:
         if self.stop:
             return {"ok": False, "error": "Native Wazuh check is no longer active"}
         if act == "native_wazuh_step":
-            self.steps.append(body["step"])
+            if body["step"]["s"] == "running":   # SQL keeps a running entry only until the step finishes
+                self.running.append(body["step"])
+            else:
+                self.steps.append(body["step"])
         if act == "native_wazuh_answer":
             self.answer = body
             return {"ok": True, "status": "error" if body["failed"] else "success"}

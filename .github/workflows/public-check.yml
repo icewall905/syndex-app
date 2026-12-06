@@ -19,6 +19,8 @@ jobs:
       - run: node archive/n8n/run_cancel_test.js
       - run: python3 tools/lab_worker_endpoint_test.py
       - run: python3 tools/matrix_native_test.py
+      - run: python3 tools/run_story_test.py
+      - run: python3 tools/wazuh_native_test.py
       - run: python3 tools/ssh_guard_test.py
       - run: python3 tools/guard_shadow.py
       - run: python3 tools/ssh_gate.py --selftest

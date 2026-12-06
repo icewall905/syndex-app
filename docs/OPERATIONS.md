@@ -409,6 +409,17 @@ The hub starts native workers when their feature flags and database ownership ar
 the queues, schedules, claims and Replay. Archived n8n source in `archive/n8n/` remains available for
 comparison tests. See [the exit plan](N8N_EXIT_PLAN.md) for the cutover history.
 
+### Replay story
+
+Native workers write each step to `lab_activity.path` twice: once as `running` with its input (the command, query or
+page) before it starts, and again when it finishes. `lab_native_trace()` replaces the running entry with the finished
+one (`lab_path_put`) and stores the model's reasoning (`models[].text`) and the tools it chose (`models[].calls`).
+`hub/run_story.py` turns a run (native or archived n8n) into a story: plain-language steps (start, think, command,
+search, read, write, propose, store, deliver, answer), the actors they talk to (model, hosts by CMDB name, web, Syndex),
+the workflow phases and typical step durations. `/api/lab/live` and the `run` action return it as `story`. The web
+Replay theater (`hub/static/replay.js`) shows it as a stage, a step feed and a per-actor timeline; the Android Run
+screen draws the same story natively. Test with `tools/run_story_test.py` and `tools/replay_trace_selftest.sql`.
+
 ## Working
 
 Use `tools/preview.py` with `SYNDEX_DB_DSN` and matching token files from an isolated test database. For read-only

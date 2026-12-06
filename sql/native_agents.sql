@@ -1,13 +1,62 @@
 -- Native IDs are exactly representable in JavaScript and separate from imported workflow IDs.
 CREATE SEQUENCE IF NOT EXISTS lab_native_run_seq MINVALUE 8000000000000000 MAXVALUE 9007199254740991;
 
+-- Replay steps. A native agent writes a step as running before it starts it and again when it ends. The finished
+-- entry replaces the trailing running entry of the same node, so Live shows the work in progress.
+CREATE OR REPLACE FUNCTION lab_path_put(path jsonb, step jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN path->-1->>'s' = 'running' AND path->-1->>'n' = step->>'n'
+    THEN jsonb_set(path, '{-1}', step) ELSE coalesce(path, '[]'::jsonb) || jsonb_build_array(step) END
+$$;
+
+-- Tool arguments of a running step (what the agent is doing right now), clipped.
+CREATE OR REPLACE FUNCTION lab_step_input(i jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN jsonb_typeof(i) = 'object' THEN
+    (SELECT jsonb_object_agg(k, lab_left(v, 600)) FROM jsonb_each_text(i) AS x(k, v)) END
+$$;
+
+-- Record one native step. Running steps only change the path; finished steps also count model and tool calls.
+-- A model step can carry the model's reasoning (text) and the tools it chose (calls).
+CREATE OR REPLACE FUNCTION lab_native_trace(sl text, e bigint, step jsonb, model boolean) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE entry jsonb := jsonb_strip_nulls(jsonb_build_object('n', step->>'n', 's', step->>'s',
+          'type', step->>'type', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int, 'tool', lab_left(step->>'tool', 60),
+          'cached', lab_left(step->>'cached', 40)));
+BEGIN
+  IF step->>'s' = 'running' THEN
+    UPDATE lab_activity SET path = lab_path_put(path, entry || jsonb_strip_nulls(jsonb_build_object(
+        'in', lab_step_input(step->'input'))))
+      WHERE slug = sl AND exec_id = e;
+    RETURN;
+  END IF;
+  UPDATE lab_activity SET
+      path = lab_path_put(path, entry),
+      tools = CASE WHEN step ? 'tool' THEN tools || jsonb_build_array(jsonb_build_object('tool', step->>'tool',
+        'input', step->'input', 'output', lab_left(step->>'output', 4000), 'ok', step->>'s' = 'success',
+        'at', (step->>'t')::bigint, 'ms', (step->>'ms')::int)) ELSE tools END,
+      agent_ran = true, llm_calls = llm_calls + model::int,
+      models = CASE WHEN model THEN coalesce(models, '[]') || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+        'node', step->>'n', 'model', step->>'model', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int,
+        'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int, 'text', lab_left(step->>'text', 2000),
+        'calls', CASE WHEN jsonb_typeof(step->'calls') = 'array' THEN step->'calls' END))) ELSE models END,
+      model_ms = model_ms + CASE WHEN model THEN coalesce((step->>'ms')::int, 0) ELSE 0 END,
+      fallback = fallback OR coalesce((step->>'fallback')::boolean, false),
+      tool_count = tool_count + (step ? 'tool')::int,
+      tool_errors = tool_errors + (step ? 'tool' AND step->>'s' = 'error')::int,
+      tokens_in = tokens_in + coalesce((step->>'tokens_in')::int, 0),
+      tokens_out = tokens_out + coalesce((step->>'tokens_out')::int, 0)
+   WHERE slug = sl AND exec_id = e;
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE WHEN s = 'dispatcher' THEN '{
     "nodes":[{"name":"Collect evidence","type":"postgres","x":0,"y":0},
              {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},
              {"name":"Await repair review","type":"postgres","x":480,"y":0},
-             {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0}],
+             {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0},
+             {"name":"Read Syndex data","type":"postgres","x":240,"y":-120},
+             {"name":"Check host","type":"ssh","x":240,"y":120}],
     "edges":[["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
+             ["Investigate","Read Syndex data","main"],["Investigate","Check host","main"],
              ["Await repair review","Investigate retry","main"],["Investigate retry","Await repair review","main"]]
   }'::jsonb WHEN s = 'matrix' THEN '{
     "nodes":[{"name":"Stage reply","type":"postgres","x":0,"y":0},

@@ -9,6 +9,7 @@ services:
     volumes:
       - ./server.py:/app/server.py:ro
       - ./native_agents.py:/app/native_agents.py:ro
+      - ./run_story.py:/app/run_story.py:ro
       - ./ssh_guard.py:/app/ssh_guard.py:ro
       - ./repair_templates.py:/app/repair_templates.py:ro
       - ./scout_nightly.py:/app/scout_nightly.py:ro
