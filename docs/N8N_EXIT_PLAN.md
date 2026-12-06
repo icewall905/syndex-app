@@ -127,7 +127,7 @@ following work remains before the exit is complete in source and in its records:
 | R1 | **Done 2026-12-06** (commit `b86873d`): the native work in the shared checkout is committed and pushed; it matches the deployed hub | — | — |
 | R2 | **Done 2026-12-06:** the autosave checkout on the worker host is a fresh clone of this repository (the old clone tracked the legacy private repository and never received the native transport), the worker files are redeployed and the service-local override is gone. Autosave, discovery and `health.py edits` reach the hub through `SYNDEX_LAB_HUB` | — | — |
 | R3 | **Done** (already live since `882ff51`): the hub and gate guards match git; the live hub refuses API-key files and flags `rm -fr` on critical paths; the gate self-test passes | — | — |
-| R4 | **Awaiting a qualifying hour.** The 11:05 CET native sweep ran on 2026-12-06. The delivery outbox was empty. The read-only check found zero eligible groups and zero suppressions. | Verify the first scheduled ntfy delivery when an hourly digest qualifies | — |
+| R4 | **Done 2026-12-06.** The 11:05 CET hourly sweep ran. A tagged test with real counts went through the normal worker after the quiet sweep. ntfy acknowledged delivery at 11:57:20 CET on the first attempt. The hourly scheduling rule passed the disposable PostgreSQL self-test. | Verified by controlled live delivery | — |
 | R5 | **Done 2026-12-06** (`ff51d43`): deployed PostgreSQL room memory and wiki/runbook tools. Matrix saved, recalled and deleted a temporary note in live runs `8000000000005766`, `8000000000005768`, `8000000000005771`. Wiki and runbook tools were checked locally. | — | — |
 | R6 | **Done 2026-12-06:** [Syndex 1.0.97](https://github.com/icewall905/syndex-app/releases/tag/android-v1.0.97) published from `b86873d`. The signing certificate matches 1.0.59 and the published asset digest matches the local signed APK. | — | — |
 | R7 | **Done in source 2026-12-06.** Removed the hub and worker n8n transports and the obsolete webhook metadata and UI. Archived the workflows and builders, updated installation and operations guides, and switched the fresh Compose setup to native agents. Production continues to use the verified native-only deployment from R5. | — | — |
@@ -467,8 +467,8 @@ stay published for their other callers.
   Matrix Qdrant and wiki write parity remain open.
 - **Wazuh digest deployed (2026-12-06):** the hub and scoped SQL support opt-in hourly ntfy counts
   and a sample test in Settings. Hub health and the dry digest claim passed with delivery off.
-  Hourly delivery was then enabled and ntfy accepted one sample digest. The first scheduled
-  notification remains unverified.
+  Hourly delivery was then enabled and ntfy accepted one sample digest. R4 was subsequently closed
+  after the normal worker published the tagged outbox entry and recorded ntfy acknowledgment.
 - **Items 11–12 published caller check:** the collector, Matrix workflow, both guards and the judge
   are still published. Matrix is the remaining published caller of the Wazuh guard. The collector
   and Matrix still call the change guard. Other published workflows call the raw jumphost SSH tool,
