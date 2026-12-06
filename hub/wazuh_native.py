@@ -655,3 +655,49 @@ def run_wazuh_check(action, complete, ssh, *, owner):
         return action({**run, "action": "native_wazuh_answer", "answer": answer, "failed": failed})
     except RunStopped:
         return {"ok": False, "status": "stopped"}
+
+
+def shadow_analysis(item, complete, ssh, fetch, read, *, owner, lab="", search_url=""):
+    """Shadow one alert group that n8n analysed: the native analysis on the saved payload with writes disabled
+    (no step rows, no CVE research save, no repair proposal, no stored verdict). Returns the comparison row."""
+    steps, finish, started = [], {}, time.monotonic()
+
+    def action(body):
+        act = body.get("action")
+        if act == "native_wazuh_claim":
+            return {"ok": True, "claimed": True, "id": "shadow", "payload": item["payload"]}
+        if act == "native_wazuh_cve_context":
+            return {"ok": True, "context": item.get("cve_context") or {}}
+        if act == "native_wazuh_step":
+            steps.append(body["step"])
+        if act == "native_wazuh_finish":
+            finish.update(body)
+        return {"ok": True}
+
+    run_wazuh_analysis(action, complete, lambda host, command, _run: ssh(host, command), fetch, read,
+                       owner=owner, lab=lab, search_url=search_url,
+                       propose=lambda _run, fields: {"ok": False, "error": "shadow: writes disabled"})
+    result = finish.get("result") if isinstance(finish.get("result"), dict) else {}
+    legacy = item.get("legacy") or {}
+    tools = [s for s in steps if s.get("tool")]
+    native = {"verdict": result.get("verdict") or "error", "severity": result.get("severity"),
+              "fp_rule": bool(result.get("false_positive_rule")), "summary": trace_text(result.get("summary") or
+                                                                                       finish.get("error") or "", 300),
+              "tool_calls": len(tools), "blocked": sum(1 for s in tools if s.get("s") == "error"),
+              "repair_proposed": any(s.get("tool") == "propose_repair" for s in steps)}
+    return {"group_id": item["payload"].get("group_id"), "legacy": {
+                "verdict": legacy.get("verdict"), "severity": legacy.get("severity"),
+                "fp_rule": bool(legacy.get("false_positive_rule")), "summary": trace_text(legacy.get("summary") or "", 300)},
+            "native": native, "ms": round((time.monotonic() - started) * 1000)}
+
+
+def shadow_report(rows):
+    """Compare on decision, not wording: verdict, severity and whether a false-positive rule is proposed."""
+    agree = [r for r in rows if r["native"]["verdict"] == r["legacy"]["verdict"]]
+    return {"groups": len(rows), "verdict_agree": len(agree),
+            "severity_agree": sum(1 for r in agree if r["native"]["severity"] == r["legacy"]["severity"]),
+            "fp_rule_agree": sum(1 for r in agree if r["native"]["fp_rule"] == r["legacy"]["fp_rule"]),
+            "native_errors": sum(1 for r in rows if r["native"]["verdict"] == "error"),
+            "blocked_calls": sum(r["native"]["blocked"] for r in rows),
+            "tool_calls": sum(r["native"]["tool_calls"] for r in rows),
+            "disagreements": [r for r in rows if r not in agree], "rows": rows}

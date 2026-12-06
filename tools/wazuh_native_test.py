@@ -237,4 +237,20 @@ assert check.answer == {"slug": "wazuh", "id": "8000000000000009", "action": "na
 check = Check(QUESTION, stop=True)
 assert w.run_wazuh_check(check.action, model(), ssh, owner="Robin") == {"ok": False, "status": "stopped"}
 assert w.run_wazuh_check(Check(None).action, model(), ssh, owner="Robin") == {"ok": True, "claimed": False}
-print("Native Wazuh analysis: prompt, CVE context and research, tool loop and budgets, verdict parsing, stop handling, follow-up checks.")
+
+# 10. Shadow: the saved payload is analysed with writes disabled and compared on decision.
+writes = []
+row = w.shadow_analysis({"payload": dict(PAYLOAD, alert={"agent": {"ip": "192.0.2.20"}}, description="sshd brute force",
+                                         fingerprint="x"), "legacy": {"verdict": "benign", "severity": "low"}},
+                        model(tool_call("ssh_check", host="192.0.2.20", command="uptime"),
+                              {"content": '{"verdict":"benign","severity":"low","confidence":80,"summary":"ok"}'}),
+                        lambda host, command: writes.append((host, command)) or "up 3 days", fetch, lambda *a: {},
+                        owner="Robin")
+assert writes == [("192.0.2.20", "uptime")]
+assert row["native"] == {"verdict": "benign", "severity": "low", "fp_rule": False, "summary": "ok", "tool_calls": 1,
+                         "blocked": 0, "repair_proposed": False}
+bad = dict(row, group_id=8, native=dict(row["native"], verdict="error"))
+report = w.shadow_report([row, bad])
+assert (report["groups"], report["verdict_agree"], report["severity_agree"], report["native_errors"]) == (2, 1, 1, 1)
+assert report["disagreements"] == [bad]
+print("Native Wazuh analysis: prompt, CVE context and research, tool loop and budgets, verdict parsing, stop handling, follow-up checks, shadow.")

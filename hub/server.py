@@ -4534,6 +4534,32 @@ def scout_shadow_cli(args):
     return int(baseline is not None and not (report["legacy_evidence_complete"] and report["legacy_parser_match"]))
 
 
+def wazuh_shadow_cli(args):
+    """Native Wazuh analysis on groups n8n analysed (JSON list on stdin, from a private export), writes disabled."""
+    import argparse
+    from wazuh_native import shadow_analysis, shadow_report
+
+    parser = argparse.ArgumentParser(prog="server.py wazuh-shadow")
+    parser.parse_args(args)
+    if not (DB_DSN and SSH_GATE):
+        parser.error("Wazuh shadow requires the Syndex database and a jumphost gate")
+    items = json.load(sys.stdin)
+
+    def read(name, value):
+        return howto(value) if name == "howto" else lab_view(name, value)
+
+    rows = []
+    for item in items:   # one exec id per group: the guard's command budget counts per run
+        exec_id = "wazuh-shadow:" + secrets.token_hex(8)
+        rows.append(shadow_analysis(
+            item, lambda messages, tools: local_agent_completion("wazuh", messages, 600, tools),
+            lambda host, command, exec_id=exec_id: ssh_check(host, command, "wazuh", exec_id), wazuh_fetch, read,
+            owner=SITE_OWNER, lab=site("wazuh.lab_summary", ""), search_url=site("wazuh.search_url", "")))
+        print(json.dumps(rows[-1]), file=sys.stderr, flush=True)
+    print(json.dumps(shadow_report(rows)))
+    return 0
+
+
 def wiki_shadow_cli(args):
     import argparse
     from native_agents import run_wiki_native, run_wiki_shadow
@@ -4580,6 +4606,8 @@ if __name__ == "__main__":
         sys.exit(assistant_shadow_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["scout-shadow"]:
         sys.exit(scout_shadow_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["wazuh-shadow"]:
+        sys.exit(wazuh_shadow_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["wiki-shadow"]:
         sys.exit(wiki_shadow_cli(sys.argv[2:]))
     load_operator_snapshot()
