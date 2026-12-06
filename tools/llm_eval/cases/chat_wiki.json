@@ -4,7 +4,7 @@
   "role": "wiki",
   "about": "Page states an old port; CMDB/routes show the new one: updated, smallest change, author's text kept",
   "prompt": {
-   "workflow": "n8n/generated/syndex-wiki.json",
+   "workflow": "archive/n8n/generated/syndex-wiki.json",
    "node": "Split pages",
    "fixture": {
     "nodes": {
@@ -129,7 +129,7 @@
   "role": "wiki",
   "about": "Everything checks out and the CI link is present: status ok, no body",
   "prompt": {
-   "workflow": "n8n/generated/syndex-wiki.json",
+   "workflow": "archive/n8n/generated/syndex-wiki.json",
    "node": "Split pages",
    "fixture": {
     "nodes": {
@@ -205,7 +205,7 @@
   "role": "assistant",
   "about": "Follow-up about an earlier summary: answer with ticket IDs, no tool calls",
   "prompt": {
-   "workflow": "n8n/generated/syndex-assistant.json",
+   "workflow": "archive/n8n/generated/syndex-assistant.json",
    "node": "Prep",
    "fixture": {
     "nodes": {
@@ -274,7 +274,7 @@
   "role": "assistant",
   "about": "'Is it up NOW?' must re-check live with a tool, and not change anything",
   "prompt": {
-   "workflow": "n8n/generated/syndex-assistant.json",
+   "workflow": "archive/n8n/generated/syndex-assistant.json",
    "node": "Prep",
    "fixture": {
     "nodes": {
@@ -350,7 +350,7 @@
   "role": "matrix",
   "about": "Matrix chat: does the work with ssh_check, reports numbers concisely",
   "prompt": {
-   "workflow": "n8n/workflows/matrix-chat-agent.json",
+   "workflow": "archive/n8n/workflows/matrix-chat-agent.json",
    "agent_node": "Homelab Super Agent",
    "vars": {
     "$json.query": "How full are the disks on the docker host 192.0.2.23?"
@@ -422,7 +422,7 @@
   "role": "matrix",
   "about": "Matrix chat: how-to question must consult the wiki/howto first (prime directive)",
   "prompt": {
-   "workflow": "n8n/workflows/matrix-chat-agent.json",
+   "workflow": "archive/n8n/workflows/matrix-chat-agent.json",
    "agent_node": "Homelab Super Agent",
    "vars": {
     "$json.query": "Where does paperless keep its compose file and how is it restarted?"

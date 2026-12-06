@@ -12,13 +12,10 @@ if __name__ == "__main__" and not __import__("os").environ.get("SYNDEX_RENDERED"
     __import__("os").execv(__import__("sys").executable, [__import__("sys").executable, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "tools", "sitevals.py"), "run", __import__("os").path.abspath(__file__), *__import__("sys").argv[1:]])
 
 import argparse
-import json
-import os
 import sys
 from pathlib import Path
-from urllib.request import Request, urlopen
 
-from siteconf import lab_base
+from health import action, view
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / "site" / "health" / "checks"
@@ -33,32 +30,12 @@ note   = "Pending apt updates from the daily sweep: degraded when security updat
 '''
 
 
-def _token():
-    return os.environ.get("LAB_TOKEN") or next(p for p in (ROOT / ".secrets/lab_token", ROOT.parents[2] / ".secrets/lab_token")
-                                               if p.exists()).read_text().strip()
-
-
-def hub_view(name):
-    base = lab_base()
-    with urlopen(Request(f"{base}/labagent-view?view={name}", headers={"X-Lab-Token": _token()}), timeout=20) as r:
-        return json.load(r)
-
-
-def hub(body):
-    token = _token()
-    base = lab_base()
-    req = Request(base + "/labagent-action", data=json.dumps({**body, "actor": "deploy"}).encode(),
-                  headers={"X-Lab-Token": token, "Content-Type": "application/json"})
-    with urlopen(req, timeout=20) as r:
-        return json.load(r)
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--write", action="store_true")
     args = ap.parse_args()
-    hosts = hub({"action": "patch_view", "view": "patch_status"})["hosts"]
-    keys = set(hub_view("health_keys"))
+    hosts = action({"action": "patch_view", "view": "patch_status"})["hosts"]
+    keys = set(view("health_keys"))
     added = 0
     for h in sorted(hosts, key=lambda r: tuple(int(x) for x in r["host"].split("."))):
         if h.get("pkg_manager") != "apt" or not h.get("observed_at") or f"server:{h['host']}" not in keys:

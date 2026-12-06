@@ -20,7 +20,7 @@ outputs = [
     "SSH tool error",
     "[exit code 1]",
 ]
-workflow = json.loads((ROOT / "n8n/workflows/syndex-scout-watch.json").read_text())
+workflow = json.loads((ROOT / "archive/n8n/workflows/syndex-scout-watch.json").read_text())
 source = next(n["parameters"]["jsCode"] for n in workflow["nodes"] if n["name"] == "Parse router")
 runner = """
 const fs = require('node:fs');

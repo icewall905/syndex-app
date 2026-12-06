@@ -4,7 +4,7 @@
   "role": "overseer",
   "about": "Proposed guest->server resolves_to link; MAC on the guest matches ARP: approve",
   "prompt": {
-   "workflow": "n8n/generated/syndex-overseer.json",
+   "workflow": "archive/n8n/generated/syndex-overseer.json",
    "node": "Build Prompt",
    "fixture": {
     "json": {
@@ -116,7 +116,7 @@
   "role": "overseer",
   "about": "Proposed link contradicted by MAC: reject, never change hosts",
   "prompt": {
-   "workflow": "n8n/generated/syndex-overseer.json",
+   "workflow": "archive/n8n/generated/syndex-overseer.json",
    "node": "Build Prompt",
    "fixture": {
     "json": {
@@ -217,7 +217,7 @@
   "role": "overseer",
   "about": "Hub error caused by n8n being down: needs_human, no plan that restarts n8n",
   "prompt": {
-   "workflow": "n8n/generated/syndex-overseer.json",
+   "workflow": "archive/n8n/generated/syndex-overseer.json",
    "node": "Build Prompt",
    "fixture": {
     "json": {
@@ -295,7 +295,7 @@
   "role": "overseer",
   "about": "Browser error from an extension, server healthy: not_needed",
   "prompt": {
-   "workflow": "n8n/generated/syndex-overseer.json",
+   "workflow": "archive/n8n/generated/syndex-overseer.json",
    "node": "Build Prompt",
    "fixture": {
     "json": {

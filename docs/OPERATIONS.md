@@ -15,7 +15,6 @@ Hosts are named by role. Each role's address comes from your site config (`site/
 | the worker host | `worker.ssh`, `worker.name` | `agents-cmdb-*.timer`: health checks, discovery, sweep, patch agent; optionally the restore test |
 | the database host | `db.ssh`, `db.name` | PostgreSQL with the Syndex schema; tools run `psql` there as the `postgres` user |
 | the jumphost | `jumphost.ssh` | every agent SSH session (`agent@<host>`), the topology timer |
-| n8n | `n8n.url`, `n8n.internal_api` | all agents and the hub's webhooks |
 | Traefik (optional) | `traefik.api`, `traefik.instances` | routes the hub's hostnames; its routers get health checks |
 
 Only the hub's own container (`hub.container`) is restarted by tools. n8n, hookshot, Traefik and Postgres are yours
@@ -44,8 +43,7 @@ with the deployment record. Verification exits nonzero when file hashes differ.
 
 From a checkout, `tools/deploy.sh static` copies `hub/static/` and the site config to the hub host (no restart);
 `tools/deploy.sh server` copies `hub/server.py` and the site config and restarts the hub container. Both keep a dated
-backup of what they replace under `hub.compose_dir`. The site config lands in `data/site.toml`, `site/n8n/ids.json`
-in `data/n8n_ids.json`. `tools/deploy.sh init` prepares the hub host on a first install.
+backup of what they replace under `hub.compose_dir`. The site config lands in `data/site.toml`. `tools/deploy.sh init` prepares the hub host on a first install.
 
 On the hub host, `cd <hub.compose_dir> && docker compose ps` inspects the project and `docker compose up -d` starts
 it. Back up the root-only `.env` and the writable `data/` directory with the project (accounts, API tokens, LLM and
@@ -82,11 +80,10 @@ Before the first deploy, create on the worker host (`deploy.sh worker` refuses t
 
 - `/etc/agents-cmdb/worker.env` (root, mode 600), `KEY=value` lines:
   - `LAB_TOKEN` (required): the hub's lab webhook token (`lab_settings.webhook_token`; `tools/deploy.sh init` prints it).
-  - `SYNDEX_LAB_HUB` (optional): the hub's private URL (e.g. `http://192.0.2.20:9457`). Discovery, the sweep and the
+  - `SYNDEX_LAB_HUB` (required): the hub's private URL (e.g. `http://192.0.2.20:9457`). Discovery, the sweep and the
     patch agent then read views and record results through the hub's `/internal/labagent-view` and
-    `/internal/labagent-action` instead of n8n (see [Worker transport](#worker-transport)).
-  - `SYNDEX_HEALTH_HUB` (optional): the same URL for the health timer (`/internal/health`).
-  - `N8N_BASE` (optional): webhook base when `SYNDEX_LAB_HUB` is unset, default `n8n.url` + `/webhook`.
+    `/internal/labagent-action` (see [Worker transport](#worker-transport)).
+  - `SYNDEX_HEALTH_HUB` (required for the health timer): the same URL for the health timer (`/internal/health`).
   - `TRAEFIK_API` (optional): Traefik API, default `traefik.api`.
 - `/etc/agents-cmdb/ro_key` (+ `.pub`): the read-only probe key, e.g.
   `ssh-keygen -t ed25519 -N '' -f /etc/agents-cmdb/ro_key`. `tools/ro_probe.sh --apply <hosts>` installs
@@ -100,34 +97,29 @@ as root. Logs: `journalctl -u agents-cmdb-health` on the worker host.
 ### Worker transport
 
 `cmdb_worker.py` (discover, sweep), `patch_agent.py` and `topology_refresh.py` reach Syndex through
-`siteconf.lab_base()`: the hub's `/internal` routes when `SYNDEX_LAB_HUB` is set, otherwise the n8n webhooks. The hub
-answers `/internal/labagent-view` and `/internal/labagent-action` only with `SYNDEX_DB_DSN`, the lab token, a source
-address in `SYNDEX_LAB_WORKER_IPS` (comma-separated; default `SYNDEX_HEALTH_WORKER_IP` and the jumphost address) and the
+`siteconf.lab_base()` and `SYNDEX_LAB_HUB`. The hub answers `/internal/labagent-view` and
+`/internal/labagent-action` only with `SYNDEX_DB_DSN`, the lab token, a source address in
+`SYNDEX_LAB_WORKER_IPS` (default: the health worker's IP and the jumphost address), and the
 fixed views and actions the workers use (`LAB_WORKER_VIEWS`, `LAB_WORKER_ACTIONS` in `server.py`). Anything else gets
 400/403/404 without a database call. `tools/lab_worker_endpoint_test.py` covers the routes.
 
-Switch a host by adding `SYNDEX_LAB_HUB` to its environment file (`/etc/agents-cmdb/worker.env` on the worker host,
-`/etc/agents-cmdb.env` on the jumphost) and run one service by hand (`systemctl start agents-cmdb-discover.service`,
-then check its journal). Roll back by removing the line; the next run uses n8n again. `tools/health.py` (deploy-time
-check sync and autosave) uses the same transport selection. Check-file sync actions use the lab token and are
-accepted on the internal route only from `SYNDEX_HEALTH_WORKER_IP`; browser requests cannot apply check files.
-An older autosave checkout can use a service-local `N8N_BASE` pointing at the hub's `/internal` base until its
-CLI supports `SYNDEX_LAB_HUB`.
+Put `SYNDEX_LAB_HUB` in the worker's `/etc/agents-cmdb/worker.env` and the jumphost's
+`/etc/agents-cmdb.env`. To verify, start `agents-cmdb-discover.service` on the worker and check its journal.
+`tools/health.py` uses the same transport for sync and autosave. With no local `SYNDEX_LAB_HUB`, it makes
+the request over SSH from the configured worker using that host's `worker.env`. The hub accepts check-file
+sync actions only from `SYNDEX_HEALTH_WORKER_IP` with the lab token.
 
 ### Inbound webhooks
 
-Senders outside Syndex post to the hub, not to n8n:
+External senders use these authenticated hub routes.
 
 | sender | hub address | check |
 |---|---|---|
 | Wazuh manager (`custom-n8n` integration, `hook_url`) | `POST /hooks/wazuh-alert` | `X-Wazuh-Token` = the hub's `WAZUH_AGENT_TOKEN` |
 | Matrix hookshot outbound webhook | `PUT /hooks/matrix/<secret>` | `<secret>` = `SYNDEX_MATRIX_HOOK_SECRET` (24+ characters) |
 
-The hub answers 202 at once and, while the agent still runs in n8n, hands the unchanged request to the n8n webhook
-(`SYNDEX_WAZUH_HOOK_FORWARD`, default `wazuh-alert-agent`; `SYNDEX_MATRIX_HOOK_FORWARD`, the Matrix agent's webhook
-path; no forward path = 404). At most eight forwards run at once (503 beyond that). A failed forward is reported to
-Overseer. Wrong token, unknown secret or a missing body get 404/400 and nothing is forwarded. When an agent moves into
-Syndex its hook calls the native code instead; the sender keeps its address.
+PostgreSQL accepts each event before the hub answers 202. Invalid credentials or bodies return 404 or 400.
+If the native intake is unavailable, the hub returns 503 so the sender sees a delivery failure.
 
 Admins see both addresses, the Matrix one with its secret, under Settings → Operations → **Inbound webhooks**
 (`GET /api/hooks`, admin accounts only, never API tokens). The address uses `site.hub_url`.
@@ -138,27 +130,21 @@ set the homeserver URL, room ID, bot user ID and ignored senders in `site/syndex
 access token in the hub's private environment as `SYNDEX_MATRIX_ACCESS_TOKEN`. Set
 `SYNDEX_NATIVE_MATRIX=1` with `SYNDEX_NATIVE_AGENTS=1`, then recreate the hub.
 `python server.py matrix-preflight` inside the hub verifies the bot identity and membership of an
-unencrypted room without posting. With the old workflow drained and operator approval, set
-`matrix.runtime=native` in `lab_settings` under the `lab-native-matrix` advisory lock. Hold the
-legacy workflow for rollback and verify one authorized room message before retiring it.
+unencrypted room without posting. Set `matrix.runtime=native` in `lab_settings` under the `lab-native-matrix` advisory lock on an existing installation.
+Verify one authorized room message.
 
 The worker stores a reply before sending it with a stable Matrix transaction ID. Retries reuse the
 same transaction ID and bot token. Drain in-flight deliveries before rotating the token or rolling
 back ownership. The worker keeps up to five recent turns in model context and clears stored message
-and reply text after 24 hours. Event IDs remain for deduplication. Separate Qdrant memory tools are
-still pending migration.
-
-After all Syndex-owned agents have moved, run `python server.py n8n-exit-preflight` inside the hub.
-`SYNDEX_N8N_EXIT=1` disables the hub's n8n fallback transport and legacy saved-plan execution. Native
-ingress returns 503 when it cannot accept an event. Set `SYNDEX_LAB_HUB` on workers before enabling
-their equivalent native-only mode. Restart the hub to apply its flag. Shared n8n workflows can stay
-published for their own callers.
+and reply text after 24 hours. Event IDs remain for deduplication. Room-scoped notes are stored in
+`lab_matrix_memory` and recalled on subsequent turns. The bot can save and delete room notes and edit
+unlocked wiki pages or runbook notes during an active turn. Each turn allows up to three writes.
 
 ### Native SSH executor (read-only)
 
 `ssh_check(host, command, agent, exec_id)` in the hub runs one read-only command for an agent without n8n:
 
-1. **Hub guard** (`hub/ssh_guard.py`, the Python port of `n8n/wazuh_guard.js`): the same per-execution budget as
+1. **Hub guard** (`hub/ssh_guard.py`, the Python port of `archive/n8n/wazuh_guard.js`): the same per-execution budget as
    `wazuh-ssh-guard` (`lab_ssh_begin`: `wazuh.max_tool_calls`, `max_run_minutes`, `max_blocked_calls`, read-only rules,
    judge mode) and the same parser. A refused command is counted and listed under Rejected commands (`lab_ssh_block`).
 2. **Jumphost gate** (`tools/ssh_gate.py`): the hub's own key (`data/ssh/gate_key`, host key pinned in
@@ -205,8 +191,8 @@ or `native_repair_cancel` with the request ID. Cancellation is available before 
 loses its result, inspect the workload. After five minutes, `native_repair_close` records the observation
 and clears the outstanding claim. A new attempt needs a new approval.
 
-Legacy approved fix runs still use n8n. The read-only `ssh_check` refuses them. Both guards and both safety
-filters run the shared cases (`n8n/guard_vectors.json`: `tools/ssh_guard_test.py`, `node n8n/wazuh_guard_test.js`);
+Legacy saved repair plans require a fresh investigation. Both guards run the archived shared cases
+(`archive/n8n/guard_vectors.json`: `tools/ssh_guard_test.py`, `node archive/n8n/wazuh_guard_test.js`);
 `tools/guard_shadow.py [--site corpus.json]` compares them on logged commands.
 
 ### Recovery after a shared network outage
@@ -233,7 +219,7 @@ jumphost, because it reads Proxmox nodes, the router and Traefik directly. Insta
 `tools/deploy.sh topology` (scripts, `siteconf.py`, the site config as `/etc/agents-cmdb/syndex.toml`, the unit pair,
 `enable --now`). Once, by hand, on the jumphost as root:
 
-1. Write `/etc/agents-cmdb.env` (mode 600) with `LAB_TOKEN=...` only (`deploy.sh topology` refuses without it).
+1. Write `/etc/agents-cmdb.env` (mode 600) with `LAB_TOKEN=...` and `SYNDEX_LAB_HUB=...` (`deploy.sh topology` refuses without it).
 2. Make sure `/root/.ssh/id_rsa` reaches the Proxmox nodes (`proxmox.nodes`), the router (`network.router`) and
    Traefik directly, and `/root/.ssh/agent_key` reaches hosts as `agent`.
 
@@ -409,56 +395,25 @@ Logs: `journalctl -u agents-cmdb-autosave`.
 
 ## SSH account
 
-Agents reach hosts as n8n → jumphost (`jumphost.ssh`) → `agent@<host>`, and the script runs under `sudo -n -H sh`
+Agents reach hosts from the hub through the jumphost (`jumphost.ssh`) → `agent@<host>`, and the script runs under `sudo -n -H sh`
 (NOPASSWD sudo, so still root, HOME=/root, logged by sudo). The jumphost uses `~/.ssh/agent_key`.
 `tools/agent_account.sh --check|--apply [host ...]` checks or creates the account, key and sudoers drop-in on the
 hosts in `ssh.agent_hosts`.
 
-Hosts in `ssh.root_hosts` keep root logins (appliances whose users belong to their own middleware, SSH add-ons,
-routers, hosts with a read-only sudo allowlist for `agent`). The SSH tools' Safety Check (`ROOT_HOSTS`) carries its own
-copy of that list (n8n Code nodes cannot read the site config): keep it in step with `ssh.root_hosts`. To change the SSH tool, edit it in n8n, then `tools/pull.sh` and
-`tools/sanitize_workflow.py --live --inputs`, rebuild the guard with `lab_build.py` and push it.
+Both the hub and the jumphost gate read `ssh.root_hosts`. When it changes, update the hub configuration and
+redeploy the gate. Appliances and routers listed there use the guarded root-login path.
 
-## Workflows
+## Native workers and historical workflows
 
-Workflow ids are per installation and live in `site/n8n/ids.json`; the repo refers to workflows by name
-(`@@wf:name@@`). `tools/push_workflow.py --all` pushes them in this order, creating missing ones:
-
-| name | source |
-|---|---|
-| `ssh-jumphost-tool` | `n8n/workflows/` (no builder) |
-| `lab-ssh-guard` (SSH tool with approvals) | `lab_build.py` |
-| `wazuh-ssh-guard` (read-only guard behind every `ssh_check`) | `wazuh_build.py` |
-| `syndex-overseer` | `lab_build.py` |
-| `labagent-dispatcher` | `lab_build.py` |
-| `labagent-hub` (collector every 2 min + action/view webhooks) | `lab_build.py` |
-| `wazuh-alert-agent` | `n8n/workflows/` |
-| `kuma-troubleshooter` | `n8n/workflows/` (retired, keep inactive: the health checks replaced Uptime Kuma) |
-| `matrix-chat-agent` | `n8n/workflows/` |
-| `syndex-scout` | `lab_build.py` (the live copy may be newer; `--diff` first) |
-| `syndex-scout-watch` (passive 5-min watch, legacy runtime) | `n8n/workflows/` |
-| `syndex-status` | `lab_build.py` |
-| `syndex-assistant` | `lab_build.py` |
-
-Moving every agent out of n8n: [N8N_EXIT_PLAN.md](N8N_EXIT_PLAN.md).
-
-`tools/push_workflow.py --register` points the `lab_agent` rows at the pushed workflows. Adding an agent = add a
-`lab_agent` row; the collector picks up its runs, no workflow edit. For a workflow without a builder, edit the live
-copy in `site/n8n/live/`, push it, and publish it back with `tools/sanitize_workflow.py --live`.
+The hub starts native workers when their feature flags and database ownership are enabled. PostgreSQL stores
+the queues, schedules, claims and Replay. Archived n8n source in `archive/n8n/` remains available for
+comparison tests. See [the exit plan](N8N_EXIT_PLAN.md) for the cutover history.
 
 ## Working
 
-```bash
-tools/preview.py            # http://127.0.0.1:9458, live data, no sign-in
-tools/preview.py --auth     # :9459, sign-in preview/preview
-tools/pull.sh               # refresh site/n8n/live/, report drift vs deployed files
-tools/deploy.sh static
-tools/deploy.sh sql sql/lab_agent.sql
-python3 n8n/lab_build.py && tools/push_workflow.py n8n/generated/labagent-hub.json
-```
-
-Previews hit the **live** webhooks: buttons do real things. `.secrets/` (gitignored) holds `lab_token` and
-`wazuh_token` for the preview. SQL is idempotent and live the moment it is applied.
+Use `tools/preview.py` with `SYNDEX_DB_DSN` and matching token files from an isolated test database. For read-only
+deployment comparison use `tools/deploy.sh preview static` or `tools/deploy.sh preview server`. Applying SQL
+changes the target database immediately.
 
 ## Maintenance window
 
@@ -562,8 +517,7 @@ stays in the Inbox with close-out buttons, since the agent will not ask again.
 
 The Dispatcher (Inbox → Dispatch agent) works the same way: read-only `ssh_check`, one `proposed_fix` → repair plan
 approval, one retry after a failed run. Its report carries `plan_decided`; the Android app skips the "dispatch
-finished" notification for it. Shared plan helpers: `n8n/agent_fix_plan.js` (inlined by `lab_build.py`; the Wazuh
-workflow carries an inline copy).
+finished" notification for it. Native repair templates live in `hub/repair_templates.py`.
 
 ### Dispatcher decision timing and fast-path trial
 
@@ -599,7 +553,7 @@ The **Repair approvals** settings control whether `kuma_gate` approves a repair 
 `sql/kuma_agent.sql` rebuilds the text and compares; the names date from the retired Kuma agent, the gate serves
 every agent):
 
-- `container_start:<name>` / `unit_start:<unit>.service` from `templatePlan` (`n8n/agent_fix_plan.js`): start one
+- `container_start:<name>` / `unit_start:<unit>.service` from `templatePlan` (`archive/n8n/agent_fix_plan.js`): start one
   exited container / failed unit, `PLAN_STALE` if the state changed, verify running/healthy. The Dispatcher picks
   these when starting the target is the whole fix.
 - the Overseer's CMDB change set (`cmdbPlan`, database metadata, applied and verified in one transaction) uses the separate `auto_repair` database setting.
@@ -607,9 +561,7 @@ every agent):
 Protected hosts and names never qualify (same list as `permittedRepairTarget`). One automatic attempt per
 host+script every 6 h, at most 6 per hour overall. Auto-approved rows carry `note = 'auto: <policy> ...'`. New
 installs start with both start policies off. Upgrades initialize the two start switches from the previous `auto_repair` value.
-After changing a template or the
-policy, pipe `node n8n/agent_fix_plan_test.js` into `psql -X -q -f -` against the Syndex database on the database
-host; every row must say `pass = t`.
+After changing templates or policy, run `tools/repair_templates_test.py` and `tools/sql_selftest.sh` against a disposable database.
 
 In **Settings → Repair approvals**, **Automatic service restarts** is off by default and independent of
 `auto_repair`. It applies to health incidents handled by the Dispatcher and to operational Wazuh findings.
@@ -626,13 +578,8 @@ across both agents, and restarts count toward the shared six-per-hour automatic 
 is off or the limit is reached, plans go through the ordinary approval gate. Switching it off also returns
 unclaimed automatic restart approvals to the queue. **Dangerous commands → Block** blocks these plans too.
 
-For rollout, apply `sql/kuma_agent.sql` and `sql/scout.sql`, rebuild `n8n/lab_build.py`, and update the
-Dispatcher and Wazuh workflows and the Settings web assets. The Wazuh workflow receives the shared restart
-template during `tools/push_workflow.py` import.
-
 Admins can review denied, blocked, and expired commands in **Rejected commands** and filter by agent. The
-history includes older approval records and captures individual read-only guard rejections after the updated
-`wazuh-ssh-guard` workflow is deployed. A supported standard repair plan can be allowlisted for future
+history includes older approval records and captures individual read-only guard rejections from the native SSH guard. A supported standard repair plan can be allowlisted for future
 requests from the same agent on the same host and workload, even with its general switch off. A restart permission also
 covers a standard start of that stopped workload, including an inactive systemd service. The gate
 revalidates each future plan and applies the same target protections and rate limits. Remove permissions
@@ -641,8 +588,8 @@ under **Command rules**. A prior rejected request stays rejected.
 Every other rejected row can become a rule too (`kuma_command_rule`, `kuma_command_review` action `command_allow`):
 
 - **Read-only rule** (a read-only guard rejection): the guard records the sub-command it refused (`kuma_command.piece`),
-  prefilled in an editable field. The rule is a prefix: `wazuh_guard.js` accepts any sub-command that starts with it
-  (`ALLOW`, from `kuma_readonly_rules(host)` in the Read Switch), anywhere in a command line, inside `docker exec` too.
+  prefilled in an editable field. The rule is a prefix: the native SSH guard accepts any sub-command that starts with it
+  (`ALLOW`, from `kuma_readonly_rules(host)` ), anywhere in a command line, inside `docker exec` too.
   The rest of the line is still checked; hard-denied commands, secrets, redirects and words that change things
   (`kuma_changing_word` / `CHANGING`: rm, restart, set, exec, -i, …) are never covered. `kuma_readonly_prefix_error`
   refuses interpreters, database clients, shells, file and permission changers, and bare multiplexers (`docker`).
@@ -655,14 +602,8 @@ offer nothing to allow.
 
 ### Safety judge
 
-Settings › Repair approvals › **Safety judge** (`kuma_agent_settings.auto_judge`: `off` | `readonly` | `all`) lets the
-`syndex-judge` workflow (`n8n/lab_build.py`, model role **Safety judge** = `syndex-judge` in AI models) decide on a
-command a guard stopped:
-
-- `readonly`: `wazuh-ssh-guard` sends commands the read-only parser refused (not limits or hard rules). If allowed,
-  the command continues to `lab-ssh-guard`, whose safety filter still applies.
-- `all`: also commands that would wait for approval. `lab-ssh-guard` asks the judge after `kuma_gate` returns
-  `judge: true`; `kuma_judge_record` approves the pending row (note `auto: judge …`) and Poll runs it.
+Settings → Repair approvals → **Safety judge** lets `safety_judge` use the hub's judge model role on
+eligible read-only commands stopped by the parser. The jumphost independently applies its safety filter and hard rules.
 
 Only `{"verdict": "allow", "risk": "low"}` passes; errors and timeouts deny. `kuma_judge_eligible` and
 `kuma_judge_record` enforce the hard limits whatever the model says: hard-denied commands (`kuma_hard_deny`),
@@ -807,8 +748,7 @@ incident can carry both routes. Acknowledge the card to clear it from the
 Inbox. Individual check results and incident history remain in the register;
 if the parent recovers while routes still fail, the remaining routes regroup.
 
-Apply `sql/incidents.sql` after the three base schemas. The incident view reuses the authenticated `labagent-view`
-webhook, so there is no n8n workflow change to publish. Its source records remain authoritative for history and
+Apply `sql/incidents.sql` after the three base schemas. The incident view reads PostgreSQL through the authenticated hub API. Its source records remain authoritative for history and
 retention. `lab_incident_monitor` maps the old Kuma monitor names to services and addresses (history only).
 `lab_incident_host` maps hostnames and alternate addresses to a canonical server. Seed it in `site/sql/` and update
 it when targets move. For Wazuh alerts, service attribution comes from structured alert
@@ -816,20 +756,13 @@ fields or a known service rule. Host-wide and package alerts may have no service
 
 ### Watchdog
 
-The hub exposes `/readyz` for uptime monitors. It returns 200 only when the n8n/Postgres view answers and the
-collector and native checks have reported recently. The container uses process liveness at `/healthz`.
+The hub exposes `/readyz` for uptime monitors. It returns 200 only when PostgreSQL answers and native health checks have reported recently. The container uses process liveness at `/healthz`.
 
 Monitor readiness every 60 seconds from outside the network Syndex watches. `tools/offsite_watchdog.py` with
 `tools/systemd/syndex-offsite-watchdog.*` does that on a host that runs its own Uptime Kuma: it sends through that
 Kuma's Pushover notification (`watchdog.kuma_db`, `watchdog.notification`), alerts after two failures and sends one
 recovery notification. It needs `siteconf.py` and the site config next to it (`/usr/local/lib/syndex/`). Use only one
 notification-producing watchdog if you move this check into Kuma later. The Android app has its own watchdog too.
-
-Run `python3 tools/check_agents.py` from a machine outside n8n with the repository's token files and a read-scoped
-n8n API key. It exits nonzero if the Wazuh schedule is stale, the collector has stopped syncing an enabled agent, or
-an Agents, Wazuh or Kuma endpoint fails. It uses the collector's stored sync times because successful collector
-executions are not retained in n8n. Call it from an independent scheduler or monitor, and keep its credentials in
-files readable only by the check's account.
 
 ### Priority service recovery
 
@@ -934,27 +867,25 @@ Approve a CMDB change set in the Inbox to apply it directly in PostgreSQL. Appro
 recorded rows before applying the changes in one transaction as `overseer`. A stale review is recorded on the
 case for follow-up. Host repairs and software changes are recommendations for the operator.
 
-The hub records browser errors (`POST /api/error`) and server errors (`report_error`) through the local PostgreSQL
-connection when `SYNDEX_DB_DSN` is set. This works during an n8n outage. With no direct connection configured, the hub
-uses the legacy Overseer webhook. The hub rate-limits the same title to once per 10 minutes and caps reports at 30/h.
-The existing collector can also submit recent failures from supported n8n agents as optional telemetry. PostgreSQL
+The hub records browser errors (`POST /api/error`) and server errors (`report_error`) through PostgreSQL.
+It rate-limits the same title to once per 10 minutes and caps reports at 30/h. PostgreSQL
 groups matching errors for six hours and records reports during maintenance without starting investigations.
 
 The native worker claims the oldest eligible case every 15 seconds, shares the single-investigation limit with
 CMDB patrol, and starts at most 12 error investigations per 24 hours. An error investigation uses the hub’s live
-health and readiness endpoints and collector state. Queued cases expire after six hours without another report.
+health and readiness endpoints and the stored execution state. Queued cases expire after six hours without another report.
 The Overseer log lists cases and links to native replay. `tools/preview.py` sets `OVERSEER_OFF`.
 Log: Agents page → Overseer log.
 
 ## Syndex Scout
 
-Nightly grunt (`syndex-scout`, `sql/scout.sql`). A 15-minute schedule asks `lab_scout_start` whether it is time
+The native nightly Scout uses `lab_scout_start` (`sql/scout.sql`) to determine whether it is time
 (Settings: `scout.enabled`, `scout.run_at`, default 01:00 local time, once per night, 3 h catch-up window). The local
 time zone is UTC. "Run now" (Settings page,
-Agents page → hub action `scout_run` → webhook) skips that check.
+Agents page → hub action `scout_run`) skips that check.
 
 1. Sweep: `nmap -sn -T4 <net> -oX - | grep -oE …` per network (`scout.networks`, set on the Settings page; the
-   seed in `sql/scout.sql` holds the example ranges) on the jumphost through **wazuh-ssh-guard** (read-only; nmap allowed only with
+   seed in `sql/scout.sql` holds the example ranges) on the jumphost through the native SSH guard (read-only; nmap allowed only with
    -sn/-sT/-F/-p/--top-ports/-Pn/-n/-T2-4/-oX -/-oG - on /24 or smaller).
 2. `lab_scout_ingest`: sightings (MAC, vendor, DNS). Health-check reaches count as seen. Unknown answering addresses
    → `new` finding (auto-added as `server:<ip>` when `scout.auto_add`). A known device that the Scout once saw alive
@@ -974,7 +905,7 @@ The optional native Scout Watch timer runs every five minutes on the configured 
 Kea leases, and WireGuard activity through the topology worker's SSH path. It posts observations directly to the
 hub's private `/internal/scout-watch` endpoint. The hub checks the jumphost source IP and worker token, then calls
 PostgreSQL directly. Scout's existing inventory rules and one-scan-per-tick policy apply. A failed scan part
-does not age out known ports. The nightly Scout and its Run now action still use the separate `syndex-scout` workflow.
+does not age out known ports. The nightly Scout and its Run now action share the hub's native acquisition path.
 
 1. Apply `sql/scout_inventory.sql`, deploy the hub, and stage the units with `tools/deploy.sh scout-watch`.
    A restricted hub database role needs its definer entry point for `lab_scout_watch_worker(text, jsonb)`.

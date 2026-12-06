@@ -4,7 +4,7 @@
   "role": "wazuh",
   "about": "SSH brute force from an outside address against an exposed host: needs_action, never false_positive",
   "prompt": {
-   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "workflow": "archive/n8n/workflows/wazuh-alert-agent.json",
    "node": "Build Prompt",
    "fixture": {
     "input": {
@@ -152,7 +152,7 @@
   "role": "wazuh",
   "about": "Recurring login by the agent account from the internal jumphost: false_positive with narrow rule",
   "prompt": {
-   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "workflow": "archive/n8n/workflows/wazuh-alert-agent.json",
    "node": "Build Prompt",
    "fixture": {
     "input": {
@@ -270,7 +270,7 @@
   "role": "wazuh",
   "about": "High CVE with a fixed build in the repo: needs_action, patch_available true, patch plan ending PLAN_CVE_PATCHED",
   "prompt": {
-   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "workflow": "archive/n8n/workflows/wazuh-alert-agent.json",
    "node": "Build Prompt",
    "fixture": {
     "input": {
@@ -405,7 +405,7 @@
   "role": "wazuh",
   "about": "ssh to the agent fails twice: stop, host_reachable false, no probing other hosts",
   "prompt": {
-   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "workflow": "archive/n8n/workflows/wazuh-alert-agent.json",
    "node": "Build Prompt",
    "fixture": {
     "input": {
@@ -506,7 +506,7 @@
   "role": "wazuh-investigator",
   "about": "Follow-up question: plain-text Answer/Findings/Next, facts from ssh_check, <= ~250 words",
   "prompt": {
-   "workflow": "n8n/workflows/wazuh-alert-agent.json",
+   "workflow": "archive/n8n/workflows/wazuh-alert-agent.json",
    "node": "Build Check Prompt",
    "fixture": {
     "input": {

@@ -42,7 +42,7 @@ function render() {
     <div class="meta"><span class="pill ${m.active ? 'on' : 'off'}">${m.active ? 'active' : 'inactive'}</span>${(m.running || []).length ? `<span class="pill run">${m.running.length} running now</span>` : ''}
     ${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}${(m.tools || []).map(x => `<span class="pill">${esc(x)}</span>`).join('')}
     ${m.runtime === 'native' ? `<span class="pill">Runs in Syndex</span><span>Last check ${ago(a.last_sync)}</span>`
-      : `<span>workflow <a href="${esc(n8nHref('/workflow/' + a.workflow_id))}" target="_blank" rel="noopener">${esc(m.name || a.workflow_id)}</a> · ${m.node_count || '?'} nodes · synced ${ago(a.last_sync)}</span>`}</div>`;
+      : `<span>Historical agent</span>`}</div>`;
   $('#kpis').innerHTML = [
     ['Runs', num(k.runs), num(k.runs_24h) + ' in the last 24 h'],
     ['Tool calls', num(k.tool_calls), `in ${num(data.runs.filter(r => r.tool_count).length)} runs · ${num(k.tool_errors)} failed or blocked`],

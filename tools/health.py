@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -56,11 +57,33 @@ def _token():
 
 
 def _call(path, body=None):
-    base = lab_base()
-    data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
-    req = Request(base + path, data=data, headers={"X-Lab-Token": _token(), "Content-Type": "application/json"})
-    with urlopen(req, timeout=30) as r:
-        out = json.load(r)
+    if os.environ.get("SYNDEX_LAB_HUB"):
+        data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+        req = Request(lab_base() + path, data=data,
+                      headers={"X-Lab-Token": _token(), "Content-Type": "application/json"})
+        with urlopen(req, timeout=30) as r:
+            out = json.load(r)
+    else:
+        # A workstation uses the worker's source IP and keeps its token on the worker.
+        code = """import json, os, sys
+from urllib.request import Request, urlopen
+path, body = json.load(sys.stdin)
+url = os.environ["SYNDEX_LAB_HUB"].rstrip("/") + "/internal" + path
+data = None if body is None else json.dumps(body).encode()
+request = Request(url, data=data, headers={
+    "X-Lab-Token": os.environ["LAB_TOKEN"], "Content-Type": "application/json"})
+try:
+    with urlopen(request, timeout=30) as response:
+        sys.stdout.buffer.write(response.read())
+except OSError as error:
+    sys.exit(f"Worker could not reach the hub: {error}")
+"""
+        remote = "set -a && . /etc/agents-cmdb/worker.env && exec python3 -c " + shlex.quote(code)
+        result = subprocess.run(["ssh", "-o", "BatchMode=yes", WORKER, remote],
+                                input=json.dumps([path, body]), capture_output=True, text=True, timeout=45)
+        if result.returncode:
+            raise SystemExit(result.stderr.strip() or "Worker request failed")
+        out = json.loads(result.stdout)
     if isinstance(out, dict) and (out.get("error") or out.get("ok") is False):
         raise SystemExit(f"hub refused: {out.get('error', out)}")
     return out

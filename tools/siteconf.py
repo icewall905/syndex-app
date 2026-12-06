@@ -62,13 +62,11 @@ def get(key, default=_MISSING):
 
 
 def lab_base():
-    """Base URL for labagent-view / labagent-action: the hub's /internal routes when SYNDEX_LAB_HUB is set, else n8n."""
+    """Base URL for the hub's private worker routes."""
     hub = os.environ.get("SYNDEX_LAB_HUB", "").rstrip("/")
-    if hub:
-        return hub + "/internal"
-    if os.environ.get("SYNDEX_N8N_EXIT") == "1":
+    if not hub:
         raise SystemExit("Set SYNDEX_LAB_HUB for native worker transport")
-    return (os.environ.get("N8N_BASE") or get("n8n.url").rstrip("/") + "/webhook").rstrip("/")
+    return hub + "/internal"
 
 
 def host(key):
@@ -80,7 +78,7 @@ def host(key):
 ENV = {
     "HUB": "hub.ssh", "DIR": "hub.compose_dir", "HUB_CONTAINER": "hub.container", "HUB_PORT": "hub.port",
     "DB": "db.ssh", "DB_NAME": "db.name", "WORKER": "worker.ssh", "JUMP": "jumphost.ssh",
-    "N8N_URL": "n8n.url", "HUB_URL": "site.hub_url", "AGENT_HOSTS": "ssh.agent_hosts",
+    "HUB_URL": "site.hub_url", "AGENT_HOSTS": "ssh.agent_hosts",
 }
 
 

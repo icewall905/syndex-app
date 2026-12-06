@@ -266,14 +266,18 @@ with patch.object(server, "assist_native_call", return_value={"ok": True}) as li
     offered = model.call_args_list[0].args[3]
     assert any(tool["function"]["name"] == "propose_repair" for tool in offered)
 
-for owner, expected_kind in (("n8n", "say"), ("native", "native_approval")):
+for owner in ("n8n", "native"):
     with patch.object(server, "ASSIST_NATIVE_SAY", True), patch.object(server, "REPAIR_EXEC", True), patch.object(
         server, "chat_load", return_value={"id": "fixture", "user": "owner", "title": "Fixture", "messages": []}
     ), patch.object(server, "chat_public", return_value={}), patch.object(server, "assist_start_job") as start, patch.object(
         server, "lab_act", return_value={"runtime": owner, "ok": owner == "native", "id": approval_job["run_id"]}
     ):
         status, _ = server._assist_op("owner", {"op": "say", "id": "fixture", "text": "Start the fixture service."})
-        assert status == 200 and start.call_args.args[1] == expected_kind
+        if owner == "native":
+            assert status == 200 and start.call_args.args[1] == "native_approval"
+        else:
+            assert status == 409
+            start.assert_not_called()
 print("Assistant approval chat follows ownership and queues a typed proposal without executing it.")
 
 with patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), patch.object(

@@ -1,7 +1,7 @@
-# Optional all-in-one Syndex stack: Postgres, n8n, Qdrant, SearXNG, the hub and the CMDB worker on one Docker host.
+# Optional all-in-one Syndex stack: PostgreSQL, SearXNG, the hub and the CMDB worker on one Docker host.
 # One line from the repo root:   deploy/up.sh
 # (creates deploy/.env with random secrets on first run, then `docker compose up -d`). Details: deploy/README.md.
-# The split install in docs/SETUP.md (existing Postgres / n8n, worker on its own host) stays the reference setup.
+# The split install in docs/SETUP.md (existing PostgreSQL, worker on its own host) stays the reference setup.
 name: syndex
 
 services:
@@ -14,7 +14,6 @@ services:
       POSTGRES_DB: ${SYNDEX_DB:-syndex}
     volumes:
       - postgres:/var/lib/postgresql/data
-      - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-n8n.sql:ro   # creates the n8n database
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -24,7 +23,7 @@ services:
   # one-shot: site settings, every sql/*.sql in deploy order, then your site/sql/*.sql; sets the hub tokens.
   # Idempotent, runs on every `up`, so a `git pull` + `deploy/up.sh` also updates the schema.
   db-init:
-    image: python:3.12-alpine
+    build: ./db-init
     restart: "no"
     depends_on:
       postgres: {condition: service_healthy}
@@ -42,35 +41,6 @@ services:
       - ../tools:/opt/syndex/tools:ro
       - ./init-db.sh:/init-db.sh:ro
     command: ["sh", "/init-db.sh"]
-
-  n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
-    restart: unless-stopped
-    depends_on:
-      postgres: {condition: service_healthy}
-    environment:
-      DB_TYPE: postgresdb
-      DB_POSTGRESDB_HOST: postgres
-      DB_POSTGRESDB_DATABASE: n8n
-      DB_POSTGRESDB_USER: ${POSTGRES_USER:-syndex}
-      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?run deploy/up.sh or fill in deploy/.env}
-      N8N_HOST: ${N8N_HOST:-localhost}
-      WEBHOOK_URL: ${N8N_URL:-http://localhost:5678}/
-      N8N_RUNNERS_ENABLED: "true"
-      N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}   # true once n8n sits behind TLS
-      GENERIC_TIMEZONE: ${TZ:-UTC}
-      TZ: ${TZ:-UTC}
-    ports:
-      - "${N8N_BIND:-127.0.0.1}:${N8N_PORT:-5678}:5678"
-    volumes:
-      - n8n:/home/node/.n8n   # n8n image path, not a personal one: leakscan: ok
-
-  qdrant:
-    image: qdrant/qdrant:latest
-    restart: unless-stopped
-    volumes:
-      - qdrant:/qdrant/storage
 
   searxng:
     image: searxng/searxng:latest
@@ -92,21 +62,22 @@ services:
       WAZUH_AGENT_TOKEN: ${WAZUH_AGENT_TOKEN}
       DASHBOARD_USER: ${DASHBOARD_USER:-admin}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?run deploy/up.sh or fill in deploy/.env}
-      N8N_BASE: http://n8n:5678/webhook
       SYNDEX_DB_DSN: host=postgres
-      SYNDEX_NATIVE_AGENTS: ${SYNDEX_NATIVE_AGENTS:-0}
-      SYNDEX_NATIVE_COLLECTOR: ${SYNDEX_NATIVE_COLLECTOR:-0}
-      SYNDEX_N8N_EXIT: ${SYNDEX_N8N_EXIT:-0}
-      SYNDEX_NATIVE_ASSISTANT: ${SYNDEX_NATIVE_ASSISTANT:-0}
-      SYNDEX_NATIVE_ASSISTANT_SAY: ${SYNDEX_NATIVE_ASSISTANT_SAY:-0}
+      SYNDEX_NATIVE_AGENTS: ${SYNDEX_NATIVE_AGENTS:-1}
+      SYNDEX_NATIVE_ASSISTANT: ${SYNDEX_NATIVE_ASSISTANT:-1}
+      SYNDEX_NATIVE_ASSISTANT_SAY: ${SYNDEX_NATIVE_ASSISTANT_SAY:-1}
       SYNDEX_NATIVE_MATRIX: ${SYNDEX_NATIVE_MATRIX:-0}
+      SYNDEX_NATIVE_WAZUH: ${SYNDEX_NATIVE_WAZUH:-1}
+      SYNDEX_MATRIX_HOOK_SECRET: ${SYNDEX_MATRIX_HOOK_SECRET:-}
+      SYNDEX_HEALTH_WORKER_IP: ${SYNDEX_COMPOSE_WORKER_IP:-198.51.100.226}
+      SYNDEX_SSH_GATE: ${SYNDEX_SSH_GATE:-}
+      SYNDEX_REPAIR_EXEC: ${SYNDEX_REPAIR_EXEC:-0}
       SYNDEX_MATRIX_ACCESS_TOKEN: ${SYNDEX_MATRIX_ACCESS_TOKEN:-}
-      SYNDEX_NATIVE_DISPATCHER: ${SYNDEX_NATIVE_DISPATCHER:-0}
+      SYNDEX_NATIVE_DISPATCHER: ${SYNDEX_NATIVE_DISPATCHER:-1}
       PGUSER: ${POSTGRES_USER:-syndex}
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${SYNDEX_DB:-syndex}
       SITE_CONFIG: /site/syndex.toml
-      N8N_IDS: /site/n8n/ids.json
       USERS_FILE: /app/data/users.json
       SYNDEX_METRICS_RECEIVER: http://metrics-receiver:9464
       SYNDEX_METRICS_PROMETHEUS: http://metrics-prometheus:9090
@@ -136,14 +107,14 @@ services:
   # Container / systemd checks need the read-only key at /etc/agents-cmdb/ro_key on this host, as for the systemd
   # worker (tools/ro_probe.sh reads it there); header secrets in /etc/agents-cmdb/health.env. See deploy/README.md.
   worker:
-    image: python:3.12-alpine
+    build: ../hub
     restart: unless-stopped
     depends_on:
       hub: {condition: service_started}
     environment:
       LAB_TOKEN: ${LAB_TOKEN}
-      N8N_BASE: http://n8n:5678/webhook
       SYNDEX_HEALTH_HUB: http://hub:9457
+      SYNDEX_LAB_HUB: http://hub:9457
       SYNDEX_CONFIG: /site/syndex.toml
       STATE_DIRECTORY: /var/lib/agents-cmdb
       WORKER_PATCH: ${WORKER_PATCH:-0}
@@ -155,8 +126,11 @@ services:
       - ${WORKER_ETC:-/etc/agents-cmdb}:/etc/agents-cmdb:ro   # ro_key, health.env
       - worker-state:/var/lib/agents-cmdb
     command: ["sh", "/worker-loop.sh"]
+    networks:
+      default:
+        ipv4_address: ${SYNDEX_COMPOSE_WORKER_IP:-198.51.100.226}
 
-  # optional local LLM: `docker compose --profile llm up -d`, then point the `llm` credential at http://ollama:11434/v1
+  # optional local LLM: `docker compose --profile llm up -d`, then point the hub model backend at http://ollama:11434/v1
   ollama:
     image: ollama/ollama:latest
     profiles: ["llm"]
@@ -195,10 +169,15 @@ services:
 
 volumes:
   postgres:
-  n8n:
-  qdrant:
   hub-data:
   worker-state:
   ollama:
   metrics-inbox:
   metrics-tsdb:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SYNDEX_COMPOSE_SUBNET:-198.51.100.224/27}
+          ip_range: ${SYNDEX_COMPOSE_DYNAMIC_RANGE:-198.51.100.240/28}

@@ -509,7 +509,7 @@ WIKI_UPDATE = ("If you verified that a wiki page is wrong or missing a fact (hos
 FIX_PLAN_JS = open(os.path.join(HERE, "agent_fix_plan.js")).read()
 RESTART_PLAN_JS = open(os.path.join(HERE, "restart_plan.js")).read()
 # the example host list in the file (used by its test) -> this site's ssh.protected_hosts
-sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
 from siteconf import get as site_get  # noqa: E402
 _ph = re.search(r"const TEMPLATE_PROTECTED_HOSTS = (\[[^\]]*\]);", FIX_PLAN_JS)
 FIX_PLAN_JS = FIX_PLAN_JS.replace(_ph.group(1), "[" + ", ".join(f"'{h}'" for h in site_get("ssh.protected_hosts")) + "]")
@@ -1668,4 +1668,4 @@ print("ok", bool(DISPATCHER_ID))
 if os.environ.get("SYNDEX_ROOT"):
     sys.path.insert(0, os.path.join(os.environ["SYNDEX_ROOT"], "tools"))
     import sitevals
-    sitevals.scrub_into(OUT, os.path.join(os.environ["SYNDEX_ROOT"], "n8n", "generated"))
+    sitevals.scrub_into(OUT, os.path.join(os.environ["SYNDEX_ROOT"], "archive", "n8n", "generated"))

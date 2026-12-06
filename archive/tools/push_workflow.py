@@ -15,13 +15,13 @@ site/n8n/secrets.json. Every Code node's jsCode is syntax-checked with node --ch
 --dry checks and resolves only; --diff also prints whether the result differs from what runs in n8n now.
 The n8n API key is read from ~/.n8n-api-key; the n8n address from syndex.toml [n8n] url."""
 # real site values: when run from a repo checkout, run a rendered copy instead (tools/sitevals.py run)
-if __name__ == "__main__" and not __import__("os").environ.get("SYNDEX_RENDERED") and __import__("os").path.exists(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "site", "values.tsv")):
-    __import__("os").execv(__import__("sys").executable, [__import__("sys").executable, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "tools", "sitevals.py"), "run", __import__("os").path.abspath(__file__), *__import__("sys").argv[1:]])
+if __name__ == "__main__" and not __import__("os").environ.get("SYNDEX_RENDERED") and __import__("os").path.exists(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "..", "site", "values.tsv")):
+    __import__("os").execv(__import__("sys").executable, [__import__("sys").executable, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "..", "tools", "sitevals.py"), "run", __import__("os").path.abspath(__file__), *__import__("sys").argv[1:]])
 import json, os, re, shlex, subprocess, sys, tempfile, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path[:0] = [HERE, os.path.join(ROOT, "n8n")]
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path[:0] = [os.path.join(ROOT, "tools"), os.path.join(ROOT, "archive", "n8n")]
 import n8nids  # noqa: E402
 from siteconf import get  # noqa: E402
 from wazuh_restart import build_restart_support  # noqa: E402
@@ -54,7 +54,7 @@ def find_by_name(name):
 
 
 def source(name):
-    for d in ("n8n/generated", "n8n/workflows"):
+    for d in ("archive/n8n/generated", "archive/n8n/workflows"):
         p = os.path.join(ROOT, d, name + ".json")
         if os.path.exists(p):
             return p
@@ -66,7 +66,7 @@ TEXT_RX = re.compile(r"@@text:([a-z0-9_]+)@@")
 
 def site_text(name):
     """@@text:name@@ = prompt text about this installation: site/n8n/text/<name>.txt, else the generic n8n/text/ copy."""
-    for d in (os.path.join(os.path.dirname(n8nids.ids_path()), "text"), os.path.join(ROOT, "n8n", "text")):
+    for d in (os.path.join(os.path.dirname(n8nids.ids_path()), "text"), os.path.join(ROOT, "archive", "n8n", "text")):
         p = os.path.join(d, name + ".txt")
         if os.path.exists(p):
             return open(p, encoding="utf-8").read().rstrip("\n")

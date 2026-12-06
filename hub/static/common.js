@@ -11,7 +11,7 @@ const ICONS = {
 };
 
 // Site values from the hub's site config (GET /api/site), loaded once; empty until siteReady resolves.
-const SITE = { owner: '', jumphost: '', root_hosts: [], hookshot_webhook: '', default_focus: '', n8n_url: '', hub_internal: '' };
+const SITE = { owner: '', jumphost: '', root_hosts: [], default_focus: '', hub_internal: '' };
 // SSH login shown in terminal prompts: agents log in as `agent` (commands run with sudo);
 // these hosts have no agent account and stay root (site config ssh.root_hosts, same list as lab-ssh-guard).
 const ROOT_HOSTS = SITE.root_hosts;
@@ -21,7 +21,6 @@ const siteReady = fetch('/api/site').then(r => r.ok ? r.json() : {}).catch(() =>
   if (Array.isArray(root_hosts)) ROOT_HOSTS.push(...root_hosts);
   return SITE;
 });
-const n8nHref = path => (SITE.n8n_url || '') + path;   // link into the n8n editor
 const sshPrompt = h => `${ROOT_HOSTS.includes(h) ? 'root' : 'agent'}@${esc(h || '?')}$`;
 
 /* Themes: a mode (light|dark, or follow the OS) and one palette per mode, all kept in localStorage.
@@ -797,9 +796,9 @@ function runTimingHTML(run) {
   return known.length ? '<div class="actions small">' + known.map(([name, value]) =>
     `<span><b>${esc(name)}</b> ${dur(Math.round(value))}</span>`).join('') + '</div>' : '';
 }
-function runExecutionLink(run, workflowId) {
+function runExecutionLink(run) {
   if (run.runtime === 'native') return `Syndex run #${esc(run.id)}`;
-  return `<a href="${esc(n8nHref(`/workflow/${workflowId || ''}/executions/${run.id}`))}" target="_blank" rel="noopener">n8n #${esc(run.id)}</a>`;
+  return `<span>Legacy run #${esc(run.id)}</span>`;
 }
 function nativeStatusTrace(run, section) {
   const trace = run.trace || {};
@@ -871,7 +870,7 @@ function runHTML(run, extraTop = '') {
     ${out ? `<div class="card" id="answer"><h2>Agent's answer</h2><div class="md">${md(out)}</div></div>` : ''}
     ${run.error ? `<div class="card"><h2 class="err">Failed in ${esc(run.error_node || '?')}</h2><div class="term err">${esc(run.error)}</div>
       ${!run.ack ? `<div class="actions" style="margin-top:10px"><button class="btn" id="ackrun">Acknowledge</button></div>` : ''}</div>` : ''}
-    <div class="small">${runExecutionLink(run, agentBy(run.slug).workflow_id)}</div>`;
+    <div class="small">${runExecutionLink(run)}</div>`;
 }
 function wireReplay(run) { const btn = $('#play'); if (btn) btn.onclick = () => openTheater(run.slug, run.id); }
 async function openRun(slug, id, extraTop) {

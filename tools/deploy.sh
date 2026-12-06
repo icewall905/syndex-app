@@ -9,13 +9,12 @@
 #   tools/deploy.sh metrics-enroll AGENT HTTPS_ORIGIN   register an agent; redirect stdout to a mode-600 file
 #   tools/deploy.sh sql [file ...]    apply SQL to the database host (default: all schemas + site/sql/*.sql), copy to hub src/
 #   tools/deploy.sh settings          load the site settings the SQL functions read (syndex.toml -> lab_settings 'site.*')
-#   tools/deploy.sh src               copy sql/, collector.js, build scripts to hub src/ (reference copy only)
+#   tools/deploy.sh src               copy SQL schemas to hub src/ (reference copy only)
 #   tools/deploy.sh worker            cmdb_worker.py + health_engine.py + collectors + site config + systemd units -> worker host
 #   tools/deploy.sh topology          topology_refresh.py + collectors + site config + its timer -> jumphost
 #   tools/deploy.sh scout-watch       stage the native Scout Watch service and timer on the jumphost
 #   tools/deploy.sh gate              the jumphost gate of the hub's read-only SSH executor (key, forced command, config)
 #   tools/deploy.sh health            validate site/health/checks/*.toml and make the deployed checks equal to them
-# Workflows: tools/push_workflow.py
 # real site values: when run from a repo checkout, run a rendered copy instead (tools/sitevals.py run)
 [ -z "${SYNDEX_RENDERED:-}" ] && [ -f "$(dirname "$0")/../site/values.tsv" ] && exec python3 "$(dirname "$0")/sitevals.py" run "$0" "$@"
 set -euo pipefail
@@ -24,7 +23,6 @@ eval "$(python3 tools/siteconf.py env)"
 CONF=$(python3 tools/siteconf.py path)
 backup() { ssh $HUB "mkdir -p $DIR/backup-$(date +%Y%m%d) && cp -a $DIR/$1 $DIR/backup-$(date +%Y%m%d)/ 2>/dev/null || true"; }
 site_conf() { ssh $HUB "mkdir -p $DIR/data"; scp -q "$CONF" $HUB:$DIR/data/site.toml
-              [ -f site/n8n/ids.json ] && scp -q site/n8n/ids.json $HUB:$DIR/data/n8n_ids.json
               ssh $HUB "chmod 644 $DIR/data/site.toml"; }   # no secrets in it
 # public schema, in apply order (tools/sql_selftest.sh reads this line)
 SQL_FILES=(sql/patching.sql sql/health.sql sql/wazuh_agent.sql sql/matrix_native.sql sql/lab_agent.sql sql/kuma_agent.sql sql/incidents.sql sql/cmdb_operations.sql sql/cmdb_topology.sql sql/overseer.sql sql/scout.sql sql/scout_inventory.sql sql/status.sql sql/wiki.sql sql/wiki_shadow.sql sql/native_agents.sql sql/wiki_native.sql sql/assistant_native.sql sql/agent_api.sql sql/ssh_native.sql sql/repair_native.sql)
@@ -107,9 +105,6 @@ preview() (
         for file in "${HUB_MODULES[@]}"; do preview_file "$file" "${file#hub/}"; done
     fi
     preview_file "$CONF" data/site.toml
-    if [[ -f site/n8n/ids.json ]]; then
-        preview_file site/n8n/ids.json data/n8n_ids.json
-    fi
     case "$component" in
       static) echo 'Deploy copies static and site config without a restart. Static backup is in backup-YYYYMMDD.' ;;
       server) echo 'Deploy restarts the hub container. Server backup is in backup-YYYYMMDD.' ;;
@@ -134,10 +129,15 @@ case "${1:-}" in
   preview|verify) preview "${2:-}" "$1";;
   init) ssh $HUB "mkdir -p $DIR/src $DIR/data $DIR/static"
         ssh $HUB "test -f $DIR/docker-compose.yml" || scp -q hub/docker-compose.yml $HUB:$DIR/docker-compose.yml
+        scp -q hub/Dockerfile hub/.dockerignore $HUB:$DIR/
         ssh $HUB "test -f $DIR/.env" || scp -q hub/.env.example $HUB:$DIR/.env
         ssh $HUB "chmod 600 $DIR/.env"
         scp -q "${HUB_MODULES[@]}" $HUB:$DIR/; scp -rq hub/static/. $HUB:$DIR/static/; site_conf
         site_settings; bootstrap_sql; apply_sql
+        psql_q "INSERT INTO lab_settings (key,value)
+          SELECT slug || '.runtime','native' FROM unnest(ARRAY['assistant','dispatcher','matrix','scout','wazuh']) slug
+          ON CONFLICT (key) DO NOTHING;
+          INSERT INTO lab_native_schedule (slug) VALUES ('status'),('overseer'),('wiki') ON CONFLICT (slug) DO NOTHING;" >/dev/null
         echo "--- fill in $DIR/.env on the hub host ($HUB), then: cd $DIR && docker compose up -d"
         echo "LAB_TOKEN=$(psql_q "SELECT value FROM lab_settings WHERE key = 'webhook_token'")"
         echo "WAZUH_AGENT_TOKEN=$(psql_q "SELECT value FROM wazuh_agent_settings WHERE key = 'webhook_token'")"
@@ -175,7 +175,7 @@ case "${1:-}" in
           ;;
   sql) shift; apply_sql "$@";;
   settings) site_settings;;
-  src) scp -q sql/*.sql n8n/collector.js n8n/lab_build.py tools/kuma_backfill.py $HUB:$DIR/src/; echo "src copied";;
+  src) scp -q sql/*.sql tools/kuma_backfill.py $HUB:$DIR/src/; echo "src copied";;
   worker) ssh $WORKER "mkdir -p /usr/local/lib/agents-cmdb /etc/agents-cmdb"
           ssh $WORKER "test -s /etc/agents-cmdb/worker.env" || { echo "worker: /etc/agents-cmdb/worker.env is missing on $WORKER; create it first (docs/SETUP.md, step 8)" >&2; exit 1; }
           ssh $WORKER "mkdir -p /usr/local/lib/agents-cmdb/backup-$(date +%Y%m%d) && cp -a /usr/local/lib/agents-cmdb/*.py /usr/local/lib/agents-cmdb/backup-$(date +%Y%m%d)/ 2>/dev/null || true"

@@ -23,7 +23,7 @@ data class Agent(
     val description: String, val active: Boolean, val running: List<Running>, val models: List<String>,
     val tools: List<String>, val headline: List<Pair<String, Long>>, val runs24h: Long, val runs7d: Long,
     val errors7d: Long, val fallback7d: Long, val lastRun: Long?, val workflowId: String,
-    val schedules: List<Schedule>, val webhooks: Int, val nodeCount: Long,
+    val schedules: List<Schedule>,
 ) {
     companion object {
         fun parse(o: JSONObject): Agent {
@@ -39,7 +39,6 @@ data class Agent(
                 runs24h = o.long("runs_24h"), runs7d = o.long("runs_7d"), errors7d = o.long("errors_7d"),
                 fallback7d = o.long("fallback_7d"), lastRun = parseTime(o.str("last_run")), workflowId = o.optString("workflow_id"),
                 schedules = m.optJSONArray("schedules").objs().map { Schedule(it.optString("node"), it.optString("label")) },
-                webhooks = m.optJSONArray("webhooks")?.length() ?: 0, nodeCount = m.long("node_count"),
             )
         }
     }

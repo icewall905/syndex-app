@@ -1,7 +1,6 @@
 #!/bin/sh
 # db-init service (deploy/docker-compose.yml): the same steps as `tools/deploy.sh init` / `sql`, against the stack's Postgres.
 set -eu
-apk add --no-cache postgresql-client >/dev/null
 cd /opt/syndex
 until pg_isready -q; do sleep 1; done
 export PGOPTIONS="-c client_min_messages=warning"
@@ -22,5 +21,9 @@ for f in $(ls /site/sql/*.sql 2>/dev/null | sort); do $PSQL -f "$f"; echo "appli
 $PSQL -v lab="$LAB_TOKEN" -v wazuh="$WAZUH_AGENT_TOKEN" <<'SQL'
 INSERT INTO lab_settings (key, value) VALUES ('webhook_token', :'lab') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 INSERT INTO wazuh_agent_settings (key, value) VALUES ('webhook_token', :'wazuh') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+INSERT INTO lab_settings (key, value)
+SELECT slug || '.runtime', 'native' FROM unnest(ARRAY['assistant','dispatcher','matrix','scout','wazuh']) slug
+ON CONFLICT (key) DO NOTHING;
+INSERT INTO lab_native_schedule (slug) VALUES ('status'), ('overseer'), ('wiki') ON CONFLICT (slug) DO NOTHING;
 SQL
 echo "db-init done"

@@ -5,11 +5,12 @@ BEGIN
   FOREACH s IN ARRAY ARRAY['wazuh','dispatcher','assistant','scout','matrix'] LOOP
     DELETE FROM lab_settings WHERE key=s || '.runtime';
     UPDATE lab_agent SET workflow_id='fixture-' || s,enabled=true,meta=metadata WHERE slug=s;
-    IF NOT EXISTS (SELECT FROM lab_agents_due() WHERE slug=s) OR lab_agent_duty_meta(s,metadata) <> metadata THEN
-      RAISE EXCEPTION 'Legacy % did not keep collector ownership',s;
+    IF NOT EXISTS (SELECT FROM lab_agents_due() WHERE slug=s) OR lab_agent_duty_meta(s,metadata) IS DISTINCT FROM (metadata - 'webhooks') THEN
+      RAISE EXCEPTION 'Legacy % lost collector ownership or exposed obsolete webhook metadata',s;
     END IF;
     INSERT INTO lab_settings(key,value) VALUES (s || '.runtime','native');
     IF EXISTS (SELECT FROM lab_agents_due() WHERE slug=s)
+       OR lab_agent_duty_meta(s,metadata) ? 'webhooks'
        OR lab_agent_duty_meta(s,metadata)->>'active' IS DISTINCT FROM 'true'
        OR lab_agent_duty_meta(s,metadata)->>'runtime' IS DISTINCT FROM 'native' THEN
       RAISE EXCEPTION 'Native % still depends on collector metadata',s;

@@ -3,7 +3,7 @@
 For Claude Code, Codex, Cursor, Aider and similar agents. A human should read [docs/SETUP.md](docs/SETUP.md) instead.
 It has the same steps with more explanation.
 
-Syndex = syndicate + index: a group of n8n AI agents that keep a homelab in order, plus a CMDB that gives the
+Syndex = syndicate + index: a group of native AI agents that keep a homelab in order, plus a CMDB that gives the
 complete overview. `icewall905/syndex-app` is the public source repository. Push only generic code, docs and
 fixtures. Keep real site data in ignored `site/` and host-local configuration. Read the ignored `AGENTS.local.md`
 or `site/DEPLOY.md` when present. Run approved deployments directly against the targets in the private configuration.
@@ -18,7 +18,7 @@ or `site/DEPLOY.md` when present. Run approved deployments directly against the 
    ```
    `tools/install-hooks.sh` makes git run this for you. Never bypass it with `--no-verify`.
 2. **Never put a secret in a file you did not create for that purpose.** Secrets go in: the hub `.env` (on the hub
-   host), `site/n8n/secrets.json`, `/etc/agents-cmdb/worker.env` and `health.env` (worker host), and n8n credentials.
+   host), `/etc/agents-cmdb/worker.env` and `health.env` (worker host).
    Ask the human to type secrets in themselves where possible. Never echo a secret back.
 3. **Ask before anything that changes a running system**: applying SQL, `docker compose` on the hub host, pushing or
    activating n8n workflows, installing accounts or keys on hosts. Show the command and its target first.
@@ -33,8 +33,7 @@ Collect these before you start. Write them into `site/syndex.toml`, never into t
 
 - the hub host, database host, worker host and jumphost (SSH targets the workstation can reach as root)
 - the database name to use (a new database is fine)
-- the n8n URL, and whether an n8n API key already exists in `~/.n8n-api-key`
-- the LLM endpoint (OpenAI-compatible), the embeddings endpoint, Qdrant and SearXNG URLs
+- the LLM endpoint (OpenAI-compatible), and the SearXNG URL
 - the networks and domains Syndex may watch (`site.networks`, `site.domains`)
 - which optional parts they want: Wazuh, Matrix, Traefik, Proxmox/PBS, ntfy, the Android apps
 - whether one Docker host should run everything (`deploy/up.sh`, deploy/README.md) instead of phases 3 and 8
@@ -47,9 +46,7 @@ Each phase lists its commands and the check that proves it worked. Stop and repo
 | # | do | check |
 |---|---|---|
 | 1 | `cp -r site.example site`; `git -C site init`; fill in `site/syndex.toml`; `tools/install-hooks.sh` | `python3 tools/siteconf.py path` prints `site/syndex.toml`; `python3 tools/siteconf.py env` shows their hosts |
-| 2 | Have the human create the n8n credentials in docs/SETUP.md §2. Ask for each id and write `site/n8n/ids.json` → `credentials` | `python3 tools/push_workflow.py --core --dry` names no missing credential |
-| 3 | **ask**, then `tools/deploy.sh init`; the human puts the printed tokens + login in the hub `.env`; **ask**, then `docker compose up -d` on the hub host | `curl -s http://<hub>:9457/healthz` → ok |
-| 4 | **ask**, then `python3 tools/push_workflow.py --core`; then `tools/deploy.sh static`; the human activates workflows in n8n | `python3 tools/push_workflow.py --core --dry --diff` → `same` for each; the hub's Overview lists the agents |
+| 3 | **ask**, then `tools/deploy.sh init`; the human puts the printed tokens, database connection and login in the hub `.env`; **ask**, then `docker compose up -d --build` on the hub host | `curl -s http://<hub>:9457/healthz` → ok |
 | 5 | the human signs in, sets LLM backends and ntfy on Settings | an agent run appears under History within minutes |
 | 6 | optional feed: Wazuh integration (docs/SETUP.md §6) | a test alert reaches the Inbox |
 | 7 | **ask**, then the agent key on the jumphost + `tools/agent_account.sh --apply` | `tools/agent_account.sh --check` → every host answers `root` via sudo |
@@ -65,9 +62,8 @@ target hosts or in n8n credentials. Keep private site data out of public commits
 - Read [README.md](README.md) (layout) and [docs/OPERATIONS.md](docs/OPERATIONS.md) (how each part works) first.
 - A new installation value means a new key in `site.example/syndex.toml`, with a comment and an example value,
   read through `tools/siteconf.py` (tools) or `site()` (hub/server.py). Never use a literal.
-- Workflows: edit the builder (`n8n/lab_build.py`, `n8n/wazuh_build.py`) and rebuild, or for workflows without a
-  builder, edit in n8n and then run `tools/pull.sh` and `tools/sanitize_workflow.py --live`. Workflow and credential
-  references stay `@@wf:name@@` / `@@cred:key@@` (n8n/n8nids.py).
-- Tests: `node n8n/wazuh_guard_test.js`, `node n8n/wazuh_mitigation_selftest.js`, `python3 tools/health_selftest.py`,
-  `python3 tools/health.py validate --offline`.
+- Agent behavior lives in `hub/` and `sql/`. Historical workflow references and comparison fixtures are
+  in `archive/n8n/`.
+- Tests include `tools/matrix_native_test.py`, `tools/ssh_guard_test.py`, `tools/health_selftest.py`,
+  `tools/health.py validate --offline`, and `tools/sql_selftest.sh` against a disposable database.
 - Editing a file here changes nothing live. Say what you deployed and what you did not.

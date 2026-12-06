@@ -58,7 +58,7 @@ def wf_inputs(fields):
 # ------------------------------------------------------------------ guard
 GUARD_JS = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "wazuh_guard.js")).read().strip()
 # nmap targets: the example prefixes in the file (used by its test) -> this site's site.networks (/24 each)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 from siteconf import get as site_get  # noqa: E402
 _pfx = [".".join(n.split("/")[0].split(".")[:3]) + "." for n in site_get("site.networks")]
 GUARD_JS = GUARD_JS.replace("const NMAP_NETS = ['192.0.2.', '198.51.100.'];", "const NMAP_NETS = " + json.dumps(_pfx).replace('"', "'").replace("','", "', '") + ";")
@@ -141,4 +141,4 @@ if __import__("os").environ.get("SYNDEX_ROOT"):
     import os as _os
     sys.path.insert(0, _os.path.join(_os.environ["SYNDEX_ROOT"], "tools"))
     import sitevals
-    sitevals.scrub_into(S, _os.path.join(_os.environ["SYNDEX_ROOT"], "n8n", "generated"))
+    sitevals.scrub_into(S, _os.path.join(_os.environ["SYNDEX_ROOT"], "archive", "n8n", "generated"))

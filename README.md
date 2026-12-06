@@ -5,7 +5,7 @@
 **Syndex = syndicate + index.** A syndicate of AI agents keeps your infrastructure in order, and an index (the CMDB)
 gives you the complete overview: every host, guest, service, relationship, check and incident in one place.
 
-- **The syndicate**: agents that each own one job and run on your own n8n against your own LLM endpoint:
+- **The syndicate**: agents that each own one job and run in the hub against your own LLM endpoint:
   Wazuh alert agent (security findings, CVEs), Dispatcher (investigates any Inbox item, including outages found by
   the health checks), Syndex Overseer (hub errors, CMDB patrol, self-repair), Syndex Scout (network
   inventory), Syndex Status (public incident wording), Assistant and the Matrix chat agent. General host repair plans wait for owner approval. Automatic repair and patching have separate opt-in policies.
@@ -16,7 +16,7 @@ gives you the complete overview: every host, guest, service, relationship, check
   what needs you, what every agent did and why (Replay Theater), and the full inventory. An API and MCP server give
   shell agents the same view.
 
-This repo holds the hub (`hub/`, `sql/`, `n8n/`, `tools/`), the health check spec (`health/`), the **Syndex**
+This repo holds the hub (`hub/`, `sql/`, `tools/`), the health check spec (`health/`), the **Syndex**
 Android app (`android/`) and the **tdgs Status** app for the public status page (`status-android/`).
 
 ## Architecture
@@ -30,34 +30,31 @@ flowchart LR
   end
   subgraph hubhost[Hub host: Docker]
     hub[hub container<br/>server.py + static pages<br/>API, MCP, status page]
-  end
-  subgraph n8n[n8n]
-    agents[Agents: Wazuh, Dispatcher, Overseer,<br/>Scout, Status, Assistant, Matrix]
-    guard[SSH guards<br/>read-only checks + approved plans]
+    agents[Native agents and scheduler]
   end
   db[(PostgreSQL<br/>Syndex schema)]
   worker[Worker host<br/>agents-cmdb-*.timer<br/>health, discovery, patching]
   jump[Jumphost<br/>topology timer]
   hosts[Your hosts]
-  llm[LLM endpoint, Qdrant,<br/>SearXNG]
+  llm[LLM endpoint and SearXNG]
   opt[Optional sources: Wazuh,<br/>Matrix + hookshot, Traefik, Proxmox / PBS]
 
   web --> hub
   app --> hub
   sh --> hub
-  hub <-->|webhooks| agents
+  hub --> agents
+  hub <--> db
   agents <--> db
   agents --> llm
-  agents --> guard --> jump
+  agents -->|forced-command SSH gate| jump
   jump -->|ssh agent@host| hosts
-  worker -->|lab token, webhooks| agents
+  worker -->|private routes and lab token| hub
   worker -->|read-only probes| hosts
-  opt --> agents
+  opt --> hub
 ```
 
-The hub talks to n8n webhooks only; n8n owns the database connection. The worker host runs the typed health checks
-and the daily discovery sweep, and the jumphost is the single SSH entry point for the agents (`agent` account on every
-host, see [docs/OPERATIONS.md](docs/OPERATIONS.md#ssh-account)).
+The hub and its native agents share PostgreSQL for scheduling, incident state, and execution history. The worker
+runs health checks and discovery. Agent SSH goes through the jumphost's forced-command gate.
 
 ## Features
 
@@ -82,15 +79,13 @@ host, see [docs/OPERATIONS.md](docs/OPERATIONS.md#ssh-account)).
 
 | | component | notes |
 |---|---|---|
-| required | PostgreSQL 13+ | holds the Syndex schema (`sql/`); n8n's Postgres credential reaches it |
-| required | n8n | with the community node `n8n-nodes-searxng` and the LangChain (AI agent) nodes |
+| required | PostgreSQL 13+ | holds the Syndex schema (`sql/`), accessed by the hub |
 | required | OpenAI-compatible LLM endpoint | chat models for the agents; the hub's `/v1` gateway can sit in front |
-| optional | Qdrant + an embeddings model | knowledge-base integrations |
 | required | SearXNG | web research (CVE lookups, vendor advisories) |
 | required | a jumphost with SSH to your hosts | agents connect as `agent@<host>` through it |
 | required | Docker (Compose) | runs the hub container (or the whole stack: `deploy/`) |
-| required | Python 3.11+ | tools, builders, the CMDB worker (`tomllib`) |
-| required | Node.js | syntax checks and tests for the workflow builders |
+| required | Python 3.11+ | tools and the CMDB worker (`tomllib`) |
+| development | Node.js | frontend syntax checks and archived guard parity tests |
 | optional | Wazuh | security alerts and vulnerability findings |
 | optional | Matrix + hookshot | chat agent |
 | optional | Traefik | route discovery, route health checks, TLS expiry |
@@ -100,15 +95,10 @@ host, see [docs/OPERATIONS.md](docs/OPERATIONS.md#ssh-account)).
 
 ## Quick start
 
-For one Docker host, follow the [Compose guide](deploy/README.md). It starts the containers, then walks through
-n8n credentials, workflow activation and the first health check. For existing Postgres or n8n, use the split install:
-
-1. Read [docs/SETUP.md](docs/SETUP.md): it walks through n8n, the database, the hub, the worker and the jumphost.
-2. `cp -r site.example site`, make `site/` a private git repo of your own, and fill in `site/syndex.toml`.
-3. `tools/deploy.sh init`, then put the printed tokens in the hub's `.env` and start it.
-4. Create the core n8n credentials, then `tools/push_workflow.py --core` (creates the workflows and registers the agents),
-   then `tools/deploy.sh worker`.
-5. Or let a coding agent do it: point it at [AGENTS.md](AGENTS.md).
+For one Docker host, use the [Compose guide](deploy/README.md). For an existing PostgreSQL server or a separate
+worker host, use the [split installation guide](docs/SETUP.md). Both use the hub's native workers. Start your
+private configuration with `cp -r site.example site`, fill in `site/syndex.toml`, and enroll the worker and any
+optional agent integrations you want to use.
 
 ## Site data (public repo, private values)
 
@@ -118,18 +108,15 @@ Keep real hostnames, addresses, inventory, workflow exports and IDs, tokens, con
 notes on your internal infrastructure. Keep them out of commits, issues, pull requests, CI and release assets.
 
 Create your ignored site directory with `cp -r site.example site`. Run deployment tools from a trusted checkout
-with your private `site/` configuration. They send changes directly to the configured internal hosts and n8n instance.
+with your private `site/` configuration. They send changes directly to the configured internal hosts.
 A push to GitHub publishes source and runs CI. Deployment is a separate operator action. See
 [Day to day](docs/SETUP.md#day-to-day) for the commands.
 
 | `site/` path | what |
 |---|---|
 | `syndex.toml` | every installation value: hosts, URLs, networks, protected hosts, LLM backends (`tools/siteconf.py` reads it) |
-| `n8n/ids.json` | your n8n workflow and credential ids; `tools/push_workflow.py` fills and uses it |
-| `n8n/secrets.json` | values for `@@secret:name@@` placeholders in workflows |
 | `sql/` | site-specific SQL seeds, applied after the schemas by `tools/deploy.sh sql` |
 | `health/checks/*.toml`, `health/route_overrides.toml` | your health checks ([health/README.md](health/README.md)) |
-| `n8n/live/`, `n8n/inputs/` | live workflow snapshots (`tools/pull.sh`) and builder inputs |
 | `cmdb/` | CMDB handoffs, coverage and reconciliation notes |
 | `CLAUDE.md`, `DEPLOY.md` | notes for you and your coding agents about this one installation |
 | `values.tsv` | optional: `kind<TAB>real<TAB>example` map, for maintainers who publish from their own lab |
@@ -138,30 +125,21 @@ Without `site/`, tools fall back to `site.example/syndex.toml`, so a fresh check
 
 `values.tsv` is for people who develop Syndex against a real lab while keeping the repo public: with it present,
 `tools/sitevals.py run CMD` mirrors the repo into `.site-build/` with the real values put back and runs `CMD` there,
-and the lab tools (`deploy.sh`, `pull.sh`, `push_workflow.py`, `preview.py`, `health.py`, `ro_probe.sh`, the
-builders) do that by themselves. `python3 tools/sitevals.py check` fails if a real value is in any tracked file.
+and the lab tools (`deploy.sh`, `preview.py`, `health.py`, `ro_probe.sh`) do that by themselves. `python3 tools/sitevals.py check` fails if a real value is in any tracked file.
 
 ## Layout
 
 | path | what | goes live via |
 |---|---|---|
-| `hub/server.py` | stdlib Python server: static files, sign-in, API, MCP, proxy to n8n webhooks | `tools/deploy.sh server` |
+| `hub/server.py` | stdlib Python server: static files, sign-in, API, MCP, native agents and PostgreSQL API | `tools/deploy.sh server` |
 | `hub/static/` | the pages (overview, history, agents, Wazuh, CMDB, service health, incidents, status, Kuma history), `common.js/.css`, `replay.js` | `tools/deploy.sh static` |
 | `hub/docker-compose.yml` | the hub's Compose project (`hub.compose_dir` on the hub host) | by hand |
 | `sql/*.sql` | schema and functions: agents, Wazuh, incidents, CMDB, health, patching, Overseer, Scout, status, API; `kuma_agent.sql` keeps the shared repair gate and Kuma history | `tools/deploy.sh sql [file]` |
-| `n8n/lab_build.py` | builds `labagent-hub`, `labagent-dispatcher`, `lab-ssh-guard`, `syndex-overseer`, `syndex-scout`, `syndex-status`, `syndex-assistant` into `n8n/generated/` | `tools/push_workflow.py` |
-| `n8n/wazuh_build.py`, `n8n/wazuh_guard.js` | builds `wazuh-ssh-guard`, the read-only guard behind every agent's `ssh_check` | `tools/push_workflow.py` |
-| `n8n/collector.js`, `n8n/agent_fix_plan.js` | execution summarizer and shared repair-plan helpers, inlined by the builder | rebuild + push |
-| `n8n/workflows/` | workflows without a builder (Wazuh alert agent, Matrix chat agent, Scout watch, SSH jumphost tool; the retired Kuma troubleshooter), sanitized | `tools/push_workflow.py` |
-| `n8n/inputs/` | sanitized inputs `lab_build.py` reads (SSH tool, Matrix and Kuma workflows) | — |
-| `n8n/n8nids.py` | `@@wf:name@@` / `@@cred:key@@` placeholders, credential roles, push order | — |
-| `n8n/generated/` | last build output | — |
+| `archive/` | historical n8n workflows, builders, tools and parity fixtures | — |
 | `deploy/` | optional all-in-one Compose stack (`deploy/up.sh`) | `deploy/up.sh` |
-| `site.example/` | template for your private `site/` (`syndex.toml`, `n8n/ids.json`, example health checks, `sql/` and agent notes) | `cp -r site.example site` |
+| `site.example/` | template for your private `site/` (`syndex.toml`, example health checks, `sql/` and agent notes) | `cp -r site.example site` |
 | `tools/siteconf.py` | reads `syndex.toml` for tools, worker and hub | — |
 | `tools/deploy.sh` | `init`, `sql`, `static`, `server`, `worker`, `health`, `src` | — |
-| `tools/push_workflow.py` | create-or-update workflows by name over REST (`--core`, `--diff`, `--register`) | — |
-| `tools/sanitize_workflow.py` | publish a live workflow from `site/n8n/live/` into `n8n/workflows/` | — |
 | `tools/leakscan.py`, `tools/sitevals.py` | leak guards for the public repo | pre-commit, CI |
 | `tools/cmdb_worker.py`, `tools/health_engine.py`, `tools/patch_agent.py` | health, discovery, patch worker on the worker host | `tools/deploy.sh worker` |
 | `tools/topology_refresh.py` | topology edges (datastores, routes, MACs), runs on the jumphost | by hand |
@@ -172,31 +150,27 @@ builders) do that by themselves. `python3 tools/sitevals.py check` fails if a re
 | `health/` | health check spec and examples | — |
 | `android/`, `status-android/` | the two Android apps ([android/README.md](android/README.md), [status-android/README.md](status-android/README.md)) | GitHub Actions releases |
 
-`syndex-scout` is built by `lab_build.py`, but its live copy in n8n may be newer: compare with
-`tools/push_workflow.py --diff` before pushing a rebuild.
-
 ## Working on it
 
 ```bash
 tools/install-hooks.sh                  # pre-commit: tools/leakscan.py on staged files + tools/sitevals.py check
 python3 tools/leakscan.py               # whole repo (also runs in CI: .github/workflows/public-check.yml)
-tools/preview.py                        # hub on http://127.0.0.1:9458 against live data, no sign-in
-tools/pull.sh                           # refresh site/n8n/live/, report drift vs deployed files
+tools/preview.py                        # hub on http://127.0.0.1:9458 using SYNDEX_DB_DSN, no sign-in
 ```
 
 Tests:
 
 ```bash
-node n8n/wazuh_guard_test.js
-node n8n/wazuh_mitigation_selftest.js
+node archive/n8n/wazuh_guard_test.js
+node archive/n8n/wazuh_mitigation_selftest.js
 python3 tools/health_selftest.py
 python3 tools/health.py validate --offline
 python3 tools/patch_agent_selftest.py
 PSQL="psql -h localhost -U postgres -d syndex_test" tools/sql_selftest.sh   # sql/ on an empty database, twice
-node n8n/agent_fix_plan_test.js | psql -X -q -f -     # against your Syndex database; every row pass = t
+node archive/n8n/agent_fix_plan_test.js | psql -X -q -f -     # against a test database; every row pass = t
 ```
 
-Previews hit the **live** webhooks: buttons do real things. Day-to-day commands are in
+Preview reads and writes go to the configured PostgreSQL database. Day-to-day commands are in
 [docs/OPERATIONS.md](docs/OPERATIONS.md#working).
 
 ## Documentation

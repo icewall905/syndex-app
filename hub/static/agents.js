@@ -1,40 +1,16 @@
-/* Agents page: what every agent does, its triggers, the workflows it calls, and the overseer log. */
+/* Agents page: agent roles, schedules and the Overseer log. */
 shell('agents');
 let ov = null, os = null, sc = null, ofilter = 'all', sfilter = 'all';
 
-// workflows by name: label + what it is for (agents get their row from lab_agent; these fill the gaps).
-// n8n ids differ per installation: /api/site maps names to ids (site/n8n/ids.json).
-const WF_INFO = {
-  'labagent-hub': ['labagent-hub', 'Syndex itself: collector every 2 min (reads every agent run into the database) and the view / action / live webhooks behind this site.'],
-  'labagent-dispatcher': ['labagent-dispatcher', 'Generic fixer you send from the Inbox.'],
-  'lab-ssh-guard': ['lab-ssh-guard', 'Approval gate and SSH runner. Repair plans always wait here for your yes (phone notification), then run over SSH. Commands that are not flagged (the read-only looks forwarded by wazuh-ssh-guard) run straight away. The Matrix chat agent sends every change here as ssh_change.'],
-  'wazuh-ssh-guard': ['wazuh-ssh-guard', 'Read-only SSH for investigations (ssh_check): allowlisted look-only commands are passed to lab-ssh-guard and run, anything that writes comes back BLOCKED. Only during a Wazuh fix run you approved does it let that run write.'],
-  'ssh-jumphost-tool': ['SSH_jumphost_tool', 'Raw SSH through the jumphost as agent@host (sudo per command; a few hosts stay root). No approval, only a catastrophic-command blocklist. Used only by Kuma and Wazuh for fixed, code-built probes; no agent model can call it.'],
-  'wazuh-alert-agent': ['wazuh-alert-agent', ''], 'kuma-troubleshooter': ['Uptime Kuma troubleshooter', ''],
-  'matrix-chat-agent': ['Homelab chat agent', ''], 'syndex-overseer': ['syndex-overseer', ''], 'syndex-scout': ['syndex-scout', ''],
-  'syndex-wiki': ['syndex-wiki', ''],
-  'save-to-qdrant': ['save-to-qdrant', 'Writes a fact into the Homelab knowledge base (Qdrant).'],
-  'tool-ha-delete-from-qdrant': ['tool-ha-delete-from-qdrant', 'Removes an entry from the Homelab knowledge base.'],
-  'n8n-error': ['n8n error', 'Posts the failed run to Matrix.'],
-};
-const WF = {};   // n8n id -> [label, description]
-const wfId = name => (SITE.workflows || {})[name] || name;
-siteReady.then(s => { for (const [n, id] of Object.entries(s.workflows || {})) if (WF_INFO[n]) WF[id] = WF_INFO[n]; });
-const HOOK = { 'wazuh-agent-action': ['wazuh-alert-agent', 'Starts a queued Wazuh fix'], 'labagent-view': ['labagent-hub', 'Syndex view API'],
-};
-siteReady.then(s => { if (s.hookshot_webhook) HOOK[s.hookshot_webhook] = ['Matrix room (hookshot)', 'Posts the answer back to the chat']; });
-const SHARED = ['lab-ssh-guard', 'wazuh-ssh-guard', 'ssh-jumphost-tool', 'labagent-hub'];   // names; wfId() gives the id
-
-// the story per agent; triggers, calls, tools and models come live from the workflow definitions
 const DOCS = {
   wazuh: { does: 'Triages Wazuh security alerts of level 10 and up. Groups repeats, decides real issue vs. noise, and for a real issue investigates on the host and proposes one fix plan.',
-    steps: ['Wazuh posts an alert to the webhook; repeats join an open alert group', 'Agent checks the host read-only (ssh_check), searches the knowledge base and the web; OOM alerts get a fixed docker inspect over SSH_jumphost_tool', 'Verdict: not an issue, needs action, or fix plan', 'Fix plan → lab-ssh-guard → your phone; runs only after you approve', 'Hourly: un-snoozes groups and sends the digest'] },
+    steps: ['Wazuh posts an alert to the hub; repeats join an open alert group', 'Agent checks the host read-only (ssh_check), searches the knowledge base and the web; OOM alerts get a fixed docker inspect over SSH_jumphost_tool', 'Verdict: not an issue, needs action, or fix plan', 'Review a repair plan in Approvals before it can run', 'Eligible snoozes resume and the hourly schedule delivers a digest when policy calls for one'] },
   kuma: { does: 'Investigates Uptime Kuma DOWN alerts. Probes the service from the network and on the host, finds why it is down and proposes a fix: a known template (start container / unit) or its own plan.',
-    steps: ['Kuma posts DOWN / UP to the webhook', 'Preflight probe + diagnostics over SSH_jumphost_tool: fixed commands written in code, not by the AI, no approval', 'Agent digs further read-only (ssh_check) and writes a verdict', 'Fix plan → lab-ssh-guard → your phone; verify probe after it ran', 'Failed verification → one retry with a different plan'] },
-  matrix: { does: 'Your chat agent in Matrix. Answers questions about the homelab, looks at hosts read-only (ssh_check), asks your yes for any change (ssh_change), searches the web and remembers facts in the knowledge base.',
-    steps: ['A Matrix message reaches the webhook (hookshot)', 'Agent answers with tools: ssh_check (read-only, runs at once), ssh_change (waits for your yes on the phone), web search, knowledge base', 'Reply goes back to the Matrix room'] },
+    steps: ['Kuma posts DOWN / UP to the webhook', 'Preflight probe + diagnostics over SSH_jumphost_tool: fixed commands written in code, not by the AI, no approval', 'Agent digs further read-only (ssh_check) and writes a verdict', 'Repair proposal goes to Approvals; verify probe after it ran', 'Failed verification → one retry with a different plan'] },
+  matrix: { does: 'Your chat agent in Matrix. Answers questions about the homelab, checks hosts read-only, proposes repairs for approval, and can remember room notes.',
+    steps: ['A Matrix message reaches the webhook (hookshot)', 'Agent can read Syndex, recall room notes and propose repairs', 'Reply goes back to the Matrix room'] },
   dispatcher: { does: 'The fixer you send yourself: “Send agent” on any Inbox item. Gets the item’s context and your instructions, investigates read-only and hands you one fix plan.',
-    steps: ['You press “Send agent” on an Inbox item (labagent-hub Action API)', 'Queued behind other fix jobs (one at a time)', 'Read-only investigation (ssh_check, knowledge base, web)', 'Fix plan → lab-ssh-guard → your phone', 'Report back to the Inbox item; fixed items are acknowledged'] },
+    steps: ['You press “Send agent” on an Inbox item', 'Queued behind other fix jobs (one at a time)', 'Read-only investigation (ssh_check, knowledge base, web)', 'Repair proposal goes to Approvals', 'Report back to the Inbox item; fixed items are acknowledged'] },
   overseer: { does: 'Keeps the CMDB honest. Every two hours it takes one item with open gaps or unconfirmed connections, checks it on the real hosts, and proposes one set of CMDB changes: approve, reject, add or retire links, close or re-queue gaps. It also investigates Syndex errors.',
     steps: ['Every 2 h: the item with the most open gaps and unconfirmed links (each item at most once a week)', 'Reads the CMDB record (cmdb_lookup) and checks the hosts read-only: Proxmox config, MACs, ARP, ports', 'One change set → lab-ssh-guard → your phone', 'Applied in one transaction as “overseer”: pre-check, change, re-read; any mismatch rolls it all back', 'Host-side fixes (e.g. cloned guests sharing a MAC) come back as exact commands for you', 'Also: page crashes, failed API calls and failed hub runs, once per error per 6 h'] },
 };
@@ -44,8 +20,6 @@ DOCS.scout = { does: 'The quiet network scout. It keeps a list of every device o
 
 DOCS.wiki = { does: 'Keeps the wiki correct. A few pages at a time, when the other agents are quiet, it checks what each page says (hosts, addresses, routes, containers, paths, backup and health state) against the CMDB and the live lab, and corrects what is wrong. Every change is a revision you can revert; pages you lock are only flagged.',
   steps: ['Every 15 min lab_wiki_next decides: on in Settings, allowed hours, interval, daily cap, and no other agent busy', 'Picks the pages checked longest ago (or edited since)', 'Checks each page with read-only Syndex tools (CMDB, howto, routes, containers, health)', 'Verdict per page: ok, updated (new revision by wiki-agent) or flagged with a note', 'Its model calls wait for every other agent at the hub gateway (Settings > AI models)'] };
-
-const TRIG = { webhook: 'webhook', scheduleTrigger: 'schedule', errorTrigger: 'error trigger', executeWorkflowTrigger: 'called by a workflow', matrixTrigger: 'Matrix' };
 
 async function refresh(fresh) {
   $('#refresh').disabled = true;
@@ -60,10 +34,6 @@ async function refresh(fresh) {
 }
 LAB.refresh = refresh; LAB.redraw = () => ov && render();
 $('#refresh').onclick = () => refresh(true);
-
-const wfName = id => (ov.agents.find(a => a.workflow_id === id) || {}).name || (WF[id] || [])[0] || id;
-const wfLink = (id, label) => `<a href="${esc(n8nHref('/workflow/' + id))}" target="_blank" rel="noopener">${esc(label || wfName(id))}</a>`;
-const agentByWf = id => ov.agents.find(a => a.workflow_id === id);
 
 function render() {
   const A = ov.agents, att = {};
@@ -87,13 +57,6 @@ function render() {
   // one card per agent
   $('#listsub').textContent = `${A.length} agents · ${A.filter(a => a.meta && a.meta.active).length} active`;
   $('#amap').innerHTML = A.map(agentCard).join('');
-
-  // shared workflows: who calls them
-  $('#shared').innerHTML = SHARED.map(wfId).filter(id => WF[id]).map(id => {
-    const users = A.filter(a => callsOf(a).some(c => c.id === id));
-    return `<div class="swf"><h3>${wfLink(id, WF[id][0])}</h3><p>${esc(WF[id][1])}</p>
-      <div class="by">${users.length ? 'Used by ' + users.map(a => badge(a.slug)).join(' ') : id === wfId('labagent-hub') ? 'Runs on its own: schedule + webhooks' : id === wfId('ssh-jumphost-tool') ? 'Used by lab-ssh-guard and wazuh-ssh-guard' : ''}</div></div>`;
-  }).join('');
 
   renderOverseer();
   renderModelUse();
@@ -120,38 +83,16 @@ function renderModelUse() {
 function triggersOf(a) {
   const m = a.meta || {}, out = [];
   (m.schedules || []).forEach(s => out.push({ kind: 'schedule', short: s.label, text: `<b>Schedule</b> ${esc(s.node)}: ${esc(s.label)}` }));
-  (m.webhooks || []).forEach(w => out.push({ kind: 'webhook', short: hookLabel(a, w), text: `<b>Webhook</b> ${esc(w.method)} <code>/webhook/${esc(w.path.length > 30 ? w.path.slice(0, 8) + '…' : w.path)}</code> · ${esc(hookLabel(a, w))}` }));
-  (m.triggers || []).filter(t => !/webhook|scheduleTrigger/.test(t.type)).forEach(t => {
-    if (t.type === 'errorTrigger') {
-      // labagent-hub is not an agent row, so it is named here; agents that point their errorWorkflow here come from meta
-      const from = ['labagent-hub', ...ov.agents.filter(x => (x.meta || {}).error_workflow === a.workflow_id).map(x => x.name)];
-      out.push({ kind: 'error', short: 'failed hub runs', text: `<b>Error trigger</b> failed runs of ${from.map(esc).join(', ')}` });
-    } else if (t.type === 'executeWorkflowTrigger') {
-      const by = ov.agents.filter(x => callsOf(x).some(c => c.id === a.workflow_id)).map(x => x.name);
-      out.push({ kind: 'sub', short: 'Send agent', text: `<b>Started by</b> ${by.length ? by.map(esc).join(', ') + ', ' : ''}labagent-hub (Inbox → Send agent) and the fix queue` });
-    } else out.push({ kind: 'other', short: TRIG[t.type] || t.type, text: `<b>${esc(TRIG[t.type] || t.type)}</b> ${esc(t.node)}` });
-  });
+  const manual = {
+    wazuh: 'Wazuh alerts',
+    matrix: 'Matrix messages',
+    assistant: 'Assistant messages',
+    dispatcher: 'Inbox requests',
+    overseer: 'Syndex error reports',
+    scout: 'Run now',
+  }[a.slug];
+  if (manual && m.runtime === 'native') out.push({ kind: 'event', short: manual, text: esc(manual) });
   return out;
-}
-function hookLabel(a, w) {
-  if (a.kind === 'kuma') return 'Uptime Kuma alerts';
-  if (a.slug === 'matrix') return 'Matrix messages (hookshot)';
-  if (a.slug === 'overseer') return 'Syndex errors (browser + hub server)';  // the CMDB patrol is a schedule
-  if (a.slug === 'scout') return 'Run now (Settings and this page)';
-  if (/stats/.test(w.path)) return 'stats for this site';
-  if (/action/.test(w.path)) return 'actions from this site and the fix queue';
-  if (a.kind === 'wazuh') return 'Wazuh alerts ≥ level 10';
-  return w.node;
-}
-function callsOf(a) {  // de-duplicated by target
-  const seen = new Map();
-  ((a.meta || {}).calls || []).forEach(c => {
-    const key = c.id || 'hook:' + c.path;
-    if (c.id === a.workflow_id) return;  // fix queue starting the next job of itself
-    const s = seen.get(key) || { ...c, nodes: [] };
-    s.nodes.push(c.node); seen.set(key, s);
-  });
-  return [...seen.values()];
 }
 
 function agentCard(a) {
@@ -168,26 +109,18 @@ function agentCard(a) {
       'Review each pinned revision and record the evidence and verdict',
       'Apply a supported correction only while the page and its claim are current'],
   } : DOCS[a.slug] || { does: a.description || '', steps: [] };
-  const calls = callsOf(a).map(c => {
-    if (c.how === 'webhook') { const h = HOOK[c.path]; return `<li><span class="how">webhook</span><b>${esc(h ? h[0] : c.path)}</b><span class="why">${h ? esc(h[1]) + ' · ' : ''}via ${esc(c.nodes.join(', '))}</span></li>`; }
-    const tgt = agentByWf(c.id), role = (WF[c.id] || [])[1] || (tgt ? tgt.description : '');
-    return `<li><span class="how">${c.how === 'tool' ? 'tool' : 'calls'}</span><b>${tgt ? `<a href="${PAGE_FOR(tgt)}">${esc(tgt.name)}</a>` : wfLink(c.id, c.name || undefined)}</b><span class="why">${esc(short(role, 140))}${role ? ' · ' : ''}via ${esc(c.nodes.slice(0, 3).join(', '))}${c.nodes.length > 3 ? ` +${c.nodes.length - 3}` : ''}</span></li>`;
-  });
-  if (m.error_workflow && m.runtime !== 'native') calls.push(`<li><span class="how">on error</span><b>${agentByWf(m.error_workflow) ? `<a href="${PAGE_FOR(agentByWf(m.error_workflow))}">${esc(wfName(m.error_workflow))}</a>` : wfLink(m.error_workflow)}</b><span class="why">gets this workflow's failed runs</span></li>`);
-  const toolNames = (m.tools || []).filter(t => !callsOf(a).some(c => c.nodes.includes(t)));
   const runs = `/history.html#agent=${encodeURIComponent(a.slug)}&period=`;
   return `<article class="acard" style="--c:var(${a.color})" id="a-${esc(a.slug)}">
     <header><span class="hexav">${ICONS[a.icon] || ICONS.bot}</span><div class="hd"><h3><a href="${PAGE_FOR(a)}">${esc(a.name)}</a></h3><p class="role">${esc(synRole(a))}</p>
       <div class="meta"><span class="duty ${synDuty(a)[0]}">${synDuty(a)[1]}</span>
-      <span>${m.runtime === 'native' ? 'Runs in Syndex' : `workflow ${wfLink(a.workflow_id, m.name || a.workflow_id)} · ${m.node_count || '?'} nodes`}</span></div></div>
+      <span>${m.runtime === 'native' ? 'Runs in Syndex' : 'Historical agent'}</span></div></div>
       <div class="nums"><a href="${runs}24h"><b>${num(a.runs_24h)}</b><span>runs 24 h</span></a><a href="${runs}7d"><b>${num(a.runs_7d)}</b><span>7 days</span></a><a href="${runs}all"><b>${ago(a.last_run)}</b><span>last run</span></a></div></header>
     <p class="does">${esc(d.does)}</p>
     <div class="cols">
       <div><h4>Starts on</h4><ul class="trig">${triggersOf(a).map(t => `<li>${t.text}</li>`).join('') || '<li class="muted">nothing (manual)</li>'}</ul>
         ${m.native_skip ? `<p class="small muted">${esc(m.native_skip)}</p>` : ''}
         ${d.steps.length ? `<h4>What happens</h4><ol class="steps">${d.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}</div>
-      <div><h4>Workflows it triggers</h4><ul class="calls">${calls.join('') || '<li class="muted">none</li>'}</ul>
-        <h4>Tools and models</h4><div class="pills">${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}${toolNames.map(x => `<span class="pill">${esc(x)}</span>`).join('')}</div></div>
+      <div><h4>Tools and models</h4><div class="pills">${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}${(m.tools || []).map(x => `<span class="pill">${esc(x)}</span>`).join('')}</div></div>
     </div>
   </article>`;
 }
@@ -218,7 +151,7 @@ function renderOverseer() {
     const e = ev.find(i => String(i.id) === el.dataset.id);
     openDrawer(esc(short(e.title, 80)), `<p class="small">${incLink('INC-O-' + e.id)} · ${esc(e.source)} · first ${clock(e.first_at)} · last ${clock(e.last_at)} · ${e.hits}×</p>
       ${e.summary ? md(e.summary) : `<p class="muted">${esc(e.why || 'no report yet')}</p>`}<h4>Detail</h4><pre class="term">${esc(JSON.stringify(e.detail, null, 2))}</pre>
-      ${e.exec_id ? `<p><a href="${esc(n8nHref('/workflow/' + wfId('syndex-overseer') + '/executions/' + e.exec_id))}" target="_blank" rel="noopener">n8n execution #${e.exec_id}</a></p>` : ''}`);
+`);
   });
 }
 

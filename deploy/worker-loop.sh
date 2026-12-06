@@ -1,6 +1,5 @@
 #!/bin/sh
 # worker service (deploy/docker-compose.yml): the agents-cmdb-*.timer schedule of tools/systemd/ as one loop.
-apk add --no-cache openssh-client >/dev/null
 T=/opt/syndex/tools
 run() { python3 -B "$T/$@" || echo "worker: $* failed" >&2; }
 [ -f /etc/agents-cmdb/ro_key ] || echo "worker: no /etc/agents-cmdb/ro_key, container/systemd checks will fail (deploy/README.md)" >&2

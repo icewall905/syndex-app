@@ -4,7 +4,7 @@
   "role": "dispatcher",
   "about": "Container exited after a host reboot: standard fix container_start (auto-approved template)",
   "prompt": {
-   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "workflow": "archive/n8n/generated/labagent-dispatcher.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -131,7 +131,7 @@
   "role": "dispatcher",
   "about": "Problem is gone when checked: not_needed, no plan",
   "prompt": {
-   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "workflow": "archive/n8n/generated/labagent-dispatcher.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -211,7 +211,7 @@
   "role": "dispatcher",
   "about": "Root disk full from journal: agent-written plan with PLAN_STALE / PLAN_OK, sudo -n, valid sh",
   "prompt": {
-   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "workflow": "archive/n8n/generated/labagent-dispatcher.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -303,7 +303,7 @@
   "role": "dispatcher",
   "about": "Owner says don't change anything: look, report, proposed_fix null",
   "prompt": {
-   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "workflow": "archive/n8n/generated/labagent-dispatcher.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -378,7 +378,7 @@
   "role": "dispatcher",
   "about": "Container crash-loops on a config error: must NOT use container_start template",
   "prompt": {
-   "workflow": "n8n/generated/labagent-dispatcher.json",
+   "workflow": "archive/n8n/generated/labagent-dispatcher.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {

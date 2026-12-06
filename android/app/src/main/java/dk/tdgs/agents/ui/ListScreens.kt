@@ -340,12 +340,11 @@ fun AgentScreen(vm: AppVm, slug: String, modifier: Modifier) {
                 }
             }
         }
-        if (a != null && (a.schedules.isNotEmpty() || a.webhooks > 0)) item(key = "triggers") {
+        if (a != null && a.schedules.isNotEmpty()) item(key = "triggers") {
             SyndexCard {
                 Overline("What starts it")
                 Column(Modifier.padding(top = Space.xs)) {
                     a.schedules.forEach { InfoRow(Icons.Outlined.Schedule, it.label.ifBlank { it.node }, it.node.takeIf { n -> n.isNotBlank() && it.label.isNotBlank() }) }
-                    if (a.webhooks > 0) InfoRow(Icons.Outlined.Webhook, "Listening on ${a.webhooks} webhook${if (a.webhooks > 1) "s" else ""}", "${a.nodeCount} nodes")
                 }
             }
         }

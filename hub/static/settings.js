@@ -5,7 +5,7 @@ let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError =
 
 const SECTIONS = {
   appearance: { group: 'You', title: 'Appearance', lede: 'Colors for this browser only. Pick a light and a dark theme; the ◐ button in the top bar switches between them.' },
-  llm: { group: 'Agents', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it without touching n8n. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
+  llm: { group: 'Agents', title: 'AI models', lede: 'Which model each agent uses. The agents call Syndex, Syndex calls the model you pick here: change it here. When the primary model cannot answer, the fallback is tried. Put a big model on Hard tasks for the work the local model cannot do.', admin: true },
   scout: { group: 'Agents', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
   overseer: { group: 'Agents', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
   kuma: { group: 'Agents', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
@@ -233,8 +233,8 @@ function llmBody() {
         <p class="mono">${esc(m.model)} @ ${esc(m.base_url)}</p>
         <div class="meta"><span>Used by ${esc(llm.roles.filter(r => r.primary === m.id || r.fallback === m.id).map(r => r.label + (r.fallback === m.id ? ' (fallback)' : '')).join(', ') || 'no role')}</span><span>${esc(llmStats(m.stats))}</span>${m.endpoint_cap ? `<span>Endpoint: ${esc(m.endpoint_cap)} at once${m.endpoint_in_flight ? ` · ${esc(m.endpoint_in_flight)} running now` : ''}</span>` : ''}<span class="sv" role="status" aria-live="polite"></span></div></div>
       <div class="ctl"><div class="accbtns"><button class="btn sm" type="button" data-test>Test</button><button class="btn sm" type="button" data-edit>Edit</button><button class="btn sm danger" type="button" data-del>Delete</button></div></div></div>`).join('');
-  return `<div class="setrow" data-find="ai model llm gateway connect n8n credential openai base url token">
-      <div class="lbl"><label>How the agents connect</label><p>In n8n, the agents' OpenAI credential points at <code class="mono">${esc(base)}</code> ${SITE.hub_internal ? `(from inside the lab: <code class="mono">${esc(SITE.hub_internal)}/v1</code>) ` : ''}with a <b>write</b> API token as the key. Each model node asks for its role, e.g. <code class="mono">syndex-wazuh</code>; anything else uses Default.</p></div>
+  return `<div class="setrow" data-find="ai model llm gateway openai base url token">
+      <div class="lbl"><label>OpenAI-compatible endpoint</label><p>External clients can connect to <code class="mono">${esc(base)}</code> ${SITE.hub_internal ? `(from inside the lab: <code class="mono">${esc(SITE.hub_internal)}/v1</code>) ` : ''}with a <b>write</b> API token as the key. Each model node asks for its role, e.g. <code class="mono">syndex-wazuh</code>; anything else uses Default.</p></div>
       <div class="ctl"></div></div>
     <h3 class="llmh">Roles</h3>${roles}
     <h3 class="llmh">Models</h3>${models}${llmForm()}`;
@@ -322,15 +322,14 @@ function wireLlm() {
 /* ---------------------------------------------------------------- inbound webhooks (/api/hooks, admins only) */
 function hooksBody() {
   const m = hooks.matrix || {}, w = hooks.wazuh || {};
-  const fwd = h => h.forward ? 'Syndex passes each delivery on to the n8n agent until the agent runs in Syndex.' : 'Not forwarded anywhere yet: deliveries are refused.';
   const matrix = m.configured
-    ? `<div class="lbl"><label for="hk-matrix">Matrix (hookshot outbound webhook)</label><p>Paste this URL as the room's outbound webhook. hookshot sends each message with ${esc(m.method)}; the last part of the address is the secret. ${fwd(m)}</p></div>
+    ? `<div class="lbl"><label for="hk-matrix">Matrix (hookshot outbound webhook)</label><p>Paste this URL as the room's outbound webhook. hookshot sends each message with ${esc(m.method)}; the last part of the address is the secret.</p></div>
        <div class="ctl hookctl"><input id="hk-matrix" type="password" value="${esc(m.url)}" readonly spellcheck="false">
          <span class="accbtns"><button class="btn sm" type="button" data-hk-show>Show</button><button class="btn sm" type="button" data-hk-copy="url">Copy URL</button><button class="btn sm" type="button" data-hk-copy="secret">Copy secret</button></span></div>`
     : `<div class="lbl"><label>Matrix (hookshot outbound webhook)</label><p>Not set up: set SYNDEX_MATRIX_HOOK_SECRET (24 or more characters) in the hub's .env and recreate the hub container.</p></div><div class="ctl"></div>`;
   return `<div class="setrow hookrow" data-find="matrix hookshot webhook secret url inbound bridge chat">${matrix}</div>
     <div class="setrow hookrow" data-find="wazuh manager webhook integration hook_url alert token inbound">
-      <div class="lbl"><label for="hk-wazuh">Wazuh manager (integration hook_url)</label><p>Set as hook_url of the custom integration; it must send the ${esc(w.header || 'X-Wazuh-Token')} header with the hub's Wazuh token. ${fwd(w)}</p></div>
+      <div class="lbl"><label for="hk-wazuh">Wazuh manager (integration hook_url)</label><p>Set as hook_url of the custom integration; it must send the ${esc(w.header || 'X-Wazuh-Token')} header with the hub's Wazuh token.</p></div>
       <div class="ctl hookctl"><input id="hk-wazuh" type="text" value="${esc(w.url || '')}" readonly spellcheck="false">
         <span class="accbtns"><button class="btn sm" type="button" data-hk-copy="wazuh">Copy URL</button></span></div></div>`;
 }

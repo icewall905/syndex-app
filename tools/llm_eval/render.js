@@ -1,9 +1,9 @@
 // Helper for llm_eval.py. Reads one JSON request on stdin, writes one JSON answer on stdout.
-//   {"op": "prompt", "workflow": "n8n/generated/x.json", "node": "Build Prompt", "fixture": {...}}
+//   {"op": "prompt", "workflow": "archive/n8n/generated/x.json", "node": "Build Prompt", "fixture": {...}}
 //     runs that n8n Code node with $('<name>').first().json = fixture.nodes[name], $json = fixture.json,
 //     $input.first().json = fixture.input and returns the items it builds (system/user prompt text).
 //   {"op": "plan", "fix": {...}, "service": "...", "issue": "..."}
-//     runs templatePlan / agentFixPlan from n8n/agent_fix_plan.js on a model's proposed_fix, the same
+//     runs templatePlan / agentFixPlan from archive/n8n/agent_fix_plan.js on a model's proposed_fix, the same
 //     gate the live workflows use, and says whether each accepts it.
 const fs = require('fs'), path = require('path');
 const root = path.resolve(__dirname, '..', '..');

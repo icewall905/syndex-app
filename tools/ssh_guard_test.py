@@ -1,4 +1,4 @@
-"""The Python read-only guard (hub/ssh_guard.py) on the cases it shares with n8n/wazuh_guard_test.js.
+"""The Python read-only guard (hub/ssh_guard.py) on the cases it shares with archive/n8n/wazuh_guard_test.js.
 
 Run: python3 tools/ssh_guard_test.py
 """
@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hub"))
 import ssh_guard  # noqa: E402
 
-V = json.loads((ROOT / "n8n" / "guard_vectors.json").read_text())
+V = json.loads((ROOT / "archive" / "n8n" / "guard_vectors.json").read_text())
 NETS = ["192.0.2.", "198.51.100."]
 
 

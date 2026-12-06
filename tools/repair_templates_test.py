@@ -33,8 +33,8 @@ CASES = [
 ]
 JS = """
 const fs = require('node:fs');
-const starts = fs.readFileSync('n8n/agent_fix_plan.js', 'utf8');
-const restarts = fs.readFileSync('n8n/restart_plan.js', 'utf8');
+const starts = fs.readFileSync('archive/n8n/agent_fix_plan.js', 'utf8');
+const restarts = fs.readFileSync('archive/n8n/restart_plan.js', 'utf8');
 const [start, restart] = new Function(starts + restarts + '\\nreturn [templatePlan, restartPlan];')();
 const rows = JSON.parse(fs.readFileSync(0, 'utf8'));
 console.log(JSON.stringify(rows.map(row => row.template.includes('_restart:') ? restart(row, row) : start(row.template, row))));

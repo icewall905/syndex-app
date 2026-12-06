@@ -12,8 +12,8 @@ meta, active) is dropped. It refuses a file that still looks like it holds a sec
 import glob, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path[:0] = [HERE, os.path.join(ROOT, "n8n")]
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path[:0] = [os.path.join(ROOT, "tools"), os.path.join(ROOT, "archive", "n8n")]
 import n8nids, sitevals  # noqa: E402
 
 # workflows that have no builder: their live copy is the source (README: Workflows)
@@ -53,10 +53,10 @@ def main(argv):
         return main(["--live"]) or main(["--inputs"])
     if argv == ["--live"]:
         for n in LIVE_ONLY:
-            sanitize(os.path.join(sitevals.SITE, "n8n", "live", n + ".json"), os.path.join(ROOT, "n8n", "workflows", n + ".json"))
+            sanitize(os.path.join(sitevals.SITE, "n8n", "live", n + ".json"), os.path.join(ROOT, "archive", "n8n", "workflows", n + ".json"))
     elif argv == ["--inputs"]:
         for p in sorted(glob.glob(os.path.join(sitevals.SITE, "n8n", "inputs", "*.json"))):
-            sanitize(p, os.path.join(ROOT, "n8n", "inputs", os.path.basename(p)))
+            sanitize(p, os.path.join(ROOT, "archive", "n8n", "inputs", os.path.basename(p)))
     elif len(argv) == 2:
         sanitize(*argv)
     else:

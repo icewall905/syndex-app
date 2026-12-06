@@ -375,15 +375,15 @@ $$;
 CREATE OR REPLACE FUNCTION lab_agent_duty_meta(s text, metadata jsonb) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
   SELECT CASE
-    WHEN s = 'scout' THEN lab_scout_agent_meta(metadata)
-    WHEN s = 'matrix' THEN lab_matrix_agent_meta(metadata)
+    WHEN s = 'scout' THEN lab_scout_agent_meta(metadata - 'webhooks')
+    WHEN s = 'matrix' THEN lab_matrix_agent_meta(metadata - 'webhooks')
     WHEN lab_agent_runtime_native(s) THEN
       (metadata - ARRAY['error','error_workflow','calls','webhooks','schedules'])
         || jsonb_build_object('active',true,'runtime','native','running',
           (SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.exec_id::text,'started',a.started_at)
             ORDER BY a.started_at),'[]') FROM lab_activity a
            WHERE a.slug=s AND a.runtime='native' AND a.status='running'))
-    ELSE metadata END
+    ELSE metadata - 'webhooks' END
 $$;
 
 DO $$ BEGIN

@@ -1,6 +1,6 @@
 services:
   syndex-hub:
-    image: python:3.12-alpine
+    build: .
     container_name: syndex-hub
     restart: unless-stopped
     working_dir: /app

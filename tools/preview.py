@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local preview of the hub against the LIVE n8n webhooks (real data, real actions).
+"""Local preview of the hub against the PostgreSQL database set in SYNDEX_DB_DSN (real data and actions).
   tools/preview.py          -> http://127.0.0.1:9458, sign-in disabled
   tools/preview.py --auth   -> http://127.0.0.1:9459, sign-in on, user/password preview/preview
   --port N                  -> listen on N instead
@@ -11,7 +11,9 @@ import os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sec = lambda n: open(os.path.join(ROOT, ".secrets", n)).read().strip()
 os.environ.update(WAZUH_AGENT_TOKEN=sec("wazuh_token"), LAB_TOKEN=sec("lab_token"),
-                  DASHBOARD_USER="preview", DASHBOARD_PASSWORD="preview")
+                  DASHBOARD_USER="preview", DASHBOARD_PASSWORD="preview", OVERSEER_OFF="1")
+if not os.environ.get("SYNDEX_DB_DSN"):
+    sys.exit("Set SYNDEX_DB_DSN for the preview database")
 sys.path.insert(0, os.path.join(ROOT, "hub"))
 import server
 auth = "--auth" in sys.argv

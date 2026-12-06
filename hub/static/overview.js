@@ -94,7 +94,7 @@ function render() {
   const tk = d.tokens || {};
   const metrics = [
     ['Needs you', openAtt + pend.length, pend.length ? pend.length + ' approval(s) waiting' : 'open Inbox items', openAtt + pend.length > 0, pend.length ? '#approvals' : '#inbox'],
-    ['Agents online', A.filter(a => a.meta && a.meta.active).length + ' / ' + A.length, 'n8n workflows, active', false, '/agents.html'],
+    ['Agents online', A.filter(a => a.meta && a.meta.active).length + ' / ' + A.length, 'Syndex agents, active', false, '/agents.html'],
     ['Agent runs · 24 h', num(sum('runs_24h')), num(sum('runs_7d')) + ' in 7 days', false, '/history.html#period=24h'],
     ['Tool calls · 30 d', num(tools30), num(ssh) + ' were shell commands', false, '/history.html#period=30d&f=tools'],
     ['Tokens on local GPU · 30 d', tk.in ? (tk.in + tk.out >= 1e6 ? decimal((tk.in + tk.out) / 1e6, 1) + 'M' : num(tk.in + tk.out)) : '–', tk.model_secs ? `${num(tk.calls)} model calls · ≈${Math.round(tk.out / tk.model_secs * 1) || '–'} tok/s written` : 'counting (backfill running)', false, '/history.html#period=30d&f=llm'],

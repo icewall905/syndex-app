@@ -12,7 +12,7 @@ compared with the one serving the roles now before Settings > AI models is switc
   a run that reaches it fails like the n8n agent does.
 - **Grading is deterministic**: JSON / JSON-only, required fields, enums, values, regex present / absent (leaks),
   lengths, list items, tool called / not called / call count, and `plan`, which runs the model's `proposed_fix` through
-  `templatePlan` / `agentFixPlan` from `n8n/agent_fix_plan.js` (the live gate) and `sh -n`. Critical checks weigh 2.
+  `templatePlan` / `agentFixPlan` from `archive/n8n/agent_fix_plan.js` (the live gate) and `sh -n`. Critical checks weigh 2.
   A run passes when every critical check passes. Every run also checks that tool args are valid JSON and that the
   answer is not a raw `<tool_call>` the server failed to parse.
 - **Recorded per run**: latency, LLM calls, tool calls, prompt / completion / reasoning tokens, peak prompt size
@@ -45,7 +45,7 @@ the same slot; the gateway path also waits behind higher-priority roles.
 
 ```json
 {"id": "...", "role": "dispatcher", "about": "...",
- "prompt": {"workflow": "n8n/generated/labagent-dispatcher.json", "node": "Build Prompt", "fixture": {"nodes": {"Claim": {"d": {}}}}},
+ "prompt": {"workflow": "archive/n8n/generated/labagent-dispatcher.json", "node": "Build Prompt", "fixture": {"nodes": {"Claim": {"d": {}}}}},
  "tools": ["ssh_check", "howto"], "mocks": [{"tool": "ssh_check", "match": "docker ps", "output": "..."}],
  "default_outputs": {"howto": "..."}, "max_steps": 25, "tool_budget": 10,
  "checks": [{"type": "equals", "path": "fix_status", "value": "needs_fix", "critical": true}]}

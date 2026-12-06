@@ -2,8 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 // real site values: run a rendered copy (tools/sitevals.py run), as the Python tools do
-if (!process.env.SYNDEX_RENDERED && fs.existsSync(path.join(__dirname, '..', 'site', 'values.tsv'))) {
-  const r = require('node:child_process').spawnSync('python3', [path.join(__dirname, '..', 'tools', 'sitevals.py'), 'run', 'node', path.relative(path.join(__dirname, '..'), __filename)], { stdio: 'inherit' });
+if (!process.env.SYNDEX_RENDERED && fs.existsSync(path.join(__dirname, '..', '..', 'site', 'values.tsv'))) {
+  const r = require('node:child_process').spawnSync('python3', [path.join(__dirname, '..', '..', 'tools', 'sitevals.py'), 'run', 'node', path.relative(path.join(__dirname, '..', '..'), __filename)], { stdio: 'inherit' });
   process.exit(r.status ?? 1);
 }
 const workflow = require('./workflows/wazuh-alert-agent.json');

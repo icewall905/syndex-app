@@ -48,12 +48,6 @@ name = "worker-example"                            # its short name, as Proxmox 
 ssh = "root@192.0.2.29"                  # every agent SSH goes through here as agent@<host>
 # scout_worker_ip = "192.0.2.29"         # source IP as seen by the hub, if different from the SSH target
 
-[n8n]
-url = "https://n8n.example.net"          # public REST + webhook base
-internal_api = "http://n8n:5678/api/v1"  # how workflows reach n8n's own API from inside n8n
-syndex_mcp_url = ""                     # optional n8n-to-hub URL, e.g. http://hub:9457/mcp for Compose
-gateway_mcp_url = ""                    # optional external MCP URL for the Assistant workflow
-
 [traefik]
 api = "http://192.0.2.60:8080"           # Traefik API of the proxy whose routers get health checks
 instances = [
@@ -125,7 +119,6 @@ search_url = "https://search.example.net"   # SearXNG for the native analyst's w
 apex_labels = { "example.edu" = "examplehome" }  # status page component name for a bare site.domains name (no subdomain)
 
 [matrix]
-hookshot_webhook = ""                    # hookshot webhook id the chat agent answers through (shown on the Agents page)
 # Native Matrix client API; leave empty until a bot account can post to the configured room.
 homeserver_url = ""
 room_id = ""

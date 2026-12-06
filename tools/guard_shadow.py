@@ -1,8 +1,8 @@
-"""Shadow check: run commands through both read-only guards (n8n/wazuh_guard.js under node and hub/ssh_guard.py)
+"""Shadow check: run commands through both read-only guards (archive/n8n/wazuh_guard.js under node and hub/ssh_guard.py)
 and report every command where their answers differ (allowed, reason, piece, judge). The same commands also go
-through lab-ssh-guard's safety filter (n8n/inputs/sshtool.json "Safety Check") and ssh_guard.dangerous().
+through lab-ssh-guard's safety filter (archive/n8n/inputs/sshtool.json "Safety Check") and ssh_guard.dangerous().
 
-  python3 tools/guard_shadow.py                    the shared cases (n8n/guard_vectors.json), example networks
+  python3 tools/guard_shadow.py                    the shared cases (archive/n8n/guard_vectors.json), example networks
   python3 tools/guard_shadow.py --site corpus.json  logged commands with this site's networks and lab domain
 
 corpus.json: a JSON list of commands, or of {"command", "host", "allow"} objects (rejected commands, judge log,
@@ -31,7 +31,7 @@ process.stdout.write(JSON.stringify(out));
 
 
 def js_source(nets, domains):
-    src = (ROOT / "n8n" / "wazuh_guard.js").read_text()
+    src = (ROOT / "archive" / "n8n" / "wazuh_guard.js").read_text()
     a = "const NMAP_NETS = ['192.0.2.', '198.51.100.'];"
     b = r"\/dev\/tcp\/(?:198\.51\.100|192\.0\.2)\."
     c = r"[\w.-]+\.(example\.net|lan|local|internal)"
@@ -43,7 +43,7 @@ def js_source(nets, domains):
 
 
 def main(argv):
-    vectors = json.loads((ROOT / "n8n" / "guard_vectors.json").read_text())
+    vectors = json.loads((ROOT / "archive" / "n8n" / "guard_vectors.json").read_text())
     if argv[:1] == ["--site"]:
         from siteconf import get
         nets, domains = ssh_guard.nmap_prefixes(get("site.networks")), get("site.domains")[:1]
@@ -67,7 +67,7 @@ def main(argv):
             diffs += 1
             print(json.dumps({"command": case["command"][:300], "allow": bool(case["ctx"]["allow"]), "js": js, "py": py})[:1500])
     # lab-ssh-guard's safety filter: the gate's check for commands the safety judge allowed
-    tool = json.loads((ROOT / "n8n" / "inputs" / "sshtool.json").read_text())
+    tool = json.loads((ROOT / "archive" / "n8n" / "inputs" / "sshtool.json").read_text())
     safety = next(n for n in tool["nodes"] if n["name"] == "Safety Check")["parameters"]["jsCode"]
     filt = r"""
 const fs = require('fs');

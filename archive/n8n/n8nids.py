@@ -11,7 +11,7 @@ site/n8n/ids.json:
 import json, os, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(HERE))
 
 # role key -> (n8n credential type, name used when ids.json has none). docs/SETUP.md lists what each one is.
 CREDS = {

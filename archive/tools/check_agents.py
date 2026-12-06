@@ -12,9 +12,9 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 import sys  # noqa: E402
-sys.path.insert(0, str(ROOT / "n8n"))
+sys.path.insert(0, str(ROOT / "archive" / "n8n"))
 import n8nids  # noqa: E402
 
 # label -> (workflow name, minutes between runs); the n8n id comes from site/n8n/ids.json

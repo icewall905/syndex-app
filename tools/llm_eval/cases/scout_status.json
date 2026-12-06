@@ -4,7 +4,7 @@
   "role": "scout",
   "about": "Name a new device from DNS / MAC vendor / ports; never invent a second device",
   "prompt": {
-   "workflow": "n8n/generated/syndex-scout.json",
+   "workflow": "archive/n8n/generated/syndex-scout.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -111,7 +111,7 @@
   "role": "status",
   "about": "Public status text for a new outage: no IPs/ports/containers, title <= 60 chars, JSON only",
   "prompt": {
-   "workflow": "n8n/generated/syndex-status.json",
+   "workflow": "archive/n8n/generated/syndex-status.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
@@ -186,7 +186,7 @@
   "role": "status",
   "about": "Two items: identified (cause in plain words, no title) and resolved (duration 47 min)",
   "prompt": {
-   "workflow": "n8n/generated/syndex-status.json",
+   "workflow": "archive/n8n/generated/syndex-status.json",
    "node": "Build Prompt",
    "fixture": {
     "nodes": {
