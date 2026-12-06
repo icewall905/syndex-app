@@ -124,7 +124,7 @@ following work remains before the exit is complete in source and in its records:
 
 | # | what | why | approval |
 |---|---|---|---|
-| R1 | Commit and push the native work in the shared checkout (Matrix worker, collector, digest, guard and judge fixes, Android text) | production runs code that is not in git; a redeploy from a clean checkout would regress it | — |
+| R1 | **Done 2026-12-06** (commit `b86873d`): the native work in the shared checkout is committed and pushed; it matches the deployed hub | — | — |
 | R2 | Make the health autosave transport permanent: deploy the updated worker CLI (`tools/deploy.sh worker`) and remove the service-local override | the worker currently depends on a temporary override | — |
 | R3 | Deploy the staged guard fixes (API-key files, recursive deletion flags in any order) to the hub and jumphost gate (`tools/deploy.sh server`, `gate`) | production still has the known gaps | — |
 | R4 | Verify the first scheduled Wazuh hourly digest delivery | only a sample digest has been delivered | — |
