@@ -117,12 +117,12 @@ services:
       LAB_TOKEN: ${LAB_TOKEN}
       SYNDEX_HEALTH_HUB: http://hub:9457
       SYNDEX_LAB_HUB: http://hub:9457
-      SYNDEX_CONFIG: /site/syndex.toml
+      SYNDEX_CONFIG: /opt/syndex/site/syndex.toml
       STATE_DIRECTORY: /var/lib/agents-cmdb
       WORKER_PATCH: ${WORKER_PATCH:-0}
       TZ: ${TZ:-UTC}
     volumes:
-      - ${SYNDEX_SITE:-../site.example}:/site:ro   # your private site repo (README "Site data")
+      - ${SYNDEX_SITE:-../site.example}:/opt/syndex/site:ro
       - ../tools:/opt/syndex/tools:ro
       - ./worker-loop.sh:/worker-loop.sh:ro
       - ${WORKER_ETC:-/etc/agents-cmdb}:/etc/agents-cmdb:ro   # ro_key, health.env

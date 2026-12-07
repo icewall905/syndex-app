@@ -22,9 +22,28 @@ services. The hub binds to loopback by default at `http://localhost:9457`. Use a
 4. Put the worker's probe key and any check credentials under the host's `WORKER_ETC` directory. Configure
    native SSH and optional Matrix and Wazuh feeds using the [split guide](../docs/SETUP.md) and
    [worker and webhook runbooks](../docs/OPERATIONS.md#worker-transport).
-5. From the Docker host, run `curl -fsS http://localhost:9457/healthz` and
-   `curl -fsS http://localhost:9457/readyz`. Use your configured port if you changed it. Check the first worker
-   pass with `deploy/up.sh logs worker`, then confirm a check result in **Index → Service health**.
+5. From the Docker host, run `curl -fsS http://localhost:9457/healthz` to check that the hub is serving requests.
+   To enable monitoring, replace the example TOML files in `site/health/checks/` with your own checks
+   using the [health check guide](../health/README.md). Each check's `entity` must already exist in the Index.
+   If you're starting with an empty Index, seed a host by adding `site/sql/010-inventory.sql` with a statement
+   like this, using your first check target's address and name:
+
+   ```sql
+   INSERT INTO lab_cmdb_entity (entity, details)
+   VALUES ('server:192.0.2.20', '{"name":"example-host"}')
+   ON CONFLICT (entity) DO NOTHING;
+   ```
+
+   Run `deploy/up.sh` again to apply the seed. Then run these commands from the checkout:
+
+   ```bash
+   deploy/up.sh exec -T worker python3 /opt/syndex/tools/health.py validate
+   deploy/up.sh exec -T worker python3 /opt/syndex/tools/health.py sync
+   ```
+
+   Sync mirrors the configured check files into Syndex. After the worker posts its first check result,
+   `curl -fsS http://localhost:9457/readyz` should succeed. Use your configured port in both curl commands.
+   See `deploy/up.sh logs worker` and **Index → Service health** for check results.
 
 The hub verifies private worker requests using both their lab token and source IP. The default Compose network
 uses `198.51.100.224/27` with the worker at `198.51.100.226`. If that overlaps another Docker network, configure
