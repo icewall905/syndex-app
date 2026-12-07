@@ -4024,7 +4024,11 @@ class Handler(SimpleHTTPRequestHandler):
             entity, selected = params.get("entity"), params.get("check")
             checks = reporting_checks(entity)
             if not selected and not write:
-                result = {"checks": list(checks.values())}
+                if params.get("view") == "snapshots":
+                    mapped = [check for check in checks.values() if check["client"]]
+                    result = {"checks": list(_reporting.selected_files(entity, mapped))}
+                else:
+                    result = {"checks": list(checks.values())}
                 return self.send_json(200, json.dumps(result).encode())
             check = checks.get(selected) if isinstance(selected, str) else None
             if not check or not check["client"]:

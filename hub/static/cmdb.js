@@ -319,6 +319,51 @@ function cmInspDraw() {
   el.querySelectorAll('.cm-tabs [data-tab]').forEach(b => b.onclick = () => cmPatch({ tab: b.dataset.tab }, true));
   const body = $('#cm-insp-body');
   ({ overview: cmTabOverview, graphs: cmTabGraphs, relations: cmTabRelations, health: cmTabHealth, incidents: cmTabIncidents, history: cmTabHistory, discovery: cmTabDiscovery })[tab](body, d, key);
+  if ((tab === 'overview' || tab === 'health')
+      && (/^(service|server|guest):/.test(key) || d.health_checks?.checks?.length)) {
+    body.firstElementChild.insertAdjacentHTML('afterend',
+      '<section data-config-files hidden><div class="cm-config-head"><h3>Config files</h3></div><div class="cm-config-files" aria-live="polite"></div></section>');
+    void cmLoadConfigFiles(body.querySelector('[data-config-files]'), key);
+  }
+}
+async function cmLoadConfigFiles(section, entity) {
+  if ((await LAB.meP)?.role !== 'admin' || !section.isConnected) return;
+  section.hidden = false;
+  const content = section.lastElementChild;
+  content.textContent = 'Loading config files…';
+  const params = new URLSearchParams({ entity, view: 'snapshots' });
+  try {
+    const { checks } = await api('/api/reporting/configs?' + params);
+    if (!checks.length) {
+      content.textContent = 'No enabled health check on this item is linked to a Reporting Client.';
+      return;
+    }
+    const manage = new URLSearchParams({ entity });
+    section.firstElementChild.insertAdjacentHTML('beforeend',
+      `<a class="btn sm ghost" href="/reporting-configs.html?${esc(manage.toString())}">Manage reporting</a>`);
+    const selected = checks.filter(check => check.files.length);
+    if (!selected.length) {
+      content.textContent = 'No configuration files selected for this item.';
+      return;
+    }
+    content.innerHTML = selected.map(check => `<div class="cm-config-check">
+      <div><b>${esc(check.name)}</b> <span class="cm-tag">${esc(check.kind)}</span></div>
+      ${check.files.map(cmConfigFile).join('')}
+    </div>`).join('');
+  } catch (error) {
+    content.textContent = 'Could not load config files. ' + error.message;
+  }
+}
+function cmConfigFile({ path, snapshot }) {
+  const fields = snapshot?.report.fields || [];
+  const states = { missing: 'File missing', unavailable: 'File unavailable', unsupported: 'File could not be read' };
+  const changedAt = snapshot?.changed_at * 1000;
+  const changed = changedAt ? ' · changed ' + ago(changedAt) : '';
+  const status = snapshot ? (states[snapshot.report.state] || 'Redacted snapshot') + changed : 'Waiting for first snapshot';
+  const label = `<code>${esc(path)}</code> <span class="cm-muted">${esc(status)}</span>`;
+  return fields.length
+    ? `<details><summary>${label}</summary><pre class="cm-note">${esc(fields.map(([field, value]) => `${field} = ${value}`).join('\n'))}</pre></details>`
+    : `<div>${label}</div>`;
 }
 function cmGapRows(gaps) {
   return gaps.map(g => `<div class="cm-rel"><div><b style="font-size:13px">${esc(g.reason)}</b><div class="cm-muted" style="font-size:12px">${esc(g.needed || '')}</div></div>
@@ -523,7 +568,6 @@ function cmTypedChecks(hc) {
     ${checks.map(c => `<tr><td><b>${esc(c.name)}</b> <span class="cm-tag">${esc(c.kind)}</span>${c.enabled ? '' : ' <span class="cm-tag">off</span>'}${c.edited ? ` <span class="cm-tag" title="Edited in the app ${esc(ago(c.edited))}; differs from ${esc(c.file || 'its file')} until tools/health.py edits --write">edited</span>` : ''}<div class="cm-mono cm-muted" style="font-size:12px">${esc(c.target || '')}</div><div class="cm-muted" style="font-size:12px">${esc(c.note || '')}</div></td>
       <td>${cmState(c.status || 'unchecked', c.muted ? 'Muted' : CM_HEALTH_LABEL[c.status] || 'Pending')}${c.muted ? `<div class="cm-muted" style="font-size:12px">Real result: ${esc(CM_HEALTH_LABEL[c.real_status] || c.real_status || 'pending')} · muted ${esc(ago(c.muted.at))}${c.muted.by ? ' by ' + esc(c.muted.by) : ''}${c.muted.until ? ' until ' + esc(clock(c.muted.until)) : ''}${c.muted.reason ? ': ' + esc(c.muted.reason) : ''}</div>` : ''}${c.summary ? `<div style="font-size:13px">${esc(c.summary.charAt(0).toUpperCase() + c.summary.slice(1))}</div><div class="cm-mono cm-muted" style="font-size:11px">${esc(c.detail || '')}</div>` : `<div class="cm-mono" style="font-size:12px">${esc(c.detail || '')}</div>`}<div class="cm-muted" style="font-size:12px">${c.checked_at ? esc(ago(c.checked_at)) + (c.latency_ms != null ? ' · ' + c.latency_ms + ' ms' : '') : 'awaiting first run'} · every ${Math.round(c.interval / 60)} min, alerts after ${c.fails_to_alert}</div>
         <button class="btn sm ghost" type="button" data-hed="${esc(c.id)}">Edit</button>${c.edited ? `<button class="btn sm ghost" type="button" data-hrv="${esc(c.id)}" title="Drop the app edit and run the version in ${esc(c.file || 'its file')} again">Revert to file</button>` : ''}
-        ${c.enabled && LAB.me?.role === 'admin' ? `<a class="btn sm ghost" href="/reporting-configs.html?entity=${encodeURIComponent(hc.entity)}&amp;check=${encodeURIComponent(c.id)}">Reporting files</a>` : ''}
         <button class="btn sm ghost" type="button" data-hmute="${esc(c.id)}" title="${c.muted ? 'Count this check again' : 'Keep running this check and showing its result, but never count it toward the item\'s status or open an incident'}">${c.muted ? 'Unmute' : 'Mute'}</button>
         <button class="btn sm ghost" type="button" data-hrm="${esc(c.id)}" title="The service no longer exists: stop checking it. Later syncs leave it out until it is deleted from ${esc(c.file || 'its file')}.">Remove</button></td>
       <td class="hide-sm num">${c.uptime_24h ?? '—'}% / ${c.uptime_7d ?? '—'}%</td><td class="hide-sm"><span class="cm-hbar">${bar(c)}</span></td></tr>`).join('')}</tbody></table></section>

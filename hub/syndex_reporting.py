@@ -370,3 +370,16 @@ class ReportingStore:
              "snapshot": client.get("reports", {}).get(ref) if ref in selected else None}
             for ref, path in catalogue.items()
         ]}
+
+    def selected_files(self, entity, checks):
+        data = self.load()
+        for check in checks:
+            selection = data["checks"].get(check["id"], {})
+            client = data["clients"].get(check["client"], {})
+            catalogue = client.get("candidates", {})
+            reports = client.get("reports", {})
+            files = []
+            if selection.get("entity") == entity and selection.get("client") == check["client"]:
+                files = [{"path": catalogue[ref], "snapshot": reports.get(ref)}
+                         for ref in selection["files"] if ref in catalogue]
+            yield {**check, "files": sorted(files, key=lambda item: item["path"])}

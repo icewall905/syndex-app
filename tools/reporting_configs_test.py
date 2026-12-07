@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,6 +144,42 @@ server:
             result = server.suggest_reporting_files(self.entity, check, self.store.details(self.check, "pilot")["candidates"])
             self.assertEqual(result, {self.ref: ["port"]})
             self.assertNotIn("20s", model.call_args.args[1][-1]["content"])
+
+    def test_asset_snapshots_show_only_selected_files_for_active_mapped_checks(self):
+        extra_path = "/etc/example-web/unselected.json"
+        catalogue = self.catalog | {reporting.file_id(extra_path): extra_path}
+        self.store.exchange("pilot", {"candidates": catalogue}, set())
+        self.configure({self.ref: []})
+        disabled = self.entity + "#disabled"
+        rebound = self.entity + "#rebound"
+        self.configure({self.ref: []}, check=disabled)
+        self.configure({self.ref: []}, check=rebound)
+        report = {"state": "ok", "fields": [["port", "443"]]}
+        self.store.exchange("pilot", {"candidates": catalogue, "reports": {self.ref: report}},
+                            {self.check, disabled, rebound})
+        rows = [
+            {"id": self.check, "name": "HTTPS", "kind": "http", "enabled": True},
+            {"id": disabled, "name": "Old", "kind": "http", "enabled": False},
+            {"id": rebound, "name": "Rebound", "kind": "http", "enabled": True},
+        ]
+        handler = Mock()
+        params = {"entity": self.entity, "view": "snapshots"}
+        with (
+            patch.object(server, "lab_view", return_value={"checks": rows}),
+            patch.object(server, "reporting_client_for", side_effect=["pilot", "other"]),
+            patch.object(server, "_reporting", self.store),
+        ):
+            server.Handler.reporting_config(handler, "robin", "viewer", params)
+            self.assertEqual(handler.send_json.call_args.args[0], 403)
+            server.Handler.reporting_config(handler, "robin", "admin", params)
+        status, body = handler.send_json.call_args.args
+        self.assertEqual(status, 200)
+        checks = json.loads(body)["checks"]
+        self.assertEqual([check["id"] for check in checks], [self.check, rebound])
+        self.assertEqual(checks[1]["files"], [])
+        self.assertEqual(len(checks[0]["files"]), 1)
+        self.assertEqual(checks[0]["files"][0]["path"], self.path)
+        self.assertEqual(checks[0]["files"][0]["snapshot"]["report"], report)
 
 
 if __name__ == "__main__":

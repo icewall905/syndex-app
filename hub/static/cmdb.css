@@ -169,6 +169,11 @@ body.cm-app main { max-width: none; padding: 0; display: block; height: calc(100
 .cm-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: 13px; margin: 0; }
 .cm-kv dt { color: var(--muted); } .cm-kv dd { margin: 0; overflow-wrap: anywhere; }
 .cm-note { white-space: pre-wrap; font-size: 13px; background: var(--surface-2); border-radius: 9px; padding: 10px 12px; overflow-wrap: anywhere; }
+.cm-config-files { display: grid; gap: 8px; font-size: 13px; }
+.cm-config-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.cm-config-check { display: grid; gap: 6px; padding: 8px 10px; background: var(--surface-2); border-radius: 9px; }
+.cm-config-check summary { cursor: pointer; }
+.cm-config-check pre { margin: 4px 0 0; }
 
 /* ---------- graph stage (map + impact) */
 .cm-stage { position: relative; height: 100%; display: flex; min-height: 0; }

@@ -336,9 +336,11 @@ directories used by the services you want to diagnose. For example:
 }
 ```
 
-The client lists candidates in those directories without recursing or following symlinks. In the Index, open the
-service’s **Health** tab and choose **Reporting files** for a check. You can also find the check from **Settings →
-Reporting Client**. The discovery agent suggests files and extra fields to mask using the check and candidate paths.
+The client lists candidates in those directories without recursing or following symlinks. In the Index, admins
+can open **Config files** in the item’s **Overview** or **Health** tab to see selected files and expand their
+latest redacted snapshots. Choose **Manage reporting** to edit the selection for a check, or find the check
+from **Settings → Reporting Client**. The discovery agent suggests files and extra fields to mask using the check
+and candidate paths.
 Review or edit the suggestion, then save. A check must map to a client enrolled in `metrics.agents`.
 
 The client publishes typed fields such as ports, timeouts, retry limits and boolean flags. It drops comments, masks
