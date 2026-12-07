@@ -20,6 +20,7 @@ main.settings { max-width: 1200px; gap: 16px; }
 .sethead { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; padding: 8px 0 0; }
 .sethead h1 { margin: 0; font-size: clamp(25px, 3vw, 32px); line-height: 1.15; letter-spacing: -.025em; }
 .sethead .sub { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.setversion { color: var(--muted); font: 12px var(--mono); white-space: nowrap; }
 .setsearch { position: relative; display: block; min-width: 0; }
 .setsearch svg { position: absolute; left: 12px; top: 50%; width: 17px; height: 17px; transform: translateY(-50%); fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; }
 .setsearch input { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 9px 28px 9px 34px; border-radius: 8px;

@@ -100,6 +100,15 @@ worker host, use the [split installation guide](docs/SETUP.md). Both use the hub
 private configuration with `cp -r site.example site`, fill in `site/syndex.toml`, and enroll the worker and any
 optional agent integrations you want to use.
 
+## Web version
+
+General settings displays the web version in the format `v00.000.000`. Bump the version in
+[`hub/static/settings.html`](hub/static/settings.html) when releasing a web update.
+
+- Small changes increment the right group, for example `v00.000.001` → `v00.000.002`.
+- Major changes increment the middle group and reset the right group, for example `v00.000.002` → `v00.001.000`.
+- Major version upgrades increment the left group and reset both groups to its right, for example `v00.001.000` → `v01.000.000`.
+
 ## Site data (public repo, private values)
 
 [`syndex-app`](https://github.com/icewall905/syndex-app) is the public source repository. Publish generic source,

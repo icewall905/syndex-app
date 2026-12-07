@@ -1004,9 +1004,9 @@ importer for a `<service>/notes/*.md` docs tree (one page per service, generated
 
 ## Assistant
 
-Admins can open Assistant from the lower-right corner of any dashboard page. Dock it to the side or undock it into
-a floating window. On smaller screens the dock opens from the bottom. Minimize the window to get back to the
-dashboard. The browser tab remembers the window layout, selected conversation, and draft as you navigate.
+Admins can open Assistant from the top bar of any dashboard page. The window opens below the bar by default.
+Dock it to the side on desktop or expand it below the bar on smaller screens. The browser tab remembers the
+window layout, selected conversation, and draft as you navigate.
 
 ## Native agent settings
 

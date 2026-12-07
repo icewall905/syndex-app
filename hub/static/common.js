@@ -280,6 +280,9 @@ function shell(current, pickCI) {
     <span class="live" id="live"><i></i><span id="livetxt">LIVE</span></span>
     <div class="top-actions">
       ${current === 'settings' ? '' : '<a class="monpause" id="monitoring-paused" href="/settings.html#f=monitoring" hidden>Paused</a>'}
+      <button class="iconbtn assistant-launcher" id="assistant-launcher" type="button" aria-label="Assistant" title="Assistant" aria-controls="assistant-window" aria-expanded="false" hidden>
+        ${ICONS.bot}
+      </button>
       <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>
       <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button>
       <a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out">⎋</a>
@@ -297,10 +300,7 @@ function shell(current, pickCI) {
     <div class="search-results"></div>
     <div class="search-footer">↑ ↓ Select · Enter Open · Shift Enter Map · Alt Enter Blast radius · Esc Close</div>
   </dialog>
-  <div id="toast"></div>
-  <button class="btn assistant-launcher" id="assistant-launcher" type="button" aria-controls="assistant-window" aria-expanded="false" hidden>
-    ${ICONS.bot} Assistant
-  </button>`);
+  <div id="toast"></div>`);
   if (!document.querySelector('link[rel=icon]')) document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/syndex.svg" type="image/svg+xml">');
   LAB.current = current;
   $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
