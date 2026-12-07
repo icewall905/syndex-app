@@ -1,28 +1,21 @@
-/* Assistant launcher and workspace panel */
-.assistant-launcher.btn {
-  position: fixed; z-index: 105; right: 16px; bottom: max(16px, env(safe-area-inset-bottom));
-  display: inline-flex; gap: 8px; align-items: center; min-height: 42px;
-  padding-inline: 14px; border-radius: 22px; background: var(--surface);
-  color: var(--ink); box-shadow: var(--shadow);
-}
-.assistant-launcher.btn:hover { background: var(--surface-2); }
-.assistant-launcher svg, .as-head svg { width: 18px; height: 18px; color: var(--syn); }
-.assistant-launcher.btn[hidden], .assistant-window[hidden], .assistant-window [hidden] { display: none; }
+/* Assistant workspace panel */
+.as-head svg { width: 18px; height: 18px; color: var(--syn); }
+.assistant-window[hidden], .assistant-window [hidden] { display: none; }
 
 .assistant-window {
   --as-side: clamp(360px, 32vw, 460px);
-  position: fixed; z-index: 105; inset: var(--as-top, auto) auto auto var(--as-left, auto);
-  right: 16px; bottom: max(16px, env(safe-area-inset-bottom));
+  --as-anchor: calc(var(--as-bar-bottom, 0px) + 8px);
+  position: fixed; z-index: 105; inset: var(--as-top, var(--as-anchor)) 16px auto var(--as-left, auto);
   display: flex; flex-direction: column; overflow: hidden;
-  width: min(560px, calc(100vw - 32px)); height: min(680px, calc(100dvh - 32px));
+  width: min(560px, calc(100vw - 32px));
+  height: min(680px, calc(100dvh - var(--as-anchor) - max(8px, env(safe-area-inset-bottom))));
   border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow);
 }
 .assistant-window.as-docked {
-  inset: auto 0 0; width: 100%; height: min(680px, 80dvh);
-  border-radius: 16px 16px 0 0; padding-bottom: env(safe-area-inset-bottom);
+  inset: var(--as-bar-bottom, 0px) 0 0; width: 100%; height: auto;
+  border-radius: 0; padding-bottom: env(safe-area-inset-bottom);
 }
 @media (min-width: 1000px) {
-  body.assistant-docked { --as-side: clamp(360px, 32vw, 460px); padding-right: var(--as-side); }
   .assistant-docked .theater, .assistant-docked .drawer { right: var(--as-side); }
   .assistant-docked .drawer { width: min(760px, calc(100vw - var(--as-side))); }
   .assistant-window.as-docked {
@@ -88,6 +81,6 @@
 .as-approval ins pre { border-left: 3px solid var(--good); padding-left: 8px; }
 
 @media (max-width: 640px) {
-  .assistant-window { right: 8px; width: calc(100vw - 16px); }
+  .assistant-window:not(.as-docked) { right: 8px; width: calc(100vw - 16px); }
   .as-chats select, .as-mode select { font-size: 16px; }
 }

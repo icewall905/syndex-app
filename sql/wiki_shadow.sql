@@ -69,7 +69,7 @@ BEGIN
       VALUES (s, r, coalesce(result, 'reviewing'), baseline_run, CASE WHEN result IS NOT NULL THEN clock_timestamp() END)
       RETURNING * INTO run;
     IF result IS NOT NULL THEN RETURN to_jsonb(run); END IF;
-    RETURN to_jsonb(run) || jsonb_build_object('page', revision, 'linked_cis', coalesce((
+    RETURN to_jsonb(run) || jsonb_build_object('page', revision || jsonb_build_object('tags', to_jsonb(page.tags)), 'linked_cis', coalesce((
       SELECT jsonb_agg(k ORDER BY k) FROM (
         SELECT substring(target FROM 4) AS k FROM lab_wiki_link
         WHERE from_slug = s AND target LIKE 'ci:%' ORDER BY target LIMIT 8

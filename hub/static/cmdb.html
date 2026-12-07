@@ -1,18 +1,14 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-workspace-loading>
 <head>
 <meta charset="utf-8">
 <meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CMDB · Syndex</title>
+<link rel="expect" href="#hub-header" blocking="render">
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
 <link rel="stylesheet" href="/cmdb.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/layout-base@2.0.1/layout-base.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/cose-base@2.2.0/cose-base.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/cytoscape-fcose@2.2.0/cytoscape-fcose.min.js"></script>
 </head>
 <body class="cm-app">
 <main>
@@ -23,6 +19,7 @@
         <h1 id="cm-title">CMDB</h1><span class="cm-crumb" id="cm-crumb"></span>
       </div>
       <div class="cm-view" id="cm-view"></div>
+      <p class="cm-route-loading" role="status">Loading view…</p>
       <aside class="cm-insp" id="cm-insp" aria-label="Configuration item" aria-hidden="true"></aside>
     </section>
   </div>

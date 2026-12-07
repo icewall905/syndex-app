@@ -5,6 +5,7 @@ const AGENT_SECTIONS = new Set(['llm', 'scout', 'overseer', 'kuma', 'wazuh', 'wi
 const legacySection = location.hash.match(/^#f=(\w+)/)?.[1];
 if (!agentPage && AGENT_SECTIONS.has(legacySection)) location.replace('/agent-settings.html' + location.hash);
 let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null, hooks = null;
+let sshSettings = null;
 
 const SECTIONS = {
   appearance: { group: 'You', title: 'Appearance', lede: 'Colors for this browser only. Pick a light and a dark theme; the ◐ button in the top bar switches between them.' },
@@ -15,6 +16,7 @@ const SECTIONS = {
   wazuh: { group: 'Models and runtime', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
   wiki: { group: 'Models and runtime', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
   monitoring: { group: 'Operations', title: 'Monitoring pause', lede: 'Hold back new health alerts while you work on the lab, or resume them early.', admin: true },
+  ssh: { group: 'Operations', title: 'Agent SSH', lede: 'Connect native agents to local servers through a jumphost running the Syndex SSH gate.', admin: true },
   maintenance: { group: 'Operations', title: 'Maintenance window', lede: 'Pause automatic agent runs during backups and updates. Use 24-hour time (HH:MM). The window can cross midnight.' },
   hooks: { group: 'Operations', title: 'Inbound webhooks', lede: 'Where outside senders deliver to Syndex. Give these addresses to the Matrix bridge and the Wazuh manager; keep the secret private.', admin: true },
   ntfy: { group: 'Operations', title: 'ntfy notifications', lede: 'Get a summary when new approvals or Inbox items need your attention.', admin: true },
@@ -40,8 +42,10 @@ async function load(fresh) {
     data = d; people = u && u.users; toks = t && t.tokens; LAB.last = Date.now(); LAB.failed = false; $('#err').hidden = true;
     ntfy = null; ntfyError = null;
     if (admin && !agentPage) {
-      try { ntfy = await api('/api/ntfy'); }
-      catch (e) { ntfyError = e; } // keep the rest of Settings usable if ntfy's GET fails
+      [ntfy, sshSettings] = await Promise.all([
+        api('/api/ntfy').catch(e => { ntfyError = e; return null; }),
+        api('/api/ssh-settings').catch(() => null),
+      ]);
     } else if (admin) {
       [hooks, llm] = await Promise.all([api('/api/hooks').catch(() => null), api('/api/llm').catch(e => {
         llmError = e;
@@ -348,6 +352,79 @@ function wireHooks() {
     { url: hooks.matrix.url, secret: hooks.matrix.secret, wazuh: hooks.wazuh.url }[b.dataset.hkCopy], b));
 }
 
+function sshBody() {
+  if (!sshSettings) return '<div class="setrow"><p role="status">Could not load Agent SSH settings. Reload this page to try again.</p></div>';
+  return `<form class="setrow ntfyform" id="ssh-form" autocomplete="off" data-find="ssh jumphost private key host public key credentials port gate">
+    <div class="lbl"><label for="ssh-mode">Connection</label><p id="ssh-deployment"></p></div>
+    <div class="ctl ntfyctl"><select id="ssh-mode" name="mode">
+      <option value="deployment">Use deployment configuration</option>
+      <option value="settings">Configure a jumphost here</option>
+      <option value="disabled">Disable agent SSH</option>
+    </select></div>
+    <div class="lbl" data-ssh-gate><label for="ssh-host">Jumphost</label></div>
+    <div class="ctl ntfyctl" data-ssh-gate><input id="ssh-host" name="host" type="text" placeholder="gate.example.net" spellcheck="false" maxlength="253" required></div>
+    <div class="lbl" data-ssh-gate><label for="ssh-user">SSH username</label></div>
+    <div class="ctl ntfyctl" data-ssh-gate><input id="ssh-user" name="user" type="text" spellcheck="false" maxlength="64" required></div>
+    <div class="lbl" data-ssh-gate><label for="ssh-port">SSH port</label></div>
+    <div class="ctl ntfyctl" data-ssh-gate><input id="ssh-port" name="port" type="number" min="1" max="65535" required></div>
+    <div class="lbl" data-ssh-gate><label for="ssh-host-key">Jumphost public host key</label><p>Copy a trusted host public key from the jumphost, such as /etc/ssh/ssh_host_ed25519_key.pub.</p></div>
+    <div class="ctl ntfyctl" data-ssh-gate><textarea id="ssh-host-key" name="host_key" rows="2" maxlength="8192" spellcheck="false" required></textarea></div>
+    <div class="lbl" data-ssh-gate><label for="ssh-private-key">Private key</label><p id="ssh-key-help"></p></div>
+    <div class="ctl ntfyctl" data-ssh-gate><textarea id="ssh-private-key" name="private_key" rows="4" maxlength="16384" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="ssh-key-help"></textarea></div>
+    <div class="lbl"><p>Switching to deployment configuration or disabling SSH removes the key saved here.</p></div>
+    <div class="ctl ntfyctl ntfy-actions"><button class="btn primary" type="submit">Save SSH settings</button><span class="sv" role="status" aria-live="polite"></span></div>
+  </form>`;
+}
+
+function wireSsh() {
+  const form = $('#ssh-form');
+  if (!form) return;
+  const fields = form.elements;
+  const submit = form.querySelector('button');
+  const message = form.querySelector('[role="status"]');
+  const syncMode = () => {
+    const managed = fields.mode.value === 'settings';
+    form.querySelectorAll('[data-ssh-gate]').forEach(row => {
+      row.hidden = !managed;
+      const input = row.querySelector('input, textarea');
+      if (input) input.disabled = !managed;
+    });
+  };
+  const showSaved = () => {
+    const { mode, host, user, port, host_key, has_private_key, deployment_target } = sshSettings;
+    fields.mode.value = mode;
+    fields.host.value = host;
+    fields.user.value = user;
+    fields.port.value = port;
+    fields.host_key.value = host_key;
+    fields.private_key.value = '';
+    fields.private_key.required = !has_private_key;
+    $('#ssh-deployment').textContent = deployment_target ? `Deployment jumphost · ${deployment_target}` : 'No deployment jumphost is configured.';
+    $('#ssh-key-help').textContent = has_private_key
+      ? 'A private key is saved. Leave this blank to keep it. Re-enter a key if you change the jumphost, username, or port.'
+      : 'Paste the private key for the forced-command account on the jumphost. Use a key without a passphrase.';
+    syncMode();
+  };
+  showSaved();
+  fields.mode.addEventListener('change', syncMode);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(form));
+    if (body.mode === 'settings') body.port = fields.port.valueAsNumber;
+    body.revision = sshSettings.revision;
+    submit.disabled = true;
+    try {
+      sshSettings = await api('/api/ssh-settings', body);
+      showSaved();
+      status(message, 'ok', 'Saved.');
+    } catch (error) {
+      status(message, 'bad', error.message);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
 /* ---------------------------------------------------------------- ntfy notifications */
 function ntfyBody() {
   if (ntfyError || !ntfy) return `<div class="setrow" data-find="ntfy notification server topic token enabled">
@@ -486,6 +563,30 @@ function wireAppearance() {
 document.addEventListener('lab-theme', redrawAppearance);
 
 /* ---------------------------------------------------------------- page */
+async function loadRecurringRepairs() {
+  const panel = $('#recurring-repairs');
+  if (!panel) return;
+  try {
+    const { rules } = await act({ action: 'recurring_repair_rules' });
+    panel.innerHTML = rules.map((rule, index) => `<div class="command-rule">
+      <code>${esc(rule.check_id)} · ${esc(rule.template)} · ${esc(rule.host)}</code>
+      ${rule.current_check ? '' : '<span class="tag">Health check changed</span>'}
+      ${rule.site_managed ? '<span class="tag">Site configuration</span>' :
+        `<button class="btn" type="button" data-recurring-index="${index}">Turn off</button>`}</div>`).join('')
+      || '<p>No recurring fixes enabled.</p>';
+    panel.querySelectorAll('[data-recurring-index]').forEach(button => button.onclick = async () => {
+      const rule = rules[button.dataset.recurringIndex];
+      button.disabled = true;
+      const result = await doAct({ action: 'recurring_repair_set', check_id: rule.check_id,
+        command_id: rule.command_id, enabled: false }, 'Automatic fix turned off');
+      if (result) loadRecurringRepairs();
+      else button.disabled = false;
+    });
+  } catch (error) {
+    panel.textContent = error.message;
+  }
+}
+
 function wireCommandReview() {
   const panel = $('#command-review');
   if (!panel) return;
@@ -576,7 +677,7 @@ function render(o) {
   const by = {};
   data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
   const keys = Object.keys(SECTIONS).filter(k => AGENT_SECTIONS.has(k) === agentPage
-    && (k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k])));
+    && (k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'ssh' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k])));
   const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
   const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
   $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
@@ -585,8 +686,10 @@ function render(o) {
     + keys.map(k => {
       const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
       const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'monitoring' ? ICON_MONITORING : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'hooks' ? ICON_HOOK : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
-      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'hooks' ? hooksBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'ssh' ? sshBody() : k === 'hooks' ? hooksBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
       const review = k === 'kuma' && !ro ? `<div id="command-review" class="command-review" data-find="rejected commands allowlist">
+        <h3>Recurring fixes</h3>
+        <div id="recurring-repairs" aria-live="polite">Loading…</div>
         <h3>Rejected commands</h3>
         <label>Agent <select><option value="">All agents</option></select></label>
         <p role="status" aria-live="polite"></p>
@@ -599,8 +702,9 @@ function render(o) {
       return `<section class="card setsec" id="sec-${k}" data-sec="${k}" style="--c:${color}" aria-labelledby="h-${k}">
         <header><span class="secav">${icon}</span><div><h2 id="h-${k}">${esc(S.title)}</h2>${S.lede ? `<p>${esc(S.lede)}</p>` : ''}</div></header>${body}${review}</section>`;
     }).join('') + '<p class="setempty" id="noresult" hidden></p>';
-  wire(); wireNtfy(); wireHooks(); wireMonitoring(); drawMonitoring();
+  wire(); wireSsh(); wireNtfy(); wireHooks(); wireMonitoring(); drawMonitoring();
   wireCommandReview();
+  loadRecurringRepairs();
   updateMaintenanceClock();
   filter();
   focusSection(true);

@@ -1,42 +1,46 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-workspace-loading>
 <head>
 <meta charset="utf-8">
 <meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agents · Syndex</title>
+<link rel="expect" href="#hub-header" blocking="render">
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
 <link rel="stylesheet" href="/overview.css">
 <link rel="stylesheet" href="/agents.css">
 <link rel="stylesheet" href="/syndicate.css">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&display=swap" media="print" onload="this.media='all'">
 </head>
 <body>
-<main class="overview agentsmap">
-  <header class="agents-top">
-    <h1>What they are doing</h1>
-    <div class="acts"><a class="btn" href="/agent-settings.html">Agent settings</a><a class="btn" href="/">Back to the overview</a><button class="btn" id="refresh" type="button">Refresh</button></div>
+<main class="overview agentsmap" data-content-loading>
+  <header class="cm-bar">
+    <h1>Agents</h1>
+    <div class="acts"><a class="btn" href="/agent-settings.html">Agent settings</a><button class="btn" id="refresh" type="button">Refresh</button></div>
   </header>
   <div id="err" class="card err" role="status" hidden></div>
 
-  <section aria-labelledby="nexth">
+  <p class="load-placeholder" role="status">Loading agent schedules and activity…</p>
+
+  <section class="after-load" aria-labelledby="nexth">
     <div class="sect-title"><h2 id="nexth">Coming up</h2><span class="sub">running now, next scheduled run, and what each agent listens for</span></div>
     <div class="now" id="now" style="margin-top:12px"></div>
   </section>
 
-  <section aria-labelledby="listh">
+  <section class="after-load" aria-labelledby="listh">
     <div class="sect-title"><h2 id="listh">The syndicate</h2><span class="sub" id="listsub"></span></div>
     <div class="amap" id="amap"></div>
   </section>
 
-  <section aria-labelledby="modelh">
+  <section class="after-load" aria-labelledby="modelh">
     <div class="sect-title"><h2 id="modelh">Model use</h2><span class="sub">tokens per agent over 30 days, and the heaviest runs of the last 7 days</span></div>
     <div class="kpis" id="mkpis" style="margin-top:12px"></div>
     <div class="card" style="margin-top:12px"><div class="list" id="mlist"></div></div>
   </section>
 
-  <section aria-labelledby="scout">
+  <section class="after-load" aria-labelledby="scout">
     <div class="sect-title"><h2 id="scout">Scout log</h2><span class="sub">what the nightly sweep found and changed, newest first</span></div>
     <p class="srun small" id="srun"></p>
     <div class="kpis" id="skpis"></div>
@@ -45,7 +49,7 @@
     <div class="card" style="margin-top:12px"><div class="toolbar"><div class="chips" id="schips"></div></div><div class="list" id="slist"></div></div>
   </section>
 
-  <section aria-labelledby="overseer">
+  <section class="after-load" aria-labelledby="overseer">
     <div class="sect-title"><h2 id="overseer">Overseer log</h2><span class="sub">CMDB cases and Syndex errors, newest first</span></div>
     <div class="kpis" id="okpis" style="margin-top:12px"></div>
     <div class="card" style="margin-top:12px"><div class="toolbar"><div class="chips" id="ochips"></div></div><div class="list" id="olist"></div></div>

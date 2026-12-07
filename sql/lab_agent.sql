@@ -206,7 +206,8 @@ LANGUAGE sql STABLE AS $$
       AND p.resolved_at IS NULL AND coalesce(p.snoozed_until, '-infinity') <= now());
 $$;
 
-CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS $$
+CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
     report = jsonb_build_object('summary', 'No active checks remain for this repair target.')
   WHERE d.status = 'queued' AND d.context ? 'repair_storm' AND NOT EXISTS (
@@ -220,7 +221,8 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
       ELSE 'The health incident closed before the investigation started.' END)
   FROM lab_health_incident h
   WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
-    AND h.id::text = d.ref AND h.resolved_at IS NOT NULL;
+    AND h.id::text = d.ref AND h.resolved_at IS NOT NULL
+    AND NOT (coalesce(d.context, '{}') ? 'recurring_repair' AND h.resolution = 'recovered');
   -- Parked CIs (switched off on purpose) are not investigated automatically.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
     report = jsonb_build_object('summary', h.entity || ' is parked in the CMDB (switched off on purpose); not investigated.', 'parked', true)
@@ -233,7 +235,8 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
                                 'carried_by', h.suppressed_by)
   FROM lab_health_incident h
   WHERE d.status = 'queued' AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
-    AND h.id::text = d.ref AND h.resolved_at IS NULL AND h.suppressed_by IS NOT NULL;
+    AND h.id::text = d.ref AND h.resolved_at IS NULL AND h.suppressed_by IS NOT NULL
+    AND NOT (coalesce(d.context, '{}') ? 'recurring_repair');
   -- ...and one per host: services on a host that an earlier automatic investigation (last 30 min) already covers.
   UPDATE lab_dispatch d SET status = 'skipped', finished_at = now(),
     report = jsonb_build_object('summary', 'Same host (' || x.host || ') as INC-H-' || x.ref || ', already investigated by dispatch #' || x.id || '.',
@@ -249,10 +252,12 @@ CREATE OR REPLACE FUNCTION lab_fix_skip_recovered() RETURNS void LANGUAGE sql AS
               AND lab_health_host(oh.entity) = lab_health_host(h2.entity)
             ORDER BY o.id LIMIT 1) o ON true
          WHERE d2.status = 'queued' AND d2.source_slug = 'health' AND d2.instructions LIKE 'Auto:%'
+           AND NOT (coalesce(d2.context, '{}') ? 'recurring_repair')
+           AND lab_recurring_candidate(d2.id) IS NULL
            AND h2.kind <> 'storm'   -- the correlated host incident is the one investigation for the whole group
            AND lab_health_host(h2.entity) IS NOT NULL) x
   WHERE d.id = x.did;
-$$;
+END $$;
 
 -- Put an interrupted native investigation back in the queue once, keeping its old Replay.
 CREATE OR REPLACE FUNCTION lab_dispatch_requeue(eid bigint, at_time timestamptz, reason text,
@@ -375,8 +380,8 @@ CREATE OR REPLACE FUNCTION lab_fix_queue() RETURNS jsonb LANGUAGE sql STABLE AS 
   SELECT coalesce(jsonb_agg(to_jsonb(ranked) - 'native' - 'priority_at' ORDER BY at, id), '[]') FROM ranked;
 $$;
 
-CREATE OR REPLACE FUNCTION lab_fix_next_owned(owner text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE q jsonb; maintenance boolean; health_paused boolean; dispatch_owner text; eid bigint;
+CREATE OR REPLACE FUNCTION lab_fix_next_owned(owner text, recurring_claim_hash text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q jsonb; maintenance boolean; health_paused boolean; dispatch_owner text; eid bigint; recurring jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
   dispatch_owner := lab_dispatch_runtime();
@@ -398,12 +403,15 @@ BEGIN
   LEFT JOIN lab_dispatch dispatch ON job->>'kind' = 'dispatch' AND dispatch.id = (job->>'id')::bigint
   WHERE (owner <> 'native' OR dispatch.id IS NOT NULL)
     AND (dispatch.investigation_retry_at IS NULL OR dispatch.investigation_retry_at <= now())
+    AND (owner <> 'native' OR NOT lab_recurring_waiting(dispatch.id))
   AND NOT EXISTS (
     SELECT 1 FROM lab_dispatch d WHERE job->>'kind' = 'dispatch' AND d.id = (job->>'id')::bigint
       AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
       AND (maintenance OR health_paused OR EXISTS (
         SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
-          AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp()))))
+          AND ((i.resolved_at IS NOT NULL
+            AND NOT (coalesce(d.context, '{}') ? 'recurring_repair' AND i.resolution = 'recovered'))
+            OR (i.resolved_at IS NULL AND i.recovery_until > clock_timestamp())))))
   ORDER BY CASE WHEN owner = 'native' THEN (job->>'position')::int END,
     (job->>'at')::timestamptz, (job->>'id')::bigint LIMIT 1;
   IF q IS NULL THEN RETURN jsonb_build_object('kind', 'none', 'why', CASE WHEN maintenance THEN 'maintenance window'
@@ -412,13 +420,19 @@ BEGIN
     IF owner <> dispatch_owner THEN
       RETURN jsonb_build_object('kind', 'none', 'why', 'Dispatcher is waiting for its owning runtime');
     END IF;
+    IF owner = 'native' THEN
+      recurring := lab_recurring_offer((q->>'id')::int, recurring_claim_hash);
+      IF recurring IS NOT NULL THEN RETURN recurring; END IF;
+    END IF;
     IF owner = 'native' THEN eid := nextval('lab_native_run_seq'); END IF;
     -- An Overview poll can sweep a recovered incident between selection and claim.
     UPDATE lab_dispatch d SET status = 'running', started_at = now(), exec_id = coalesce(eid, exec_id)
     WHERE d.id = (q->>'id')::int AND d.status = 'queued'
       AND NOT (d.source_slug = 'health' AND d.instructions LIKE 'Auto:%' AND EXISTS (
         SELECT 1 FROM lab_health_incident i WHERE i.id::text = d.ref
-          AND (i.resolved_at IS NOT NULL OR i.recovery_until > clock_timestamp())));
+          AND ((i.resolved_at IS NOT NULL
+            AND NOT (coalesce(d.context, '{}') ? 'recurring_repair' AND i.resolution = 'recovered'))
+            OR (i.resolved_at IS NULL AND i.recovery_until > clock_timestamp()))));
     IF NOT FOUND THEN RETURN jsonb_build_object('kind', 'none', 'why', 'dispatch no longer queued'); END IF;
     IF owner = 'native' THEN
       INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_graph)
@@ -436,6 +450,10 @@ BEGIN
   UPDATE wazuh_remediation SET status = 'running', requested_at = now() WHERE id = (q->>'id')::bigint;
   RETURN jsonb_build_object('kind', 'wazuh', 'id', q->>'id', 'group_id', q->>'ref', 'token', wazuh_setting('webhook_token'));
 END $$;
+
+CREATE OR REPLACE FUNCTION lab_fix_next_owned(owner text) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT lab_fix_next_owned(owner, NULL)
+$$;
 
 CREATE OR REPLACE FUNCTION lab_fix_next() RETURNS jsonb LANGUAGE sql AS $$
   SELECT lab_fix_next_owned('n8n')
@@ -1316,7 +1334,7 @@ BEGIN
   ELSIF act = 'native_overseer_enqueue' THEN
     RETURN lab_overseer_report(tok, a->'event', NULL);
   ELSIF act = 'native_dispatch_claim' THEN
-    RETURN lab_fix_next_owned('native');
+    RETURN lab_fix_next_owned('native', a->>'recurring_claim_hash');
   ELSIF act = 'native_dispatch_watchdog' THEN
     RETURN jsonb_build_object('expired', lab_dispatch_watchdog());
   ELSIF act = 'native_wazuh_ingest' THEN
@@ -1326,7 +1344,7 @@ BEGIN
         OR (act = 'native_cancel' AND s = 'matrix') THEN
     RETURN lab_matrix_native_action(act, e, a);
   ELSIF act = 'native_wazuh_claim' THEN
-    RETURN wazuh_native_claim();
+    RETURN wazuh_native_claim(coalesce(a->>'batch' = 'true', false));
   ELSIF act IN ('native_wazuh_digest_claim','native_wazuh_digest_finish','native_wazuh_digest_retry') THEN
     RETURN wazuh_native_digest_action(act,a);
   ELSIF act = 'native_wazuh_check_claim' THEN
@@ -1395,6 +1413,12 @@ BEGIN
   ELSIF act IN ('native_repair_submit', 'native_repair_authorize', 'native_repair_claim',
                 'native_repair_finish', 'native_repair_status', 'native_repair_cancel', 'native_repair_close') THEN
     RETURN kuma_repair_native_action(a);
+  ELSIF act IN ('native_recurring_authorize', 'native_recurring_skip') THEN
+    RETURN lab_recurring_action(a);
+  ELSIF act = 'recurring_repair_set' THEN
+    RETURN lab_recurring_set(e, a);
+  ELSIF act = 'recurring_repair_rules' THEN
+    RETURN lab_recurring_rules();
   ELSIF left(act, 7) = 'native_' THEN
     RETURN lab_native_action(act, s, e, a);
   ELSIF act = 'run' THEN
@@ -1402,6 +1426,13 @@ BEGIN
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'not found'); END IF;
     RETURN jsonb_build_object('ok', true, 'live', r.status = 'running', 'run', lab_run_row(r) || jsonb_build_object('trigger', r.trigger, 'output', r.output,
       'tools', r.tools, 'error', r.error, 'stopped', r.stopped_at, 'path', r.path, 'models', r.models, 'trace', r.native_trace,
+      'recurring_repair', CASE WHEN s = 'dispatcher' THEN lab_recurring_option(e) END,
+      'automatic_repair', CASE WHEN s = 'dispatcher' THEN (
+        SELECT jsonb_build_object('command_id', c.id, 'host', c.host, 'template', c.service,
+          'status', CASE WHEN c.status = 'running' THEN 'indeterminate' ELSE c.status END)
+        FROM lab_dispatch d JOIN kuma_command c ON c.id::text = d.context->>'recurring_repair'
+        WHERE d.exec_id = e ORDER BY d.id DESC LIMIT 1
+      ) END,
       -- Replay labels hosts by their CMDB name
       'hosts', (SELECT jsonb_object_agg(x.h, ent.details->>'name') FROM (
           SELECT DISTINCT h FROM (SELECT t->'input'->>'host' FROM jsonb_array_elements(r.tools) t
@@ -1625,7 +1656,7 @@ $$;
 
 -- Dispatcher workflow: bind the job to its execution once, then assemble current evidence.
 CREATE OR REPLACE FUNCTION lab_dispatch_start(did int, exec text) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE d lab_dispatch; evidence jsonb; fast_mode text; remaining jsonb; verification jsonb; checkpoint jsonb;
+DECLARE d lab_dispatch; evidence jsonb; fast_mode text; remaining jsonb; verification jsonb; checkpoint jsonb; recurring jsonb;
 BEGIN
   UPDATE lab_dispatch SET started_at = coalesce(started_at, now()), exec_id = nullif(exec, '')::bigint,
     investigation_started_at = coalesce(investigation_started_at, clock_timestamp())
@@ -1652,6 +1683,15 @@ BEGIN
   IF d.source_slug = 'health' THEN
     evidence := lab_dispatch_health_evidence(d.ref);
     SELECT value INTO fast_mode FROM lab_settings WHERE key = 'dispatcher_health_fast_path';
+    IF d.context ? 'recurring_repair' THEN
+      SELECT jsonb_build_object('host', c.host, 'template', c.service, 'command_id', c.id,
+        'status', CASE WHEN c.status = 'running' THEN 'indeterminate' ELSE c.status END, 'automatic', true,
+        'health', lab_dispatch_health_evidence(d.context->>'recurring_incident') - 'history' - 'wiki'
+          - 'dependencies' - 'placement' - 'backend_checks')
+      INTO recurring FROM kuma_command c WHERE c.id::text = d.context->>'recurring_repair';
+      d.instructions := format('Validate the outcome of recurring repair #%s against fresh health evidence. Gather read-only evidence and report any remaining failure. Do not retry the same repair.',
+        d.context->>'recurring_repair');
+    END IF;
   ELSIF d.source_slug = 'ci' AND d.exec_id >= 8000000000000000 THEN
     verification := lab_dispatch_verification(d.ref);
   END IF;
@@ -1668,7 +1708,8 @@ BEGIN
   UPDATE lab_dispatch SET evidence_ready_at = coalesce(evidence_ready_at, clock_timestamp()), context = d.context, ref = d.ref WHERE id = d.id;
   RETURN jsonb_build_object('id', d.id, 'title', d.title, 'source', d.source_slug, 'ref', d.ref,
     'context', d.context, 'instructions', d.instructions, 'evidence', evidence, 'fast_mode', fast_mode,
-    'verification', verification, 'recorded_reads', checkpoint, 'previous_exec_id', d.previous_exec_id::text);
+    'verification', verification, 'recorded_reads', checkpoint, 'previous_exec_id', d.previous_exec_id::text,
+    'previous_repair', recurring);
 END $$;
 
 -- A report can propose a new container name or HTTP path for the same workload.
@@ -1754,7 +1795,7 @@ LANGUAGE sql STABLE AS $$
     FROM jsonb_array_elements(d.context->'remaining_checks') AS w
     LEFT JOIN lab_health_check probe ON probe.id = w->>'check_id'
     LEFT JOIN lab_health_state sample ON sample.check_id = probe.id
-  ) ELSE jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail) END
+  ) ELSE jsonb_build_object('status', s.status, 'checked_at', s.checked_at, 'detail', s.detail, 'check_hash', c.hash) END
   FROM lab_dispatch d LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
   LEFT JOIN lab_health_check c ON c.id = coalesce(d.context->>'route_check_id', i.check_id) AND c.enabled
   LEFT JOIN lab_health_state s ON s.check_id = c.id
@@ -1830,6 +1871,10 @@ BEGIN
     terminal := 'success';
     SELECT report->>'summary' INTO summary_text FROM lab_dispatch WHERE id = d.id;
   ELSIF act = 'native_dispatch_propose' THEN
+    IF d.context ? 'recurring_repair' AND EXISTS (SELECT FROM kuma_command c
+      WHERE c.id::text = d.context->>'recurring_repair' AND c.host = a->>'host' AND c.service = a->>'template') THEN
+      RETURN '{"ok":false,"error":"This repair was already attempted automatically for the incident"}';
+    END IF;
     IF NOT retry_waiting AND d.started_at <= t - interval '4 minutes' THEN
       RETURN '{"ok":false,"error":"Investigation deadline reached"}'::jsonb;
     END IF;

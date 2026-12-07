@@ -4,7 +4,10 @@ Tokens stay server-side (.env); the browser only sees a session cookie or HTTP b
 Accounts: the owner (DASHBOARD_USER/PASSWORD in .env, always admin) plus accounts made on the Settings page,
 kept in data/users.json (scrypt hashes). Roles: admin (everything) or viewer (reads only; every POST but
 /api/error and their own password change is refused with 403)."""
-import base64, gzip, queue, hashlib, hmac, html, http.client, io, json, os, re, secrets, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
+import base64, gzip, queue, hashlib, hmac, html, http.client, io, json, os, re, secrets, stat, sys, threading, time, tomllib, urllib.error, urllib.parse, urllib.request
+import ipaddress
+import subprocess
+import tempfile
 from datetime import datetime
 from functools import lru_cache
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -99,7 +102,7 @@ def wazuh_native_intake(raw):
         return 503, b'{"error":"Wazuh intake unavailable"}'
     if r.get("rejected") is True:
         return 404, b'{"error":"not found"}'
-    if r.get("queued") is True or r.get("host_recheck") is True:
+    if r.get("queued") is True or r.get("host_recheck") is True or r.get("batch_pending") is True:
         _wazuh_native_wake.set()
     return 202, json.dumps({"ok": True, "queued": r.get("queued") is True,
                             "disposition": r.get("disposition")}).encode()
@@ -152,6 +155,10 @@ def reporting_client_for(entity, spec, mappings):
         owner = mappings.get("server:" + parts[1])
         if owner:
             return owner
+    if len(parts) == 4 and parts[:2] == ["group", "route"]:
+        owner = mappings.get("server:" + parts[2])
+        if owner:
+            return owner
     address = spec.get("host") or spec.get("address")
     if not address and isinstance(spec.get("url"), str):
         try:
@@ -159,6 +166,52 @@ def reporting_client_for(entity, spec, mappings):
         except ValueError:
             return None
     return mappings.get("server:" + address) if isinstance(address, str) else None
+
+
+def reporting_discovered_files(entity, mappings):
+    parts = entity.split(":")
+    if len(parts) == 3 and parts[0] == "service":
+        scope = "service:" + parts[-1]
+    elif len(parts) == 4 and parts[:2] == ["group", "route"]:
+        scope = "route:" + parts[-1]
+    else:
+        return []
+    agent = reporting_client_for(entity, {}, mappings)
+    return _reporting.discovered_files(agent, scope) if agent else []
+
+
+def reporting_config_coverage():
+    """Return CI keys and reporting hosts for readable snapshots, without file data."""
+    data = _reporting.load()
+    mappings = resource_agents()
+    hosts = {}
+    coverage = {}
+    for host, agent in mappings.items():
+        if not host.startswith("server:"):
+            continue
+        hosts.setdefault(agent, []).append(host)
+        address = host.removeprefix("server:")
+        client = data["clients"].get(agent, {})
+        reports = client.get("reports", {})
+        for scope, refs in client.get("associations", {}).items():
+            kind, _, name = scope.partition(":")
+            entity = f"group:route:{address}:{name}" if kind == "route" else f"service:{address}:{name}"
+            if reporting_client_for(entity, {}, mappings) == agent and any(
+                reports.get(ref, {}).get("report", {}).get("state") == "ok" for ref in refs
+            ):
+                coverage[entity] = host
+    minute = int(time.monotonic() // 60)
+    for check_id, selection in data["checks"].items():
+        entity, agent = selection["entity"], selection["client"]
+        if entity in coverage or agent not in mappings.values():
+            continue
+        reports = data["clients"].get(agent, {}).get("reports", {})
+        if any(reports.get(ref, {}).get("report", {}).get("state") == "ok" for ref in selection["files"]):
+            check = reporting_check_interval(entity, minute).get(check_id)
+            if check and check["client"] == agent:
+                options = hosts.get(agent, ())
+                coverage[entity] = entity if entity in options else next(iter(options), None)
+    return coverage
 
 
 def reporting_checks(entity):
@@ -254,6 +307,17 @@ def reporting_investigation_context(context):
                 break
         if len(records) >= MAX_CHECK_FILES:
             break
+    ci = context.get("ref") if context.get("source") == "ci" else entity
+    if isinstance(ci, str) and len(records) < MAX_CHECK_FILES:
+        agent = reporting_client_for(ci, {}, mappings)
+        for item in reporting_discovered_files(ci, mappings):
+            if (agent, item["id"]) in seen:
+                continue
+            snap = item["snapshot"] or {}
+            records.append({"ci": ci, "client": agent, "path": item["path"],
+                            "changed_at_epoch": snap.get("changed_at"), **snap.get("report", {"state": "pending"})})
+            if len(records) >= MAX_CHECK_FILES:
+                break
     telemetry = {}
     if agents and METRICS_PROMETHEUS:
         names = "|".join(agent.replace(".", r"\.") for agent in agents[:6])
@@ -478,6 +542,7 @@ def graph_expression(metric, direct, guest):
 def site_public():
     """GET /api/site: what the static pages need from the site config (no secrets)."""
     return {"owner": SITE_OWNER, "jumphost": site("jumphost.ssh", "").rsplit("@", 1)[-1],
+            "hub_url": HUB_URL,
             "root_hosts": sorted(str(k) for k in site("ssh.root_hosts", {})),
             "default_focus": site("selftest.node", ""),
             "metric_agents": resource_agents(),
@@ -675,15 +740,18 @@ def lab_view_reply(qs, timeout):
                    (LAB_TOKEN, args.get("view", ["overview"])[0], args.get("slug", [""])[0]), timeout)
 
 
-def with_story(out):
+def with_story(out, *, operator=False):
     """Add the Replay story (hub/run_story.py) to a run reply; the web theater and the app render it."""
     try:
         from run_story import build_story
+        from native_agents import can_steer_run
         reply = json.loads(out)
         if reply.get("ok") is False or not isinstance(reply.get("run"), dict):
             return out
         reply["story"] = build_story(reply["run"], reply.get("graph"), live=bool(reply.get("live")),
                                      now_ms=round(time.time() * 1000))
+        reply["can_steer"] = bool(operator and reply.get("live") and
+                                  can_steer_run(reply["run"].get("slug"), reply["run"].get("id")))
         return json.dumps(reply, ensure_ascii=False).encode()
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         print(f"Replay story failed ({type(error).__name__}: {error})", flush=True)
@@ -694,6 +762,25 @@ def lab_action_reply(raw, timeout=40):
     # SQL_ASCII accepts UTF-8 bytes but rejects non-ASCII JSON escape sequences in jsonb.
     payload = json.dumps(json.loads(raw), ensure_ascii=False)
     return db_call("SELECT lab_action(%s, %s::jsonb)::text", (LAB_TOKEN, payload), timeout)
+
+
+def steer_run(body, operator):
+    from native_agents import STEERING_NOTE_LIMIT, can_steer_run, queue_steering_note
+
+    slug, run_id, note = body.get("slug"), body.get("id"), body.get("note")
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", slug) or \
+            not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", run_id):
+        return 400, {"ok": False, "error": "Invalid agent or execution ID"}
+    note = note.strip() if isinstance(note, str) else ""
+    if not 0 < len(note) <= STEERING_NOTE_LIMIT or re.search(r"[\x00\ud800-\udfff]", note):
+        return 400, {"ok": False, "error": f"Enter a valid steering note of up to {STEERING_NOTE_LIMIT} characters."}
+    run = {"slug": slug, "id": run_id}
+    if not can_steer_run(slug, run_id) or not lab_act({"action": "run", **run}).get("live"):
+        return 409, {"ok": False, "error": "This run no longer accepts steering notes."}
+    if error := queue_steering_note(slug, run_id, note):
+        return 409, {"ok": False, "error": error}
+    audit(operator, "steer_run", run, {"ok": True})
+    return 202, {"ok": True}
 
 
 WAZUH_LLM_ACTIONS = frozenset(("investigate", "reanalyze", "take_action", "prepare_repair", "approve_saved_plan"))
@@ -722,9 +809,135 @@ def wazuh_action_reply(raw, timeout=40):
 # ---- native read-only SSH executor (n8n exit plan item 3): hub guard -> jumphost gate (forced command) -> host
 SSH_GATE = os.environ.get("SYNDEX_SSH_GATE", "")   # agent@<jumphost>; empty = not configured
 SSH_GATE_DIR = os.environ.get("SYNDEX_SSH_GATE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ssh"))
+SSH_SETTINGS_FILE = os.path.join(os.path.dirname(USERS_FILE), "ssh-settings.json")
+SSH_SETTINGS_LIMIT = 32768
+_ssh_settings_lock = threading.Lock()
 REPAIR_SHADOW = os.environ.get("SYNDEX_REPAIR_SHADOW") == "1"
 REPAIR_EXEC = os.environ.get("SYNDEX_REPAIR_EXEC") == "1"
 NATIVE_AGENTS = os.environ.get("SYNDEX_NATIVE_AGENTS") == "1"
+
+
+def load_ssh_settings():
+    try:
+        with open(SSH_SETTINGS_FILE, encoding="utf-8") as file:
+            config = json.load(file)
+    except FileNotFoundError:
+        return {"mode": "deployment", "revision": ""}
+    if (not isinstance(config, dict) or config.get("mode") not in ("deployment", "settings", "disabled")
+            or not isinstance(config.get("revision"), str)):
+        raise ValueError("Invalid SSH settings file.")
+    if config["mode"] == "settings" and (
+        type(config.get("port")) is not int
+        or any(not isinstance(config.get(field), str) for field in ("host", "user", "private_key", "host_key"))
+    ):
+        raise ValueError("Invalid SSH credentials file.")
+    return config
+
+
+def ssh_gate_target(config=None):
+    if config is None:
+        try:
+            config = load_ssh_settings()
+        except (OSError, ValueError):
+            return ""
+    if config["mode"] == "deployment":
+        return SSH_GATE
+    if config["mode"] == "settings":
+        return f'{config["user"]}@{config["host"]}'
+    return ""
+
+
+def public_ssh_settings(config):
+    return {
+        "mode": config["mode"], "revision": config["revision"], "deployment_target": SSH_GATE,
+        "host": config.get("host", ""), "user": config.get("user", "agent"), "port": config.get("port", 22),
+        "has_private_key": bool(config.get("private_key")), "host_key": config.get("host_key", ""),
+    }
+
+
+def ssh_credentials(directory, config):
+    identity = os.path.join(directory, "gate_key")
+    known_hosts = os.path.join(directory, "known_hosts")
+    host = config["host"] if config["port"] == 22 else f'[{config["host"]}]:{config["port"]}'
+    with os.fdopen(os.open(identity, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(config["private_key"])
+    with open(known_hosts, "w", encoding="ascii") as file:
+        file.write(f'{host} {config["host_key"]}\n')
+    return identity, known_hosts
+
+
+def configure_ssh_gate(body, current):
+    host = body.get("host", "").strip().lower()
+    user = body.get("user", "").strip()
+    port = body.get("port")
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host) or len(host) > 253:
+            raise ValueError("Enter a valid jumphost name or IP address.") from None
+    if "%" in host:
+        raise ValueError("Enter a jumphost address without an interface scope.")
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,63}", user):
+        raise ValueError("Enter a valid SSH username.")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Enter a port between 1 and 65535.")
+
+    replacing_key = bool(body.get("private_key", "").strip())
+    if (host, user, port) != (current.get("host"), current.get("user"), current.get("port")) and not replacing_key:
+        raise ValueError("Enter the private key when setting or changing the jumphost, username, or port.")
+    private_key = current.get("private_key", "")
+    if replacing_key:
+        private_key = body["private_key"].strip().replace("\r\n", "\n") + "\n"
+        if not re.fullmatch(r"[\x20-\x7e\n]+", private_key):
+            raise ValueError("Enter a valid SSH private key without a passphrase.")
+    host_key_parts = body.get("host_key", "").split()
+    if (len(host_key_parts) < 2 or not re.fullmatch(r"(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521))", host_key_parts[0])
+            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", host_key_parts[1])):
+        raise ValueError("Enter the jumphost’s SSH host public key, starting with its key type.")
+    config = {"host": host, "user": user, "port": port, "private_key": private_key,
+              "host_key": " ".join(host_key_parts[:2])}
+    with tempfile.TemporaryDirectory(prefix="syndex-ssh-") as directory:
+        identity, known_hosts = ssh_credentials(directory, config)
+        if replacing_key and subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", identity], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=5,
+        ).returncode:
+            raise ValueError("Enter a valid SSH private key without a passphrase.")
+        if subprocess.run(["ssh-keygen", "-l", "-f", known_hosts], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=5).returncode:
+            raise ValueError("Enter a valid SSH host public key.")
+    return config
+
+
+def update_ssh_settings(body):
+    if (not isinstance(body, dict) or body.get("mode") not in ("deployment", "settings", "disabled")
+            or any(not isinstance(body.get(field, ""), str)
+                   for field in ("host", "user", "host_key", "private_key", "revision"))):
+        return 400, {"error": "Invalid SSH settings."}
+    with _ssh_settings_lock:
+        current = load_ssh_settings()
+        if body.get("revision") != current["revision"]:
+            return 409, {"error": "SSH settings changed. Reload Settings before saving."}
+        config = {"mode": body["mode"], "revision": secrets.token_hex(16)}
+        if config["mode"] == "settings":
+            try:
+                config.update(configure_ssh_gate(body, current))
+            except ValueError as error:
+                return 400, {"error": str(error)}
+        directory = os.path.dirname(os.path.abspath(SSH_SETTINGS_FILE))
+        os.makedirs(directory, exist_ok=True)
+        fd, path = tempfile.mkstemp(prefix=".ssh-settings-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(config, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(path, SSH_SETTINGS_FILE)
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+        _dispatcher_ssh_unavailable.clear()
+        return 200, public_ssh_settings(config)
 
 
 def ssh_output(out, limit=4000, head=2400):
@@ -799,12 +1012,23 @@ def safety_judge(kind, host, command, agent="", reason="", piece="", exec_id="",
 
 
 def ssh_gate_process(request, timeout):
-    import subprocess
+    config = load_ssh_settings()
+    target = ssh_gate_target(config)
+    if not target:
+        raise OSError("Agent SSH is disabled or unconfigured")
 
-    cmd = ["ssh", "-i", os.path.join(SSH_GATE_DIR, "gate_key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-           "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + os.path.join(SSH_GATE_DIR, "known_hosts"),
-           "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", SSH_GATE]
-    return subprocess.run(cmd, input=json.dumps(request).encode(), capture_output=True, timeout=timeout)
+    def connect(identity, known_hosts, options, destination):
+        cmd = ["ssh", *options, "-i", identity, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+               "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known_hosts,
+               "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-T", "--", destination]
+        return subprocess.run(cmd, input=json.dumps(request).encode(), capture_output=True, timeout=timeout)
+
+    if config["mode"] == "deployment":
+        return connect(os.path.join(SSH_GATE_DIR, "gate_key"), os.path.join(SSH_GATE_DIR, "known_hosts"), [], target)
+    with tempfile.TemporaryDirectory(prefix="syndex-ssh-") as directory:
+        identity, known_hosts = ssh_credentials(directory, config)
+        return connect(identity, known_hosts, ["-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
+                       "-o", "UpdateHostKeys=no", "-p", str(config["port"]), "-l", config["user"]], config["host"])
 
 
 def scout_nightly_evidence(claim):
@@ -812,7 +1036,7 @@ def scout_nightly_evidence(claim):
     from scout_nightly import collect_native_nightly
 
     overlays = site("network.scout_overlay")
-    if not SSH_GATE or not isinstance(overlays, list):
+    if not ssh_gate_target() or not isinstance(overlays, list):
         raise OSError("Nightly Scout gate or overlay configuration is missing")
 
     def request(payload):
@@ -831,7 +1055,7 @@ def scout_nightly_evidence(claim):
 def run_scout_nightly(manual=False):
     from scout_nightly import polish_nightly, run_native_nightly
 
-    ready = bool(NATIVE_AGENTS and SSH_GATE and isinstance(site("network.scout_overlay"), list))
+    ready = bool(NATIVE_AGENTS and ssh_gate_target() and isinstance(site("network.scout_overlay"), list))
     claim = lab_act({"action": "native_scout_claim", "manual": manual, "ready": ready})
     if claim.get("start") is not True:
         return claim
@@ -876,13 +1100,13 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
     import subprocess
     from repair_templates import build_repair_preview, repair_target_allowed
 
-    if assistant_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+    if assistant_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Assistant repair proposals are unavailable"}
-    if dispatch is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+    if dispatch is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Dispatcher repair proposals are unavailable"}
-    if wazuh_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+    if wazuh_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Wazuh repair proposals are unavailable"}
-    if matrix_run is not None and not (native and REPAIR_EXEC and DB_DSN and SSH_GATE):
+    if matrix_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Matrix repair proposals are unavailable"}
     plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []))
     if plan is None:
@@ -954,6 +1178,48 @@ def approve_native_repair(command_id, operator):
     return result
 
 
+def run_recurring_repair(job, capability, claim_hash):
+    from repair_templates import build_repair_preview, repair_target_allowed
+
+    identity = {"dispatch_id": job["dispatch_id"], "claim_hash": claim_hash}
+    host, template = job["host"], job["template"]
+    submitted = False
+    try:
+        if host in site("ssh.root_hosts", {}) or not repair_target_allowed(
+                site("ssh.native_repair_targets", {}), host, template):
+            return
+        fields = {"host": host, "template": template}
+        if template.startswith("container_restart:"):
+            name = template.split(":", 1)[1]
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
+                return
+            observed = ssh_check(host, "sudo -n docker inspect --type container --format "
+                                 "'{{.Id}} {{.State.Health.Status}}' " + name,
+                                 "repair-native", "recurring-" + str(job["dispatch_id"]))
+            current = re.fullmatch(r"([a-f0-9]{64}) unhealthy", observed.strip())
+            if not current:
+                return
+            fields["restart_id"] = current[1]
+        plan = build_repair_preview(fields, site("site.networks", []), site("ssh.protected_hosts", []))
+        if plan is None:
+            return
+        authorized = lab_act({**identity, "action": "native_recurring_authorize", "command": plan["command"],
+                              "preview_sha256": plan["preview_sha256"], "restart_id": fields.get("restart_id", "")})
+        if authorized.get("ok"):
+            submitted = True
+            run_native_repair(authorized, capability, claim_hash)
+    except (OSError, ValueError):
+        print(f"Recurring repair for dispatch {job['dispatch_id']} could not complete", file=sys.stderr, flush=True)
+    finally:
+        if not submitted:
+            try:
+                lab_act({**identity, "action": "native_recurring_skip"})
+            except (OSError, ValueError):
+                print(f"Recurring repair for dispatch {job['dispatch_id']} could not release its reservation",
+                      file=sys.stderr, flush=True)
+        invalidate("/api/lab/action", "recurring_repair")
+
+
 def ssh_investigation(req, retry_connect=False):
     """Run through the gate, retrying only a confirmed connection timeout for a judged check."""
     import subprocess
@@ -991,8 +1257,8 @@ def ssh_check(host, command, agent="", exec_id=""):
     Returns the text the agent sees. A parser refusal goes to the safety judge when it is switched on.
     Repair execution uses the separate approval and claim path."""
     import ssh_guard
-    if not (DB_DSN and SSH_GATE):
-        return "SSH tool error: the native SSH executor is not configured (SYNDEX_SSH_GATE)"
+    if not (DB_DSN and ssh_gate_target()):
+        return "SSH tool error: configure Agent SSH in Settings or the deployment environment"
     host, exec_id = str(host or "").strip(), str(exec_id or "") or "unknown"
     ctx = json.loads(db_call("SELECT lab_ssh_begin(%s, %s, %s)::text", (LAB_TOKEN, exec_id, host), 10))
     if ctx.get("error"):
@@ -1740,6 +2006,7 @@ LLM_EFFORT_DEFAULTS = {"judge": "low"}
 LLM_STEP_MAX_TOKENS, LLM_THINK_MAX_TOKENS = 4096, 16384   # caps when the caller sets none (thinking tokens count)
 _llm_flight = {}                  # role -> calls in flight (since the hub started)
 _llm_last_done = {}               # role -> time.time() its last call finished (run lease)
+_assistant_model_turns = 0        # active web turns, including time spent in tools
 _llm_cv = threading.Condition()
 _llm_lock = threading.Lock()
 _llm_stats = {}   # "role:<slug>" / "model:<id>" -> {calls, errors, last_ms, last_at, last_error, fallbacks}; kept in LLM_STATS_FILE
@@ -1754,6 +2021,7 @@ except (OSError, ValueError):
 # endpoint; its cap is the smallest non-zero max_concurrent among them (0 = no limit). Keeps e.g. a local llama.cpp at
 # one connection whatever role or model entry asks.
 _llm_ep_flight = {}   # endpoint -> calls in flight
+_llm_ep_waiters = {}  # endpoint -> waiting tickets in arrival order
 
 
 def llm_endpoint(m):
@@ -1767,20 +2035,37 @@ def llm_endpoint_cap(cfg, ep):
     return min(caps) if caps else 0
 
 
-def llm_ep_acquire(cfg, m, wait):
+def llm_ep_acquire(cfg, m, wait, slug="default"):
     """Wait up to `wait` seconds for a free connection on this model's endpoint; False if none came free."""
-    ep, cap = llm_endpoint(m), llm_endpoint_cap(cfg, llm_endpoint(m))
-    deadline = time.time() + wait
+    ep = llm_endpoint(m)
+    cap = llm_endpoint_cap(cfg, ep)
+    deadline = time.monotonic() + wait
+    ticket = (llm_priority(cfg, slug), object())
     with _llm_cv:
-        while cap and _llm_ep_flight.get(ep, 0) >= cap:
-            left = deadline - time.time()
-            if left <= 0:
-                return False
-            _llm_cv.wait(min(left, 5))
-            with _llm_lock:
-                cap = llm_endpoint_cap(load_llm(), ep)
-        _llm_ep_flight[ep] = _llm_ep_flight.get(ep, 0) + 1
-        return True
+        waiters = _llm_ep_waiters.setdefault(ep, [])
+        waiters.append(ticket)
+        try:
+            while True:
+                # Check again under the endpoint lock in case chat started after role admission.
+                if slug == "status" and _assistant_model_turns:
+                    return False
+                available = not cap or (_llm_ep_flight.get(ep, 0) < cap and
+                                        min(waiters, key=lambda entry: entry[0]) is ticket)
+                if available:
+                    _llm_ep_flight[ep] = _llm_ep_flight.get(ep, 0) + 1
+                    return True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                _llm_cv.wait(min(left, 5))
+                with _llm_lock:
+                    cap = llm_endpoint_cap(load_llm(), ep)
+        finally:
+            waiters.remove(ticket)
+            if waiters:
+                _llm_cv.notify_all()
+            else:
+                del _llm_ep_waiters[ep]
 
 
 def llm_ep_release(m):
@@ -1897,7 +2182,8 @@ def llm_acquire(cfg, slug, deadline=None):
                 return False
             now = time.time()
             full = maxc and _llm_flight.get(slug, 0) >= maxc
-            busy = any(n for s, n in _llm_flight.items() if s in above)
+            busy = (slug == "status" and _assistant_model_turns) or any(
+                n for s, n in _llm_flight.items() if s in above)
             leased = now - start < LLM_LEASE_WAIT and any(now - t < LLM_LEASE for s, t in _llm_last_done.items() if s in above)
             if not full and not busy and not leased:
                 _llm_flight[slug] = _llm_flight.get(slug, 0) + 1
@@ -2318,6 +2604,7 @@ def native_execution(execution_id):
     return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
+TOKEN_DENY.update({"recurring_repair_set", "recurring_repair_rules"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
@@ -3143,7 +3430,7 @@ def matrix_client_config():
 
 def native_exit_preflight():
     if not (DB_DSN and NATIVE_AGENTS and MATRIX_NATIVE
-            and ASSIST_NATIVE_SAY and SSH_GATE and REPAIR_EXEC
+            and ASSIST_NATIVE_SAY and ssh_gate_target() and REPAIR_EXEC
             and os.environ.get("SYNDEX_NATIVE_WAZUH") == "1"
             and os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1"):
         raise ValueError("Required native hub settings are missing")
@@ -3249,8 +3536,19 @@ def dispatcher_investigation_tick():
         elif not reconciled.get("waiting"):
             return reconciled
 
+    def action(body):
+        if body["action"] != "native_dispatch_claim":
+            return lab_act(body)
+        capability = secrets.token_urlsafe(32)
+        claim_hash = hashlib.sha256(capability.encode()).hexdigest()
+        job = lab_act({**body, "recurring_claim_hash": claim_hash})
+        if job.get("kind") == "recurring_repair":
+            threading.Thread(target=run_recurring_repair, args=(job, capability, claim_hash),
+                             daemon=True, name="recurring-repair").start()
+        return job
+
     return run_dispatcher_investigation(
-        lab_act, configured_agent_completion("dispatcher", 90, serial=True, deadline=deadline,
+        action, configured_agent_completion("dispatcher", 90, serial=True, deadline=deadline,
                                              dispatch_context=model_context),
         read, propose, retry=retry, enrich=enrich, deadline=deadline)
 
@@ -3291,7 +3589,7 @@ def wazuh_analysis_tick():
             package_cache=_wazuh_package_cache, host_reads=not disabled.intersection({"ssh_check", "package_evidence"}))
         if "claimed" in done:   # nothing queued
             break
-    _wazuh_native_wake.wait(60)
+    _wazuh_native_wake.wait(done.get("retry_in", 60))
     _wazuh_native_wake.clear()
 
 
@@ -3379,6 +3677,8 @@ def assist_wiki_proposal(job, text):
 
 
 def _assist_run(job, cid, text):
+    global _assistant_model_turns
+    uses_model = job["kind"] != "overview"
     repair_request = None
 
     def set_(**kw):
@@ -3400,6 +3700,9 @@ def _assist_run(job, cid, text):
                 c.pop("native_run_id", None)
                 chat_save(c)
 
+    if uses_model:
+        with _llm_cv:
+            _assistant_model_turns += 1
     try:
         c = chat_load(cid)
         t0 = time.monotonic()
@@ -3465,6 +3768,10 @@ def _assist_run(job, cid, text):
         except (OSError, ValueError):
             pass
         set_(status="error", error=err)
+    finally:
+        if uses_model:
+            with _llm_cv:
+                _assistant_model_turns -= 1
 
 
 def assist_op(me, j):
@@ -3563,7 +3870,7 @@ def _assist_op(me, j):
             if not ASSIST_NATIVE_SAY:
                 return 409, {"error": "Native Assistant approval mode is unavailable"}
             run = lab_act({"action": "native_assistant_start", "slug": "assistant", "mode": "say",
-                           "ready": bool(REPAIR_EXEC and SSH_GATE)})
+                           "ready": bool(REPAIR_EXEC and ssh_gate_target())})
             if run.get("runtime") != "native" or not run.get("ok"):
                 return 409, {"error": run.get("error", "Native Assistant approval mode is unavailable")}
             run_id, kind = run["id"], "native_approval"
@@ -3658,6 +3965,27 @@ class Handler(SimpleHTTPRequestHandler):
     def session_cookie(self, name):
         secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") == "https" or self.headers.get("Host", "").startswith(("agents.", "syndex."))) else ""
         return f"agents_session={make_session(name)}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax{secure}"
+
+    def ssh_settings(self, me, role, raw=None):
+        if role != "admin" or me.startswith("token:"):
+            return self.send_json(403, b'{"error":"SSH settings are available to admins."}')
+        if raw is not None:
+            if self.headers.get_content_type() != "application/json":
+                return self.send_json(415, b'{"error":"Send an application/json body."}')
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                return self.send_json(400, b'{"error":"Invalid SSH settings."}')
+        try:
+            if raw is None:
+                code, result = 200, public_ssh_settings(load_ssh_settings())
+            else:
+                code, result = update_ssh_settings(body)
+                if code == 200:
+                    audit(me, "ssh_settings", {"mode": result["mode"]}, {"ok": True})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            code, result = 500, {"error": "Could not access SSH settings."}
+        return self.send_json(code, json.dumps(result).encode())
 
     def authorized(self):
         got = self.headers.get("Authorization", "")
@@ -3979,6 +4307,52 @@ class Handler(SimpleHTTPRequestHandler):
         except OSError:
             return self.send_json(503, b'{"error":"metrics receiver unavailable"}')
 
+    def reporting_enrollment_grant(self):
+        if (not METRICS_RECEIVER or not HUB_URL.startswith("https://")
+                or (self.headers.get("Host") or "").lower().startswith("status.")):
+            return self.send_json(503, b'{"error":"Reporting enrollment is unavailable."}')
+        if self.headers.get_content_type() != "application/json":
+            return self.send_json(415, b'{"error":"expected application/json"}')
+        try:
+            path = os.path.join(os.path.dirname(USERS_FILE), "reporting-enrollment.key")
+            with open(path, "rb") as file:
+                key = file.read(33)
+            if len(key) != 32:
+                raise OSError("invalid reporting enrollment key")
+        except OSError:
+            return self.send_json(503, b'{"error":"Reporting enrollment is unavailable."}')
+        agent = "device-" + secrets.token_hex(12)
+        expires = int(time.time()) + 900
+        prefix = f"{agent}.{expires}"
+        signature = hmac.new(key, f"reporting-enrollment:{prefix}".encode(), hashlib.sha256).hexdigest()
+        return self.send_json(200, json.dumps({"agent": agent, "code": f"{prefix}.{signature}",
+                                               "origin": HUB_URL, "expires": expires}).encode())
+
+    def reporting_enroll_device(self):
+        if not METRICS_RECEIVER or (self.headers.get("Host") or "").lower().startswith("status."):
+            return self.send_json(404, b'{"error":"not found"}')
+        if self.headers.get_content_type() != "application/json":
+            return self.send_json(415, b'{"error":"expected application/json"}')
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 1024:
+                raise ValueError
+            self.connection.settimeout(8)
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError
+        except (ValueError, OSError):
+            return self.send_json(400, b'{"error":"invalid enrollment request"}')
+        request = urllib.request.Request(METRICS_RECEIVER + "/enroll", raw, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.build_opener(NtfyNoRedirect()).open(request, timeout=8) as reply:
+                return self.send_json(reply.status, reply.read(1024))
+        except urllib.error.HTTPError as error:
+            error.close()
+            return self.send_json(error.code, b'{"error":"Reporting Client enrollment was rejected."}')
+        except OSError:
+            return self.send_json(503, b'{"error":"metrics receiver unavailable"}')
+
     def reporting_client_sync(self):
         if not _reporting or not METRICS_RECEIVER or (self.headers.get("Host") or "").lower().startswith("status."):
             return self.send_json(404, b'{"error":"not found"}')
@@ -4021,10 +4395,17 @@ class Handler(SimpleHTTPRequestHandler):
         if not _reporting:
             return self.send_json(503, b'{"error":"Reporting configuration support has not been installed on the hub."}')
         try:
+            if not write and params.get("view") == "coverage":
+                return self.send_json(200, json.dumps({"items": reporting_config_coverage()}).encode())
             entity, selected = params.get("entity"), params.get("check")
             checks = reporting_checks(entity)
             if not selected and not write:
-                result = {"checks": list(checks.values())}
+                if params.get("view") == "snapshots":
+                    mapped = [check for check in checks.values() if check["client"]]
+                    result = {"checks": list(_reporting.selected_files(entity, mapped)),
+                              "discovered": reporting_discovered_files(entity, resource_agents())}
+                else:
+                    result = {"checks": list(checks.values())}
                 return self.send_json(200, json.dumps(result).encode())
             check = checks.get(selected) if isinstance(selected, str) else None
             if not check or not check["client"]:
@@ -4173,6 +4554,39 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(503, b'{"error":"Syndex database unavailable"}')
         return self.send_json(200, out, compress=True)
 
+    def reporting_client_release(self, path):
+        fixed = {
+            "/syndexagent.sh": ("syndexagent.sh", "application/x-sh", 65536),
+            "/reporting-client/manifest.json": ("manifest.json", "application/json", 4096),
+        }
+        asset = fixed.get(path)
+        if asset is None and re.fullmatch(r"/reporting-client/[a-f0-9]{64}\.tar\.gz", path):
+            asset = (path.rsplit("/", 1)[1], "application/gzip", 2 * 1024 * 1024)
+        if asset is None:
+            return self.send_json(404, b'{"error":"Unknown Reporting Client download"}')
+        name, content_type, limit = asset
+        directory = os.path.join(os.path.dirname(USERS_FILE), "reporting-client")
+        try:
+            fd = os.open(os.path.join(directory, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    raise OSError("Reporting Client download is not a regular file")
+                body = file.read(limit + 1)
+            if not body or len(body) > limit:
+                raise OSError("Invalid Reporting Client download length")
+        except OSError:
+            return self.send_json(404, b'{"error":"Reporting Client release has not been published"}')
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable" if content_type == "application/gzip" else "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         self.view_request_id = None
         parsed = urllib.parse.urlsplit(self.path)
@@ -4224,6 +4638,8 @@ class Handler(SimpleHTTPRequestHandler):
             return super().do_GET()
         if spath == "/.well-known/assetlinks.json":
             return self.send_json(200, json.dumps(android_asset_links()).encode())
+        if spath == "/syndexagent.sh" or spath.startswith("/reporting-client/"):
+            return self.reporting_client_release(spath)
         if not self.authorized():
             return
         if spath in INBOX_LINKS:
@@ -4245,6 +4661,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(200, json.dumps({"user": me, "role": role, "owner": me == OWNER}).encode())
         if u.path == "/api/reporting/configs":
             return self.reporting_config(me, role, {key: values[0] for key, values in q.items()})
+        if u.path == "/api/ssh-settings":
+            return self.ssh_settings(me, role)
         if u.path == "/api/agent-settings":
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"Agent settings are available to admins."}')
@@ -4337,7 +4755,8 @@ class Handler(SimpleHTTPRequestHandler):
                 args = {"slug": q.get("slug", [""])[0], "id": q.get("id", [""])[0]}
                 if not DB_DSN:
                     return self.send_json(503, b'{"ok":false,"error":"Execution history unavailable"}')
-                return self.send_json(200, with_story(lab_action_reply(json.dumps({"action": "run", **args}).encode())))
+                return self.send_json(200, with_story(lab_action_reply(json.dumps({"action": "run", **args}).encode()),
+                                                      operator=role == "admin" and not me.startswith("token:")))
             if u.path == "/wazuh/api/stats":
                 return self.send_json(200, cached("wazuh", fresh, wazuh_stats_reply))
         except urllib.error.HTTPError as e:
@@ -4485,7 +4904,7 @@ class Handler(SimpleHTTPRequestHandler):
                     log_llm_timing(attempt, "deadline_passed")
                     break
                 wait = min(wait, left / (len(tried) - i))
-            if not llm_ep_acquire(cfg, m, wait):
+            if not llm_ep_acquire(cfg, m, wait, slug):
                 wait_ms = llm_elapsed_ms(t0)
                 queue_ms += wait_ms
                 errors.append(f"{m['id']}: endpoint busy (At once limit) for {wait_ms // 1000} s")
@@ -4572,7 +4991,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_header("X-Syndex-Role", slug)
                 self.send_header("X-Syndex-Model", m["id"])
                 self.send_header("X-Syndex-Request-Id", timing["request"])
-                if turn or slug in ("wazuh", "wazuh-investigator"):
+                if turn or slug in ("assistant", "wazuh", "wazuh-investigator"):
                     self.send_header("X-Syndex-Model-Wait-Ms", str(queue_ms))
                     self.send_header("X-Syndex-Model-Inference-Ms", str(max(0, attempt["provider_headers_ms"])))
                     self.send_header("X-Syndex-Model-Fallback", "1" if is_fallback else "0")
@@ -4646,6 +5065,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.ingest_resource_metrics()
         if self.path == "/api/reporting/client":
             return self.reporting_client_sync()
+        if self.path == "/api/reporting/enrollment":
+            return self.reporting_enroll_device()
         if self.path == "/internal/health":
             return self.worker_health()
         if self.path == "/internal/scout-watch":
@@ -4670,6 +5091,10 @@ class Handler(SimpleHTTPRequestHandler):
                 pass
             return self.send_json(202, b'{"ok":true}')
         me, role = getattr(self, "who", None) or (OWNER, "admin")
+        if self.path == "/api/reporting/enrollment/grant":
+            if role != "admin" or me.startswith("token:"):
+                return self.send_json(403, b'{"error":"A signed-in admin must approve device enrollment."}')
+            return self.reporting_enrollment_grant()
         mcp_max = MCP_MAX
         if self.path.startswith("/mcp?"):   # /mcp?max=N: a smaller result cap for agents that resend every result per step
             try:
@@ -4681,10 +5106,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.do_llm(role)
         if self.path not in routes and self.path not in ("/api/users", "/api/tokens", "/mcp", "/api/assistant", "/api/ntfy",
                                                          "/api/llm", "/api/metrics/mute", "/api/agent-settings",
-                                                         "/api/reporting/configs"):
+                                                         "/api/reporting/configs", "/api/ssh-settings"):
             return self.send_json(404, b'{"error":"not found"}')
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0 or n > (131072 if self.path == "/api/agent-settings"
+                          else SSH_SETTINGS_LIMIT if self.path == "/api/ssh-settings"
                           else 65536 if self.path in ("/mcp", "/api/assistant") else 8192):
             return self.send_json(400, b'{"error":"bad body"}')
         raw = self.rfile.read(n)
@@ -4700,6 +5126,8 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError:
                 return self.send_json(400, b'{"error":"Invalid reporting request."}')
             return self.reporting_config(me, role, body, write=True)
+        if self.path == "/api/ssh-settings":
+            return self.ssh_settings(me, role, raw)
         if self.path == "/api/agent-settings":
             if role != "admin" or me.startswith("token:"):
                 return self.send_json(403, b'{"error":"Agent settings are available to admins."}')
@@ -4788,6 +5216,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
+        if self.path == "/api/lab/action" and a == "recurring_repair_set":
+            if self.headers.get_content_type() != "application/json":
+                return self.send_json(415, b'{"error":"Send an application/json body."}')
+            j["by"] = me
+            raw = json.dumps(j).encode()
         if self.path == "/api/lab/action" and isinstance(a, str) and a.startswith(("native_wazuh_digest_", "native_matrix_")):
             return self.send_json(403, b'{"ok":false,"error":"This action is internal to the hub"}')
         if self.path == "/api/lab/action" and a == "kuma_run_late":
@@ -4799,7 +5232,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(403, b'{"ok":false,"error":"A signed-in admin must submit a JSON request"}')
             native = a == "native_repair_submit"
             submitting = a == "native_repair_shadow_request" or native
-            if not DB_DSN or (submitting and not (SSH_GATE and (REPAIR_EXEC if native else REPAIR_SHADOW))):
+            if not DB_DSN or (submitting and not (ssh_gate_target() and (REPAIR_EXEC if native else REPAIR_SHADOW))):
                 return self.send_json(404, b'{"ok":false,"error":"Repair submissions are disabled"}')
             if submitting:
                 try:
@@ -4824,7 +5257,14 @@ class Handler(SimpleHTTPRequestHandler):
             j = {"slug": slug, "id": execution}
             raw = json.dumps(j).encode()
         try:
-            if self.path == "/api/lab/action" and a == "kuma_approve" and REPAIR_EXEC and DB_DSN and SSH_GATE \
+            if self.path == "/api/lab/action" and a == "steer_run":
+                if me.startswith("token:"):
+                    return self.send_json(403, b'{"ok":false,"error":"Sign in as an admin to steer a run"}')
+                if self.headers.get_content_type() != "application/json":
+                    return self.send_json(415, b'{"error":"Send an application/json body."}')
+                code, result = steer_run(j, me)
+                return self.send_json(code, json.dumps(result).encode())
+            if self.path == "/api/lab/action" and a == "kuma_approve" and REPAIR_EXEC and DB_DSN and ssh_gate_target() \
                     and self.headers.get_content_type() == "application/json" \
                     and re.fullmatch(r"[1-9][0-9]{0,8}", str(j.get("command_id", ""))):
                 result = approve_native_repair(j["command_id"], me)
@@ -4847,7 +5287,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, json.dumps(scout).encode())
             out = routes[self.path](raw)
             if self.path == "/api/lab/action" and a == "run":
-                out = with_story(out)
+                out = with_story(out, operator=role == "admin" and not me.startswith("token:"))
         except urllib.error.HTTPError as e:
             body = http_error(e)
             report_error("server", f"{self.path}: {json.loads(body)['error']}", {"path": self.path, "status": e.code})
@@ -5071,7 +5511,7 @@ def local_agent_completion(role, messages, timeout, tools=None, extra=None):
         result = json.load(reply)
         if isinstance(result, dict):
             result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
-            if "_dispatcher_turn" in (extra or {}) or role in ("wazuh", "wazuh-investigator"):
+            if "_dispatcher_turn" in (extra or {}) or role in ("assistant", "wazuh", "wazuh-investigator"):
                 timings = {}
                 for field, header in (("wait_ms", "X-Syndex-Model-Wait-Ms"),
                                       ("generation_ms", "X-Syndex-Model-Inference-Ms")):
@@ -5173,7 +5613,7 @@ def scout_shadow_cli(args):
     options = parser.parse_args(args)
     if options.polish_only and not options.legacy_stdin:
         parser.error("--polish-only requires --legacy-stdin")
-    if not DB_DSN or (not options.polish_only and not SSH_GATE):
+    if not DB_DSN or (not options.polish_only and not ssh_gate_target()):
         parser.error("Scout shadow requires the Syndex database and a jumphost gate for acquisition")
     try:
         baseline = None
@@ -5219,7 +5659,7 @@ def wazuh_shadow_cli(args):
 
     parser = argparse.ArgumentParser(prog="server.py wazuh-shadow")
     parser.parse_args(args)
-    if not (DB_DSN and SSH_GATE):
+    if not (DB_DSN and ssh_gate_target()):
         parser.error("Wazuh shadow requires the Syndex database and a jumphost gate")
     items = json.load(sys.stdin)
 
@@ -5340,11 +5780,11 @@ if __name__ == "__main__":
             threading.Thread(target=run_agent_loop, args=(name, run), daemon=True, name=f"native-{name}").start()
         threading.Thread(target=run_agent_loop, args=("scout", run_scout_nightly, 60),
                          daemon=True, name="native-scout").start()
-        if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and SSH_GATE and REPAIR_EXEC:
+        if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and REPAIR_EXEC:
             threading.Thread(target=run_agent_loop, args=("Dispatcher watchdog",
-                lambda: lab_act({"action": "native_dispatch_watchdog"}), 5),
+                lambda: ssh_gate_target() and lab_act({"action": "native_dispatch_watchdog"}), 5),
                 daemon=True, name="native-dispatcher-watchdog").start()
-            threading.Thread(target=run_agent_loop, args=("dispatcher", dispatcher_investigation_tick, 15),
+            threading.Thread(target=run_agent_loop, args=("dispatcher", lambda: ssh_gate_target() and dispatcher_investigation_tick(), 15),
                              daemon=True, name="native-dispatcher").start()
         if MATRIX_NATIVE:
             threading.Thread(target=run_agent_loop, args=("matrix", matrix_native_tick, 5),

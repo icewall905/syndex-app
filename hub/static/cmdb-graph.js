@@ -1,8 +1,30 @@
 /* CMDB graph views: topology map and blast radius, both on Cytoscape.js.
    Edges are drawn provider -> dependent (the direction impact flows); data edges are child depends on parent. */
-if (window.cytoscape) {
-  try { if (window.cytoscapeDagre) cytoscape.use(cytoscapeDagre); } catch (e) {}
-  try { if (window.cytoscapeFcose) cytoscape.use(cytoscapeFcose); } catch (e) {}
+let cmGraphReady;
+function cmLoadGraph() {
+  const cdn = 'https://cdnjs.cloudflare.com/ajax/libs/';
+  const npm = 'https://cdn.jsdelivr.net/npm/';
+  cmGraphReady ||= (window.cytoscape ? Promise.resolve() :
+    loadScript(cdn + 'cytoscape/3.30.2/cytoscape.min.js')).then(async () => {
+    if (!window.cytoscape) throw new Error('The graph library did not load.');
+    await Promise.allSettled([
+      window.cytoscapeDagre ? null : (async () => {
+        if (!window.dagre) await loadScript(cdn + 'dagre/0.8.5/dagre.min.js');
+        await loadScript(npm + 'cytoscape-dagre@2.5.0/cytoscape-dagre.min.js');
+      })(),
+      window.cytoscapeFcose ? null : (async () => {
+        if (!window.layoutBase) await loadScript(npm + 'layout-base@2.0.1/layout-base.min.js');
+        if (!window.coseBase) await loadScript(npm + 'cose-base@2.2.0/cose-base.min.js');
+        await loadScript(npm + 'cytoscape-fcose@2.2.0/cytoscape-fcose.min.js');
+      })(),
+    ]);
+    try { if (window.cytoscapeDagre) cytoscape.use(cytoscapeDagre); } catch (e) {}
+    try { if (window.cytoscapeFcose) cytoscape.use(cytoscapeFcose); } catch (e) {}
+  }).catch(() => {
+    cmGraphReady = null;
+    throw new Error('The graph library could not load. Reopen this view to retry.');
+  });
+  return cmGraphReady;
 }
 const CMG = { iconCache: new Map() };
 const CMG_SIZE = { cluster: 54, server: 44, guest: 40, datastore: 34, compose: 32, route: 30, service: 26, group: 30, unknown: 26, bundle: 40 };

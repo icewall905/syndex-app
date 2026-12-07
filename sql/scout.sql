@@ -47,6 +47,9 @@ INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, so
   ('scout.max_rate', '20', 'scout', 'Scan rate (packets/s)', 'Upper limit for every scan. Lower is quieter and slower; scans of one host must finish within 150 s.', 'int', '{"min":5,"max":50}', 150, NULL),
   ('scout.timing', '"T3"', 'scout', 'Scan timing', 'nmap timing template. T2 waits between probes (quietest); T3 is normal, still capped by the scan rate.', 'enum', '{"choices":[["T2","Polite (T2)"],["T3","Normal (T3)"]]}', 160, NULL),
   ('scout.no_scan', '[]', 'scout', 'Gentle list', 'Addresses or MACs that only get a plain TCP connect scan: no OS detection, no UDP (fragile IoT, printers, medical devices). One per line.', 'list', '{"max":200}', 170, NULL),
+  ('scout.reporting_setup', 'false', 'scout', 'Suggest Reporting Client setup', 'Ask the Wiki agent to document client enrollment and relevant config reporting for undocumented hosts. Review the suggested setup before applying it.', 'bool', '{}', 180, NULL),
+  ('scout.reporting_install', 'false', 'scout', 'Install Reporting Client automatically', 'Install on observed Linux hosts explicitly enrolled in the Scout Reporting Client worker. Requires an approved release and a pinned host identity.', 'bool', '{}', 190, NULL),
+  ('scout.reporting_update', 'false', 'scout', 'Update Reporting Client automatically', 'Update existing clients on enrolled hosts to the release staged for the Scout Reporting Client worker.', 'bool', '{}', 200, NULL),
   ('overseer.cmdb_patrol', 'true', 'overseer', 'CMDB patrol', 'Every 2 hours the Overseer checks one CMDB item with open gaps or unverified connections and proposes a fix plan.', 'bool', '{}', 10, NULL),
   ('overseer.daily_cap', '12', 'overseer', 'Patrol cases per day', 'Most CMDB cases the Overseer opens in 24 hours.', 'int', '{"min":0,"max":24}', 20, NULL),
   ('kuma.approval_mode', '"ask"', 'kuma', 'Dangerous commands', 'Ask: they wait for your approval. Block: they are refused.', 'enum', '{"key":"approval_mode","choices":[["ask","Ask me"],["block","Block"]]}', 10, 'kuma'),
@@ -421,6 +424,7 @@ BEGIN
     res := lab_scout_take(rid, coalesce(nullif(h->>'src', ''), 'sweep'), h, n_new < 25);
     IF res IS NOT NULL AND (res->>'flagged')::boolean THEN n_new := n_new + 1; END IF;
   END LOOP;
+  PERFORM lab_wiki_queue_scout_hosts(obs);
   -- a "new" case that was not auto-added closes itself once the device is in the CMDB
   UPDATE lab_scout_finding f SET status = 'done', decided_at = now(), decided_by = 'scout', note = 'now in the CMDB'
    WHERE f.status = 'open' AND f.kind = 'new' AND coalesce(f.detail->>'added', 'false') <> 'true'

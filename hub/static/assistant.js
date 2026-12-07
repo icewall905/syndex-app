@@ -38,6 +38,7 @@ function asPendingHTML(job) {
   const endpoint = '/api/assistant';
   const storageKey = 'syndex-assistant:' + LAB.me.user;
   const launcher = $('#assistant-launcher');
+  const topBar = launcher.closest('header');
   const desktop = matchMedia('(min-width: 1000px)');
   const terminal = ['done', 'error', 'gone', 'canceled'];
   let state = readState(), chats = [], chat = null, working = false, poll, drag;
@@ -129,16 +130,20 @@ function asPendingHTML(job) {
   }
   function layout() {
     panel.classList.toggle('as-docked', !!state.docked);
-    document.body.classList.toggle('assistant-docked', state.open && !!state.docked);
+    document.body.classList.toggle('assistant-docked', !!state.open && !!state.docked);
     el('dock').textContent = state.docked ? 'Undock' : 'Dock';
     panel.style.removeProperty('--as-left');
     panel.style.removeProperty('--as-top');
     if (state.open && !state.docked && desktop.matches && state.position) place(...state.position);
   }
+  function anchorToTopBar() {
+    panel.style.setProperty('--as-bar-bottom', topBar.getBoundingClientRect().bottom + 'px');
+  }
   function visibility(focus = false) {
     panel.hidden = !state.open;
-    launcher.hidden = !!state.open;
+    launcher.hidden = false;
     launcher.setAttribute('aria-expanded', String(!!state.open));
+    anchorToTopBar();
     layout();
     if (focus) (state.open ? el('close') : launcher).focus({ preventScroll: true });
   }
@@ -300,7 +305,7 @@ function asPendingHTML(job) {
     if (composer.clientWidth) composer.style.height = composer.scrollHeight + 2 + 'px';
   }
 
-  launcher.onclick = () => open(true);
+  launcher.onclick = () => state.open ? close() : open(true);
   el('close').onclick = close;
   el('dock').onclick = () => {
     state.docked = !state.docked;
@@ -337,6 +342,7 @@ function asPendingHTML(job) {
     layout();
     grow();
   });
+  new ResizeObserver(anchorToTopBar).observe(topBar);
 
   el('form').onsubmit = send;
   composer.addEventListener('input', () => { grow(); rememberDraft(); });

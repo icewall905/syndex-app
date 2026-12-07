@@ -19,6 +19,27 @@ const thSecs = ms => ms == null ? '' : ms < 1000 ? `${Math.round(ms)} ms` : ms <
 const thOff = s => s.t && TH.story.t0 ? '+' + dur(Math.max(0, s.t - TH.story.t0) / 1000) : '';
 const thActor = id => (TH.story.actors || []).find(a => a.id === id) || { id, kind: 'agent', label: id };
 
+function fetchLiveReplay(slug, id) {
+  return api(`/api/lab/live?slug=${encodeURIComponent(slug)}&id=${encodeURIComponent(id)}`);
+}
+
+function replayStepPreview(reply) {
+  const step = reply.story?.steps?.at(-1);
+  if (!step) return '<span class="syn-step-placeholder">Waiting for the first log entry…</span>';
+  const [icon, color] = thKind(step);
+  const state = step.blocked ? 'Blocked' : step.state === 'error' ? 'Failed' : step.state === 'canceled' ? 'Canceled'
+    : step.state === 'running' ? (step.kind === 'think' ? 'Thinking' : 'In progress')
+      : reply.live ? 'Latest step' : 'Finished';
+  const detail = [step.command, step.query, step.output, step.text, step.model]
+    .find(value => typeof value === 'string' && value.trim());
+  const line = detail?.trim().replace(/\s+/g, ' ');
+  const excerpt = line && line.length > 200 ? line.slice(0, 199).trimEnd() + '…' : line;
+  return `<span class="syn-step-head" style="--step-color:var(${color})">
+    <span class="syn-step-icon" aria-hidden="true">${icon}</span>
+    <strong>${esc(step.title || 'Run step')}</strong><span class="syn-step-state">${state}</span>
+  </span>${excerpt ? `<code class="syn-step-excerpt">${esc(excerpt)}</code>` : ''}`;
+}
+
 // ---------------------------------------------------------------- stage: the agent and what it talks to
 function thLayout(actors) {
   const pos = { agent: [320, 200], model: [320, 62] };
@@ -123,6 +144,7 @@ function thBody(s, cur) {
     case 'think': {
       const tps = s.tokens_out && s.ms ? Math.round(s.tokens_out / (s.ms / 1000)) : null;
       const stats = [s.tokens_in != null && `${num(s.tokens_in)} tokens read`, s.tokens_out != null && `${num(s.tokens_out)} written`, tps && `${tps} tok/s`,
+        s.wait_ms != null && `${(s.wait_ms / 1000).toFixed(1)} s queued`, s.generation_ms != null && `${(s.generation_ms / 1000).toFixed(1)} s inference`,
         s.model && `<span class="mono">${esc(s.model)}</span>`, s.fallback && '<b>fallback model</b>'].filter(Boolean);
       return wait + (s.thought ? `<blockquote class="thought">${esc(cur ? s.thought : s.thought.slice(0, 220) + (s.thought.length > 220 ? '…' : ''))}</blockquote>` : '')
         + (s.calls?.length ? `<div class="calls">${s.calls.map(c => `<span>${esc(c)}</span>`).join('')}</div>` : '')
@@ -246,9 +268,44 @@ function thTick() {
 }
 
 // ---------------------------------------------------------------- open / close
+function thWireSteering(theater, slug, id) {
+  const form = theater.querySelector('#thsteer');
+  const note = form.querySelector('textarea');
+  const send = form.querySelector('button');
+  const status = form.querySelector('[role="status"]');
+  const refresh = () => {
+    const active = form.dataset.active === 'true';
+    form.hidden = !active && !note.value && !status.textContent;
+    note.readOnly = !active || form.dataset.sending === 'true';
+    send.disabled = note.readOnly || !note.value.trim();
+  };
+  note.oninput = () => { status.textContent = ''; refresh(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (send.disabled) return;
+    form.dataset.sending = 'true';
+    status.textContent = 'Sending…';
+    refresh();
+    try {
+      await act({ action: 'steer_run', slug, id: String(id), note: note.value.trim() });
+      note.value = '';
+      status.textContent = 'Queued for the next model turn, if the run has one.';
+    } catch (error) {
+      status.textContent = error.message || 'Could not send the note.';
+    } finally {
+      form.dataset.sending = 'false';
+      refresh();
+    }
+  };
+  form.addEventListener('steeringchange', refresh);
+}
+
 function thApply(r) {
   TH.run = r.run; TH.story = r.story; TH.steps = r.story.steps;
   TH.skew = r.story.now ? Date.now() - r.story.now : 0;
+  const form = $('#thsteer');
+  form.dataset.active = String(r.live === true && r.can_steer === true);
+  form.dispatchEvent(new Event('steeringchange'));
 }
 async function openTheater(slug, id, opt = {}) {
   closeTheater();
@@ -258,10 +315,15 @@ async function openTheater(slug, id, opt = {}) {
       <div class="thctl"><button class="btn" id="thstart" title="Start (Home)">⏮</button><button class="btn" id="thprev" title="Step back (←)">◀</button>
         <button class="btn primary" id="thplay" title="Play (space)">▶</button><button class="btn" id="thnext" title="Step forward (→)">▶▏</button><button class="btn" id="thend" title="Latest step (End)">⏭</button></div>
       <div class="thspeed" id="thspeed">${[0.5, 1, 2, 4, 8].map(s => `<button class="chip" data-s="${s}">${s}×</button>`).join('')}</div>
-      <button class="chip" id="thpresent" title="Presenter mode: bigger text (P)">Presenter</button><button class="iconbtn" id="thclose" title="Close (Esc)">✕</button></div>
+      <span id="threpair"></span><button class="chip" id="thpresent" title="Presenter mode: bigger text (P)">Presenter</button><button class="iconbtn" id="thclose" title="Close (Esc)">✕</button></div>
     <div class="thphases" id="thphases"></div>
     <div class="thmain"><div class="thstage"><div class="thsvgw" id="thstagebox"><div class="empty">Loading…</div></div><div class="thcap" id="thcap"></div></div>
-      <div class="thside"><div class="thstats" id="thstats"></div><div class="thfeed" id="thfeed"></div></div></div>
+      <div class="thside"><div class="thstats" id="thstats"></div><div class="thfeed" id="thfeed"></div>
+        <form class="thsteer" id="thsteer" hidden>
+          <label for="thnote">Steering note</label>
+          <textarea id="thnote" rows="2" maxlength="1000" placeholder="Guide this investigation…"></textarea>
+          <div class="thsteer-actions"><span class="small" role="status"></span><button class="btn primary" type="submit" disabled>Send note</button></div>
+        </form></div></div>
     <div class="thbot"><div class="thtime" id="thtime"></div><div class="thpos"><span class="mono small" id="thpos"></span><span class="mono small" id="thtot"></span></div></div></div>`);
   document.documentElement.classList.add('thopen');
   if (!/^#(replay|live)=/.test(location.hash)) TH.prevHash = location.hash;   // restored on close, so page filters survive
@@ -269,18 +331,19 @@ async function openTheater(slug, id, opt = {}) {
   const setHash = () => { const hv = `#${TH.live ? 'live' : 'replay'}=${slug}:${id}${diagnostic ? '&diagnostic=' + diagnostic : ''}`; if (location.hash !== hv) history.replaceState(null, '', location.pathname + location.search + hv); };
   setHash();
   const theater = $('#theater');
+  thWireSteering(theater, slug, id);
   $('#thclose').onclick = closeTheater;
   try {
-    const live = () => api(`/api/lab/live?slug=${encodeURIComponent(slug)}&id=${encodeURIComponent(id)}`);
-    let r = TH.live ? await live() : await act({ action: 'run', slug, id });
+    let r = TH.live ? await fetchLiveReplay(slug, id) : await act({ action: 'run', slug, id });
     if (!theater.isConnected) return;
     if (r.ok === false) throw new Error(/not found/i.test(r.error || '') ? TH_GONE : r.error || 'failed');
     if (!r.story) throw new Error('This hub does not serve Replay stories yet. Reload the page after the hub update.');
     if (r.live && !TH.live) { TH.live = true; setHash(); }   // a run still in progress opens live
     thApply(r);
     const run = r.run;
+    if (!TH.live) wireRecurringRepair($('#threpair'), run);
     $('#thttl').innerHTML = `${badge(slug)}${TH.live ? `<span class="livebadge" id="thlive"><i></i>${r.live ? 'LIVE' : 'finished'}</span>` : ''}<span class="tr">${esc((run.trigger || 'run #' + id).split('\n')[0].slice(0, 110))}</span>
-      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}${runExecutionLink(run)}</span>${runTimingHTML(run)}`;
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}${runExecutionLink(run)}</span>${runTimingHTML(run)}${run.automatic_repair ? automaticRepairHTML(run.automatic_repair) : ''}`;
     $('#thstagebox').innerHTML = thStageSVG();
     $('#thstart').onclick = () => { thPause(); thGo(0, false); };
     $('#thend').onclick = () => { thPause(); TH.revealed = TH.steps.length - 1; thGo(TH.steps.length - 1, false); };
@@ -306,7 +369,7 @@ async function thPoll() {
   const theater = $('#theater');
   if (!theater || !TH.live) return;
   try {
-    const r = await api(`/api/lab/live?slug=${encodeURIComponent(TH.slug)}&id=${encodeURIComponent(TH.id)}`);
+    const r = await fetchLiveReplay(TH.slug, TH.id);
     if (!theater.isConnected) return;
     if (r.ok !== false && r.story) {
       const before = TH.steps.length, follow = TH.follow, actors = (TH.story.actors || []).length;
@@ -318,7 +381,11 @@ async function thPoll() {
   } catch (e) {}
   if (theater.isConnected) TH.poll = setTimeout(thPoll, 2500);
 }
-function thLiveDone() { const b = $('#thlive'); if (b) { b.classList.add('done'); b.lastChild.textContent = 'finished'; } }
+function thLiveDone() {
+  const b = $('#thlive');
+  if (b) { b.classList.add('done'); b.lastChild.textContent = 'finished'; }
+  wireRecurringRepair($('#threpair'), TH.run);
+}
 function closeTheater() {
   clearTimeout(TH.poll); clearInterval(TH.tick); clearTimeout(TH.typer); TH.live = false;
   clearTimeout(TH.timer); TH.playing = false;
@@ -327,7 +394,7 @@ function closeTheater() {
   if (/^#(replay|live)=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search + (TH.prevHash || ''));
 }
 document.addEventListener('keydown', e => {
-  if (!$('#theater') || /INPUT|TEXTAREA/.test((e.target || {}).tagName)) return;
+  if (!$('#theater') || /INPUT|TEXTAREA/.test((e.target || {}).tagName) || e.target.closest?.('#thsteer')) return;
   const k = e.key;
   if (k === 'Escape') { e.stopImmediatePropagation(); closeTheater(); }
   else if (k === ' ') { e.preventDefault(); TH.playing ? thPause() : thPlay(); }

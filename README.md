@@ -68,7 +68,7 @@ runs health checks and discovery. Agent SSH goes through the jumphost's forced-c
   history, `INC-H` incidents and automatic dispatch to the Dispatcher.
 - **Patching**: pending security updates, reboot flags, kernel drift, TLS expiry; a weekly patch agent that snapshots,
   upgrades, re-checks and rolls back.
-- **Automatic repair** for exact standard templates (start an exited container or a failed unit), rate-limited and off by default on new installs.
+- **Automatic repair** for standard templates, with an opt-in to repeat verified Dispatcher fixes before investigating a matching health incident.
 - **Wazuh CVE triage** with shortcuts that need no LLM run, CVE research, mitigation plans and patch rechecks.
 - **Public status page** with agent-written incident updates, and an Android app for it.
 - **API and MCP server** with read/write tokens and an audit log, so coding agents can work the same queue.
@@ -99,6 +99,15 @@ For one Docker host, use the [Compose guide](deploy/README.md). For an existing 
 worker host, use the [split installation guide](docs/SETUP.md). Both use the hub's native workers. Start your
 private configuration with `cp -r site.example site`, fill in `site/syndex.toml`, and enroll the worker and any
 optional agent integrations you want to use.
+
+## Web version
+
+General settings displays the web version in the format `v00.000.000`. Bump the version in
+[`hub/static/settings.html`](hub/static/settings.html) when releasing a web update.
+
+- Small changes increment the right group, for example `v00.000.001` → `v00.000.002`.
+- Major changes increment the middle group and reset the right group, for example `v00.000.002` → `v00.001.000`.
+- Major version upgrades increment the left group and reset both groups to its right, for example `v00.001.000` → `v01.000.000`.
 
 ## Site data (public repo, private values)
 

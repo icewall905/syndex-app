@@ -6,8 +6,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent · Syndex</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='%23101113'/><circle cx='12' cy='12' r='3' fill='%234cc38a'/></svg>">
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
 <body>
 <main>
@@ -52,8 +52,7 @@ function render() {
   ].map(([l, v, n, al], i) => `<a class="kpi ${al ? 'alert' : ''}" href="${['#f=all', '#f=tools', '#f=all', '#f=failed', '#f=fallback'][i]}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
   bars('cDaily', data.daily.map(x => dayLabel(x.day)), [{ label: 'OK', data: data.daily.map(x => x.ok), backgroundColor: css(a.color) }, { label: 'Failed', data: data.daily.map(x => x.failed), backgroundColor: css('--critical') }], { stacked: true });
   legend('lDaily', [['OK', a.color], ['Failed', '--critical']]);
-  bars('cTools', data.tools.slice(0, 10).map(t => t.tool), [{ label: 'Calls', data: data.tools.slice(0, 10).map(t => t.n - t.err), backgroundColor: css(a.color) }, { label: 'Failed', data: data.tools.slice(0, 10).map(t => t.err), backgroundColor: css('--critical') }], { horizontal: true });
-  LAB.charts.cTools.options.scales.x.stacked = LAB.charts.cTools.options.scales.y.stacked = true; LAB.charts.cTools.update();
+  bars('cTools', data.tools.slice(0, 10).map(t => t.tool), [{ label: 'Calls', data: data.tools.slice(0, 10).map(t => t.n - t.err), backgroundColor: css(a.color) }, { label: 'Failed', data: data.tools.slice(0, 10).map(t => t.err), backgroundColor: css('--critical') }], { horizontal: true, stacked: true });
   bars('cHosts', data.hosts.map(h => h.host), [{ label: 'Commands', data: data.hosts.map(h => h.n), backgroundColor: css('--s1') }], { horizontal: true });
   renderRuns();
 }

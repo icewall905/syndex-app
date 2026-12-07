@@ -1,4 +1,5 @@
 shell('overview');
+prepareCharts();
 let data = null, feedFilter = 'all', seen = new Set(), showAll = false;
 const STATUS_C = { success: '--good', error: '--critical', crashed: '--critical', canceled: '--neutral', running: '--s1', waiting: '--s4' };
 
@@ -23,6 +24,7 @@ function refresh(fresh = false) {
 
 async function loadOverview(fresh) {
   const error = $('#overview-error');
+  if ($('main').hasAttribute('data-content-loading')) $('.load-placeholder').hidden = false;
   $('#refresh-overview').disabled = true;
   try {
     const next = await view('overview', null, fresh);
@@ -30,8 +32,9 @@ async function loadOverview(fresh) {
     const key = JSON.stringify([state, Math.floor(Date.now() / 60000)]);
     if (!refreshAgain && (key !== snapshot || LAB.failed)) {
       data = next;
-      render();
+      await render();
       snapshot = key;
+      finishPageLoading();
     }
     LAB.last = Date.now();
     LAB.failed = false;
@@ -40,8 +43,10 @@ async function loadOverview(fresh) {
   } catch (e) {
     LAB.failed = true;
     oops(e, 'Overview');
+    if ($('main').hasAttribute('data-content-loading')) $('.load-placeholder').hidden = true;
     error.textContent = (data ? 'Showing the last update. ' : '') + 'Refresh failed: ' + e.message;
     error.hidden = false;
+    workspaceReady();
   } finally {
     inFlight = null;
     $('#refresh-overview').disabled = false;
@@ -50,6 +55,147 @@ async function loadOverview(fresh) {
       refresh(true);
     }
   }
+}
+
+const ACTIVITY_WINDOW_SECONDS = 30 * 60;
+
+function updateActivityTimes() {
+  const now = Date.now();
+  for (const bar of document.querySelectorAll('[data-activity-since]')) {
+    const age = Math.max(0, (now - Number(bar.dataset.activitySince)) / 1000);
+    bar.style.setProperty('--extent', Math.min(100, 100 * age / ACTIVITY_WINDOW_SECONDS) + '%');
+  }
+  for (const time of document.querySelectorAll('#syn-activity-recent time')) {
+    const label = ago(time.dateTime);
+    if (time.textContent !== label) time.textContent = label;
+  }
+}
+
+const stepPreviews = new Map();
+let pollingSteps = false;
+
+function syncStepPreviews(running) {
+  const keys = new Set();
+  for (const { slug, exec } of running) {
+    if (!exec) continue;
+    const key = `${slug}:${exec}`;
+    keys.add(key);
+    if (!stepPreviews.has(key)) stepPreviews.set(key, { slug, exec, next: 0 });
+  }
+  for (const key of stepPreviews.keys()) {
+    if (!keys.has(key)) stepPreviews.delete(key);
+  }
+}
+
+async function pollStepPreviews() {
+  if (pollingSteps || document.hidden || $('#theater')) return;
+  const now = Date.now();
+  const due = [...stepPreviews.entries()].filter(([, run]) => !run.finished && run.next <= now)
+    .sort(([, a], [, b]) => a.next - b.next).slice(0, 2);
+  if (!due.length) return;
+  pollingSteps = true;
+  try {
+    await Promise.all(due.map(async ([key, run]) => {
+      run.next = now + 5000;
+      let html;
+      try {
+        const reply = await fetchLiveReplay(run.slug, run.exec);
+        if (reply.ok === false || !reply.story) throw new Error('No Replay story');
+        html = replayStepPreview(reply);
+        run.finished = reply.live === false;
+      } catch {
+        html = run.html || '<span class="syn-step-placeholder">Live step unavailable. Retrying…</span>';
+      }
+      if (stepPreviews.get(key) !== run || run.html === html) return;
+      run.html = html;
+      const preview = document.querySelector(`[data-step-preview="${CSS.escape(key)}"]`);
+      if (preview) preview.innerHTML = html;
+    }));
+  } finally {
+    pollingSteps = false;
+  }
+}
+
+function renderLiveActivity(snapshot, rows) {
+  if (!data) return;
+  const runs = data.recent || [];
+  const triggers = new Map(runs.map(run => [run.slug + ':' + run.id, run.trigger]));
+  const recent = runs.filter(r => ['success', 'partial', 'error', 'crashed', 'canceled'].includes(r.status));
+  const running = rows.filter(row => row.kind === 'run').map(row => ({
+    ...row, reason: triggers.get(row.slug + ':' + row.exec)
+      || (row.what.startsWith('working on: ') ? row.what.slice(12) : '') || SYN.source[row.slug],
+  })).sort((a, b) => new Date(a.since) - new Date(b.since));
+  const agents = data.agents.map(agent => ({
+    ...agent, meta: { ...agent.meta, running: running.filter(row => row.slug === agent.slug)
+      .map(row => ({ id: row.exec, started: row.since, href: row.href })) },
+  }));
+  const hero = { ...data, agents, pending: snapshot.pending || data.pending };
+  const need = synNeeds(hero);
+  if (changed('hero', [agents.map(a => [a.slug, a.name, a.color, a.icon, a.meta.active, a.meta.running, need[a.slug]]),
+    hero.pending?.length, Object.values(need).reduce((sum, n) => sum + n, 0)])) {
+    $('#synmap').innerHTML = synMap(hero);
+    $('#synsay').innerHTML = synSentence(hero);
+    $('#synchips').innerHTML = synChips(hero);
+  }
+
+  const queued = rows.filter(row => row.kind === 'queue').length;
+  const waiting = rows.filter(row => row.kind === 'wait').length;
+  const active = $('#syn-activity-runs');
+  syncStepPreviews(running);
+  if (!active.contains(document.activeElement) && changed('live runs', [running, queued, waiting])) {
+    active.innerHTML = `<dl class="syn-counts">
+      <div><dt>Running</dt><dd class="${running.length ? 'running' : ''}">${num(running.length)}</dd></div>
+      <div><dt>Queued</dt><dd>${num(queued)}</dd></div>
+      <div><dt>Awaiting approval</dt><dd>${waiting ? `<a href="#approvals">${num(waiting)}</a>` : '0'}</dd></div>
+    </dl>` + (running.length ? `
+      <div class="syn-axis" aria-hidden="true"><span>30 min ago</span><span>15 min ago</span><span>Now</span></div>
+      <ul class="syn-run-list" aria-label="Running executions">${running.map(row => {
+        const agent = agentBy(row.slug);
+        const { reason } = row;
+        const since = row.since ? new Date(row.since).getTime() : NaN;
+        const key = `${row.slug}:${row.exec}`;
+        const preview = stepPreviews.get(key);
+        return `<li><a class="syn-live-run" href="${esc(row.href)}">
+          <span class="syn-run-name">${badge(agent.slug)}${reason ? `<span title="${esc(reason)}">${esc(reason)}</span>` : ''}</span>
+          <span class="syn-run-time"${Number.isFinite(since) ? ` data-run-since="${esc(row.since)}"` : ''}>${Number.isFinite(since) ? dur(Math.max(0, (Date.now() - since) / 1000)) : 'Running'}</span>
+          <span class="syn-run-track" aria-hidden="true" style="--run-color:var(${esc(agent.color)})">${Number.isFinite(since) ? `<i data-activity-since="${since}"></i>` : ''}</span>
+          ${preview ? `<span class="syn-step-preview" data-step-preview="${esc(key)}">${preview.html || '<span class="syn-step-placeholder">Loading latest step…</span>'}</span>` : ''}
+        </a></li>`;
+      }).join('')}</ul>` : '<p class="syn-idle">No runs in progress.</p>');
+    updateActivityTimes();
+  }
+  pollStepPreviews();
+
+  const completed = $('#syn-activity-recent');
+  const latest = recent.slice(0, 2);
+  if (!completed.contains(document.activeElement) && changed('activity recent', latest)) {
+    completed.hidden = !latest.length;
+    completed.innerHTML = latest.length ? `<h3>Recent runs</h3><ul>${latest.map(run => {
+      const agent = agentBy(run.slug);
+      const outcome = ({ success: 'Succeeded', partial: 'Partial', error: 'Failed', crashed: 'Crashed', canceled: 'Canceled' })[run.status];
+      return `<li><button type="button" class="syn-finished" data-agent="${esc(run.slug)}" data-run="${esc(run.id)}">${badge(agent.slug)}
+        <span class="syn-finished-reason" title="${esc(run.trigger)}">${esc(run.trigger || 'Execution #' + run.id)}</span>
+        <span class="syn-finished-status" data-status="${esc(run.status)}">${outcome}</span>
+        <span class="syn-finished-duration" title="Execution duration">${dur(run.secs)}</span>
+        <time datetime="${esc(run.at)}">${esc(ago(run.at))}</time>
+      </button></li>`;
+    }).join('')}</ul>` : '';
+  }
+}
+
+LAB.onActivity = renderLiveActivity;
+$('#syn-activity-recent').onclick = event => {
+  const button = event.target.closest('[data-run]');
+  if (button) openRun(button.dataset.agent, button.dataset.run);
+};
+for (const panel of [$('#syn-activity-runs'), $('#syn-activity-recent')]) {
+  panel.addEventListener('focusout', event => {
+    if (panel.contains(event.relatedTarget)) return;
+    queueMicrotask(() => {
+      const snapshot = LAB.runningSnapshot;
+      if (snapshot) renderLiveActivity(snapshot, agentActivityRows(snapshot));
+    });
+  });
 }
 
 LAB.refresh = refresh;
@@ -65,13 +211,7 @@ function render() {
   d.attention.filter(x => x.kind !== 'approval' && x.kind !== 'wazuh_bundle').forEach(x => att[x.slug] = (att[x.slug] || 0) + 1);
   (d.pending || []).forEach(x => att[x.agent || 'kuma'] = (att[x.agent || 'kuma'] || 0) + 1);
   if (changed("tabs", [d.agents.map(a => [a.slug, a.name, a.kind, a.color]), att])) tabs(d.agents, att);
-  nowRunning(d);
-
-  // hero: the syndicate map and what it is doing
-  const need = synNeeds(d);
-  if (changed('hero', [d.agents.map(a => [a.slug, a.name, a.color, a.icon, a.meta?.active, (a.meta?.running || []).map(r => r.id), need[a.slug]]), (d.pending || []).length, d.attention.length])) {
-    $('#synmap').innerHTML = synMap(d); $('#synsay').innerHTML = synSentence(d); $('#synchips').innerHTML = synChips(d);
-  }
+  nowRunning(d.snapshot_age_seconds > 15 && LAB.runningSnapshot ? LAB.runningSnapshot : d);
 
   // approvals: always first, big buttons for the phone
   const pend = d.pending || [];
@@ -140,14 +280,11 @@ function render() {
     $('#agents').querySelectorAll('.stat[data-href]').forEach(el => el.onclick = e => { e.preventDefault(); e.stopPropagation(); location.href = el.dataset.href; });
   }
   const sparkChanged = changed('spark', [d.daily, document.documentElement.dataset.theme, document.documentElement.dataset.palette]);
-  if (agentCardsChanged || sparkChanged) {
-    A.forEach(a => {
-      const series = d.daily.slice(-14).map(x => (x.agents || {})[a.slug] || 0);
-      chart('sp-' + a.slug, { type: 'bar', data: { labels: d.daily.slice(-14).map(x => dayLabel(x.day)), datasets: [{ data: series, backgroundColor: css(a.color), borderRadius: 3, maxBarThickness: 12 }] },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink'), callbacks: { label: c => c.raw + ' runs' } } }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } } } });
-    });
-
-  }
+  const sparks = agentCardsChanged || sparkChanged ? A.map(a => {
+    const series = d.daily.slice(-14).map(x => (x.agents || {})[a.slug] || 0);
+    return chart('sp-' + a.slug, { type: 'bar', data: { labels: d.daily.slice(-14).map(x => dayLabel(x.day)), datasets: [{ data: series, backgroundColor: css(a.color), borderRadius: 3, maxBarThickness: 12 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink'), callbacks: { label: c => c.raw + ' runs' } } }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } } } });
+  }) : [];
 
   const acknowledged = d.acknowledged_health || [];
   const acknowledgedSection = $('#acknowledged-health');
@@ -169,6 +306,7 @@ function render() {
   $('#inboxsub').textContent = items.length ? `${items.length} open · what is needed and what you can do` : 'nothing open';
   if ($('.overview-metrics').open) renderMetrics(d);
   renderFeed();
+  return Promise.all(sparks);
 }
 
 function renderMetrics(d) {
@@ -223,7 +361,9 @@ function renderFeed() {
   $('#feed').querySelectorAll('.item').forEach(el => el.onclick = e => e.target.closest('[data-th]') ? openTheater(el.dataset.slug, el.dataset.id) : openRun(el.dataset.slug, el.dataset.id));
 }
 $('#feedq').oninput = () => data && renderFeed();
-setInterval(() => document.querySelectorAll('[data-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.since)) / 1000)), 1000);
+setInterval(updateActivityTimes, 1000);
+setInterval(pollStepPreviews, 2500);
+document.addEventListener('visibilitychange', pollStepPreviews);
 refresh();
 setInterval(() => { if (!document.hidden && !$('#drawer').classList.contains('open') && !$('#dlg').open && !$('#mdlg').open && !$('#theater')) refresh(); }, 10000);
 

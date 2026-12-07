@@ -5,7 +5,6 @@ const CM = { views: {}, cache: {}, cur: null, insp: null, summary: null };
 // ---------------------------------------------------------------- vocabulary
 const CM_SVG = p => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
 const CM_PATHS = {
-  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
   guest: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
   service: '<path d="m12 2 9 5v10l-9 5-9-5V7z"/><path d="m3 7 9 5 9-5M12 12v10"/>',
@@ -16,14 +15,7 @@ const CM_PATHS = {
   cluster: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5 6.5 17M12 11.5l5.5 5.5"/>',
   group: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   unknown: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6M12 17h.01"/>',
-  overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
-  map: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 7.5l3 8.5M16 7.5l-3 8.5M8.5 6h7"/>',
-  impact: '<circle cx="12" cy="12" r="2"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="10" stroke-dasharray="2 3"/>',
-  cis: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
-  incidents: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
-  health: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
-  quality: '<path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/>',
-  close: '<path d="M18 6 6 18M6 6l12 12"/>', chevron: '<path d="m15 18-6-6 6-6"/>',
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
   focus: '<circle cx="12" cy="12" r="3"/><path d="M3 9V5a2 2 0 0 1 2-2h4M15 3h4a2 2 0 0 1 2 2v4M21 15v4a2 2 0 0 1-2 2h-4M9 21H5a2 2 0 0 1-2-2v-4"/>',
   expand: '<path d="M12 5v14M5 12h14"/>', collapse: '<path d="M5 12h14"/>', hide: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><path d="m3 3 18 18"/>',
   bot: '<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',
@@ -33,9 +25,7 @@ const CM_PATHS = {
   edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>', check: '<path d="M20 6 9 17l-5-5"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/>', link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
 };
-CM_PATHS.timeline = '<path d="M3 3v18h18"/><path d="M7 16v-3M11 16V8M15 16v-5M19 16V6"/>';
-CM_PATHS.wiki = '<path d="M4 4.5A2.5 2.5 0 0 1 6.5 2H20v17H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 21.5A2.5 2.5 0 0 1 6.5 19H20v3H6.5M8 7h8M8 11h6"/>';
-const cmI = name => CM_SVG(CM_PATHS[name] || CM_PATHS.unknown);
+const cmI = name => CM_SVG(CM_PATHS[name] || INDEX_ICONS[name] || CM_PATHS.unknown);
 const CM_TYPES = {
   server: { label: 'Server', plural: 'Servers', c: '--ci-server' }, guest: { label: 'VM / LXC', plural: 'VMs & LXCs', c: '--ci-guest' },
   service: { label: 'Service', plural: 'Services', c: '--ci-service' }, compose: { label: 'Compose project', plural: 'Compose', c: '--ci-compose' },
@@ -124,7 +114,7 @@ async function cmCIs(force = false) {
   return d.items;
 }
 const cmCI = key => CM.cache.cis?.byKey.get(key);
-const cmLoading = (text = 'Loading…') => `<div class="cm-loading"><span class="cm-spin"></span>${esc(text)}</div>`;
+const cmLoading = (text = 'Loading…') => `<div class="cm-loading" role="status"><span class="cm-spin" aria-hidden="true"></span>${esc(text)}</div>`;
 const cmErr = e => `<div class="cm-pad"><div class="cm-error"><b>Could not load this view.</b><br>${esc(e.message || e)}</div></div>`;
 
 // ---------------------------------------------------------------- routing
@@ -146,25 +136,79 @@ function cmPatch(changes, replace = true) {
   for (const k of Object.keys(next)) if (next[k] === null || next[k] === undefined || next[k] === '') delete next[k];
   cmGo(name, next, replace);
 }
-async function cmRoute() {
-  const { name, params } = cmParse();
+function cmRouteTitle(name, params) {
   const rail = name === 'incident' ? 'incidents' : name;
-  for (const a of document.querySelectorAll('#cm-rail a[data-view]')) if (a.dataset.view === rail) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  for (const a of document.querySelectorAll('#cm-rail a[data-view]')) {
+    if (a.dataset.view === rail) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
   const title = name === 'incident' && params.t ? String(params.t).toUpperCase() : CM_ROUTES.find(n => n[0] === name)[1];
   $('#cm-title').textContent = title;
   document.title = title + ' · Syndex';
   navMark();
-  const el = $('#cm-view');
+}
+
+async function cmMount(el, name, params, reveal) {
+  try { CM.cur?.inst?.destroy?.(); } catch (e) {}
+  const current = CM.cur = { name, inst: null };
+  cmRouteTitle(name, params);
+  cmCloseInspector(true);
+  $('#cm-crumb').textContent = '';
+  delete el.dataset.contentReady;
+  el.setAttribute('aria-busy', 'true');
+  el.replaceChildren();
+  el.scrollTop = 0;
+  const loading = $('.cm-route-loading');
+  const timer = setTimeout(() => { loading.hidden = false; }, 140);
+  try {
+    if (name === 'map' || (name === 'impact' && params.root)) await cmLoadGraph();
+    current.inst = (await CM.views[name](el, params)) || null;
+  } catch (e) {
+    oops(e, 'CMDB ' + name);
+    el.innerHTML = cmErr(e);
+  } finally {
+    clearTimeout(timer);
+    loading.hidden = true;
+    el.removeAttribute('aria-busy');
+    if (reveal()) el.dataset.contentReady = '';
+  }
+}
+
+async function cmRoute() {
+  // View initializers use document-wide IDs. Finish one mount before replacing its DOM,
+  // then pick up the latest URL if the user moved on while it was loading.
+  if (CM.mounting) return;
+  const hash = location.hash;
+  const { name, params } = cmParse();
   if (CM.cur?.name === name && CM.cur.inst?.update) {
+    cmRouteTitle(name, params);
     CM.cur.inst.update(params);
   } else {
-    try { CM.cur?.inst?.destroy?.(); } catch (e) {}
-    $('#cm-crumb').textContent = '';
-    el.innerHTML = cmLoading();
-    el.scrollTop = 0;
-    CM.cur = { name, inst: null };
-    const fn = CM.views[name];
-    try { CM.cur.inst = (await fn(el, params)) || null; } catch (e) { oops(e, 'CMDB ' + name); if (CM.cur.name === name) el.innerHTML = cmErr(e); }
+    CM.mounting = true;
+    const el = $('#cm-view');
+    try {
+      if (CM.cur && document.startViewTransition && !document.hidden &&
+          matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+        let mounted;
+        const transition = document.startViewTransition(async () => {
+          let waiting = true;
+          let timeout;
+          mounted = cmMount(el, name, params, () => !waiting);
+          await Promise.race([mounted, new Promise(resolve => { timeout = setTimeout(resolve, 900); })]);
+          clearTimeout(timeout);
+          waiting = false;
+        });
+        transition.ready.catch(() => {}); // The browser may skip the animation.
+        await transition.updateCallbackDone;
+        await mounted;
+      } else {
+        await cmMount(el, name, params, () => true);
+      }
+    } finally {
+      CM.mounting = false;
+    }
+    if (location.hash !== hash) return cmRoute();
+    workspaceReady();
   }
   if (params.ci) cmInspect(params.ci, params.tab); else cmCloseInspector(true);
 }
@@ -172,19 +216,9 @@ function cmOpen(key, tab) { cmPatch({ ci: key, tab: tab || null }, false); }
 
 // ---------------------------------------------------------------- shell
 function cmShell() {
-  $('#cm-rail').innerHTML = `<div class="cm-rail-title">Index</div>` + CM_NAV.map(([id, label]) =>
-    `<a href="#/${id}" data-view="${id}">${cmI(id)}<span class="lbl">${label}</span>${id === 'quality' ? '<span class="cm-badge" id="cm-review-badge" hidden></span>' : id === 'health' ? '<span class="cm-badge" id="cm-down-badge" hidden></span>' : ''}</a>`).join('')
-    + `<a href="/history.html" class="cm-rail-ext">${cmI('history')}<span class="lbl">Agent run history</span></a>`
-    + `<div class="cm-rail-foot"><button class="cm-collapse" id="cm-collapse" type="button">${cmI('chevron')}<span class="lbl">Collapse</span></button></div>`;
-  try { if (localStorage.getItem('cm-rail') === 'min') $('#cm-shell').classList.add('rail-min'); } catch (e) {}
-  $('#cm-collapse').onclick = () => {
-    const min = $('#cm-shell').classList.toggle('rail-min');
-    try { localStorage.setItem('cm-rail', min ? 'min' : ''); } catch (e) {}
-    setTimeout(() => CM.cur?.inst?.resize?.(), 50);
-  };
-  const top = () => document.documentElement.style.setProperty('--cm-top', ($('header.top')?.offsetHeight || 52) + 'px');
-  top();
-  new ResizeObserver(() => requestAnimationFrame(top)).observe($('header.top'));   // rAF: no 'ResizeObserver loop' error
+  const resize = () => CM.cur?.inst?.resize?.();
+  $('#cm-rail .cm-collapse').addEventListener('click', resize);
+  addEventListener('pageshow', e => { if (e.persisted) resize(); });
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-ci]');
     if (b && !b.closest('.cm-menu')) { e.preventDefault(); cmOpen(b.dataset.ci, b.dataset.tab); }
@@ -195,15 +229,13 @@ function cmShell() {
   });
   addEventListener('hashchange', cmRoute);
   LAB.redraw = () => CM.cur?.inst?.restyle?.();
-  cmBadges();
   setInterval(() => { if (!document.hidden) cmBadges(); }, 60_000);
 }
 async function cmBadges() {
   try {
     const s = await cmSummary();
     const review = (s.gaps?.open || 0) + (s.edges?.proposed || 0) + (s.edges?.unverified || 0);
-    const b = $('#cm-review-badge'); b.hidden = !review; b.textContent = review; b.className = 'cm-badge soft';
-    const d = $('#cm-down-badge'); d.hidden = !s.health?.down; d.textContent = s.health?.down || '';
+    indexRailBadges({ quality: review, health: s.health?.down || 0 });
   } catch (e) {}
 }
 
@@ -319,6 +351,73 @@ function cmInspDraw() {
   el.querySelectorAll('.cm-tabs [data-tab]').forEach(b => b.onclick = () => cmPatch({ tab: b.dataset.tab }, true));
   const body = $('#cm-insp-body');
   ({ overview: cmTabOverview, graphs: cmTabGraphs, relations: cmTabRelations, health: cmTabHealth, incidents: cmTabIncidents, history: cmTabHistory, discovery: cmTabDiscovery })[tab](body, d, key);
+  if ((tab === 'overview' || tab === 'health')
+      && (/^(service|server|guest|group:route):/.test(key) || d.health_checks?.checks?.length)) {
+    body.firstElementChild.insertAdjacentHTML('afterend',
+      '<section data-config-files hidden><div class="cm-config-head"><h3>Config files</h3></div><div class="cm-config-files" aria-live="polite"></div></section>');
+    void cmLoadConfigFiles(body.querySelector('[data-config-files]'), key);
+  }
+}
+function cmConfigCoverage() {
+  const cached = CM.cache.configCoverage;
+  if (cached && Date.now() - cached.at < 30000) return cached.request;
+  const entry = { at: Date.now() };
+  entry.request = api('/api/reporting/configs?view=coverage').then(data => data.items).catch(error => {
+    if (CM.cache.configCoverage === entry) delete CM.cache.configCoverage;
+    throw error;
+  });
+  CM.cache.configCoverage = entry;
+  return entry.request;
+}
+async function cmLoadConfigFiles(section, entity) {
+  if ((await LAB.meP)?.role !== 'admin' || !section.isConnected) return;
+  section.hidden = false;
+  const content = section.lastElementChild;
+  content.textContent = 'Loading config files…';
+  const params = new URLSearchParams({ entity, view: 'snapshots' });
+  try {
+    const [{ checks, discovered = [] }, coverage] = await Promise.all([
+      api('/api/reporting/configs?' + params),
+      entity.startsWith('server:') && SITE.metric_agents?.[entity] ? cmConfigCoverage().catch(() => ({})) : {},
+    ]);
+    const hasHosted = Object.entries(coverage).some(([key, host]) => host === entity && key !== entity);
+    const hosted = hasHosted
+      ? `<a href="${esc(cmHref('cis', { flag: 'config', config_host: entity }))}">Browse synced configs on this host</a>` : '';
+    if (!checks.length && !discovered.length && !hosted) {
+      content.textContent = 'No configuration files have been reported for this item.';
+      return;
+    }
+    const manage = new URLSearchParams({ entity });
+    if (checks.length) section.firstElementChild.insertAdjacentHTML('beforeend',
+      `<a class="btn sm ghost" href="/reporting-configs.html?${esc(manage.toString())}">Manage reporting</a>`);
+    const discoveredPaths = new Set(discovered.map(file => file.path));
+    const selected = checks.map(check => ({
+      ...check, files: check.files.filter(file => !discoveredPaths.has(file.path)),
+    })).filter(check => check.files.length);
+    if (!selected.length && !discovered.length && !hosted) {
+      content.textContent = 'No configuration files selected for this item.';
+      return;
+    }
+    const automatic = discovered.length ? `<div class="cm-config-check"><b>Discovered by Reporting Client</b>
+      ${discovered.map(cmConfigFile).join('')}</div>` : '';
+    content.innerHTML = hosted + automatic + selected.map(check => `<div class="cm-config-check">
+      <div><b>${esc(check.name)}</b> <span class="cm-tag">${esc(check.kind)}</span></div>
+      ${check.files.map(cmConfigFile).join('')}
+    </div>`).join('');
+  } catch (error) {
+    content.textContent = 'Could not load config files. ' + error.message;
+  }
+}
+function cmConfigFile({ path, snapshot }) {
+  const fields = snapshot?.report.fields || [];
+  const states = { missing: 'File missing', unavailable: 'File unavailable', unsupported: 'File could not be read' };
+  const changedAt = snapshot?.changed_at * 1000;
+  const changed = changedAt ? ' · changed ' + ago(changedAt) : '';
+  const status = snapshot ? (states[snapshot.report.state] || 'Redacted snapshot') + changed : 'Waiting for first snapshot';
+  const label = `<code>${esc(path)}</code> <span class="cm-muted">${esc(status)}</span>`;
+  return fields.length
+    ? `<details><summary>${label}</summary><pre class="cm-note">${esc(fields.map(([field, value]) => `${field} = ${value}`).join('\n'))}</pre></details>`
+    : `<div>${label}</div>`;
 }
 function cmGapRows(gaps) {
   return gaps.map(g => `<div class="cm-rel"><div><b style="font-size:13px">${esc(g.reason)}</b><div class="cm-muted" style="font-size:12px">${esc(g.needed || '')}</div></div>
@@ -523,7 +622,6 @@ function cmTypedChecks(hc) {
     ${checks.map(c => `<tr><td><b>${esc(c.name)}</b> <span class="cm-tag">${esc(c.kind)}</span>${c.enabled ? '' : ' <span class="cm-tag">off</span>'}${c.edited ? ` <span class="cm-tag" title="Edited in the app ${esc(ago(c.edited))}; differs from ${esc(c.file || 'its file')} until tools/health.py edits --write">edited</span>` : ''}<div class="cm-mono cm-muted" style="font-size:12px">${esc(c.target || '')}</div><div class="cm-muted" style="font-size:12px">${esc(c.note || '')}</div></td>
       <td>${cmState(c.status || 'unchecked', c.muted ? 'Muted' : CM_HEALTH_LABEL[c.status] || 'Pending')}${c.muted ? `<div class="cm-muted" style="font-size:12px">Real result: ${esc(CM_HEALTH_LABEL[c.real_status] || c.real_status || 'pending')} · muted ${esc(ago(c.muted.at))}${c.muted.by ? ' by ' + esc(c.muted.by) : ''}${c.muted.until ? ' until ' + esc(clock(c.muted.until)) : ''}${c.muted.reason ? ': ' + esc(c.muted.reason) : ''}</div>` : ''}${c.summary ? `<div style="font-size:13px">${esc(c.summary.charAt(0).toUpperCase() + c.summary.slice(1))}</div><div class="cm-mono cm-muted" style="font-size:11px">${esc(c.detail || '')}</div>` : `<div class="cm-mono" style="font-size:12px">${esc(c.detail || '')}</div>`}<div class="cm-muted" style="font-size:12px">${c.checked_at ? esc(ago(c.checked_at)) + (c.latency_ms != null ? ' · ' + c.latency_ms + ' ms' : '') : 'awaiting first run'} · every ${Math.round(c.interval / 60)} min, alerts after ${c.fails_to_alert}</div>
         <button class="btn sm ghost" type="button" data-hed="${esc(c.id)}">Edit</button>${c.edited ? `<button class="btn sm ghost" type="button" data-hrv="${esc(c.id)}" title="Drop the app edit and run the version in ${esc(c.file || 'its file')} again">Revert to file</button>` : ''}
-        ${c.enabled && LAB.me?.role === 'admin' ? `<a class="btn sm ghost" href="/reporting-configs.html?entity=${encodeURIComponent(hc.entity)}&amp;check=${encodeURIComponent(c.id)}">Reporting files</a>` : ''}
         <button class="btn sm ghost" type="button" data-hmute="${esc(c.id)}" title="${c.muted ? 'Count this check again' : 'Keep running this check and showing its result, but never count it toward the item\'s status or open an incident'}">${c.muted ? 'Unmute' : 'Mute'}</button>
         <button class="btn sm ghost" type="button" data-hrm="${esc(c.id)}" title="The service no longer exists: stop checking it. Later syncs leave it out until it is deleted from ${esc(c.file || 'its file')}.">Remove</button></td>
       <td class="hide-sm num">${c.uptime_24h ?? '—'}% / ${c.uptime_7d ?? '—'}%</td><td class="hide-sm"><span class="cm-hbar">${bar(c)}</span></td></tr>`).join('')}</tbody></table></section>
@@ -898,6 +996,7 @@ const CM_CI_COLS = [
 ];
 CM.views.cis = async (el, params) => {
   await LAB.meP;
+  const canViewConfigs = LAB.me?.role === 'admin';
   const items = await cmCIs();
   let p = { ...params }, limit = 150, picked = new Set();
   const counts = {};
@@ -909,7 +1008,8 @@ CM.views.cis = async (el, params) => {
       <input class="cm-input" type="search" id="cm-ci-q" placeholder="Filter by name, address, node, source…" value="${esc(p.q || '')}">
       <select class="cm-input" id="cm-ci-health"><option value="">Any health</option><option value="down">Down</option><option value="up">Up</option><option value="stale">Check stale</option><option value="suspended">Monitoring suspended</option><option value="checked">Has a check</option><option value="unchecked">No check</option></select>
       <select class="cm-input" id="cm-ci-fresh"><option value="">Any evidence age</option><option value="fresh">Fresh</option><option value="ageing">Ageing</option><option value="stale">Stale</option><option value="missing">No relationships</option></select>
-      <select class="cm-input" id="cm-ci-flag"><option value="">All items</option><option value="gaps">Has discovery gaps</option><option value="unverified">Unconfirmed links</option><option value="notes">Has notes</option><option value="stopped">Stopped guests</option><option value="parked">Parked</option><option value="orphan">No relationships</option></select>
+      <select class="cm-input" id="cm-ci-flag"><option value="">All items</option>${canViewConfigs ? '<option value="config">Has synced config files</option>' : ''}<option value="gaps">Has discovery gaps</option><option value="unverified">Unconfirmed links</option><option value="notes">Has notes</option><option value="stopped">Stopped guests</option><option value="parked">Parked</option><option value="orphan">No relationships</option></select>
+      <span id="cm-ci-config-host" class="cm-muted" hidden></span>
       <span class="spacer" style="flex:1"></span>
       <span id="cm-ci-sel" class="cm-btns"></span>
       ${LAB.me?.role === 'admin' ? '<button class="btn sm" id="cm-removed-items">Removed items</button>' : ''}
@@ -927,23 +1027,32 @@ CM.views.cis = async (el, params) => {
     } catch (e) { toast(e.message, { err: true }); }
   };
   const q = $('#cm-ci-q'), sh = $('#cm-ci-health'), sf = $('#cm-ci-fresh'), sg = $('#cm-ci-flag');
+  const configHost = $('#cm-ci-config-host');
+  let coverage = null, coverageError = false, loadingCoverage = false;
   let rows = [];
   const sortVal = (x, k) => k === 'name' ? x.name.toLowerCase() : k === 'type' ? x.type : k === 'host' ? (x.host_name || x.address || '') : k === 'health' ? ({ down: 0, degraded: 1, error: 2, stale: 3, up: 4, asleep: 5, ignored: 6, suspended: 6, unchecked: 7 })[cmHealth(x)]
     : k === 'rels' ? x.up + x.down : k === 'freshness' ? ({ stale: 0, ageing: 1, fresh: 2, missing: 3 })[x.freshness || 'missing'] : k === 'flags' ? -((x.gaps || 0) + (x.unverified ? 1 : 0)) : 0;
   function filter() {
     const t = (p.q || '').toLowerCase().trim();
+    const onlyConfigs = canViewConfigs && p.flag === 'config';
     rows = items.filter(x => (!p.type || x.type === p.type)
       && (!t || [x.name, x.key, x.address, x.host_name, x.node, x.vmid, ...(x.sources || [])].some(v => String(v ?? '').toLowerCase().includes(t)))
       && (!p.health || (p.health === 'checked' ? !!(x.port || x.checks) : p.health === 'unchecked' ? !(x.port || x.checks) : cmHealth(x) === p.health))
       && (!p.fresh || (x.freshness || 'missing') === p.fresh)
-      && (!p.flag || (p.flag === 'gaps' ? x.gaps : p.flag === 'unverified' ? x.unverified : p.flag === 'notes' ? x.notes : p.flag === 'stopped' ? x.type === 'guest' && x.runtime_state !== 'running' : p.flag === 'parked' ? x.parked : !(x.up + x.down))));
+      && (p.flag === 'config' ? !onlyConfigs || (coverage && Object.hasOwn(coverage, x.key)
+        && (!p.config_host || coverage[x.key] === p.config_host))
+        : !p.flag || (p.flag === 'gaps' ? x.gaps : p.flag === 'unverified' ? x.unverified : p.flag === 'notes' ? x.notes : p.flag === 'stopped' ? x.type === 'guest' && x.runtime_state !== 'running' : p.flag === 'parked' ? x.parked : !(x.up + x.down))));
     const k = p.sort || 'name', dir = p.dir === 'desc' ? -1 : 1;
     rows.sort((a, b) => { const va = sortVal(a, k), vb = sortVal(b, k); return (va > vb ? 1 : va < vb ? -1 : a.name.localeCompare(b.name, DISPLAY_LOCALE)) * dir; });
   }
   function draw() {
     for (const b of el.querySelectorAll('#cm-ci-tabs [data-type]')) b.setAttribute('aria-selected', String(b.dataset.type === (p.type || '')));
     for (const th of el.querySelectorAll('th[data-sort]')) { if (th.dataset.sort === (p.sort || 'name')) th.setAttribute('aria-sort', p.dir === 'desc' ? 'descending' : 'ascending'); else th.removeAttribute('aria-sort'); }
-    sh.value = p.health || ''; sf.value = p.fresh || ''; sg.value = p.flag || '';
+    sh.value = p.health || ''; sf.value = p.fresh || ''; sg.value = !canViewConfigs && p.flag === 'config' ? '' : p.flag || '';
+    configHost.hidden = !(canViewConfigs && p.flag === 'config' && p.config_host);
+    configHost.innerHTML = configHost.hidden ? '' : `Host: ${esc(cmCI(p.config_host)?.name || p.config_host)}
+      <button class="cm-link" type="button" data-clear-host>Show all hosts</button>`;
+    configHost.querySelector('[data-clear-host]')?.addEventListener('click', () => cmPatch({ config_host: null }));
     const shown = rows.slice(0, limit);
     $('#cm-ci-rows').innerHTML = shown.map(x => {
       const h = cmHealth(x);
@@ -958,6 +1067,9 @@ CM.views.cis = async (el, params) => {
         <td class="hide-sm">${x.gaps ? `<span class="cm-tag warn">${x.gaps} gap${x.gaps > 1 ? 's' : ''}</span> ` : ''}${x.unverified ? '<span class="cm-tag warn">unconfirmed</span> ' : ''}${x.notes ? '<span class="cm-tag">notes</span>' : ''}</td></tr>`;
     }).join('');
     $('#cm-ci-foot').innerHTML = rows.length ? (rows.length > limit ? `Showing ${num(limit)} of ${num(rows.length)} · <button class="cm-link" id="cm-ci-more">show more</button>` : `${num(rows.length)} items`) : 'No items match these filters.';
+    if (canViewConfigs && p.flag === 'config' && !coverage) {
+      $('#cm-ci-foot').textContent = coverageError ? 'Could not load config coverage.' : 'Loading synced config coverage…';
+    }
     $('#cm-ci-more')?.addEventListener('click', () => { limit += 300; draw(); });
     drawSel();
   }
@@ -975,13 +1087,23 @@ CM.views.cis = async (el, params) => {
       toast(`${ok} discovery job(s) queued`); picked.clear(); draw();
     });
   }
-  function apply(np) { p = { ...np }; limit = 150; filter(); draw(); }
+  function apply(np) {
+    p = { ...np }; limit = 150; filter(); draw();
+    if (canViewConfigs && p.flag === 'config' && !coverage && !loadingCoverage) {
+      loadingCoverage = true;
+      coverageError = false;
+      return cmConfigCoverage().then(items => { coverage = items; }).catch(() => { coverageError = true; }).finally(() => {
+        loadingCoverage = false;
+        if (q.isConnected) { filter(); draw(); }
+      });
+    }
+  }
   el.querySelector('#cm-ci-tabs').onclick = e => { const b = e.target.closest('[data-type]'); if (b) cmPatch({ type: b.dataset.type || null }); };
   let t;
   q.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => cmPatch({ q: q.value.trim() || null }), 200); });
   sh.onchange = () => cmPatch({ health: sh.value || null });
   sf.onchange = () => cmPatch({ fresh: sf.value || null });
-  sg.onchange = () => cmPatch({ flag: sg.value || null });
+  sg.onchange = () => cmPatch({ flag: sg.value || null, config_host: null });
   el.querySelector('thead').onclick = e => { const th = e.target.closest('[data-sort]'); if (th) cmPatch({ sort: th.dataset.sort, dir: (p.sort || 'name') === th.dataset.sort && p.dir !== 'desc' ? 'desc' : null }); };
   $('#cm-ci-all').onchange = e => { for (const x of rows.slice(0, limit)) if (cmEditable(x.key) && x.address) e.target.checked ? picked.add(x.key) : picked.delete(x.key); draw(); };
   $('#cm-ci-rows').onclick = e => {
@@ -990,9 +1112,9 @@ CM.views.cis = async (el, params) => {
     if (e.target.closest('[data-stop]')) return;
     const tr = e.target.closest('tr[data-key]'); if (tr) cmOpen(tr.dataset.key);
   };
-  apply(params);
+  await apply(params);
   return {
-    update(np) { const changed = ['type', 'q', 'health', 'fresh', 'flag', 'sort', 'dir'].some(k => (np[k] || '') !== (p[k] || '')); p = { ...np }; if (changed) apply(np); else for (const tr of el.querySelectorAll('tr[data-key]')) tr.setAttribute('aria-selected', String(tr.dataset.key === np.ci)); },
+    update(np) { const changed = ['type', 'q', 'health', 'fresh', 'flag', 'config_host', 'sort', 'dir'].some(k => (np[k] || '') !== (p[k] || '')); p = { ...np }; if (changed) apply(np); else for (const tr of el.querySelectorAll('tr[data-key]')) tr.setAttribute('aria-selected', String(tr.dataset.key === np.ci)); },
     select(key) { for (const tr of el.querySelectorAll('tr[data-key]')) tr.setAttribute('aria-selected', String(tr.dataset.key === key)); },
   };
 };
@@ -1011,11 +1133,17 @@ CM.views.incidents = async (el, params) => {
       <select class="cm-input" name="period"><option value="">All time</option><option value="24h">24 hours</option><option value="7d">7 days</option><option value="30d">30 days</option></select>
       <select class="cm-input" name="server_type"><option value="">Any server</option><option value="pve">Proxmox VE</option></select>
       <button class="btn primary sm" type="submit">Search</button><a class="btn sm ghost" href="#/incidents">Clear</a><a class="btn sm ghost" id="cm-inc-tl" href="#/timeline">${cmI('timeline')} Timeline</a>
-    </form><div id="cm-inc-around"></div><div class="cm-tools" id="cm-inc-bulk" style="margin:8px 0"></div>
-    <div class="cm-scroll"><table class="cm-table"><thead><tr><th style="width:28px"><input type="checkbox" id="cm-inc-selall" title="Select every health incident on this page" aria-label="Select every health incident on this page"></th><th>Ticket</th><th>Incident</th><th class="hide-sm">Affected CI</th><th>Severity</th><th class="hide-sm">Status</th><th class="hide-sm">Updated</th><th></th></tr></thead><tbody id="cm-inc-rows"></tbody></table>
+    </form><div id="cm-inc-around"></div>
+    <div class="cm-inc-summary" id="cm-inc-summary"><span id="cm-inc-status" role="status"></span><span id="cm-inc-bulk"></span></div>
+    <div class="cm-scroll" id="cm-inc-results" hidden><table class="cm-table"><thead><tr><th style="width:28px"><input type="checkbox" id="cm-inc-selall" title="Select every health incident on this page" aria-label="Select every health incident on this page"></th><th>Ticket</th><th>Incident</th><th class="hide-sm">Affected CI</th><th>Severity</th><th class="hide-sm">Status</th><th class="hide-sm">Updated</th><th></th></tr></thead><tbody id="cm-inc-rows"></tbody></table>
       <div class="cm-empty" id="cm-inc-foot"></div></div></div>`;
-  const f = $('#cm-inc-f');
-  f.onsubmit = e => { e.preventDefault(); const v = Object.fromEntries([...new FormData(f)].filter(([, x]) => String(x).trim())); if (cmParse().params.around) v.around = cmParse().params.around; cmGo('incidents', v); };
+  const f = $('#cm-inc-f'), results = $('#cm-inc-results'), status = $('#cm-inc-status');
+  f.onsubmit = e => {
+    e.preventDefault();
+    const v = Object.fromEntries([...new FormData(f)].filter(([, x]) => String(x).trim()));
+    if (cmParse().params.around) v.around = cmParse().params.around;
+    if (location.hash === cmHref('incidents', v)) reload(); else cmGo('incidents', v);
+  };
   let last = '', req = {}, incDraw = 0;
   const reload = () => { last = ''; return load(cmParse().params); };
   async function load(p) {
@@ -1025,31 +1153,50 @@ CM.views.incidents = async (el, params) => {
     for (const k of CM_INC_KEYS) if (f.elements[k]) f.elements[k].value = p[k] || '';
     $('#cm-inc-around').innerHTML = p.around ? `<p class="cm-muted" style="margin:0">Incidents on the same server within 30 minutes of <b class="cm-mono">${esc(p.around)}</b></p>` : '';
     $('#cm-inc-tl').href = cmHref('timeline', { q: req.q, service: req.service, server: req.server, severity: req.severity, source: req.source, status: req.status, period: req.period === '24h' ? null : req.period });
-    $('#cm-inc-rows').innerHTML = ''; $('#cm-inc-foot').innerHTML = cmLoading('Searching…');
-    const d = await cmData('incidents', JSON.stringify(req));
-    if (drawSeq !== incDraw || !el.isConnected) return;   // the view was replaced or drawn again while we waited
-    $('#cm-inc-rows').innerHTML = d.rows.map(r => {
-      const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
-      return `<tr data-row>
-        <td>${r.source === 'health' ? `<input type="checkbox" data-sel="${esc(r.source_id)}" aria-label="Select ${esc(r.ticket)}">` : ''}</td>
-        <td>${incLink(r.ticket)}<br><a class="cm-muted" style="font-size:12px" href="${esc(cmIncSrc(r)[1])}">${esc(cmIncSrc(r)[0])}</a></td>
-        <td style="max-width:460px">${r.summary ? `<details><summary><b>${esc(r.title)}</b></summary><p class="cm-muted" style="white-space:pre-wrap;font-size:12.5px">${esc(r.summary)}</p></details>` : `<b>${esc(r.title)}</b>`}</td>
-        <td class="hide-sm">${sk ? cmCiLink(sk, r.service) + '<br>' : ''}${hk ? `<span class="cm-muted" style="font-size:12px">on </span>${cmCiLink(hk, r.server || r.host)}` : '—'}</td>
-        <td>${cmSevTag(r.severity)}</td><td class="hide-sm">${esc((r.status || '').replaceAll('_', ' '))}${r.recheck_requested_at ? `<br><span class="cm-tag warn" title="Queued for re-investigation ${esc(clock(r.recheck_requested_at))}">queued</span>` : ''}${r.mitigation_applied_at ? `<br><span class="cm-tag warn" title="Temporary mitigation since ${esc(clock(r.mitigation_applied_at))}; the agent checks for a patch every 7 days">mitigated</span>` : ''}${r.snoozed_until && new Date(r.snoozed_until) > Date.now() ? `<br><span class="cm-muted" style="font-size:12px">next check ${esc(clock(r.snoozed_until))}</span>` : ''}</td>
-        <td class="hide-sm" title="${esc(clock(r.updated_at))}">${esc(ago(r.updated_at))}</td>
-        <td><div class="cm-btns" style="flex-wrap:nowrap">${['kuma', 'wazuh', 'health'].includes(r.source) ? `<button type="button" class="btn sm ghost" style="white-space:nowrap" data-reinv="${esc(r.ticket)}" title="${r.source === 'wazuh' ? 'Analyse this finding again now (fresh web search and read-only checks)' : 'Send the Dispatcher to look at this outage again'}" ${['analyzing', 'remediating'].includes(r.status) || r.recheck_requested_at ? 'disabled' : ''}>Re-investigate</button>` : ''}${hk ? `<a class="btn sm ghost" title="Blast radius at the time of the incident" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')}</a>
-          <a class="btn sm ghost" title="Nearby incidents" href="${esc(cmHref('incidents', { around: r.ticket }))}">±30m</a>` : ''}</div></td></tr>`;
-    }).join('');
-    wireReinv(d); wireSelect();
-    const pages = Math.ceil(d.total / 50), page = d.page;
-    $('#cm-inc-foot').innerHTML = d.total ? `${num(d.total)} incidents${pages > 1 ? ` · page ${page} of ${pages} · ${page > 1 ? `<a href="${esc(cmHref('incidents', { ...req, page: page - 1 }))}">previous</a>` : ''} ${page < pages ? `<a href="${esc(cmHref('incidents', { ...req, page: page + 1 }))}">next</a>` : ''}` : ''}` : 'No incidents match these filters.';
+    status.textContent = 'Searching incidents…';
+    const selection = $('#cm-inc-selbar');
+    if (selection) selection.inert = true;
+    results.inert = true;
+    results.setAttribute('aria-busy', 'true');
+    try {
+      const d = await cmData('incidents', sig);
+      if (drawSeq !== incDraw || !f.isConnected) return;
+      $('#cm-inc-rows').innerHTML = d.rows.map(r => {
+        const sk = r.service && r.host ? 'service:' + r.host + ':' + r.service : null, hk = r.host ? 'server:' + r.host : null;
+        return `<tr data-row>
+          <td>${r.source === 'health' ? `<input type="checkbox" data-sel="${esc(r.source_id)}" aria-label="Select ${esc(r.ticket)}">` : ''}</td>
+          <td>${incLink(r.ticket)}<br><a class="cm-muted" style="font-size:12px" href="${esc(cmIncSrc(r)[1])}">${esc(cmIncSrc(r)[0])}</a></td>
+          <td style="max-width:460px">${r.summary ? `<details><summary><b>${esc(r.title)}</b></summary><p class="cm-muted" style="white-space:pre-wrap;font-size:12.5px">${esc(r.summary)}</p></details>` : `<b>${esc(r.title)}</b>`}</td>
+          <td class="hide-sm">${sk ? cmCiLink(sk, r.service) + '<br>' : ''}${hk ? `<span class="cm-muted" style="font-size:12px">on </span>${cmCiLink(hk, r.server || r.host)}` : '—'}</td>
+          <td>${cmSevTag(r.severity)}</td><td class="hide-sm">${esc((r.status || '').replaceAll('_', ' '))}${r.recheck_requested_at ? `<br><span class="cm-tag warn" title="Queued for re-investigation ${esc(clock(r.recheck_requested_at))}">queued</span>` : ''}${r.mitigation_applied_at ? `<br><span class="cm-tag warn" title="Temporary mitigation since ${esc(clock(r.mitigation_applied_at))}; the agent checks for a patch every 7 days">mitigated</span>` : ''}${r.snoozed_until && new Date(r.snoozed_until) > Date.now() ? `<br><span class="cm-muted" style="font-size:12px">next check ${esc(clock(r.snoozed_until))}</span>` : ''}</td>
+          <td class="hide-sm" title="${esc(clock(r.updated_at))}">${esc(ago(r.updated_at))}</td>
+          <td><div class="cm-btns" style="flex-wrap:nowrap">${['kuma', 'wazuh', 'health'].includes(r.source) ? `<button type="button" class="btn sm ghost" style="white-space:nowrap" data-reinv="${esc(r.ticket)}" title="${r.source === 'wazuh' ? 'Analyse this finding again now (fresh web search and read-only checks)' : 'Send the Dispatcher to look at this outage again'}" ${['analyzing', 'remediating'].includes(r.status) || r.recheck_requested_at ? 'disabled' : ''}>Re-investigate</button>` : ''}${hk ? `<a class="btn sm ghost" title="Blast radius at the time of the incident" href="${esc(cmHref('impact', { root: hk, at: r.opened_at || r.updated_at, ticket: r.ticket }))}">${cmI('impact')}</a>
+            <a class="btn sm ghost" title="Nearby incidents" href="${esc(cmHref('incidents', { around: r.ticket }))}">±30m</a>` : ''}</div></td></tr>`;
+      }).join('');
+      wireReinv(d); wireSelect();
+      const pages = Math.ceil(d.total / 50), page = d.page;
+      $('#cm-inc-foot').innerHTML = d.total ? `${num(d.total)} incidents${pages > 1 ? ` · page ${page} of ${pages} · ${page > 1 ? `<a href="${esc(cmHref('incidents', { ...req, page: page - 1 }))}">previous</a>` : ''} ${page < pages ? `<a href="${esc(cmHref('incidents', { ...req, page: page + 1 }))}">next</a>` : ''}` : ''}` : 'No incidents match these filters.';
+      status.textContent = '';
+      results.hidden = false;
+    } catch (e) {
+      if (drawSeq !== incDraw || !f.isConnected) return;
+      oops(e, 'CMDB incidents');
+      last = '';
+      status.textContent = 'Could not load incidents: ' + e.message;
+    } finally {
+      if (drawSeq === incDraw && f.isConnected) {
+        results.inert = false;
+        results.removeAttribute('aria-busy');
+        if (selection) selection.inert = false;
+      }
+    }
   }
   // Bulk actions on the selected health incidents (INC-H): acknowledge or snooze them in one go
   function wireSelect() {
     const boxes = [...el.querySelectorAll('[data-sel]')], all = $('#cm-inc-selall');
     all.checked = false; all.disabled = !boxes.length;
     let bar = $('#cm-inc-selbar');
-    if (!bar) { $('#cm-inc-bulk').insertAdjacentHTML('afterend', '<div class="cm-tools" id="cm-inc-selbar" style="margin:0 0 8px" hidden></div>'); bar = $('#cm-inc-selbar'); }
+    if (!bar) { $('#cm-inc-summary').insertAdjacentHTML('afterend', '<div class="cm-tools" id="cm-inc-selbar" hidden></div>'); bar = $('#cm-inc-selbar'); }
     const ids = () => boxes.filter(b => b.checked).map(b => b.dataset.sel);
     const draw = () => {
       const n = ids().length; bar.hidden = !n;
@@ -1094,7 +1241,7 @@ CM.views.incidents = async (el, params) => {
       : '';
   }
   await load(params);
-  return { update: p => load(p).catch(e => { $('#cm-inc-foot').textContent = e.message; }) };
+  return { update: load };
 };
 
 // ---------------------------------------------------------------- incident timeline (sql/incidents.sql lab_incident_timeline)
@@ -1664,4 +1811,5 @@ CM.openPalette = shell('cmdb', (key, mode, action) => {
   else cmOpen(key);
 });
 bootAgents();
-addEventListener('DOMContentLoaded', () => { cmShell(); cmRoute(); });
+cmShell();
+addEventListener('DOMContentLoaded', () => { cmBadges(); cmRoute(); });

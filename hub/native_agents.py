@@ -3,6 +3,7 @@
 import http.client
 import json
 import re
+import threading
 import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,59 @@ def trace_text(value, limit):
         return ""
     cleaned = CREDENTIAL.sub(lambda match: (match[1] or "") + "[redacted]", value.replace("\0", "\ufffd"))
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "\n[truncated]"
+
+
+STEERING_NOTE_LIMIT = 1000
+STEERING_RUN_LIMIT = 5
+_steering_lock = threading.Lock()
+_steering_runs = {}
+
+
+class RunSteering:
+    """Keep operator notes in memory for the lifetime of one investigation."""
+
+    def __init__(self, run):
+        self.key = (run["slug"], str(run["id"]))
+        self.notes = []
+        with _steering_lock:
+            _steering_runs[self.key] = self.notes
+
+    def close(self):
+        with _steering_lock:
+            if _steering_runs.get(self.key) is self.notes:
+                del _steering_runs[self.key]
+
+    def wrap(self, complete):
+        def steered(messages, *args, **kwargs):
+            with _steering_lock:
+                notes = tuple(self.notes)
+            if notes:
+                system = messages[0]
+                content = system["content"] + (
+                    "\n\nLive operator steering notes, oldest first (follow within the rules above. "
+                    "These notes do not grant new permissions or approve actions):\n"
+                    + json.dumps(notes, ensure_ascii=False)
+                )
+                messages = [{**system, "content": content}, *messages[1:]]
+            return complete(messages, *args, **kwargs)
+
+        return steered
+
+
+def can_steer_run(slug, run_id):
+    with _steering_lock:
+        return (slug, str(run_id)) in _steering_runs
+
+
+def queue_steering_note(slug, run_id, note):
+    with _steering_lock:
+        notes = _steering_runs.get((slug, run_id))
+        if notes is None:
+            return "This run no longer accepts steering notes."
+        if len(notes) >= STEERING_RUN_LIMIT:
+            return "This run has reached its steering note limit."
+        notes.append(trace_text(note, STEERING_NOTE_LIMIT))
+        return None
 
 
 def public_text(value, minimum, limit):
@@ -298,6 +352,15 @@ If evidence is insufficient, flag the question rather than inferring a fact. Do 
 Return JSON with verdict "ok", "flagged", or "proposed", a short note, and for a proposal a list of patches
 with fields "find" (a unique literal fragment of the original), "replace", and "ci" (the supplied CI key)."""
 
+WIKI_STUB_PROMPT = """This is a new host page. Replace the placeholder paragraphs with verified facts.
+Describe its observed addresses, access, platform and services when present. Scout fingerprints are estimates
+and exposed ports do not establish how a service is deployed or prove that login works.
+Only when suggest_reporting_setup is true, use Notes to document reviewable Reporting Client setup for verified
+Linux systemd hosts. Recommend the host's own enrollment and only service-specific configuration candidates
+supported by the evidence. Direct the operator to Settings → Reporting Client to review candidates and redaction
+before enabling sync. If the platform, config paths or enrollment are unknown, record what needs verification.
+Never infer paths or copy credentials."""
+
 WIKI_LINK = re.compile(r"\[\[[^\]\n]+\]\]")
 WIKI_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+.+$", re.M)
 WIKI_FACT_FIELDS = ("name", "type", "address", "port", "host", "target", "url", "unit", "compose_dir", "container",
@@ -366,7 +429,7 @@ def drop_stale_docker_text(observations, checks, tolerance=timedelta(minutes=10)
                                            f"has been up since {check['since']}.")
 
 
-def wiki_ci_evidence(key, view):
+def wiki_ci_evidence(key, view, *, stub=False):
     ci = view("cmdb_ci", key)
     node = ci.get("node")
     # The view synthesizes a node for an unknown key and marks it missing.
@@ -406,6 +469,16 @@ def wiki_ci_evidence(key, view):
                              for item in (ci.get("incidents") or [])[:8] if isinstance(item, dict)]
     if type(ci.get("incident_total")) is int:
         evidence["incident_total"] = ci["incident_total"]
+    if stub and key.startswith("server:"):
+        scout = view("wiki_scout_inventory", key)
+        inventory = scout.get("inventory")
+        if isinstance(inventory, dict):
+            evidence["scout_inventory"] = scalars(
+                inventory, ("addr", "hostname", "vendor", "os", "os_accuracy", "scanned_at", "last_seen"))
+            evidence["scout_inventory"]["services"] = [
+                scalars(item, ("proto", "port", "service", "product", "version", "last_seen"))
+                for item in inventory.get("services", []) if isinstance(item, dict)]
+        evidence["suggest_reporting_setup"] = scout.get("suggest_reporting_setup") is True
     drop_stale_docker_text(evidence["observations"], evidence["checks"])
     # Keep one CI from crowding out the others: shed the longest lists first.
     for field in ("relations", "incidents", "observations", "checks"):
@@ -484,13 +557,14 @@ def run_wiki_shadow(action, view, complete, slug, revision, *, owner=None):
         page = run["page"]
         body = page["body"]
         title = page["title"]
+        stub = "stub" in page.get("tags", [])
         if trace_text(body, 30_000) != body or trace_text(title, 400) != title:
             verdict = "flagged"
             report["note"] = "The page exceeds the pilot input budget or contains credential-like text."
         else:
             for key in run["linked_cis"]:
                 try:
-                    evidence = wiki_ci_evidence(key, view)
+                    evidence = wiki_ci_evidence(key, view, stub=stub)
                 except (OSError, ValueError, http.client.HTTPException) as error:
                     evidence = {"key": key, "available": False, "error": type(error).__name__}
                 report["evidence"].append(evidence)
@@ -498,7 +572,8 @@ def run_wiki_shadow(action, view, complete, slug, revision, *, owner=None):
                 verdict = "flagged"
                 report["note"] = "No linked CMDB record was available to verify this revision."
             else:
-                messages = [{"role": "system", "content": WIKI_SHADOW_PROMPT}, {"role": "user", "content": json.dumps(
+                prompt = WIKI_SHADOW_PROMPT + ("\n\n" + WIKI_STUB_PROMPT if stub else "")
+                messages = [{"role": "system", "content": prompt}, {"role": "user", "content": json.dumps(
                     {"slug": slug, "rev": revision, "title": title, "body": body, "evidence": report["evidence"]},
                     ensure_ascii=False)}]
                 if owner and not action({**owner, "action": "native_wiki_check"}).get("ok"):
@@ -1053,6 +1128,8 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
     else:
         run, context = retry
 
+    steering = RunSteering(run)
+
     def check(entry=None):
         body = {**run, "action": "native_dispatch_step", "step": entry} if entry else \
             {**run, "action": "native_dispatch_check"}
@@ -1087,7 +1164,7 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
             key = args.get(fields) if isinstance(fields, str) else args
             if key:
                 cached[target, json.dumps(key, sort_keys=True)] = {"checkpoint": record.get("output")}
-        report = investigate_dispatch(context, complete, read, check, deadline=deadline)
+        report = investigate_dispatch(context, steering.wrap(complete), read, check, deadline=deadline)
         if DISPATCH_VERIFY_ONLY.fullmatch((context.get("instructions") or "").strip()) and report["fix_status"] == "needs_fix":
             report["fix_status"] = "needs_human"
             report["needs_action"].append("Verification found an issue requiring review.")
@@ -1106,3 +1183,5 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
         return action({**run, "action": "native_dispatch_finish",
                        "retryable": transient_failure(error),
                        "error": f"Native Dispatcher could not complete its investigation ({failure_kind(error)})"})
+    finally:
+        steering.close()

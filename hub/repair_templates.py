@@ -6,6 +6,7 @@ import re
 
 TEMPLATE = re.compile(r'(container_start|unit_start|unit_start_inactive|container_restart|unit_restart):'
                       r'([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})')
+COMPOSE_RECOVERY = re.compile(r'compose_recover(?::[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}')
 UNIT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service')
 PROTECTED = re.compile(r'n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|'
                        r'authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync', re.I)
@@ -104,13 +105,61 @@ def _restart_plan(kind, name, target_id, finding):
     return command, approval
 
 
+def _compose_recovery_plan(template):
+    _, project, engine, proxy = template.split(':')
+    if engine == proxy or any(PROTECTED.search(part) for part in (project, engine, proxy)):
+        return None
+    command = [
+        'set -f',
+        'find_container() {',
+        f'  ids=$(sudo -n docker ps -aq --no-trunc --filter label=com.docker.compose.project={project} '
+        '--filter "label=com.docker.compose.service=$1" --filter label=com.docker.compose.oneoff=False) || return 1',
+        '  set -- $ids',
+        '  [ "$#" = 1 ] || return 1',
+        '  printf "%s\\n" "$1"',
+        '}',
+        'state() { ' + DOCKER_INSPECT + """ '{{.State.Status}}/{{.State.ExitCode}}/{{.State.OOMKilled}}' "$1"; }""",
+        'actionable() {',
+        '  case "$1" in',
+        '    exited/*/true) return 0;;',
+        '    exited/0/*|exited/130/*|exited/137/*|exited/143/*) return 1;;',
+        '    exited/*/false) return 0;;',
+        '    *) return 1;;',
+        '  esac',
+        '}',
+        f'engine=$(find_container {engine})' + STALE,
+        f'proxy=$(find_container {proxy})' + STALE,
+        'engine_state=$(state "$engine") && proxy_state=$(state "$proxy")' + STALE,
+        'case "$engine_state" in running/*) ;; *) actionable "$engine_state"' + STALE + ';; esac',
+        'case "$proxy_state" in running/*) ;; *) actionable "$proxy_state"' + STALE + ';; esac',
+        '{ actionable "$engine_state" || actionable "$proxy_state"; }' + STALE,
+        f'[ "$(find_container {engine})" = "$engine" ] && [ "$(state "$engine")" = "$engine_state" ]' + STALE,
+        f'[ "$(find_container {proxy})" = "$proxy" ] && [ "$(state "$proxy")" = "$proxy_state" ]' + STALE,
+        'if actionable "$engine_state"; then sudo -n docker start "$engine" || exit 1; fi',
+        'if actionable "$proxy_state"; then',
+        f'  [ "$(find_container {proxy})" = "$proxy" ] && [ "$(state "$proxy")" = "$proxy_state" ]' + STALE,
+        '  sudo -n docker start "$proxy" || exit 1',
+        'fi',
+        'sleep 5',
+        'case "$(state "$engine")" in running/*) ;; *) exit 1;; esac',
+        'case "$(state "$proxy")" in running/*) echo PLAN_OK;; *) exit 1;; esac',
+    ]
+    return command, [
+        'Repair plan',
+        f'Start crashed {engine} and/or {proxy} containers in Compose project {project}.',
+        'Both services must have a unique existing container. Clean stops and ambiguous selections are skipped.',
+        'Verify both containers are running, then have the Dispatcher validate the monitored endpoint.',
+    ]
+
+
 def template_plan(template, *, host, networks, protected_hosts, service=None, issue='', restart_id=''):
     """Return a reviewable standard plan, or None for a target outside policy."""
     if not isinstance(host, str) or not isinstance(template, str):
         return None
     host = host.strip()
-    match = TEMPLATE.fullmatch(template.strip())
-    if not match or host in protected_hosts:
+    template = template.strip()
+    match = TEMPLATE.fullmatch(template)
+    if host in protected_hosts or not (match or COMPOSE_RECOVERY.fullmatch(template)):
         return None
     try:
         address = IPv4Address(host)
@@ -120,6 +169,13 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
                                        address not in (network.network_address, network.broadcast_address))
                for network in networks):
         return None
+    if not match:
+        plan = _compose_recovery_plan(template)
+        if plan is None:
+            return None
+        command, approval = plan
+        return {'host': host, 'service': service, 'template': template, 'command': '\n'.join(command),
+                'force_approval': '\n'.join(approval)}
     kind, name = match.groups()
     if PROTECTED.search(name) or (kind.startswith('unit_') and not UNIT.fullmatch(name)):
         return None

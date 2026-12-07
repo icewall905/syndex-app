@@ -1,6 +1,8 @@
 """Regression coverage for ingestion and Prometheus exposition."""
 
 from datetime import datetime, timezone
+import hashlib
+import hmac
 from pathlib import Path
 import tempfile
 import unittest
@@ -29,6 +31,21 @@ class ReceiverTest(unittest.TestCase):
         self.assertFalse(receiver.authenticate("pilot", "Bearer " + "B" * 43))
         self.assertFalse(receiver.authenticate("other", token))
         self.assertFalse(receiver.authenticate("../pilot", token))
+
+    def test_device_grant_registers_one_credential(self):
+        key = b"x" * 32
+        (receiver.DATA / "reporting-enrollment.key").write_bytes(key)
+        name = "device-" + "a" * 24
+        prefix = f"{name}.{self.now + 900}"
+        signature = hmac.new(key, f"reporting-enrollment:{prefix}".encode(), hashlib.sha256).hexdigest()
+        code = f"{prefix}.{signature}"
+        token_hash = receiver.digest(self.token)
+        self.assertEqual(receiver.register_device(code, token_hash, self.now), (200, {"agent": name}))
+        self.assertTrue(receiver.authenticate(name, "Bearer " + self.token))
+        self.assertEqual(receiver.register_device(code, token_hash, self.now)[0], 200)
+        self.assertEqual(receiver.register_device(code, receiver.digest("B" * 43), self.now)[0], 409)
+        self.assertEqual(receiver.register_device(code, token_hash, self.now + 900)[0], 403)
+        self.assertEqual(receiver.register_device(code[:-1] + ("0" if code[-1] != "0" else "1"), token_hash, self.now)[0], 403)
 
     def test_exposition_and_staleness(self):
         snapshot = {

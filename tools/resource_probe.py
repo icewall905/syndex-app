@@ -617,25 +617,50 @@ def send_metrics(config, payload):
             raise ValueError(f"Syndex returned HTTP {response.status}")
 
 
+def reporting_bind_mounts():
+    if not available("docker"):
+        return {}
+    containers = [ident for ident in run("docker", "ps", "-q", timeout=4).splitlines()
+                  if re.fullmatch(r"[a-f0-9]{12,64}", ident)]
+    if not containers:
+        return {}
+    output = run("docker", "inspect", "--type", "container", "--format", "{{json .Name}} {{json .Mounts}}",
+                 *containers[:128], timeout=6)
+    mounts = {}
+    for line in output.splitlines():
+        name, _, data = line.partition(" ")
+        mounts[json.loads(name).removeprefix("/")] = [
+            mount["Source"] for mount in json.loads(data) or []
+            if mount.get("Type") == "bind" and isinstance(mount.get("Source"), str)
+        ]
+    return mounts
+
+
 def send_config_reports(config, policy):
-    from syndex_reporting import MAX_BODY, collect_changes, discover
+    from syndex_reporting import MAX_BODY, collect_changes, discover_catalogue
 
     origin, headers = hub_credentials(config)
-    candidates = discover(policy) if policy.exists() else {}
+    candidates, associations = discover_catalogue(policy, reporting_bind_mounts) if policy.exists() else ({}, {})
     opener = urllib.request.build_opener(NoRedirect())
 
     def exchange(reports=None):
         body = {"candidates": candidates}
+        if associations:
+            body["associations"] = associations
         if reports:
             body["reports"] = reports
-        request = urllib.request.Request(origin + "/api/reporting/client", json.dumps(body).encode(), headers)
+        payload = json.dumps(body, separators=(",", ":")).encode()
+        if len(payload) > MAX_BODY:
+            raise ValueError("configuration catalogue exceeds reporting limit")
+        request = urllib.request.Request(origin + "/api/reporting/client", payload, headers)
         with opener.open(request, timeout=5) as response:
             return json.loads(response.read(MAX_BODY))
 
     plan = exchange()["files"]
-    changes = collect_changes(candidates, plan)
-    if changes:
-        exchange(changes)
+    for offset in range(0, len(plan), 32):
+        changes = collect_changes(candidates, plan[offset:offset + 32])
+        if changes:
+            exchange(changes)
 
 
 def main():
@@ -671,7 +696,7 @@ def main():
                     send_config_reports(METRICS_CONFIG, REPORTING_POLICY)
                     if not REPORTING_POLICY.exists():
                         reporting_marker.unlink(missing_ok=True)
-                except (OSError, ValueError, TypeError, KeyError, ImportError) as error:
+                except (OSError, ValueError, TypeError, KeyError, ImportError, subprocess.SubprocessError) as error:
                     print(f"configuration reporting failed ({type(error).__name__})", file=sys.stderr)
     else:
         print(payload, end="")

@@ -5,6 +5,116 @@ DO $$
 DECLARE
   lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
   tok text := wazuh_setting('webhook_token');
+  alert jsonb := '{"agent":{"id":"043","name":"fixture-batch","ip":"192.0.2.43"},
+    "rule":{"id":"23505","level":13,"description":"Fixture package CVE","groups":["vulnerability-detector"]},
+    "data":{"vulnerability":{"cve":"CVE-2026-9100","package":{"name":"fixture-kernel","version":"1.0","type":"deb"}}}}';
+  claim_request jsonb := '{"action":"native_wazuh_claim","batch":true}';
+  claim jsonb; r jsonb; results jsonb; finish jsonb; e text; other text; changed bigint; missing bigint; watch bigint;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('wazuh.runtime', 'native') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  UPDATE lab_syndex_setting SET value = 'false' WHERE key = 'maintenance.enabled';
+  UPDATE wazuh_agent_settings SET value = '2' WHERE key = 'max_concurrent';
+  PERFORM wazuh_native_ingest(alert, tok);
+  claim := lab_action(lab_tok, claim_request);
+  IF claim->>'claimed' IS DISTINCT FROM 'false' OR (claim->>'retry_in')::numeric NOT BETWEEN 0 AND 15 THEN
+    RAISE EXCEPTION 'Batch intake did not wait for siblings: %', claim;
+  END IF;
+  FOR n IN 9101..9134 LOOP
+    PERFORM wazuh_native_ingest(jsonb_set(alert, '{data,vulnerability,cve}', to_jsonb('CVE-2026-' || n)), tok);
+  END LOOP;
+  PERFORM wazuh_native_ingest(jsonb_set(jsonb_set(alert, '{agent,id}', '"044"'),
+    '{data,vulnerability,cve}', '"CVE-2026-9135"'), tok);
+  PERFORM wazuh_native_ingest(jsonb_set(jsonb_set(alert, '{data,vulnerability,package,version}', '"2.0"'),
+    '{data,vulnerability,cve}', '"CVE-2026-9136"'), tok);
+  UPDATE wazuh_native_analysis SET queued_at = clock_timestamp() - interval '20 seconds';
+  UPDATE wazuh_alert_group SET batch_pending_at = clock_timestamp() - interval '20 seconds' WHERE batch_pending_at IS NOT NULL;
+  claim := lab_action(lab_tok, claim_request);
+  e := claim->>'id';
+  IF jsonb_array_length(claim#>'{payload,batch}') IS DISTINCT FROM 35
+     OR (SELECT count(*) FROM wazuh_alert_group WHERE exec_id = e AND status = 'analyzing') <> 35
+     OR (SELECT count(*) FROM lab_activity WHERE slug = 'wazuh') <> 1 THEN
+    RAISE EXCEPTION 'Expected one run for the 35 matching findings, got %', claim;
+  END IF;
+  SELECT min(id), max(id) INTO changed, missing FROM wazuh_alert_group WHERE exec_id = e;
+  watch := missing - 1;
+  UPDATE wazuh_alert_group SET status = 'resolved' WHERE id = changed;
+  SELECT jsonb_object_agg(id::text, '{"verdict":"needs_action","severity":"high","summary":"Fixture CVE outcome"}'::jsonb)
+    INTO results FROM wazuh_alert_group WHERE exec_id = e AND id <> missing;
+  results := jsonb_set(results, ARRAY[watch::text],
+    results->watch::text || '{"advisory":{"no_published_fix":true},"local_exposure":"limited"}');
+  finish := jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e, 'results', results);
+  r := lab_action(lab_tok, finish);
+  IF r->>'status' IS DISTINCT FROM 'partial' OR (SELECT status FROM wazuh_alert_group WHERE id = changed) <> 'resolved'
+     OR (SELECT analysis->>'triage' FROM wazuh_alert_group WHERE id = missing) IS DISTINCT FROM 'partial'
+     OR (SELECT analysis->>'batch_followup' FROM wazuh_alert_group WHERE id = missing) IS DISTINCT FROM 'evidence'
+     OR (SELECT analysis->>'batch_followup' FROM wazuh_alert_group WHERE id = watch) IS DISTINCT FROM 'vendor'
+     OR EXISTS (SELECT FROM wazuh_inbox_open() WHERE id IN (missing, watch))
+     OR NOT EXISTS (SELECT FROM wazuh_inbox_open() WHERE exec_id = e)
+     OR (SELECT count(*) FROM wazuh_alert_group WHERE exec_id = e AND summary = 'Fixture CVE outcome') <> 33
+     OR lab_action(lab_tok, finish)->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'Batch verdicts lost individual ownership or incomplete outcomes: %', r;
+  END IF;
+  FOR n IN 1..2 LOOP
+    claim := lab_action(lab_tok, claim_request);
+    IF claim->>'claimed' IS DISTINCT FROM 'true' OR claim#>'{payload,batch}' IS NOT NULL THEN
+      RAISE EXCEPTION 'A different enrolled host or version joined the batch: %', claim;
+    END IF;
+    PERFORM lab_action(lab_tok, jsonb_build_object('action', 'native_cancel', 'slug', 'wazuh', 'id', claim->>'id'));
+  END LOOP;
+
+  UPDATE wazuh_alert_group SET snoozed_until = now() - interval '1 minute' WHERE id IN (missing, watch);
+  claim := lab_action(lab_tok, claim_request);
+  IF jsonb_array_length(claim#>'{payload,batch}') IS DISTINCT FROM 2 OR EXISTS (
+    SELECT FROM wazuh_alert_group WHERE id IN (missing, watch) AND snoozed_until IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'Due evidence and vendor rechecks should share one run: %', claim;
+  END IF;
+  PERFORM lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', claim->>'id',
+    'results', jsonb_build_object(missing::text, '{"verdict":"needs_action","triage":"partial","severity":"high","summary":"Still no evidence"}'::jsonb,
+                                  watch::text, '{"verdict":"needs_action","severity":"high","patch_available":true,"summary":"Fix verified available"}'::jsonb)));
+  IF (SELECT snoozed_until FROM wazuh_alert_group WHERE id = missing) < now() + interval '23 hours'
+     OR NOT EXISTS (SELECT FROM wazuh_inbox_open() WHERE id = watch) THEN
+    RAISE EXCEPTION 'A repeated evidence gap should back off and an actionable patch should return to the Inbox';
+  END IF;
+
+  UPDATE lab_syndex_setting SET value = CASE key
+    WHEN 'maintenance.enabled' THEN 'true'::jsonb WHEN 'maintenance.start' THEN '"00:00"'::jsonb
+    WHEN 'maintenance.end' THEN '"24:00"'::jsonb ELSE '"UTC"'::jsonb END
+  WHERE key IN ('maintenance.enabled', 'maintenance.start', 'maintenance.end', 'maintenance.timezone');
+  FOR n IN 9140..9142 LOOP
+    PERFORM wazuh_native_ingest(jsonb_set(alert, '{data,vulnerability,cve}', to_jsonb('CVE-2026-' || n)), tok);
+  END LOOP;
+  IF lab_action(lab_tok, claim_request)->>'claimed' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'A maintenance-deferred batch started early';
+  END IF;
+  UPDATE lab_syndex_setting SET value = 'false' WHERE key = 'maintenance.enabled';
+  claim := lab_action(lab_tok, claim_request);
+  e := claim->>'id';
+  IF jsonb_array_length(claim#>'{payload,batch}') IS DISTINCT FROM 3 THEN
+    RAISE EXCEPTION 'The maintenance backlog was not batched: %', claim;
+  END IF;
+  UPDATE wazuh_native_analysis SET lease_until = clock_timestamp() - interval '1 second' WHERE exec_id = e::bigint;
+  claim := lab_action(lab_tok, claim_request);
+  other := claim->>'id';
+  IF other IS NULL OR other = e OR jsonb_array_length(claim#>'{payload,batch}') IS DISTINCT FROM 3
+     OR (SELECT count(*) FROM wazuh_alert_group WHERE exec_id = other AND status = 'analyzing') <> 3
+     OR lab_action(lab_tok, finish || jsonb_build_object('id', e))->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'The expired batch did not recover under one fenced lease: %', claim;
+  END IF;
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_cancel', 'slug', 'wazuh', 'id', other));
+  IF r->>'status' IS DISTINCT FROM 'canceled'
+     OR (SELECT count(*) FROM wazuh_alert_group WHERE exec_id = other AND status = 'needs_action') <> 3
+     OR EXISTS (SELECT FROM wazuh_native_analysis) THEN
+    RAISE EXCEPTION 'Cancel did not release all members: %', r;
+  END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+  lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  tok text := wazuh_setting('webhook_token');
   alert jsonb := '{"agent":{"id":"042","name":"fixture-a"},"rule":{"id":"90011","level":10,"description":"Fixture A","groups":[]},"full_log":"a"}';
   claim jsonb; r jsonb; e bigint; previous bigint; g wazuh_alert_group; run lab_activity; cid int;
 BEGIN

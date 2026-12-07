@@ -52,7 +52,9 @@ tools/agent_account.sh --apply
 ```
 
 The host list is `[ssh] agent_hosts`. Hosts listed in `[ssh] root_hosts` (appliances, routers) stay root.
-Install the forced-command gate with `tools/deploy.sh gate` and configure `SYNDEX_SSH_GATE` on the hub.
+Install the forced-command gate with `tools/deploy.sh gate`. Configure the hub connection in
+**Settings → Agent SSH** or set `SYNDEX_SSH_GATE` in the hub environment. Installations that do not need agent SSH
+can leave the gate unconfigured.
 Enable the Assistant repair proposal path only after enrolling targets and verifying the gate. See the
 [native SSH executor runbook](OPERATIONS.md#native-ssh-executor-read-only).
 

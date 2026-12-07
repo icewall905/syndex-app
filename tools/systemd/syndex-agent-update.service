@@ -1,0 +1,12 @@
+[Unit]
+Description=Check the Syndex hub for a Reporting Client update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/syndex-agent-update --update
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=420

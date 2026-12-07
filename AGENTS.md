@@ -20,8 +20,10 @@ or `site/DEPLOY.md` when present. Run approved deployments directly against the 
 2. **Never put a secret in a file you did not create for that purpose.** Secrets go in: the hub `.env` (on the hub
    host), `/etc/agents-cmdb/worker.env` and `health.env` (worker host).
    Ask the human to type secrets in themselves where possible. Never echo a secret back.
-3. **Ask before anything that changes a running system**: applying SQL, `docker compose` on the hub host, pushing or
-   activating n8n workflows, installing accounts or keys on hosts. Show the command and its target first.
+3. **Ask before changing a running system unless the operator has already granted approval for that scope.**
+   Check the private deployment runbook for standing approvals. For changes that still require approval, show
+   the command and its target first. Examples include applying SQL, `docker compose` on the hub host, pushing or
+   activating n8n workflows, and installing accounts or keys on hosts.
    Read-only checks (`--dry`, `--check`, `--diff`, `validate`) need no permission.
 4. **Never restart shared services** (n8n, Postgres, the reverse proxy, Matrix/hookshot) without an explicit yes.
    The hub's own container (`hub.container`) is fine to restart.

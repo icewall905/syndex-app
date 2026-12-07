@@ -4,6 +4,7 @@ Run: python3 tools/wazuh_native_test.py
 """
 import json
 import sys
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -195,6 +196,65 @@ w.run_wazuh_analysis(lab.action, model(), lambda *_: "ssh: connect to host: Conn
 result = lab.finish["result"]
 assert result["triage"] == "awaiting_host" and result["last_verified_package"] == last_verified
 assert result["verdict"] == "needs_action" and not result.get("false_positive_rule") and len(lab.steps) == 2
+
+# A batch shares the host read and the model session, while a missing result affects only its own finding.
+batch = [deepcopy(deb) for _ in range(3)]
+for gid, cve, payload in zip((7, 8, 9), ("CVE-2026-1234", "CVE-2026-1235", "CVE-2026-1236"), batch):
+    payload["group_id"] = gid
+    payload["alert"]["data"]["vulnerability"]["cve"] = cve
+
+
+def batch_fetch(url):
+    if "api.osv.dev" in url and url.endswith("1234"):
+        return fixture_osv(url)
+    if "api.osv.dev" in url and url.endswith("1235"):
+        return 200, {"id": url.rsplit("/", 1)[-1], "affected": [{
+            "package": {"name": "openssl", "ecosystem": "Debian:13"}, "ecosystem_specific": {"status": "needed"}}]}
+    return 502, None
+
+
+reads.clear()
+lab = Lab(payload={**batch[0], "batch": batch})
+complete = model({"content": json.dumps({"findings": {"8": {
+    "summary": "The package remains affected.", "local_exposure": "limited", "evidence": ["Fixture evidence"],
+    "patch_available": True, "verdict": "false_positive", "proposed_fix": {"command": "ignored"}
+}}})})
+w.run_wazuh_analysis(lab.action, complete, fixture_ssh, batch_fetch, read, owner="Robin")
+results = lab.finish["results"]
+assert sum("os-release" in command for command in reads) == sum(command.startswith("dpkg-query") for command in reads) == 1
+assert len(complete.seen) == 1 and lab.calls[0]["batch"] is True
+assert results["7"]["policy"] == "verified_distro_fix" and results["7"]["patch_available"] is True
+assert results["8"]["verdict"] == "needs_action" and results["8"]["patch_available"] is False
+assert results["8"]["local_exposure"] == "limited" and "triage" not in results["8"] and "proposed_fix" not in results["8"]
+assert results["9"]["triage"] == "partial" and results["9"]["patch_available"] is None
+
+lab = Lab(payload={**batch[0], "batch": batch})
+batch[0]["previous_package_evidence"] = last_verified
+w.run_wazuh_analysis(lab.action, model(), lambda *_: "ssh: connect to host: Connection timed out",
+                     batch_fetch, read, owner="Robin")
+assert all(result["triage"] == "awaiting_host" for result in lab.finish["results"].values())
+assert lab.finish["results"]["7"]["last_verified_package"] == last_verified
+
+# Ubuntu's signed kernel maps to the advisory source only with an exact vendor build link.
+kernel = {"name": "linux-image-7.0.0-48-generic", "version": "7.0.0-48.48", "type": "deb"}
+ubuntu_stamp = fixture_stamp.replace("ID=debian", "ID=ubuntu").replace("VERSION_ID=13", "VERSION_ID=26.04").replace(
+    "VERSION_CODENAME=trixie", "VERSION_CODENAME=resolute").replace("6.12.1", "7.0.0-48-generic")
+kernel_rows = ("installed|7.0.0-48.48|linux-signed|7.0.0-48.48|linux (= 7.0.0-48.48)\n"
+               " Candidate: 7.0.0-48.48\n *** 7.0.0-48.48 500\n"
+               "  500 http://ubuntu.com/ubuntu resolute-security/main amd64 Packages\n")
+trace = lambda _tool, _step, _type, callback, _input: callback()
+facts = w.package_snapshot("192.0.2.20", kernel, lambda _host, cmd: ubuntu_stamp if "os-release" in cmd else kernel_rows,
+                           trace, {})
+assert facts["source"] == "linux-signed" and facts["built_using_source"] == "linux"
+other_facts = w.package_snapshot("192.0.2.20", kernel, lambda _host, cmd: ubuntu_stamp if "os-release" in cmd else
+                                 kernel_rows.replace("linux (= 7.0.0-48.48)", "linux (= 7.0.0-48.47)"), trace, {})
+assert "built_using_source" not in other_facts
+ubuntu_osv = {"id": "UBUNTU-CVE-2026-1234", "affected": [{
+    "package": {"name": "linux", "ecosystem": "Ubuntu:26.04:LTS"},
+    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]}
+assert w.distro_advisory(lambda _: (200, ubuntu_osv), "CVE-2026-1234", other_facts) == {}
+advisory = w.distro_advisory(lambda _: (200, ubuntu_osv), "CVE-2026-1234", facts)
+assert advisory["source_package"] == "linux" and advisory["no_published_fix"] is True and advisory["fixed"] is None
 
 # A duplicate model request reuses the bounded evidence in context, with the original output available in Replay.
 lab = Lab(payload=plain)

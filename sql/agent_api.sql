@@ -134,6 +134,7 @@ BEGIN
   ELSIF v = 'overseer' THEN RETURN lab_overseer_view();  -- sql/overseer.sql
   ELSIF v = 'scout' THEN RETURN lab_scout_view();        -- sql/scout.sql
   ELSIF v = 'scout_devices' THEN RETURN lab_scout_devices(s);   -- sql/scout_inventory.sql
+  ELSIF v = 'scout_reporting' THEN RETURN lab_scout_reporting_observations();
   ELSIF v = 'settings' THEN RETURN lab_settings_view();
   ELSIF v = 'statistics' THEN RETURN lab_statistics(s);
   ELSIF v = 'status' THEN RETURN lab_status_view();      -- sql/status.sql (status.example.net)
@@ -364,9 +365,11 @@ $$;
 CREATE OR REPLACE FUNCTION lab_mcp_items() RETURNS TABLE (cls text, j jsonb, ord timestamptz) LANGUAGE sql STABLE AS $$
   WITH wz AS (
     SELECT g.*, substring(g.description FROM '^CVE-[0-9]+-[0-9]+ affects (.+)$') pkg,
-           g.analysis->>'patch_available' = 'false' OR g.analysis->>'awaiting_patch' = 'true' vendor,
+           g.analysis->>'patch_available' = 'false' OR g.analysis->>'awaiting_patch' = 'true'
+             OR g.analysis->>'batch_followup' = 'vendor' vendor,
            g.analysis->>'plan_decided' = 'true' decided,
-           g.snoozed_until > now() snoozed
+           (g.snoozed_until > now() OR
+            (g.snoozed_until IS NOT NULL AND g.analysis->>'batch_followup' IN ('evidence', 'host', 'vendor'))) snoozed
     FROM wazuh_alert_group g WHERE g.status IN ('needs_action', 'error', 'analyzing', 'remediating')),
   wcls AS (
     SELECT w.*, CASE
@@ -390,7 +393,9 @@ CREATE OR REPLACE FUNCTION lab_mcp_items() RETURNS TABLE (cls text, j jsonb, ord
       'why', CASE cls
         WHEN 'waiting_on_vendor' THEN 'no patch yet' || CASE WHEN bool_or(mitigation_applied_at IS NOT NULL) THEN ', mitigation applied' ELSE '' END
                                     || coalesce(', next patch check ' || to_char(min(snoozed_until), 'YYYY-MM-DD'), '')
-        WHEN 'scheduled' THEN 'snoozed, re-check ' || to_char(min(snoozed_until), 'YYYY-MM-DD')
+        WHEN 'scheduled' THEN CASE WHEN bool_or(analysis->>'batch_followup' IN ('evidence', 'host'))
+                                    THEN 'automatic evidence recheck ' ELSE 'snoozed, re-check ' END
+                                  || to_char(min(snoozed_until), 'YYYY-MM-DD HH24:MI')
         WHEN 'patchable' THEN 'patch available or unknown, not snoozed'
         WHEN 'needs_robin' THEN 'repair plan answered (declined or failed), finding still open: close it out'
         WHEN 'likely_resolved' THEN 'no new alert since ' || to_char(max(last_seen), 'YYYY-MM-DD HH24:MI')

@@ -72,6 +72,31 @@ function setTheme(mode, palMode, id) {
 }
 osDark.addEventListener('change', () => { if (!themeNow().pref) setTheme(); });
 applyTheme();
+addEventListener('pageshow', e => { if (e.persisted) setTheme(); });
+
+// Give slow page links visible feedback while the browser follows them normally.
+let navigationEnd;
+function clearNavigationFeedback() {
+  clearTimeout(navigationEnd);
+  delete document.documentElement.dataset.navigating;
+}
+document.addEventListener('click', e => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  const link = e.target.closest('a[href]');
+  if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+  const url = new URL(link.href, location.href);
+  if (url.origin !== location.origin || (url.pathname === location.pathname && url.search === location.search)) return;
+  if (url.pathname === '/logout') {
+    headerSigningOut = true;
+    try { sessionStorage.removeItem(HEADER_STATE_KEY); } catch (e) {}
+  } else {
+    saveHeaderState();
+  }
+  clearTimeout(navigationEnd);
+  document.documentElement.dataset.navigating = '';
+  navigationEnd = setTimeout(clearNavigationFeedback, 10000);
+});
+addEventListener('pagehide', clearNavigationFeedback);
 
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const $ = (s, el = document) => el.querySelector(s);
@@ -258,9 +283,162 @@ const CM_NAV = [
   ['overview', 'Overview'], ['map', 'Topology map'], ['impact', 'Blast radius'], ['cis', 'Configuration items'],
   ['incidents', 'Incidents'], ['timeline', 'Incident timeline'], ['health', 'Service health'], ['quality', 'Data quality'], ['wiki', 'Wiki'],
 ];
+const INDEX_ICONS = {
+  chevron: '<path d="m15 18-6-6 6-6"/>',
+  cis: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  health: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+  impact: '<circle cx="12" cy="12" r="2"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="10" stroke-dasharray="2 3"/>',
+  inbox: '<path d="M5 5h14l3 8v6H2v-6zM2 13h6l2 3h4l2-3h6"/>',
+  incidents: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
+  map: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 7.5l3 8.5M16 7.5l-3 8.5M8.5 6h7"/>',
+  overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+  quality: '<path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/>',
+  timeline: '<path d="M3 3v18h18"/><path d="M7 16v-3M11 16V8M15 16v-5M19 16V6"/>',
+  wiki: '<path d="M4 4.5A2.5 2.5 0 0 1 6.5 2H20v17H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 21.5A2.5 2.5 0 0 1 6.5 19H20v3H6.5M8 7h8M8 11h6"/>',
+};
 function cmHref(name, params = {}) {
   const p = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''));
   return '#/' + name + (String(p) ? '?' + p : '');
+}
+
+// Carry display state between documents in this tab while the new requests run.
+// The snapshot contains no user identity or actionable run details.
+const HEADER_STATE_KEY = 'syndex-header';
+let headerState = {};
+let headerSigningOut = false;
+function readHeaderState() {
+  try {
+    const state = JSON.parse(sessionStorage.getItem(HEADER_STATE_KEY));
+    sessionStorage.removeItem(HEADER_STATE_KEY);
+    if (new URL(document.referrer).origin === location.origin && Date.now() - state?.savedAt < 30_000) return state;
+  } catch (e) {}
+  return {};
+}
+function saveHeaderState() {
+  const savedAt = LAB.me ? Date.now() : headerState.savedAt;
+  if (headerSigningOut || !savedAt || Date.now() - savedAt >= 30_000) return;
+  try {
+    sessionStorage.setItem(HEADER_STATE_KEY, JSON.stringify({
+      ...headerState, last: LAB.last || headerState.last, failed: LAB.failed ?? headerState.failed, savedAt,
+      assistantDocked: document.body.classList.contains('assistant-docked'),
+    }));
+  } catch (e) {}
+}
+function showHeaderAccount(account) {
+  headerState.account = account;
+  $('#header-viewer').hidden = account !== 'viewer';
+  $('#assistant-launcher').hidden = account !== 'admin';
+  if (account !== 'admin') document.body.classList.remove('assistant-docked');
+}
+function showHeaderLive() {
+  const last = LAB.last || headerState.last;
+  const failed = LAB.failed ?? headerState.failed;
+  const seconds = (Date.now() - last) / 1000;
+  $('#live').className = 'live' + (failed ? ' down' : !last || seconds > 60 ? ' stale' : '');
+  $('#livetxt').textContent = failed ? 'OFFLINE' : last ? `LIVE · ${Math.round(seconds)}s` : 'LIVE';
+}
+
+const WORKSPACE_RAILS = {
+  overview: ['Syndicate', [
+    ['overview', 'Overview', 'overview'], ['quality', 'Approvals', 'approvals'],
+    ['inbox', 'Inbox', 'inbox'], ['bot', 'Agents', 'agentsh'],
+    ['history', 'Recent activity', 'feedcard'], ['timeline', 'Run metrics', 'run-metrics'],
+  ]],
+  agents: ['Agents', [
+    ['history', 'Coming up', 'nexth'], ['bot', 'The syndicate', 'listh'],
+    ['timeline', 'Model use', 'modelh'], ['map', 'Scout log', 'scout'], ['quality', 'Overseer log', 'overseer'],
+  ]],
+  history: ['Run history', [
+    ['cis', 'Filters', 'filters'], ['timeline', 'Runs per day', 'daily-runs'], ['history', 'Runs', 'list'],
+  ]],
+};
+
+function workspaceRail(frame, rail, current) {
+  const icon = name => ICONS[name] || `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${INDEX_ICONS[name]}</svg>`;
+  const local = WORKSPACE_RAILS[current];
+  const [title, sections] = local || ['Index', CM_NAV.map(([id, label]) => [id, label, cmHref(id)])];
+  rail.setAttribute('aria-label', title + ' sections');
+  rail.innerHTML = `<div class="cm-rail-title">${title}</div>` + sections.map(([id, label, target]) =>
+    `<a href="${local ? '#' + target : target}" ${local ? 'data-section="' + target + '"' : 'data-view="' + id + '"'} title="${label}" aria-label="${label}">${icon(id)}<span class="lbl">${label}</span>${!local && (id === 'quality' || id === 'health') ? '<span class="cm-badge" hidden></span>' : ''}</a>`).join('')
+    + `<div class="cm-rail-foot"><button class="cm-collapse" type="button" aria-expanded="true">${icon('chevron')}<span class="lbl">Collapse</span></button></div>`;
+  const button = $('.cm-collapse', rail);
+  const setCollapsed = min => {
+    frame.classList.toggle('rail-min', min);
+    button.setAttribute('aria-expanded', String(!min));
+    button.setAttribute('aria-label', (min ? 'Expand ' : 'Collapse ') + title + ' navigation');
+    button.title = button.getAttribute('aria-label');
+  };
+  const restore = () => {
+    try { setCollapsed(localStorage.getItem('cm-rail') === 'min'); } catch (e) { setCollapsed(false); }
+  };
+  restore();
+  addEventListener('pageshow', e => { if (e.persisted) restore(); });
+  button.onclick = () => {
+    const min = !frame.classList.contains('rail-min');
+    setCollapsed(min);
+    try { localStorage.setItem('cm-rail', min ? 'min' : ''); } catch (e) {}
+  };
+  if (!local) {
+    indexRailBadges(headerState.index);
+    return;
+  }
+  const main = $('main');
+  const links = [...rail.querySelectorAll('[data-section]')];
+  let pending;
+  const select = anchor => {
+    const active = links.find(link => link.hash === anchor) || links[0];
+    for (const link of links) {
+      if (link === active) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+  };
+  select(location.hash);
+  for (const link of links) link.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    select(link.hash);
+    if (current !== 'history') return;
+    event.preventDefault();
+    pending = link.dataset.section;
+    if (!main.hasAttribute('data-content-loading')) document.getElementById(pending).scrollIntoView({ block: 'start' });
+  });
+  addEventListener('hashchange', () => { if (current !== 'history') select(location.hash); });
+  if (current === 'overview') {
+    for (const link of document.querySelectorAll('a[href="#overview"]')) {
+      link.addEventListener('click', event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        $('.dashboard-content', main).scrollTop = 0;
+      });
+    }
+  }
+  main.addEventListener('workspace-ready', () => {
+    const target = pending || links.find(link => link.hash === location.hash)?.dataset.section;
+    if (target) document.getElementById(target)?.scrollIntoView({ block: 'start' });
+  }, { once: true });
+}
+
+function indexRailBadges(counts) {
+  if (!counts) return;
+  headerState.index = counts;
+  for (const [view, count] of Object.entries(counts)) {
+    const badge = document.querySelector(`.cm-rail [data-view="${view}"] .cm-badge`);
+    if (!badge) continue;
+    badge.textContent = count || '';
+    badge.hidden = !count;
+    badge.classList.toggle('soft', view === 'quality');
+  }
+}
+
+function workspaceReady() {
+  delete document.documentElement.dataset.workspaceLoading;
+}
+
+function finishPageLoading(main = $('main')) {
+  if (!main.hasAttribute('data-content-loading')) return;
+  main.removeAttribute('data-content-loading');
+  main.dataset.contentReady = '';
+  main.dispatchEvent(new Event('workspace-ready'));
+  workspaceReady();
 }
 
 function shell(current, pickCI) {
@@ -269,17 +447,33 @@ function shell(current, pickCI) {
   main.tabIndex = -1;
   document.body.insertAdjacentHTML('afterbegin', `
   <a class="skip-link" href="#main-content">Skip to content</a>
-  <header class="top"><div class="topin">
-    <a class="brand" href="/" title="Syndex by TDGS Studios"><img class="logo" src="/syndex.svg" alt="" width="30" height="30"><span><b>Syndex</b></span></a>
+  <header class="top" id="hub-header"><div class="topin">
+    <a class="brand" href="${current === 'overview' ? '#overview' : '/'}" title="Syndex by TDGS Studios"><img class="logo" src="/syndex.svg" alt="" width="30" height="30"><span><b>Syndex</b></span></a>
     <button class="hub-search" type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       Search <kbd aria-hidden="true">Ctrl K</kbd>
     </button>
-    <nav class="tabs" id="tabs" aria-label="Primary navigation"></nav>
-    <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden></div></div>
+    <nav class="tabs" id="tabs" aria-label="Primary navigation">
+      <div class="navgrp syn" role="group" aria-label="Syndicate">
+        <a href="${current === 'overview' ? '#overview' : '/'}" class="navlbl" data-nav="overview" title="Overview: approvals, Inbox and activity">Syndicate<span class="cnt" id="nav-attention" hidden></span></a>
+        <a href="/agents.html" data-nav="agents" title="What every agent does and which workflows it triggers">Agents</a>
+      </div>
+      <button class="iconbtn assistant-launcher" id="assistant-launcher" type="button" aria-label="Assistant" title="Assistant" aria-controls="assistant-window" aria-expanded="false" hidden disabled>
+        ${ICONS.bot}
+      </button>
+      <div class="navgrp idx" role="group" aria-label="Index">
+        <a href="/cmdb.html#/" class="navlbl" data-nav="cmdb" title="CMDB: every host, service and how they connect">Index</a>
+        <a href="/cmdb.html#/health" data-nav="health" id="nav-health" title="Every CI with a health check">Service health<span class="cnt" id="nav-health-n" hidden></span></a>
+        <a href="/cmdb.html#/incidents" data-nav="incidents">Incidents</a>
+        <a href="/history.html" data-nav="history">History</a>
+        <a href="/cmdb.html#/wiki" data-nav="wiki" title="Notes and runbooks, linked to the CMDB">Wiki</a>
+      </div>
+    </nav>
+    <div class="nowrun" id="nowrun"><button class="nrbtn" id="nrbtn" aria-expanded="false" title="What the agents are doing right now"><i></i><span id="nrtxt">…</span></button><div class="nrpop" id="nrpop" hidden><div class="empty" role="status">Loading agent activity…</div></div></div>
     <span class="live" id="live"><i></i><span id="livetxt">LIVE</span></span>
+    <span class="viewonly" id="header-viewer" title="This account can look, but not change anything" hidden>View only</span>
     <div class="top-actions">
-      ${current === 'settings' ? '' : '<a class="monpause" id="monitoring-paused" href="/settings.html#f=monitoring" hidden>Paused</a>'}
+      <a class="monpause" id="monitoring-paused" href="/settings.html#f=monitoring" hidden>Paused</a>
       <a class="iconbtn" id="setlink" href="/settings.html" aria-label="Settings" title="Settings" ${current === 'settings' ? 'aria-current="page"' : ''}>⚙</a>
       <button class="iconbtn" id="theme" aria-label="Toggle color theme" title="Toggle color theme">◐</button>
       <a class="iconbtn" href="/logout" aria-label="Sign out" title="Sign out">⎋</a>
@@ -297,12 +491,35 @@ function shell(current, pickCI) {
     <div class="search-results"></div>
     <div class="search-footer">↑ ↓ Select · Enter Open · Shift Enter Map · Alt Enter Blast radius · Esc Close</div>
   </dialog>
-  <div id="toast"></div>
-  <button class="btn assistant-launcher" id="assistant-launcher" type="button" aria-controls="assistant-window" aria-expanded="false" hidden>
-    ${ICONS.bot} Assistant
-  </button>`);
+  <div id="toast"></div>`);
+  $('.skip-link').onclick = e => { e.preventDefault(); main.focus(); };
   if (!document.querySelector('link[rel=icon]')) document.head.insertAdjacentHTML('beforeend', '<link rel="icon" href="/syndex.svg" type="image/svg+xml">');
   LAB.current = current;
+  headerState = readHeaderState();
+  if (current === 'cmdb') {
+    workspaceRail($('#cm-shell'), $('#cm-rail'), current);
+  } else if (WORKSPACE_RAILS[current] && main.firstElementChild?.matches('.cm-bar')) {
+    document.body.classList.add('dashboard-app');
+    main.classList.add('dashboard-work');
+    main.insertAdjacentHTML('beforebegin', '<div class="cm-shell dashboard-frame"><nav class="cm-rail"></nav></div>');
+    const frame = main.previousElementSibling;
+    frame.append(main);
+    const bar = main.firstElementChild;
+    const content = document.createElement('div');
+    content.className = 'dashboard-content';
+    while (bar.nextSibling) content.append(bar.nextSibling);
+    main.append(content);
+    workspaceRail(frame, $('.cm-rail', frame), current);
+  }
+  document.body.classList.toggle('assistant-docked', headerState.assistantDocked === true && headerState.account === 'admin');
+  showHeaderAccount(headerState.account);
+  showHeaderAttention(headerState.attention);
+  if (headerState.health) healthBadgeShow(headerState.health);
+  if (headerState.running) showHeaderRunning(headerState.running);
+  showHeaderLive();
+  setMonitoringPause();
+  navMark();
+  addEventListener('pagehide', saveHeaderState);
   $('#scrim').onclick = closeDrawer; $('#dclose').onclick = closeDrawer;
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('.search-dialog').open) closeDrawer(); });
   $('#theme').onclick = () => { setTheme(themeNow().mode === 'dark' ? 'light' : 'dark'); };
@@ -318,12 +535,17 @@ function shell(current, pickCI) {
     if (m) {
       document.documentElement.dataset.role = m.role;
       document.querySelector('a[href="/logout"]')?.setAttribute('title', `Sign out ${m.user}`);
-      if (m.role === 'viewer') $('.top-actions').insertAdjacentHTML('beforebegin', '<span class="viewonly" title="This account can look, but not change anything">View only</span>');
     }
-    if (m?.role === 'admin' && !m.user?.startsWith('token:')) {
+    const account = m?.role === 'admin' && m.user?.startsWith('token:') ? 'token' : m?.role;
+    showHeaderAccount(account);
+    if (account === 'admin') {
       const style = document.createElement('link'), script = document.createElement('script');
       style.rel = 'stylesheet'; style.href = '/assistant.css';
       script.src = '/assistant.js';
+      script.onload = () => {
+        const launcher = $('#assistant-launcher');
+        launcher.disabled = typeof launcher.onclick !== 'function';
+      };
       style.onload = () => document.head.append(script);
       document.head.append(style);
     }
@@ -333,12 +555,11 @@ function shell(current, pickCI) {
   });
   if (current !== 'overview') setInterval(pollNow, 15000);
   labEvents();
+  addEventListener('pageshow', e => { if (e.persisted) labEvents(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pollNow(); });
   setInterval(() => {
     document.querySelectorAll('[data-run-since]').forEach(el => el.textContent = dur((Date.now() - new Date(el.dataset.runSince)) / 1000));
-    const s = (Date.now() - LAB.last) / 1000, el = $('#live');
-    el.className = 'live' + (LAB.failed ? ' down' : s > 60 ? ' stale' : '');
-    $('#livetxt').textContent = LAB.failed ? 'OFFLINE' : LAB.last ? `LIVE · ${Math.round(s)}s` : 'LIVE';
+    showHeaderLive();
     document.querySelectorAll('[data-count]').forEach(tick);
     setMonitoringPause();
   }, 1000);
@@ -350,12 +571,13 @@ function setMonitoringPause(state) {
   if (state && (!LAB.monitoringPause?.changed_at || Date.parse(state.changed_at) >= Date.parse(LAB.monitoringPause.changed_at))) {
     LAB.monitoringPause = state;
   }
-  const until = Date.parse(LAB.monitoringPause?.until) || 0;
+  const until = LAB.monitoringPause ? Date.parse(LAB.monitoringPause.until) || 0 : headerState.pauseUntil || 0;
+  headerState.pauseUntil = until;
   const seconds = Math.ceil((until - Date.now()) / 1000);
   const active = seconds > 0;
   const badge = $('#monitoring-paused');
   if (badge) {
-    badge.hidden = !active || LAB.me?.role !== 'admin';
+    badge.hidden = !active || !['admin', 'token'].includes(headerState.account);
     if (active) {
       const label = `Paused · ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
       if (badge.textContent !== label) badge.textContent = label;
@@ -490,29 +712,25 @@ function hubSearch(pickCI) {
   return open;
 }
 
-/* two groups: Syndicate = the agents and what they do, Index = the CMDB, incidents and history. The group label is a link:
-   SYNDICATE opens the overview, INDEX the CMDB.
-   Agent pages (kuma, wazuh, agent.html?slug=) light "Agents"; they are reached from the Agents page and the overview cards. */
 function tabs(agents, attentionBySlug) {
   LAB.agents = agents;
-  const cur = k => navCurrent() === k ? 'aria-current="page"' : '';
-  const n = Object.values(attentionBySlug || {}).reduce((s, x) => s + x, 0);
-  $('#tabs').innerHTML =
-    `<div class="navgrp syn" role="group" aria-label="Syndicate"><a href="/" class="navlbl" data-nav="overview" ${cur('overview')} title="Overview: approvals, Inbox and activity">Syndicate${n ? `<span class="cnt">${n}</span>` : ''}</a>`
-    + `<a href="/agents.html" data-nav="agents" ${cur('agents')} title="What every agent does and which workflows it triggers">Agents</a></div>`
-    + `<div class="navgrp idx" role="group" aria-label="Index"><a href="/cmdb.html#/" class="navlbl" data-nav="cmdb" ${cur('cmdb')} title="CMDB: every host, service and how they connect">Index</a>`
-    + `<a href="/cmdb.html#/health" data-nav="health" id="nav-health" ${cur('health')} title="Every CI with a health check">Service health<span class="cnt" id="nav-health-n" hidden></span></a>`
-    + `<a href="/cmdb.html#/incidents" data-nav="incidents" ${cur('incidents')}>Incidents</a>`
-    + `<a href="/history.html" data-nav="history" ${cur('history')}>History</a>`
-    + `<a href="/cmdb.html#/wiki" data-nav="wiki" ${cur('wiki')} title="Notes and runbooks, linked to the CMDB">Wiki</a></div>`;
+  const count = Object.values(attentionBySlug || {}).reduce((sum, value) => sum + value, 0);
+  showHeaderAttention(count);
+  navMark();
   healthBadge();
+}
+function showHeaderAttention(count) {
+  headerState.attention = count;
+  const attention = $('#nav-attention');
+  attention.textContent = count || '';
+  attention.hidden = !count;
 }
 /* top-bar Service health count: red = CIs down, amber = degraded (stale backups...) when none is down.
    Same set and predicate as the Service health list it links to (lab_health_view 'health_badge'). */
 let healthBadgeAt = 0, healthBadgeLast = null;
 async function healthBadge(force) {
   if (!document.getElementById('nav-health-n')) return;
-  if (healthBadgeLast) healthBadgeShow(healthBadgeLast);   // tabs() redraws the nav: put the last count back at once
+  if (healthBadgeLast) healthBadgeShow(healthBadgeLast);
   if (!force && (document.hidden || Date.now() - healthBadgeAt < 55000)) return;
   healthBadgeAt = Date.now();
   try { healthBadgeShow(healthBadgeLast = await view('health_badge')); } catch (e) { /* keep the last value */ }
@@ -520,6 +738,7 @@ async function healthBadge(force) {
 function healthBadgeShow(h) {
   const el = document.getElementById('nav-health-n');
   if (!el) return;
+  headerState.health = { down: h.down, degraded: h.degraded };
   {
     const s = h.down ? 'down' : h.degraded ? 'degraded' : '';
     el.hidden = !s;
@@ -534,8 +753,8 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) heal
 /* the CMDB page hosts Incidents too: its hash decides which Index tab is lit */
 const NAV_KEYS = ['overview', 'agents', 'cmdb', 'health', 'incidents', 'history', 'wiki'];
 function navCurrent() {
-  const h = LAB.current === 'cmdb' && (location.hash.match(/^#\/?(incidents|health|wiki)\b/) || [])[1];
-  const c = h || LAB.current;
+  const h = LAB.current === 'cmdb' && (location.hash.match(/^#\/?(incidents?|health|wiki)\b/) || [])[1];
+  const c = h === 'incident' ? 'incidents' : h || LAB.current;
   return NAV_KEYS.includes(c) ? c : c === 'metrics' ? 'cmdb' : c === 'settings' ? '' : 'agents';
 }
 function navMark() { const c = navCurrent(); document.querySelectorAll('#tabs a[data-nav]').forEach(a => a.dataset.nav === c ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')); }
@@ -574,33 +793,51 @@ function labEvents() {
     if (LAB.onEvent) LAB.onEvent(m);
   };
   es.onerror = () => { LAB.sse = 0; };
-  addEventListener('pagehide', () => es.close());
+  addEventListener('pagehide', () => {
+    es.close();
+    LAB.es = null;
+    LAB.sse = 0;
+  }, { once: true });
+}
+function showHeaderRunning({ waiting, working, queued, color }) {
+  headerState.running = { waiting, working, queued, color };
+  const btn = $('#nrbtn');
+  btn.className = 'nrbtn' + (waiting ? ' wait' : working ? ' busy' : '');
+  btn.style.setProperty('--c', /^--[\w-]+$/.test(color) ? `var(${color})` : 'var(--s1)');
+  $('#nrtxt').textContent = (waiting ? `${waiting} waiting for you` : working ? `${working} agent${working === 1 ? '' : 's'} working` : 'all idle') +
+    (queued ? ` · ${queued} queued` : '');
+}
+function agentActivityRows(o) {
+  const rows = [];
+  // Pages without Replay Theater may use their hash for their own routing.
+  const replayPage = typeof replayFromHash === 'function' ? location.pathname + location.search : '/history.html';
+  const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed', 'skipped'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
+  (o.agents || []).forEach(a => ((a.meta || {}).running || []).filter(r => !endedAgentRuns.has(String(r.id)) && !(a.slug === 'dispatcher' && finished.has(String(r.id)))).forEach(r => rows.push({ slug: a.slug, exec: String(r.id), since: r.started, what: `execution #${r.id} · watch live`, href: `${replayPage}#live=${a.slug}:${r.id}`, kind: 'run' })));
+  (o.dispatches || []).filter(d => d.status === 'running').forEach(d => {
+    const exec = d.exec_id ? String(d.exec_id) : '';
+    if (!endedAgentRuns.has(exec) && !rows.some(r => r.slug === 'dispatcher' && r.exec === exec)) rows.push({ slug: 'dispatcher', exec, since: d.at, what: 'working on: ' + (d.title || ''), href: exec ? `${replayPage}#live=dispatcher:${exec}` : '/#inbox', kind: 'run' });
+  });
+  (o.fix_queue || []).forEach(q => rows.push({ slug: q.slug, since: q.at, what: `queued #${q.position}: ${short(q.title, 70)}`, href: q.kind === 'wazuh' ? '/wazuh/#g' + q.ref : '/#inbox', kind: 'queue' }));
+  const pend = o.pending || [];
+  pend.forEach(c => rows.push({ slug: c.agent || 'kuma', since: c.requested_at, what: `paused - waiting for your approval: ${short(c.command, 60)}`, href: '/#approvals', kind: 'wait' }));
+  return rows;
 }
 function nowRunning(o) {
   if (!o || !$('#nrbtn')) return;
   LAB.runningSnapshot = o;
   setMonitoringPause(o.monitoring_pause);
   LAB.agents = o.agents || LAB.agents;
-  const rows = [];
-  const finished = new Set((o.dispatches || []).filter(d => ['done', 'failed', 'skipped'].includes(d.status) && d.exec_id).map(d => String(d.exec_id)));
-  (o.agents || []).forEach(a => ((a.meta || {}).running || []).filter(r => !endedAgentRuns.has(String(r.id)) && !(a.slug === 'dispatcher' && finished.has(String(r.id)))).forEach(r => rows.push({ slug: a.slug, exec: String(r.id), since: r.started, what: `execution #${r.id} · watch live`, href: `${location.pathname}${location.search}#live=${a.slug}:${r.id}`, kind: 'run' })));
-  (o.dispatches || []).filter(d => d.status === 'running').forEach(d => {
-    const exec = d.exec_id ? String(d.exec_id) : '';
-    if (!endedAgentRuns.has(exec) && !rows.some(r => r.slug === 'dispatcher' && r.exec === exec)) rows.push({ slug: 'dispatcher', exec, since: d.at, what: 'working on: ' + (d.title || ''), href: exec ? `${location.pathname}${location.search}#live=dispatcher:${exec}` : '/#inbox', kind: 'run' });
-  });
-  (o.fix_queue || []).forEach(q => rows.push({ slug: q.slug, since: q.at, what: `queued #${q.position}: ${short(q.title, 70)}`, href: q.kind === 'wazuh' ? '/wazuh/#g' + q.ref : '/#inbox', kind: 'queue' }));
-  const pend = o.pending || [];
-  pend.forEach(c => rows.push({ slug: c.agent || 'kuma', since: c.requested_at, what: `paused - waiting for your approval: ${short(c.command, 60)}`, href: '/#approvals', kind: 'wait' }));
+  const rows = agentActivityRows(o);
   const working = new Set(rows.filter(r => r.kind === 'run').map(r => r.slug));
-  const btn = $('#nrbtn');
-  btn.className = 'nrbtn' + (pend.length ? ' wait' : working.size ? ' busy' : '');
-  btn.style.setProperty('--c', working.size === 1 ? `var(${agentBy([...working][0]).color})` : 'var(--s1)');
-  const nq = (o.fix_queue || []).length;
-  $('#nrtxt').textContent = (pend.length ? `${pend.length} waiting for you` : working.size ? `${working.size} agent${working.size > 1 ? 's' : ''} working` : 'all idle') + (nq ? ` · ${nq} queued` : '');
+  showHeaderRunning({
+    waiting: (o.pending || []).length, working: working.size, queued: (o.fix_queue || []).length,
+    color: working.size === 1 ? agentBy([...working][0]).color : '--s1',
+  });
   $('#nrpop').innerHTML = `<div class="nrh">Right now</div>` + (rows.length ? rows.map(r => `<div class="nrentry"><a class="nrrow ${r.kind}" href="${esc(r.href)}">${badge(r.slug)}<span class="nrw">${esc(r.what)}</span>${r.since ? `<span class="mono small" data-run-since="${esc(r.since)}">${dur((Date.now() - new Date(r.since)) / 1000)}</span>` : ''}</a>
     ${LAB.me?.role === 'admin' && r.exec ? `<button class="btn sm ghost" type="button" data-cancel-run="${esc(r.exec)}" data-slug="${esc(r.slug)}" aria-label="Cancel run ${esc(r.exec)}"${cancelingAgentRuns.has(r.exec) ? ' disabled' : ''}>${cancelingAgentRuns.has(r.exec) ? 'Canceling…' : 'Cancel'}</button>` : ''}</div>`).join('')
     : '<div class="empty" style="padding:6px 2px">No agent is running. Kuma and Wazuh wake on alerts, the chat agent on messages.</div>') +
     `<div class="nrf small">Running executions sync every 2 min; dispatches and approvals are live.</div>`;
+  LAB.onActivity?.(o, rows);
 }
 
 const cancelingAgentRuns = new Set();
@@ -884,26 +1121,86 @@ function runHTML(run, extraTop = '') {
     <div class="small">${runExecutionLink(run)}</div>`;
 }
 function wireReplay(run) { const btn = $('#play'); if (btn) btn.onclick = () => openTheater(run.slug, run.id); }
+function automaticRepairHTML(repair) {
+  const status = { verified: 'command succeeded', stale: 'preconditions changed', failed: 'failed',
+    indeterminate: 'outcome unknown' }[repair.status] || repair.status;
+  return `<span class="tag" title="${esc(repair.template + ' on ' + repair.host)}">Automatic fix #${esc(repair.command_id)} · ${esc(status)}</span>`;
+}
+async function wireRecurringRepair(container, run) {
+  const rule = run.recurring_repair;
+  if (!container || !rule || (await LAB.meP)?.role !== 'admin' || !container.isConnected) return;
+  container.innerHTML = '<button class="btn" type="button"></button>';
+  const button = container.firstElementChild;
+  let enabled = rule.enabled;
+  const label = () => { button.textContent = enabled ? 'Turn off automatic fix' : 'Auto-run this fix next time'; };
+  label();
+  button.onclick = async () => {
+    if (!enabled && await ask('Auto-run this fix next time',
+      `When ${rule.check_id} fails again, Syndex can run ${rule.template} on ${rule.host} once before the Dispatcher validates the outcome.`,
+      '', 'Enable automatic fix', false, '', true) === null) return;
+    button.disabled = true;
+    const result = await doAct({ action: 'recurring_repair_set', id: run.id, check_id: rule.check_id,
+      command_id: rule.command_id, check_hash: rule.check_hash, enabled: !enabled },
+    enabled ? 'Automatic fix turned off' : 'Automatic fix enabled');
+    if (result) { enabled = result.enabled; label(); }
+    button.disabled = false;
+  };
+}
 async function openRun(slug, id, extraTop) {
   openDrawer(`${esc(agentBy(slug).name)} · run #${esc(id)}`, '<div class="empty">Loading…</div>');
   try {
     const { run } = await act({ action: 'run', slug, id });
     $('#dbody').innerHTML = runHTML(run, extraTop || '');
     wireReplay(run);
+    if (run.recurring_repair || run.automatic_repair) {
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      ($('#answer') || $('#dbody')).append(actions);
+      if (run.automatic_repair) actions.innerHTML = automaticRepairHTML(run.automatic_repair);
+      const option = document.createElement('span');
+      actions.append(option);
+      wireRecurringRepair(option, run);
+    }
     const ack = $('#ackrun'); if (ack) ack.onclick = async () => { if (await doAct({ action: 'ack', slug, id }, 'Acknowledged', { action: 'unack', slug, id })) ack.remove(); };
   } catch (e) { $('#dbody').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
 // ---------------------------------------------------------------- charts
-if (window.Chart) Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-if (window.Chart) Chart.defaults.font.size = 11;
-if (window.Chart) Chart.defaults.locale = DISPLAY_LOCALE;
-function chart(id, cfg) {
-  if (!window.Chart) return;
+function loadScript(src, timeout = 0) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    const fail = () => {
+      clearTimeout(timer);
+      script.remove();
+      reject(new Error('Could not load ' + src));
+    };
+    const timer = timeout ? setTimeout(fail, timeout) : undefined;
+    script.src = src;
+    script.onload = () => { clearTimeout(timer); resolve(); };
+    script.onerror = fail;
+    document.head.append(script);
+  });
+}
+let chartReady;
+function prepareCharts() {
+  chartReady ||= (window.Chart ? Promise.resolve() :
+    loadScript('https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js', 2500)).then(() => {
+    Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+    Chart.defaults.font.size = 11;
+    Chart.defaults.locale = DISPLAY_LOCALE;
+  }).catch(() => { chartReady = null; });
+  return chartReady;
+}
+async function chart(id, cfg) {
+  const el = document.getElementById(id);
+  if (!el) return false;
+  await prepareCharts();
+  if (!window.Chart || !el.isConnected) return false;
   if (LAB.charts[id]) LAB.charts[id].destroy();
-  const el = document.getElementById(id); if (!el) return;
   Chart.defaults.color = css('--muted');
+  if (el.closest('[data-content-loading]')) cfg.options = { ...cfg.options, animation: false };
   LAB.charts[id] = new Chart(el, cfg);
+  return true;
 }
 function axes(stacked) {
   return { x: { stacked, grid: { display: false }, border: { color: css('--axis') }, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10 } },
@@ -911,13 +1208,14 @@ function axes(stacked) {
 }
 const tip = { backgroundColor: css('--ink') || '#111', padding: 10, cornerRadius: 8, boxPadding: 4 };
 function bars(id, labels, sets, opt = {}) {
-  chart(id, { type: 'bar', data: { labels, datasets: sets.map(s => ({ borderRadius: 4, borderSkipped: 'start', maxBarThickness: 26, borderColor: css('--surface'), borderWidth: { top: 2 }, ...s })) },
-    options: { responsive: true, maintainAspectRatio: false, indexAxis: opt.horizontal ? 'y' : 'x', interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } }, scales: opt.horizontal ? { x: axes(false).y, y: { ...axes(false).x, ticks: { autoSkip: false } } } : axes(!!opt.stacked) } });
+  const scales = axes(!!opt.stacked);
+  return chart(id, { type: 'bar', data: { labels, datasets: sets.map(s => ({ borderRadius: 4, borderSkipped: 'start', maxBarThickness: 26, borderColor: css('--surface'), borderWidth: { top: 2 }, ...s })) },
+    options: { responsive: true, maintainAspectRatio: false, indexAxis: opt.horizontal ? 'y' : 'x', interaction: { mode: 'index', intersect: false }, onClick: opt.onClick,
+      plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } }, scales: opt.horizontal ? { x: scales.y, y: { ...scales.x, ticks: { autoSkip: false } } } : scales } });
 }
-function donut(id, labels, data, colors) {
+function donut(id, labels, data, colors, onClick) {
   chart(id, { type: 'doughnut', data: { labels, datasets: [{ data, backgroundColor: colors, borderColor: css('--surface'), borderWidth: 2, hoverOffset: 6 }] },
-    options: { responsive: true, maintainAspectRatio: false, cutout: '64%', plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } } } });
+    options: { responsive: true, maintainAspectRatio: false, cutout: '64%', onClick, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink') } } } });
 }
 const legend = (id, items) => { const el = document.getElementById(id); if (el) el.innerHTML = items.map(([l, c, n]) => `<span style="--c:var(${c})">${esc(l)}${n != null ? ` · ${num(n)}` : ''}</span>`).join(''); };
 const dayLabel = d => new Date(d + 'T12:00:00').toLocaleDateString(DISPLAY_LOCALE, { day: 'numeric', month: 'short' });

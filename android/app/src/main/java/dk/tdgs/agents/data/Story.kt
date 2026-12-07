@@ -105,7 +105,7 @@ data class Story(
     }
 }
 
-data class RunWithStory(val detail: RunDetail, val story: Story?, val live: Boolean)
+data class RunWithStory(val detail: RunDetail, val story: Story?, val live: Boolean, val canSteer: Boolean)
 
 data class StoryTotals(val elapsedMs: Long, val modelMs: Long, val toolMs: Long, val modelCalls: Int, val toolCalls: Int,
                        val tokens: Long, val hosts: Int)

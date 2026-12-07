@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 
 AGENT_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+ENROLLMENT = re.compile(r"(device-[a-f0-9]{24})\.([0-9]{10})\.([a-f0-9]{64})")
+TOKEN_HASH = re.compile(r"[a-f0-9]{64}")
 MAX_BODY = 512 * 1024
 MAX_SERIES = 12000
 STALE_AFTER = 180
@@ -186,6 +188,36 @@ def authenticate(agent, header):
     return hmac.compare_digest(digest(token), registered)
 
 
+def register_device(code, token_hash, now):
+    match = ENROLLMENT.fullmatch(code)
+    if not match or not TOKEN_HASH.fullmatch(token_hash):
+        return 400, {"error": "invalid enrollment"}
+    agent, expiry, signature = match.groups()
+    key = (DATA / "reporting-enrollment.key").read_bytes()
+    if len(key) != 32:
+        raise OSError("invalid reporting enrollment key")
+    expected = hmac.new(key, f"reporting-enrollment:{agent}.{expiry}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature) or not now < int(expiry) <= now + 905:
+        return 403, {"error": "invalid or expired enrollment code"}
+    path = DATA / "agents" / agent
+    revoked = DATA / "enrollment-revoked" / agent
+    with WRITE_LOCK:
+        if revoked.exists():
+            return 409, {"error": "enrollment was revoked"}
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if not hmac.compare_digest(path.read_text().strip(), token_hash):
+                return 409, {"error": "enrollment code already used"}
+        else:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(token_hash)
+            if revoked.exists():
+                path.unlink(missing_ok=True)
+                return 409, {"error": "enrollment was revoked"}
+    return 200, {"agent": agent}
+
+
 def ingest(agent, payload, now):
     timestamp = datetime.fromisoformat(payload["sampled_at"])
     if timestamp.tzinfo is None:
@@ -249,6 +281,18 @@ class Receiver(BaseHTTPRequestHandler):
         return self.send_body(200, scrape(time.time()), "text/plain; version=0.0.4; charset=utf-8")
 
     def do_POST(self):
+        if self.path == "/enroll":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 1024 or self.headers.get_content_type() != "application/json":
+                    raise ValueError
+                request = json.loads(self.rfile.read(size))
+                status, result = register_device(request["code"], request["token_hash"], int(time.time()))
+            except (ValueError, KeyError, TypeError):
+                return self.send_body(400, b'{"error":"invalid enrollment"}')
+            except OSError:
+                return self.send_body(503, b'{"error":"enrollment storage unavailable"}')
+            return self.send_body(status, json.dumps(result).encode())
         if self.path not in ("/ingest", "/authorize"):
             return self.send_body(404, b"")
         agent = self.headers.get("X-Syndex-Agent", "")
@@ -286,6 +330,10 @@ def main():
             parser.error("agent ID must contain 1–63 lowercase letters, digits, dots, underscores or hyphens")
         path = DATA / "agents" / args.agent
         if args.action == "revoke":
+            if re.fullmatch(r"device-[a-f0-9]{24}", args.agent):
+                revoked = DATA / "enrollment-revoked"
+                revoked.mkdir(mode=0o700, exist_ok=True)
+                atomic(revoked / args.agent, b"")
             path.unlink(missing_ok=True)
             (DATA / "snapshots" / args.agent).unlink(missing_ok=True)
             return

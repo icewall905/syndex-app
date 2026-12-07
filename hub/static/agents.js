@@ -19,17 +19,21 @@ DOCS.scout = { does: 'The quiet network scout. It keeps a list of every device o
   steps: ['Every 5 min syndex-scout-watch reads the router\'s ARP table, DHCP leases and WireGuard handshakes (read-only, no scanning); a new device or a known address with another MAC goes to the Inbox at once', 'Each new or changed device gets one careful scan from the jumphost: TCP ports with versions, OS guess, NetBIOS/mDNS/UPnP names, capped at the scan rate in Settings; known devices are rescanned a few per night', 'Every 15 min syndex-scout checks the start time from Settings (default 01:00) and runs once a night; Run now starts it at once', 'Nightly ARP ping sweep of the LAN from the jumphost (nmap -sn, rate-capped); the WireGuard overlay is read from handshakes, never scanned', 'New devices go into the CMDB and the Inbox; a device silent for 3 nights shows up as quiet, after 14 the Scout asks to remove it', 'Its AI identifies new devices and writes missing names and descriptions, using read-only tools only', 'Edits are checked in the database: names and descriptions only, never over text you wrote', 'Removal is soft: Restore on the CMDB item brings it back, and a device that answers again comes back on its own'] };
 
 DOCS.wiki = { does: 'Keeps the wiki correct. A few pages at a time, when the other agents are quiet, it checks what each page says (hosts, addresses, routes, containers, paths, backup and health state) against the CMDB and the live lab, and corrects what is wrong. Every change is a revision you can revert; pages you lock are only flagged.',
-  steps: ['Every 15 min lab_wiki_next decides: on in Settings, allowed hours, interval, daily cap, and no other agent busy', 'Picks the pages checked longest ago (or edited since)', 'Checks each page with read-only Syndex tools (CMDB, howto, routes, containers, health)', 'Verdict per page: ok, updated (new revision by wiki-agent) or flagged with a note', 'Its model calls wait for every other agent at the hub gateway (Agent settings > AI models)'] };
+  steps: ['Every 15 min, checks the Wiki schedule, allowed hours, daily cap, and whether other agents are busy', 'Prioritizes new host pages queued by Scout and the CMDB', 'Reviews linked CMDB records and Scout inventory for new host pages', 'Records a verdict and saves supported corrections as a new revision', 'Its model calls wait for every other agent at the hub gateway (Agent settings > AI models)'] };
 
 async function refresh(fresh) {
   $('#refresh').disabled = true;
+  $('.load-placeholder').hidden = false;
   try {
     [ov, os, sc] = await Promise.all([view('overview', null, fresh), view('overseer', null, fresh), view('scout', null, fresh)]);
     LAB.last = Date.now(); LAB.failed = false; $('#err').hidden = true;
     render();
+    finishPageLoading();
   } catch (e) {
     LAB.failed = true; oops(e, 'Agents page');
+    $('.load-placeholder').hidden = true;
     $('#err').textContent = 'Could not load: ' + e.message; $('#err').hidden = false;
+    workspaceReady();
   } finally { $('#refresh').disabled = false; }
 }
 LAB.refresh = refresh; LAB.redraw = () => ov && render();

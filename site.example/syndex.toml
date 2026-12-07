@@ -31,6 +31,11 @@ health_sources = ["192.0.2.7"]
 # Existing CMDB asset keys mapped to stable resource probe enrollment IDs.
 "server:192.0.2.7" = "pve-1"
 
+[metrics.scout_reporting]
+# Optional Scout rollout enrollment for exact, unprotected management addresses.
+# Use an independently verified OpenSSH host public key and a unique enrolled client ID.
+# "192.0.2.23" = { agent = "sample-host", host_key = "ssh-ed25519 <public-key>" }
+
 [android]
 # SHA-256 certificate fingerprints (uppercase, colon-separated).
 app_link_fingerprints = []         # existing private package dk.tdgs.agents
@@ -91,6 +96,10 @@ protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0
 # Explicit host and workload allowlist for manually approved native repairs. Empty by default.
 native_repair_targets = {}
 # native_repair_targets = { "192.0.2.23" = ["unit_start:sample-worker.service"] }
+# Optional preauthorized repairs by exact health-check ID. Pin the check's hash and enroll
+# the host/template above. Compose recovery selects two existing services by Compose labels.
+recurring_repairs = {}
+# recurring_repairs = { "service:192.0.2.23:example-proxy#models" = { check_hash = "0123456789abcdef", host = "192.0.2.23", template = "compose_recover:example:engine:proxy" } }
 # Direct hub address over the private network and an independently verified target host key file on the jumphost.
 # native_repair_claim_url = "http://192.0.2.164:9457/internal/repair-claim"
 # native_repair_known_hosts = "/etc/syndex-repair-known-hosts"

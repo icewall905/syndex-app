@@ -6,6 +6,9 @@
 .reporting-card h2 { font-size: 18px; margin: 0 0 4px; }
 .reporting-card p, .reporting-card small { color: var(--muted); line-height: 1.5; }
 .reporting-card p { margin: 8px 0; }
+.reporting-install { padding-inline-start: 1.5rem; line-height: 1.55; }
+.reporting-install li + li { margin-top: 10px; }
+.reporting-install pre, #reporting-command-block { overflow-x: auto; margin: 6px 0; padding: 8px 12px; background: var(--surface-2); border-radius: 8px; }
 .reporting-card form label { display: grid; gap: 5px; min-width: 0; }
 .reporting-card form label:last-child { flex: 1 1 220px; }
 .reporting-card input:not([type=checkbox]), .reporting-card select {

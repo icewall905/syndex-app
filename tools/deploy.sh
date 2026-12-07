@@ -6,7 +6,7 @@
 #   tools/deploy.sh metrics           install the metrics receiver and Prometheus alongside the hub
 #   tools/deploy.sh preview static|server|metrics  compare proposed hub files to the live hub
 #   tools/deploy.sh verify static|server|metrics   print live hashes and check liveness and readiness
-#   tools/deploy.sh metrics-enroll AGENT HTTPS_ORIGIN   register an agent; redirect stdout to a mode-600 file
+#   tools/deploy.sh metrics-enroll AGENT [HTTPS_ORIGIN]   register an agent; redirect stdout to a mode-600 file
 #   tools/deploy.sh sql [file ...]    apply SQL to the database host (default: all schemas + site/sql/*.sql), copy to hub src/
 #   tools/deploy.sh settings          load the site settings the SQL functions read (syndex.toml -> lab_settings 'site.*')
 #   tools/deploy.sh src               copy SQL schemas to hub src/ (reference copy only)
@@ -166,9 +166,9 @@ case "${1:-}" in
           ssh $HUB "cd $DIR && mv server.py.new server.py && docker compose -f docker-compose.yml -f metrics.compose.yml up -d --force-recreate syndex-hub metrics-receiver metrics-prometheus"
           ;;
   metrics-enroll)
-          agent=${2:-}; origin=${3:-}
-          [[ $# -eq 3 && $agent =~ ^[a-z0-9][a-z0-9._-]{0,62}$ && $origin =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$ ]] || {
-            echo 'Usage: tools/deploy.sh metrics-enroll AGENT https://syndex.example.net' >&2
+          agent=${2:-}; origin=${3:-$(python3 tools/siteconf.py get site.hub_url)}
+          [[ $# -ge 2 && $# -le 3 && $agent =~ ^[a-z0-9][a-z0-9._-]{0,62}$ && $origin =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/?$ ]] || {
+            echo 'Usage: tools/deploy.sh metrics-enroll AGENT [HTTPS_ORIGIN]' >&2
             exit 2
           }
           ssh $HUB "cd $DIR && docker compose -f docker-compose.yml -f metrics.compose.yml exec -T metrics-receiver python /app/receiver.py enroll '$agent' '$origin'"

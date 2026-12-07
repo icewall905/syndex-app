@@ -1,0 +1,18 @@
+[Unit]
+Description=Syndex Scout Reporting Client rollout
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+LoadCredential=syndex.toml:/etc/agents-cmdb/syndex.toml
+ExecStart=/usr/bin/python3 -B /usr/local/lib/agents-cmdb/scout_reporting_worker.py
+StateDirectory=syndex-scout-reporting
+StateDirectoryMode=0700
+UMask=0077
+User=root
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=390

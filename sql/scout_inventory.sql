@@ -240,12 +240,14 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
 $$;
 
 CREATE OR REPLACE FUNCTION lab_scout_queue_scan(dev int, a text, why text) RETURNS boolean LANGUAGE plpgsql AS $$
-DECLARE m text; md text;
+DECLARE m text; scanned timestamptz; md text;
 BEGIN
   IF NOT coalesce(lab_scout_in_scope(a), false) THEN RETURN false; END IF;
-  SELECT mac INTO m FROM lab_scout_device WHERE id = dev;
+  SELECT mac, scanned_at INTO m, scanned FROM lab_scout_device WHERE id = dev;
+  IF NOT FOUND THEN RETURN false; END IF;
   IF lab_scout_ignored(a, m) THEN RETURN false; END IF;
-  md := CASE WHEN lab_scout_no_scan(a, m) THEN 'tcp' WHEN why IN ('new', 'changed', 'manual') THEN 'full' ELSE 'os' END;
+  md := CASE WHEN lab_scout_no_scan(a, m) THEN 'tcp'
+             WHEN scanned IS NULL OR why IN ('new', 'changed', 'manual') THEN 'full' ELSE 'os' END;
   INSERT INTO lab_scout_scan (device_id, addr, reason, mode) VALUES (dev, a, why, md) ON CONFLICT DO NOTHING;
   RETURN FOUND;
 END $$;
@@ -464,6 +466,8 @@ BEGIN
       SELECT dv.id, dv.last_addr FROM lab_scout_device dv
        WHERE dv.last_addr IS NOT NULL AND dv.last_seen > now() - interval '2 days'
          AND (dv.scanned_at IS NULL OR dv.scanned_at < now() - make_interval(days => cool))
+         AND lab_scout_in_scope(dv.last_addr) AND NOT lab_scout_ignored(dv.last_addr, dv.mac)
+         AND NOT EXISTS (SELECT 1 FROM lab_scout_scan s WHERE s.device_id = dv.id AND s.state IN ('queued', 'running'))
          AND NOT EXISTS (SELECT 1 FROM lab_scout_scan s WHERE s.device_id = dv.id AND s.state = 'error' AND s.finished_at > now() - interval '7 days')
        ORDER BY dv.scanned_at NULLS FIRST, dv.first_seen DESC LIMIT budget) d;
   END IF;
@@ -624,6 +628,21 @@ BEGIN
     FROM lab_scout_device dv LEFT JOIN (SELECT DISTINCT ON (addr) * FROM lab_scout_known()) k ON k.addr = dv.last_addr), '[]'),
     'queue', (SELECT count(*) FROM lab_scout_scan WHERE state IN ('queued', 'running')));
 END $$;
+
+-- The management worker intersects these observations with its private host enrollment.
+CREATE OR REPLACE FUNCTION lab_scout_reporting_observations() RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'install', NOT lab_maintenance_active() AND lab_setting('scout.reporting_install') = 'true',
+    'update', NOT lab_maintenance_active() AND lab_setting('scout.reporting_update') = 'true',
+    'addresses', coalesce((
+      SELECT jsonb_agg(a.addr ORDER BY a.addr) FROM (
+        SELECT DISTINCT x.addr FROM lab_scout_device_addr x JOIN lab_scout_device d ON d.id = x.device_id
+        WHERE x.last_seen > now() - interval '24 hours' AND lab_scout_in_scope(x.addr)
+          AND NOT lab_scout_ignored(x.addr, d.mac)
+      ) a
+    ), '[]'::jsonb));
+$$;
 
 -- device KPIs for the Agents page (each links to /devices.html#f=<flag>)
 CREATE OR REPLACE FUNCTION lab_scout_device_kpis() RETURNS jsonb LANGUAGE sql STABLE AS $$

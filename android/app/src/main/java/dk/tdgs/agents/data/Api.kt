@@ -97,7 +97,11 @@ class Api(private val prefs: Prefs) {
             else call("/api/lab/action", JSONObject().put("action", "run").put("slug", slug).put("id", id))
         if (result.has("error") && !result.has("run")) throw ApiException(200, result.optString("error"))
         return RunWithStory(RunDetail.parse(result.getJSONObject("run")), result.optJSONObject("story")?.let { Story.parse(it) },
-            result.optBoolean("live"))
+            result.optBoolean("live"), result.optBoolean("can_steer"))
+    }
+
+    suspend fun steerRun(slug: String, id: String, note: String) {
+        act("action" to "steer_run", "slug" to slug, "id" to id, "note" to note)
     }
 
     /** POST /api/lab/action: approvals, ack, dispatch, mute. */

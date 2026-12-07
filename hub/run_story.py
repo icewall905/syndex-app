@@ -213,6 +213,9 @@ def build_story(run, graph=None, *, live=False, now_ms=None, hosts=None):
             step.update(kind="think", actor=actor("model", None, "Language model"))
             if m:
                 step.update(model=m.get("model"), tokens_in=_num(m.get("in")), tokens_out=_num(m.get("out")))
+                for field in ("wait_ms", "generation_ms"):
+                    if field in m:
+                        step[field] = _num(m[field])
                 if isinstance(m.get("text"), str) and m["text"].strip():
                     step["thought"] = m["text"].strip()
                 if isinstance(m.get("calls"), list):

@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,22 +40,30 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +84,7 @@ import dk.tdgs.agents.data.toolLabel
 import dk.tdgs.agents.data.toolOutput
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
@@ -147,8 +159,9 @@ fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier, followLiv
     val agents = ov?.agents ?: emptyList()
     val h = LocalHub.current
     val d = data?.detail
-    Column(modifier) {
-        if (story != null && cur >= 0) Column(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLowest)
+    val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    Column(modifier.imePadding()) {
+        if (story != null && cur >= 0 && !keyboardOpen) Column(Modifier.background(MaterialTheme.colorScheme.surfaceContainerLowest)
             .padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
             TheaterPhases(story, cur)
             if (stage) TheaterStage(story, cur, now, h.series(ov?.agent(slug)?.color ?: "--s1"), height = 180.dp)
@@ -229,6 +242,67 @@ fun RunScreen(vm: AppVm, slug: String, id: String, modifier: Modifier, followLiv
                     Icon(Icons.Outlined.OpenInBrowser, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s)); Text("Open in the web theater")
                 }
             }
+        }
+        key(slug, id) {
+            TheaterSteering(active = data?.let { it.live && it.canSteer } == true && err == null) { note ->
+                vm.api.steerRun(slug, id, note)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TheaterSteering(active: Boolean, submit: suspend (String) -> Unit) {
+    var note by rememberSaveable { mutableStateOf("") }
+    var status by rememberSaveable { mutableStateOf("") }
+    var failed by rememberSaveable { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    if (!active && note.isEmpty() && status.isEmpty() && !sending) return
+
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest)
+        .padding(horizontal = Space.l, vertical = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        OutlinedTextField(
+            value = note,
+            onValueChange = { if (it.length <= 1000) { note = it; status = ""; failed = false } },
+            modifier = Modifier.fillMaxWidth(),
+            readOnly = !active || sending,
+            label = { Text("Steering note") },
+            placeholder = { Text("Guide this investigation…") },
+            maxLines = 3,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            Text(
+                if (sending) "Sending…" else status,
+                Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FilledTonalButton(
+                enabled = active && !sending && note.isNotBlank(),
+                onClick = {
+                    if (sending) return@FilledTonalButton
+                    sending = true
+                    failed = false
+                    val draft = note.trim()
+                    scope.launch {
+                        try {
+                            submit(draft)
+                            note = ""
+                            status = "Queued for the next model turn, if the run has one."
+                            focus.clearFocus()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failed = true
+                            status = e.message ?: "Could not send the note."
+                        } finally {
+                            sending = false
+                        }
+                    }
+                },
+            ) { Text("Send note") }
         }
     }
 }

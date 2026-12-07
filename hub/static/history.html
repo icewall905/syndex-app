@@ -1,18 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-workspace-loading>
 <head>
 <meta charset="utf-8">
 <meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>History · Syndex</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='%23101113'/><circle cx='12' cy='12' r='3' fill='%234cc38a'/></svg>">
+<link rel="expect" href="#hub-header" blocking="render">
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
 <body>
-<main>
-  <div class="card">
-    <h2>History</h2><p class="sub">Every run of every agent, newest first. Click a row for the request, each tool call and the answer; ▶ replays it on the workflow graph.</p>
+<main data-content-loading>
+  <header class="cm-bar"><h1>Agent run history</h1></header>
+  <p class="load-placeholder" role="status">Loading run history…</p>
+  <div class="card after-load" id="filters">
     <div class="hfilters">
       <div class="row"><span class="lbl">Agent</span><div class="chips" id="fAgent"></div></div>
       <div class="row"><span class="lbl">Period</span><div class="chips" id="fPeriod"></div></div>
@@ -20,11 +22,14 @@
       <div class="row"><span class="lbl">Search</span><input class="search" id="q" placeholder="host, monitor, command, error…" style="flex:1;min-width:200px"></div>
     </div>
   </div>
-  <section class="kpis" id="kpis"></section>
-  <div class="card"><h2>Runs per day</h2><p class="sub" id="chartsub">By agent, for the current filter</p><div class="chart"><canvas id="cDaily"></canvas></div><div class="legend" id="lDaily"></div></div>
-  <div class="card">
+  <section class="kpis after-load" id="kpis"></section>
+  <div class="card after-load" id="daily-runs"><h2>Runs per day</h2><p class="sub" id="chartsub">By agent, for the current filter</p><div class="chart"><canvas id="cDaily"></canvas><p class="chart-unavailable" hidden>Chart unavailable.</p></div><div class="legend" id="lDaily"></div></div>
+  <div class="card after-load">
     <h2 id="list">Runs</h2>
-    <div class="hsum" id="hsum"></div>
+    <div class="history-summary">
+      <p class="history-status" id="history-status" role="status"></p>
+      <div class="hsum" id="hsum"></div>
+    </div>
     <div class="tablewrap"><table><thead><tr><th>When</th><th>Agent</th><th>What happened</th><th class="num hide-sm">Tools</th><th class="num hide-sm">Tokens</th><th class="num">Time</th><th>Status</th></tr></thead><tbody id="runs"></tbody></table></div>
     <div class="btnrow" id="more" style="justify-content:center;margin-top:10px"></div>
   </div>
@@ -33,6 +38,7 @@
 <script src="/replay.js"></script>
 <script>
 shell('history');
+prepareCharts();
 const F = { agent: '', period: '7d', f: 'all', q: '', limit: 200 };
 const PERIODS = [['24h', 'Last 24 h'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time']];
 const SHOWS = [['all', 'All runs'], ['llm', 'Agent did work'], ['tools', 'Used tools'], ['ssh', 'Ran commands'], ['failed', 'Failed'], ['open', 'Failed, not acknowledged'], ['fallback', 'Fallback model'], ['guard', 'Guard denials'], ['budget', 'Tool budget exhausted'], ['verification', 'Failed verification'], ['verified', 'Verified fix'], ['approval', 'Awaiting approval'], ['incomplete', 'Incomplete evidence'], ['partial', 'Partial reports']];
@@ -49,12 +55,30 @@ function writeHash() {
 }
 async function load() {
   const my = ++seq;
-  $('#runs').innerHTML = '<tr><td colspan="7" class="empty">Loading…</td></tr>';
+  const status = $('#history-status'), results = $('#runs');
+  status.textContent = 'Updating runs…';
+  results.setAttribute('aria-busy', 'true');
+  $('#runs').inert = $('#more').inert = true;
   try {
-    const d = await act({ action: 'history', slug: F.agent, period: F.period, f: F.f, q: F.q, limit: F.limit });
+    const [d] = await Promise.all([
+      act({ action: 'history', slug: F.agent, period: F.period, f: F.f, q: F.q, limit: F.limit }),
+      agentsReady,
+    ]);
     if (my !== seq) return;
-    data = d; LAB.last = Date.now(); LAB.failed = false; render();
-  } catch (e) { oops(e, 'History'); if (my === seq) { $('#runs').innerHTML = `<tr><td colspan="7" class="empty">Could not load: ${esc(e.message)}</td></tr>`; } }
+    data = d; LAB.last = Date.now(); LAB.failed = false;
+    await render();
+    if (my === seq) status.textContent = '';
+  } catch (e) {
+    if (my !== seq) return;
+    oops(e, 'History');
+    status.textContent = 'Could not load runs: ' + e.message;
+  } finally {
+    if (my === seq) {
+      finishPageLoading();
+      results.removeAttribute('aria-busy');
+      $('#runs').inert = $('#more').inert = false;
+    }
+  }
 }
 function chips(el, items, cur, key, counts) {
   $(el).innerHTML = items.map(([k, l, c]) => `<button class="chip" data-k="${k}" aria-pressed="${cur === k}" ${c ? `style="--c:var(${c})"` : ''}>${c ? '<span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--c);margin-right:5px"></span>' : ''}${esc(l)}${counts && counts[k] != null ? `<span class="n">${num(counts[k])}</span>` : ''}</button>`).join('');
@@ -86,7 +110,7 @@ function render() {
   ].map(([l, v, n, k, al]) => `<a class="kpi ${al ? 'alert' : ''}" ${k ? `href="#" data-f="${k}"` : ''}><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
   $('#kpis').querySelectorAll('[data-f]').forEach(a => a.onclick = e => { e.preventDefault(); F.f = a.dataset.f; writeHash(); load(); });
   const slugs = LAB.agents.map(a => a.slug).filter(s => d.daily.some(x => x.agents[s]));
-  bars('cDaily', d.daily.map(x => dayLabel(x.day)), slugs.map(s => ({ label: agentBy(s).name, data: d.daily.map(x => x.agents[s] || 0), backgroundColor: css(agentBy(s).color) })), { stacked: true });
+  const drawn = bars('cDaily', d.daily.map(x => dayLabel(x.day)), slugs.map(s => ({ label: agentBy(s).name, data: d.daily.map(x => x.agents[s] || 0), backgroundColor: css(agentBy(s).color) })), { stacked: true });
   legend('lDaily', slugs.map(s => [agentBy(s).name, agentBy(s).color]));
   $('#hsum').innerHTML = `<span>Showing <b>${num(d.runs.length)}</b> of <b>${num(d.total)}</b> matching runs</span>` + Object.entries(byAgent).map(([s, n]) => `<span>${badge(s)} <b>${num(n)}</b></span>`).join('');
   $('#runs').innerHTML = d.runs.map(r => `<tr class="click" data-slug="${esc(r.slug)}" data-id="${r.id}">
@@ -108,12 +132,14 @@ function render() {
       data.runs = d.runs.concat(n.runs || []); render();
     } catch (e) { toast(e.message, { err: true }); b.disabled = false; b.textContent = 'Show more'; }
   };
+  return drawn.then(ok => { $('.chart-unavailable').hidden = ok; });
 }
 let qt; $('#q').oninput = () => { clearTimeout(qt); qt = setTimeout(() => { F.q = $('#q').value.trim(); writeHash(); load(); }, 350); };
 LAB.redraw = () => data && render();
 window.addEventListener('hashchange', () => { if (!location.hash) return writeHash(); if (/^#(replay|live|run)/.test(location.hash)) return; readHash(); load(); });
 readHash();
-bootAgents().then(load);
+const agentsReady = bootAgents();
+load();
 </script>
 </body>
 </html>

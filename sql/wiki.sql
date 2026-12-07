@@ -250,6 +250,8 @@ BEGIN
     sl := split_part(s, '@', 1); rv := nullif(split_part(s, '@', 2), '')::int;
     RETURN coalesce((SELECT jsonb_build_object('slug', slug, 'rev', rev, 'title', title, 'body', body, 'tags', to_jsonb(tags), 'by', by, 'at', at, 'note', note)
       FROM lab_wiki_revision WHERE slug = sl AND rev = rv), jsonb_build_object('error', 'No such revision'));
+  ELSIF v = 'wiki_scout_inventory' THEN
+    RETURN lab_wiki_scout_inventory(s);
   ELSIF v = 'wiki_ci' THEN   -- pages that link a CMDB item (CI inspector)
     RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('slug', x.slug, 'title', x.title, 'updated_at', x.updated_at) ORDER BY x.title)
       FROM lab_wiki_link l JOIN lab_wiki_page x ON x.slug = l.from_slug AND x.deleted_at IS NULL WHERE l.target = 'ci:' || s), '[]');
@@ -309,7 +311,12 @@ BEGIN
      WHERE deleted_at IS NULL AND NOT agent_locked AND length(body) > 0
        AND (reviewed_at IS NULL OR updated_at > reviewed_at OR due_at IS NOT NULL
             OR reviewed_at < now() - make_interval(days => coalesce(lab_setting('wiki.review_after_days')::int, 14)))
-     ORDER BY due_at NULLS LAST, reviewed_at NULLS FIRST, updated_at DESC LIMIT n),
+       AND (force OR NOT ('stub' = ANY(tags)) OR NOT EXISTS (
+         SELECT FROM lab_wiki_link l JOIN lab_scout_scan s ON l.target = 'ci:server:' || s.addr
+          WHERE l.from_slug = lab_wiki_page.slug AND s.state IN ('queued', 'running')
+            AND s.queued_at > now() - interval '30 minutes'))
+     ORDER BY ('stub' = ANY(tags) AND reviewed_at IS NULL) DESC, due_at NULLS LAST,
+              reviewed_at NULLS FIRST, updated_at DESC LIMIT n),
   upd AS (UPDATE lab_wiki_page x SET review_status = 'checking', reviewed_at = now() FROM pick WHERE x.slug = pick.slug
     RETURNING x.*, pick.previous_reviewed_at, pick.previous_review_status)
   SELECT jsonb_agg(jsonb_build_object('slug', u.slug, 'title', u.title, 'rev', u.rev, 'tags', to_jsonb(u.tags), 'body', u.body,
@@ -364,6 +371,74 @@ ON CONFLICT (slug) DO NOTHING;
 
 
 -- ---------------------------------------------------------------- CMDB -> wiki
+CREATE OR REPLACE FUNCTION lab_wiki_queue_host_stub(k text, nm text, source text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE sl text; result jsonb;
+BEGIN
+  IF EXISTS (SELECT FROM lab_wiki_link WHERE target = 'ci:' || k) THEN RETURN; END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-wiki-host-stub'), hashtext(k));
+  IF EXISTS (SELECT FROM lab_wiki_link WHERE target = 'ci:' || k) THEN RETURN; END IF;
+  nm := coalesce(nullif(nm, ''), k);
+  sl := lab_wiki_slug(nm);
+  IF coalesce(sl, '') = '' OR EXISTS (SELECT FROM lab_wiki_page WHERE slug = sl) THEN
+    nm := k;
+    sl := lab_wiki_slug(k);
+  END IF;
+  IF EXISTS (SELECT FROM lab_wiki_page WHERE slug = sl) THEN RETURN; END IF;
+  BEGIN
+    result := lab_wiki_save(NULL, nm,
+      format(E'**CMDB:** [[ci:%s]]\n\n## What it is\n\nHost inventory pending review.\n\n## How to reach it\n\nManagement access pending verification.\n\n## Notes\n\nServices and configuration reporting pending review.\n', k),
+      ARRAY['stub'], NULL, 'cmdb', 'Stub for an undocumented CMDB device');
+  EXCEPTION WHEN unique_violation THEN
+    RETURN;  -- another writer took the title; a later run can use the CI slug
+  END;
+  IF result->>'ok' = 'true' THEN
+    UPDATE lab_wiki_page SET due_at = now(), due_reason = lab_left(source || ' ' || k, 300)
+     WHERE slug = sl;
+  END IF;
+END $$;
+
+-- Only actual observations in this run qualify, including LAN aliases of a
+-- canonical WireGuard host. Auto-add and the existing ignore list still apply.
+CREATE OR REPLACE FUNCTION lab_wiki_queue_scout_hosts(obs jsonb) RETURNS void LANGUAGE sql AS $$
+  SELECT lab_wiki_queue_host_stub(h.entity, h.name, 'Scout observed undocumented host') FROM (
+    SELECT DISTINCT ON (coalesce(a.entity, k.entity)) coalesce(a.entity, k.entity) AS entity,
+      coalesce(a.name, k.name) AS name
+    FROM jsonb_to_recordset(obs->'hosts') o(addr text, mac text)
+    LEFT JOIN LATERAL lab_scout_cmdb_alias(o.addr) a ON true
+    LEFT JOIN lab_scout_known() k ON k.addr = o.addr AND a.entity IS NULL
+    WHERE coalesce(a.entity, k.entity) IS NOT NULL AND lab_scout_in_scope(o.addr)
+      AND NOT lab_scout_ignored(o.addr, o.mac)
+    ORDER BY coalesce(a.entity, k.entity), o.addr
+  ) h
+  WHERE NOT EXISTS (SELECT FROM lab_wiki_link WHERE target = 'ci:' || h.entity);
+$$;
+
+CREATE OR REPLACE FUNCTION lab_wiki_scout_inventory(k text) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH addresses AS (
+    SELECT substring(k FROM 8) AS addr WHERE k LIKE 'server:%'
+    UNION
+    SELECT alias FROM lab_cmdb_host_alias WHERE 'server:' || host = k
+  ), current_device AS (
+    SELECT d.id, x.addr, d.hostname, d.vendor, d.os, d.os_accuracy, d.scanned_at, x.last_seen
+      FROM addresses a JOIN lab_scout_device_addr x USING (addr) JOIN lab_scout_device d ON d.id = x.device_id
+     WHERE lab_scout_in_scope(x.addr) AND NOT lab_scout_ignored(x.addr, d.mac)
+       -- An address that changed occupants needs manual identity confirmation.
+       AND NOT EXISTS (SELECT FROM lab_scout_device_addr other
+                        WHERE other.addr = x.addr AND other.device_id <> d.id)
+       AND NOT EXISTS (SELECT FROM lab_scout_cmdb_alias(x.addr) a WHERE a.entity <> k)
+     ORDER BY d.scanned_at DESC NULLS LAST, x.last_seen DESC, x.addr
+     LIMIT 1
+  )
+  SELECT jsonb_build_object('suggest_reporting_setup', lab_setting('scout.reporting_setup') = 'true',
+    'inventory', (SELECT to_jsonb(d) - 'id' || jsonb_build_object('services', coalesce((
+        SELECT jsonb_agg(to_jsonb(s) ORDER BY s.proto, s.port) FROM (
+          SELECT v.proto, v.port, v.service, v.product, v.version, v.last_seen
+            FROM lab_scout_service v WHERE v.device_id = d.id AND v.gone_at IS NULL
+            ORDER BY v.proto, v.port LIMIT 16
+        ) s), '[]'::jsonb)) FROM current_device d))
+$$;
+
 -- A CMDB change (Scout, discovery refresh, Overseer, UI edits) queues the pages that link the item for the wiki agent;
 -- a server or guest seen for the first time gets a stub page the agent fills from the CMDB. Daily sweeps and health
 -- flips are not changes. At most one re-check per page per day.
@@ -386,12 +461,7 @@ BEGIN
      AND NOT EXISTS (SELECT 1 FROM lab_cmdb_history h WHERE h.entity = NEW.entity AND h.id <> NEW.id)
      AND NOT EXISTS (SELECT 1 FROM lab_wiki_link l WHERE l.target = 'ci:' || NEW.entity) THEN
     nm := coalesce(nullif(lab_cmdb_node(NEW.entity)->>'name', ''), NEW.entity);
-    PERFORM lab_wiki_save(NULL, nm,
-      format(E'**CMDB:** [[ci:%s|%s]]\n\n> Stub: the CMDB found this device on %s (%s). The wiki agent fills it in from the CMDB; add what only you know.\n\n## What it is\n\n## How to reach it\n\n## Notes\n',
-             NEW.entity, nm, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), coalesce(nullif(NEW.actor, ''), 'discovery')),
-      ARRAY['stub'], NULL, 'cmdb', 'Stub for a new CMDB device');
-    UPDATE lab_wiki_page SET due_at = now(), due_reason = 'new device ' || NEW.entity
-     WHERE slug = lab_wiki_slug(nm) AND 'stub' = ANY (tags) AND rev = 1;
+    PERFORM lab_wiki_queue_host_stub(NEW.entity, nm, 'New CMDB device');
   END IF;
   RETURN NULL;
 EXCEPTION WHEN OTHERS THEN

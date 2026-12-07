@@ -6,8 +6,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wazuh · Syndex</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z' fill='%233b82f6'/></svg>">
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <style>
 .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 999px; padding: 4px 12px 4px 4px; font: 600 12px inherit; }
 .switch i { width: 30px; height: 18px; border-radius: 999px; background: var(--surface-3); position: relative; transition: background .2s; }
@@ -102,13 +102,15 @@ function render() {
   $('#fpl').querySelectorAll('[data-ev]').forEach(el => el.onclick = () => { const [r, ag] = el.dataset.ev.split('|'); showEvents({ hours: 168, rule_id: r, agent: ag, disposition: 'false_positive' }); });
 
   const ds = Object.keys(DISP).filter(x => d.daily.some(y => y[x]));
-  bars('cDaily', d.daily.map(x => dayLabel(x.day)), ds.map(x => ({ label: DISP[x][0], data: d.daily.map(y => y[x] || 0), backgroundColor: css(DISP[x][1]) })), { stacked: true });
+  bars('cDaily', d.daily.map(x => dayLabel(x.day)), ds.map(x => ({ label: DISP[x][0], data: d.daily.map(y => y[x] || 0), backgroundColor: css(DISP[x][1]) })), {
+    stacked: true,
+    onClick: (e, els) => { if (els.length) showEvents({ hours: 24 * 15, day: d.daily[els[0].index].day }); },
+  });
   legend('lDaily', ds.map(x => DISP[x]));
-  LAB.charts.cDaily.options.onClick = (e, els) => { if (els.length) { const day = d.daily[els[0].index].day; showEvents({ hours: 24 * 15, day }); } };
   const st = Object.entries(d.status).sort((x, y) => y[1] - x[1]);
-  donut('cStatus', st.map(s => (STATUS[s[0]] || [s[0]])[0]), st.map(s => s[1]), st.map(s => css((STATUS[s[0]] || [0, '--neutral'])[1])));
+  donut('cStatus', st.map(s => (STATUS[s[0]] || [s[0]])[0]), st.map(s => s[1]), st.map(s => css((STATUS[s[0]] || [0, '--neutral'])[1])),
+    (e, els) => { if (els.length) go('f:' + st[els[0].index][0]); });
   legend('lStatus', st.map(s => [(STATUS[s[0]] || [s[0]])[0], (STATUS[s[0]] || [0, '--neutral'])[1], s[1]]));
-  LAB.charts.cStatus.options.onClick = (e, els) => { if (els.length) go('f:' + st[els[0].index][0]); };
   $('#hostl').innerHTML = d.top_agents.map(x => `<div class="item" data-host="${esc(x.agent)}"><span></span><div class="ttl">${esc(x.agent)}</div><div class="when">${num(x.n)}</div></div>`).join('') || '<div class="empty">No alerts.</div>';
   $('#hostl').querySelectorAll('[data-host]').forEach(el => el.onclick = () => showEvents({ hours: 24, agent: el.dataset.host }));
   $('#rulel').innerHTML = d.top_rules.map(x => `<div class="item" data-rule="${esc(x.rule_id)}"><span class="tag">${esc(x.rule_id)}</span><div class="ttl" style="font-weight:500">${esc(short(x.description, 60))}</div><div class="when">${num(x.n)}</div></div>`).join('');

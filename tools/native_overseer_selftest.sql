@@ -1,7 +1,7 @@
 BEGIN;
 DO $$
 DECLARE token text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
-        run jsonb; result jsonb; approval int; exec text; cid int; rid bigint;
+        run jsonb; result jsonb; approval int; exec text; previous_exec text; cid int; rid bigint;
 BEGIN
   INSERT INTO lab_native_schedule(slug) VALUES ('overseer');
   PERFORM lab_action(token, '{"action":"native_overseer_enqueue","event":{"source":"browser","title":"Native Overseer fixture"}}');
@@ -14,6 +14,19 @@ BEGIN
   cid := (run #>> '{event,id}')::int;
   IF run->>'claimed' IS DISTINCT FROM 'true' OR run #>> '{event,source}' IS DISTINCT FROM 'browser' THEN
     RAISE EXCEPTION 'Native worker did not claim the browser error: %', run;
+  END IF;
+  PERFORM lab_action(token, jsonb_build_object('action','native_model_start','slug','overseer','id',exec));
+  previous_exec := exec;
+  UPDATE lab_native_schedule SET lease_until = clock_timestamp() - interval '1 second' WHERE slug = 'overseer';
+  run := lab_action(token, '{"action":"native_claim","slug":"overseer"}');
+  exec := run->>'id';
+  IF run->>'claimed' IS DISTINCT FROM 'true' OR (run #>> '{event,id}')::int IS DISTINCT FROM cid
+     OR exec IS NOT DISTINCT FROM previous_exec
+     OR NOT EXISTS (SELECT FROM lab_activity WHERE slug = 'overseer' AND exec_id = previous_exec::bigint
+        AND status = 'canceled' AND native_trace->>'end' LIKE '%automatic retry%')
+     OR lab_action(token, jsonb_build_object('action','native_finish','slug','overseer','id',previous_exec))->>'ok'
+        IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'An interrupted case must retry once with a new run ID: %', run;
   END IF;
   PERFORM lab_action(token, jsonb_build_object('action','native_model_start','slug','overseer','id',exec));
   result := lab_action(token, '{"action":"native_finish","slug":"overseer","report":{"summary":"Synthetic check","fix_status":"not_needed"}}'
@@ -34,6 +47,15 @@ BEGIN
   IF run #>> '{event,source}' IS DISTINCT FROM 'cmdb'
      OR run #>> '{options,0,operation,decision}' IS DISTINCT FROM 'approve' THEN
     RAISE EXCEPTION 'Native CMDB patrol failed to supply review options';
+  END IF;
+  previous_exec := exec;
+  UPDATE lab_native_schedule SET lease_until = clock_timestamp() - interval '1 second' WHERE slug = 'overseer';
+  run := lab_action(token, '{"action":"native_claim","slug":"overseer"}');
+  exec := run->>'id';
+  IF run #>> '{event,source}' IS DISTINCT FROM 'cmdb' OR (run #>> '{event,id}')::int IS DISTINCT FROM cid
+     OR exec IS NOT DISTINCT FROM previous_exec
+     OR run #>> '{options,0,operation,decision}' IS DISTINCT FROM 'approve' THEN
+    RAISE EXCEPTION 'An interrupted patrol must retry the same case with review options: %', run;
   END IF;
   PERFORM lab_action(token, jsonb_build_object('action','native_model_start','slug','overseer','id',exec));
   result := lab_action(token, '{"action":"native_finish","slug":"overseer","report":{"summary":"Fixture relation confirmed","fix_status":"needs_human"},
@@ -91,6 +113,24 @@ BEGIN
      OR lab_action(token, jsonb_build_object('action','native_finish','slug','overseer','id',exec))->>'ok'
         IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'Cancellation must close the case and replay, and reject a late result';
+  END IF;
+
+  PERFORM lab_action(token, '{"action":"native_overseer_enqueue","event":{"source":"browser","title":"Repeated interruption fixture"}}');
+  UPDATE lab_native_schedule SET next_at = clock_timestamp() WHERE slug = 'overseer';
+  run := lab_action(token, '{"action":"native_claim","slug":"overseer"}');
+  cid := (run #>> '{event,id}')::int;
+  UPDATE lab_native_schedule SET lease_until = clock_timestamp() - interval '1 second' WHERE slug = 'overseer';
+  run := lab_action(token, '{"action":"native_claim","slug":"overseer"}');
+  exec := run->>'id';
+  IF run->>'claimed' IS DISTINCT FROM 'true' OR (run #>> '{event,id}')::int IS DISTINCT FROM cid THEN
+    RAISE EXCEPTION 'Expected the retry to claim the interrupted case: %', run;
+  END IF;
+  UPDATE lab_native_schedule SET lease_until = clock_timestamp() - interval '1 second' WHERE slug = 'overseer';
+  PERFORM lab_action(token, '{"action":"native_claim","slug":"overseer"}');
+  IF NOT EXISTS (SELECT FROM lab_overseer WHERE id = cid AND status = 'failed')
+     OR NOT EXISTS (SELECT FROM lab_activity WHERE slug = 'overseer' AND exec_id = exec::bigint
+        AND status = 'crashed' AND error = 'Worker lease expired') THEN
+    RAISE EXCEPTION 'An exhausted retry must surface as a crash';
   END IF;
 END $$;
 ROLLBACK;

@@ -403,6 +403,59 @@ with patch.object(server, "_llm_flight", {"assistant": 1}), patch.object(server,
         assert not server.llm_acquire(config, "overseer", deadline=2)
     wait.assert_called_once_with(2)
 
+# A waiting Assistant request gets the next shared endpoint slot ahead of queued background work.
+model = {"base_url": "https://example.net/v1", "max_concurrent": 1}
+config = {"roles": {}, "models": [model]}
+waiting = {slug: server.threading.Event() for slug in ("dispatcher", "assistant")}
+original_wait = server._llm_cv.wait
+
+
+def track_wait(seconds):
+    waiting[server.threading.current_thread().name].set()
+    return original_wait(seconds)
+
+
+with patch.object(server, "load_llm", return_value=config), patch.object(server._llm_cv, "wait", side_effect=track_wait):
+    acquired = []
+
+    def claim(slug):
+        if server.llm_ep_acquire(config, model, 5, slug):
+            acquired.append(slug)
+            server.llm_ep_release(model)
+
+    assert server.llm_ep_acquire(config, model, 0, "status")
+    workers = []
+    try:
+        for slug in waiting:
+            worker = server.threading.Thread(target=claim, args=(slug,), name=slug)
+            workers.append(worker)
+            worker.start()
+            assert waiting[slug].wait(2)
+    finally:
+        server.llm_ep_release(model)
+        for worker in workers:
+            worker.join(timeout=6)
+    assert acquired == ["assistant", "dispatcher"]
+    assert not server._llm_ep_waiters
+
+# While an Assistant turn runs a tool, Status falls back even if there is no model request in flight.
+status_admissions = []
+
+
+def tool_in_progress(_job, _messages, _text):
+    status_admissions.append((server.llm_acquire(config, "status"),
+                              server.llm_ep_acquire(config, model, 0, "status")))
+    raise OSError("test turn failed")
+
+
+with patch.object(server, "chat_load", return_value={"messages": []}), patch.object(
+    server, "assist_native_reply", side_effect=tool_in_progress
+), patch.object(server, "report_error"):
+    server._assist_run({"kind": "native", "id": "test"}, "test", "Question")
+assert status_admissions == [(False, False)]
+assert server.llm_acquire(config, "status")
+server.llm_release("status")
+
 # Native model retries share one time budget and only retry transient errors.
 from urllib.error import HTTPError
 
@@ -628,3 +681,54 @@ with patch.object(server, "llm_ep_acquire", return_value=True), \
     gateway.send_header.assert_any_call("X-Syndex-Model-Fallback", "1")
     assert any(call.args[0] == "X-Syndex-Model-Wait-Ms" for call in gateway.send_header.call_args_list)
 print("Dispatcher gateway falls back from an unsupported report schema and reports fallback and wait timing.")
+
+# Settings uses genuine OpenSSH keys. The SSH shim above checks the normal gate protocol without networking.
+import subprocess
+from email.message import Message
+
+with tempfile.TemporaryDirectory() as directory:
+    directory = Path(directory)
+    key_path = directory / "fixture_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path], check=True)
+    private_key = key_path.read_text()
+    host_key = key_path.with_suffix(".pub").read_text()
+    settings_file = directory / "ssh-settings.json"
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    handler = Mock(headers=headers, send_json=lambda code, response: (code, json.loads(response)))
+
+    def settings(body=None, user="owner", role="admin"):
+        raw = json.dumps(body).encode() if body is not None else None
+        return server.Handler.ssh_settings(handler, user, role, raw)
+
+    with patch.object(server, "SSH_SETTINGS_FILE", str(settings_file)), patch.object(server, "audit") as audit:
+        status, original = settings()
+        assert status == 200 and original["mode"] == "deployment"
+        body = {"mode": "settings", "revision": original["revision"], "host": "gate.example.net",
+                "user": "agent", "port": 2222, "host_key": host_key, "private_key": private_key}
+        assert settings(body, user="token:fixture")[0] == 403
+        assert settings(user="viewer", role="viewer")[0] == 403
+        assert settings(body | {"host": "-invalid"})[0] == 400
+        assert settings(body | {"host_key": "ssh-ed25519 invalid"})[0] == 400
+        assert settings(body | {"private_key": "invalid"})[0] == 400
+        assert not settings_file.exists()
+
+        status, saved = settings(body)
+        assert status == 200 and saved["has_private_key"]
+        assert "private_key" not in saved and settings() == (200, saved)
+        assert private_key not in str(audit.call_args)
+        assert stat.S_IMODE(settings_file.stat().st_mode) == 0o600
+        assert settings(body)[0] == 409
+        assert settings(body | {"revision": saved["revision"], "private_key": "", "port": 22})[0] == 400
+        status, kept = settings(body | {"revision": saved["revision"], "private_key": ""})
+        assert status == 200 and kept["has_private_key"]
+        assert server.load_ssh_settings()["private_key"] == private_key
+
+        process = server.ssh_gate_process({"host": "192.0.2.5", "command": "uptime", "allow": []}, timeout=5)
+        assert process.returncode == 0 and json.loads(process.stdout)["code"] == 0
+        assert settings({"mode": "disabled", "revision": kept["revision"]})[0] == 200
+        assert not server.ssh_gate_target()
+        assert private_key not in settings_file.read_text()
+        assert settings({"mode": "deployment", "revision": settings()[1]["revision"]})[0] == 200
+        assert server.ssh_gate_target() == server.SSH_GATE
+print("SSH settings preserve the deployment fallback, validate keys and gate connections, and keep credentials private.")

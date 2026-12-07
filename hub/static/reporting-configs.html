@@ -5,6 +5,7 @@
 <meta name="darkreader-lock">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reporting Client · Syndex</title>
+<script src="/theme-start.js"></script>
 <link rel="stylesheet" href="/common.css">
 <link rel="stylesheet" href="/settings.css">
 <link rel="stylesheet" href="/reporting-configs.css">
@@ -18,8 +19,34 @@
     <a href="/statistics.html">Statistics</a>
   </nav>
   <header class="sethead">
-    <div><h1>Reporting Client</h1><p class="sub">Choose which config files to include in a health check’s investigation.</p></div>
+    <div><h1>Reporting Client</h1><p class="sub">Install a client and choose which config files to include in a health check’s investigation.</p></div>
   </header>
+  <section class="card reporting-card" aria-labelledby="reporting-install">
+    <h2 id="reporting-install">Install on a device</h2>
+    <p>The client needs a Linux system with systemd, Python 3.9 or later, and administrator access.</p>
+    <div id="reporting-quick-install" hidden>
+      <p>Generate a command for one device and run it as root. The command expires in 15 minutes. It enrolls the device, starts reporting and enables daily update checks.</p>
+      <button class="btn primary" type="button" id="reporting-generate-install">Generate install command</button>
+      <pre id="reporting-command-block" hidden><code id="reporting-install-command"></code></pre>
+      <p id="reporting-install-status" role="status"></p>
+    </div>
+    <details>
+      <summary>Install with an enrollment file or release archive</summary>
+      <ol class="reporting-install">
+      <li>On the Syndex deployment machine, use a unique client ID to create an enrollment file. The command uses the hub’s configured HTTPS address.
+        <pre><code>umask 077
+tools/deploy.sh metrics-enroll my-device &gt; my-device.metrics.json</code></pre>
+      </li>
+      <li>Copy the enrollment file securely to the device.
+        <p>Download the Reporting Client archive and checksum from <a href="https://github.com/icewall905/syndex-app/releases">Syndex releases</a>. Choose the release that matches your hub, verify the checksum with <code>sha256sum -c</code>, and extract the archive. Copy the enrollment file into the extracted folder, then install.</p>
+          <pre><code>sudo tools/install_resource_probe.sh --config "$PWD/my-device.metrics.json"
+systemctl is-active syndex-resource-probe.timer</code></pre>
+      </li>
+      <li>Link the device’s CMDB server key to <code>my-device</code> in the deployment’s <code>[metrics.agents]</code> configuration. Check for fresh samples in <a href="/metrics.html">Metrics</a>, then remove the temporary enrollment file from both machines.</li>
+      </ol>
+    </details>
+    <p>Configuration reporting is optional. Approve the files the client may read before selecting them below. See the <a href="https://github.com/icewall905/syndex-app/blob/main/docs/OPERATIONS.md#send-resource-metrics-to-syndex">installation guide</a> for single-host deployments and troubleshooting.</p>
+  </section>
   <div class="card reporting-card">
     <form id="reporting-asset">
       <label>CMDB item<input name="entity" list="reporting-assets" placeholder="server:192.0.2.10" required autocomplete="off"></label>

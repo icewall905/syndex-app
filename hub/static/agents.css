@@ -58,11 +58,11 @@ a.nowitem { color: inherit; text-decoration: none; }
 .srun { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 10px 0 12px; color: var(--ink-2); }
 
 /* Coming up: ~10 items, so a wrapping grid (the overview's one-row strip squeezed them unreadable) */
-main.agentsmap .now { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 1px; padding: 0;
-  overflow: hidden; background: var(--grid); }
+main.agentsmap .now { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 1px; padding: 0;
+  overflow: hidden; background: var(--surface-2); }
+@media (min-width: 1700px) {
+  .amap:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+}
 main.agentsmap .nowitem { min-width: 0; border: 0; border-radius: 0; background: var(--surface); padding: 12px 14px; align-content: start; }
 main.agentsmap .nowitem .ab { justify-self: start; white-space: nowrap; }
 main.agentsmap .nowitem .l { line-height: 1.4; }
-.agents-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.agents-top h1 { margin: 0; font-size: 22px; }
-.agents-top .acts { display: flex; gap: 8px; }

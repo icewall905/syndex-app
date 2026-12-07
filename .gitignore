@@ -1,6 +1,6 @@
 .secrets/
 hub/.env
-/hub/data/ntfy.json*
+/hub/data/
 __pycache__/
 *.pyc
 *.log

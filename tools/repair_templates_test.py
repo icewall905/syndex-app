@@ -2,9 +2,11 @@
 """Check the native templates against the legacy JS and optionally emit SQL assertions."""
 from ipaddress import ip_network
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'hub'))
@@ -67,7 +69,70 @@ button.onclick().then(() => {
 """
 
 
+def compose_preview():
+    template = 'compose_recover:example:engine:proxy'
+    return build_repair_preview(dict(host=HOST, template=template), tuple(map(str, NETWORKS)), {PROTECTED})
+
+
+def check_compose_recovery():
+    preview = compose_preview()
+    assert preview
+    subprocess.run(['sh', '-n'], input=preview['command'], text=True, check=True)
+    with tempfile.TemporaryDirectory() as directory:
+        mock = Path(directory)
+        docker = mock / 'sudo'
+        docker.write_text(f"""#!{sys.executable}
+import json
+import sys
+from pathlib import Path
+assert sys.argv[1:3] == ['-n', 'docker']
+args = sys.argv[3:]
+db = Path('containers.json')
+state = json.loads(db.read_text())
+if args[0] == 'ps':
+    assert 'label=com.docker.compose.project=example' in args
+    assert 'label=com.docker.compose.oneoff=False' in args
+    service = next(a.rsplit('=', 1)[1] for a in args if a.startswith('label=com.docker.compose.service='))
+    print(*[name for name, row in state.items() if row[0] == service], sep='\\n')
+elif args[0] == 'inspect':
+    print(state[args[-1]][1])
+elif args[0] == 'start':
+    state[args[-1]][1] = 'running/0/false'
+    db.write_text(json.dumps(state))
+    with Path('started').open('a') as log:
+        print(args[-1], file=log)
+else:
+    raise AssertionError(args)
+""")
+        docker.chmod(0o700)
+        (mock / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+        (mock / 'sleep').chmod(0o700)
+        env = os.environ | {'PATH': f'{mock}:{os.environ["PATH"]}'}
+        cases = [
+            ({'model-a': ['engine', 'exited/1/false'], 'logger': ['proxy', 'exited/2/false']}, ['model-a', 'logger']),
+            ({'model-b': ['engine', 'running/0/false'], 'logger': ['proxy', 'exited/137/true']}, ['logger']),
+            ({'model-c': ['engine', 'exited/2/false'], 'logger': ['proxy', 'running/0/false']}, ['model-c']),
+            ({'model-a': ['engine', 'exited/0/false'], 'logger': ['proxy', 'exited/2/false']}, []),
+            ({'model-a': ['engine', 'exited/137/false'], 'logger': ['proxy', 'running/0/false']}, []),
+            ({'model-a': ['engine', 'exited/1/false'], 'model-b': ['engine', 'running/0/false'],
+              'logger': ['proxy', 'running/0/false']}, []),
+            ({'logger': ['proxy', 'exited/1/false']}, []),
+            ({'model-b': ['engine', 'running/0/false'], 'logger': ['proxy', 'running/0/false']}, []),
+        ]
+        for containers, expected in cases:
+            log = mock / 'started'
+            log.unlink(missing_ok=True)
+            (mock / 'containers.json').write_text(json.dumps(containers))
+            result = subprocess.run(['sh'], input=preview['command'], capture_output=True, text=True, cwd=mock, env=env)
+            assert (log.read_text().splitlines() if log.exists() else []) == expected, (containers, result)
+            assert (result.returncode, result.stdout.strip()) == ((0, 'PLAN_OK') if expected else (1, 'PLAN_STALE')), result
+    for template in ('compose_recover:example:proxy:proxy', 'compose_recover:example:ssh:proxy',
+                     'compose_recover:example:engine:proxy;id'):
+        assert template_plan(template, host=HOST, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+
+
 def check():
+    check_compose_recovery()
     subprocess.run(['node', '-e', WEB_APPROVAL], cwd=ROOT, check=True)
     rows = [dict(template=template, host=host, restart_id=target_id, service='Example workload',
                  issue=' Example\tworkload\nfailed. ' if i < len(CASES) - 1 else 'a' * 699 + '🪴')
@@ -321,6 +386,9 @@ if __name__ == '__main__':
     checked = check()
     if sys.argv[1:] == ['--sql']:
         print(sql(checked), end='')
+        print("SET fixture.recurring_start = $plan$" + json.dumps(checked[0]) + "$plan$;")
+        print("SET fixture.recurring_compose = $plan$" + json.dumps(compose_preview()) + "$plan$;")
+        print((ROOT / "tools/recurring_repair_selftest.sql").read_text(), end='')
     else:
         print(f'{len(CASES)} JavaScript parity cases passed; {len(checked)} standard plans passed sh -n. '
-              'The web approval card uses the dry-run label and approval action.')
+              'Compose recovery cases and the web approval card passed.')

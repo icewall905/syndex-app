@@ -8,6 +8,36 @@ const suggest = $('#reporting-suggest'), refresh = $('#reporting-reload'), files
 const query = new URLSearchParams(location.search);
 let entity, configuration, request = 0;
 
+siteReady.then(async ({hub_url}) => {
+  const command = $('#reporting-install-command');
+  if (!command || !/^https:\/\/[a-z\d.-]+(?::\d+)?$/i.test(hub_url || '')) return;
+  const [response, me] = await Promise.all([fetch('/reporting-client/manifest.json'), api('/api/me')]);
+  if (!response.ok || me.role !== 'admin') return;
+  const {sha256} = await response.json();
+  if (!/^[a-f0-9]{64}$/.test(sha256)) return;
+  const button = $('#reporting-generate-install'), message = $('#reporting-install-status');
+  button.onclick = async () => {
+    button.disabled = true;
+    $('#reporting-command-block').hidden = true;
+    command.textContent = '';
+    message.textContent = '';
+    try {
+      const grant = await api('/api/reporting/enrollment/grant', {});
+      if (grant.origin !== hub_url || !/^device-[a-f0-9]{24}\.\d{10}\.[a-f0-9]{64}$/.test(grant.code)) {
+        throw new Error('The hub returned an invalid enrollment code.');
+      }
+      command.textContent = `curl -fsS ${hub_url}/syndexagent.sh | sh -s -- --enrollment-code ${grant.code}`;
+      $('#reporting-command-block').hidden = false;
+      message.textContent = `Client ID: ${grant.agent}. Keep this command private until it has been used.`;
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  $('#reporting-quick-install').hidden = false;
+}).catch(() => {});
+
 function renderConfiguration(data) {
   configuration = data;
   $('#reporting-client-name').textContent = data.check.client;

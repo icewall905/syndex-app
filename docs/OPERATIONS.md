@@ -154,10 +154,20 @@ unlocked wiki pages or runbook notes during an active turn. Each turn allows up 
    `sudo -n -H sh`, root@host for `ssh.root_hosts`, base64 wrapper, 170 s timeout) and logs each request to syslog
    (`journalctl -t syndex-ssh-gate`). A gate refusal of a command the hub allowed is reported to Overseer.
 
-Install or refresh: `tools/deploy.sh gate` (key, forced command, `/etc/syndex-ssh-gate.json` from `site.networks`,
-the first `site.domains` entry and `ssh.root_hosts`), then `SYNDEX_SSH_GATE=agent@<jumphost>` in the hub `.env` and
-recreate the hub container. The hub image needs `openssh-client` (`hub/Dockerfile`). Rollback: remove the
-`syndex-hub-gate` line from the agent's `authorized_keys`.
+Install or refresh the gate with `tools/deploy.sh gate`. The tool enrolls the hub key with the forced command and
+builds `/etc/syndex-ssh-gate.json` from `site.networks`, the first `site.domains` entry and `ssh.root_hosts`.
+The hub image needs `openssh-client` (`hub/Dockerfile`).
+
+- In **Settings → Agent SSH**, choose **Configure a jumphost here** and enter its hostname or IP, SSH username
+  and port. Paste the dedicated, passphrase-free private key whose public key is enrolled for the forced command.
+  Copy the server's public host key from a trusted source, such as the jumphost's
+  `/etc/ssh/ssh_host_ed25519_key.pub`. The hub validates the key files on save and verifies the jumphost's identity
+  when it connects. The hub stores the private key in its persistent `data/ssh-settings.json` (mode 600).
+- **Use deployment configuration** reads `SYNDEX_SSH_GATE=agent@<jumphost>` from the hub environment and uses
+  `data/ssh/gate_key` and `data/ssh/known_hosts` from the gate installer. Recreate the hub container if you edit
+  its environment. This is the default for existing deployments.
+- **Disable agent SSH** turns off this connection. Saving either this mode or deployment configuration removes
+  the key saved through Settings. Settings changes apply without restarting the hub.
 
 **Safety judge.** When Settings > Repair approvals > Safety judge is on, a command the parser refused goes to
 `safety_judge` (the native `syndex-judge`): `lab_judge_eligible` (setting, hard rules, protected hosts, never-rules),
@@ -320,6 +330,67 @@ The next scheduled run retries with a fresh sample. Existing local snapshots
 remain available during a hub failure. Prometheus marks a probe stale after
 three minutes, and raw values stop appearing until delivery resumes.
 
+#### Install from your Syndex hub
+
+Set `[site].hub_url` in the private `site/syndex.toml` to the canonical HTTPS origin. It is the default origin
+for `tools/deploy.sh metrics-enroll` and is embedded in the bootstrap. Build an installer release from a tested
+checkout with `python3 tools/publish_reporting_client.py /path/to/staging/reporting-client`. After deploying the
+matching hub server code, copy the generated `.tar.gz` and `syndexagent.sh` into `data/reporting-client/` under
+the hub Compose directory. Publish `manifest.json` last by atomic rename. Keep previously published archives
+available for downloads that started before the manifest switch. The hub exposes only the bootstrap, manifest,
+and SHA-256-named archives from that directory.
+
+In **Settings → Reporting Client**, an administrator can generate a private one-device command that expires in
+15 minutes. Run it as root on Linux or Proxmox VE with systemd and Python 3.9+. The client generates and
+stores its credential locally and registers its hash with the hub. No enrollment file or interactive input is needed.
+
+```bash
+curl -fsS https://syndex.example.net/syndexagent.sh | sh -s -- --enrollment-code GENERATED_CODE
+```
+
+Provision the same 32-byte random `reporting-enrollment.key` into the hub `data/` directory and the receiver
+`/data` volume with mode 0600. The private key signs the short-lived grants. The receiver can also enroll
+devices through `tools/deploy.sh metrics-enroll` for installations using `--config`.
+
+The installer reuses an existing enrollment for the same hub and starts the resource probe timer. Proxmox VE
+and optional collectors are detected by the client on the host. The bootstrap enables
+`syndex-agent-update.timer`, which checks daily using the origin and
+last installed release checksum in the root-owned `/etc/syndex-resource-probe/updates.json`. Updates use HTTPS
+and check the archive SHA-256 before applying it. They preserve the enrollment and any configuration reporting
+policy. Check `systemctl list-timers syndex-agent-update.timer` and
+`journalctl -u syndex-agent-update.service` on the device. Remove a host from Scout's rollout enrollment before
+switching it to the daily updater.
+
+#### Let Scout manage enrolled clients
+
+**Settings → Scout** has separate **Install Reporting Client automatically** and **Update Reporting Client
+automatically** switches. Both default to off. Manual installation is documented under **Settings → Reporting Client**.
+
+Run the Scout rollout worker on a management host with Python 3.11 and SSH access to the intended Linux systems.
+Install `tools/scout_reporting_worker.py` and `tools/siteconf.py` under `/usr/local/lib/agents-cmdb/`, copy
+`tools/systemd/syndex-scout-reporting.{service,timer}` into `/etc/systemd/system/`, and put the site's TOML at
+`/etc/agents-cmdb/syndex.toml`. Create root-only `/etc/syndex-scout-reporting/` and provision these files there.
+
+- `api-token` contains a read-only Syndex API token for the configured HTTPS hub origin.
+- `ssh-key` is the worker's dedicated OpenSSH key. Authorize it for root on each selected management address.
+- `<agent>.metrics.json` is the normal per-host enrollment JSON created by `tools/deploy.sh metrics-enroll`. Use a
+  unique client ID and mode 0600. This file is optional for update-only hosts with an existing enrollment.
+
+Use the private `[metrics.scout_reporting]` table to approve each management IPv4 address, its unique client ID
+and its independently verified Ed25519 host public key. Configure `[metrics.agents]` as usual so the hub can
+display those clients. Scout can begin after the first observation of an enrolled address. Protected hosts,
+appliance root exceptions, and Scout's ignored devices are excluded.
+
+Stage a trusted Syndex release under `/etc/syndex-scout-reporting/releases/<release>` on the management host,
+including `tools/install_resource_probe.sh`, `tools/resource_probe.py`, `hub/syndex_reporting.py`, and
+`tools/systemd/syndex-resource-probe.{service,timer}`. Keep all release directories and files root-owned with no
+group or other write access. Point the worker's `/etc/syndex-scout-reporting/release` symlink at that complete release.
+Enable its timer with `systemctl enable --now syndex-scout-reporting.timer` and turn on the desired switches.
+To publish an update, stage the next complete release and switch the symlink atomically. The worker checks every
+two minutes, processes up to four recently observed targets per run, and records the last applied release per host.
+Check `journalctl -u syndex-scout-reporting.service` and confirm fresh Metrics samples. It preserves current enrollment
+credentials and the host's config reporting policy. Failed managed updates restore the previous client files.
+
 #### Configuration diagnostics
 
 The Reporting Client can send a redacted diagnostic view of selected configuration files. Upgrade the hub, the
@@ -336,12 +407,36 @@ directories used by the services you want to diagnose. For example:
 }
 ```
 
-The client lists candidates in those directories without recursing or following symlinks. In the Index, open the
-service’s **Health** tab and choose **Reporting files** for a check. You can also find the check from **Settings →
-Reporting Client**. The discovery agent suggests files and extra fields to mask using the check and candidate paths.
+The client lists candidates in those directories without recursing or following symlinks. In the Index, admins
+can open **Config files** in the item’s **Overview** or **Health** tab to see selected files and expand their
+latest redacted snapshots. Use **Configuration items → Has synced config files** to find items with readable
+snapshots, or choose **Browse synced configs on this host** from a reporting host's inspector.
+Choose **Manage reporting** to edit the selection for a check, or find the check
+from **Settings → Reporting Client**. The discovery agent suggests files and extra fields to mask using the check
+and candidate paths.
 Review or edit the suggestion, then save. A check must map to a client enrolled in `metrics.agents`.
 
-The client publishes typed fields such as ports, timeouts, retry limits and boolean flags. It drops comments, masks
+For automatic reporting, add `service_roots` and/or `traefik_directories` to the same root-owned policy:
+
+```json
+{
+  "service_roots": ["/srv/example-services"],
+  "traefik_directories": ["/opt/example-proxy/dynamic"]
+}
+```
+
+The client uses running Docker containers' bind mounts under the approved service roots to find files
+for matching service CIs. It uses router names declared in Traefik file-provider YAML or TOML to link a
+file to each matching route CI on that proxy. These files appear under **Config files** without a
+health check or manual selection. Discovery scans one directory level, skips symlinks and sensitive
+paths such as Matrix registrations and ACME state, and admits up to 256 files per client and 12 per
+service or route. TOML router discovery requires Python 3.11 or later on the client. Docker-label routes
+and unsupported YAML forms have no automatic file association.
+Remove a root or directory from the policy to stop automatic reporting from it on the next client run.
+
+The client publishes typed fields such as ports, timeouts, retry limits and boolean flags. For block-style Traefik
+YAML it also shows router names, hostname rules, entry points, service references, TLS flags and backend HTTP(S)
+origins. It drops comments, masks
 unknown or sensitive values as `***`, and excludes credential paths. JSON is parsed structurally. YAML, TOML, INI,
 systemd units and other supported configuration formats use a conservative scalar projection. The view is intended
 for diagnostics and cannot restore a file. Extra masks apply on the client and combine when several checks use the
@@ -489,6 +584,15 @@ Ubuntu package versions against the corresponding distro OSV advisory. An offlin
 report and a scheduled retry. Fresh events from that agent can bring the retry forward. A new
 package version or a forwarded file-integrity event for matching package configuration can also
 trigger a fresh assessment.
+Automatic Debian and Ubuntu package CVEs from the same enrolled Wazuh agent, package and reported version
+can share an investigation. The worker waits 15 seconds to collect incoming alerts and also groups
+matching alerts released after maintenance. A run covers up to 40 findings and reads shared package
+evidence once. Each CVE keeps its own ticket, advisory and verdict. Missing evidence is retried in one
+hour, then daily if it remains unavailable. Findings awaiting a vendor patch without confirmed local
+exposure are checked weekly. Due follow-ups can share a batch and stay out of Needs me while scheduled.
+For archive-signed Ubuntu generic kernel images, the worker uses the exact build source and version
+recorded in the installed package to look up Canonical's advisory.
+Actionable findings, manual investigations and repair requests use the individual finding.
 History shows partial reports and Wazuh completion rate and duration percentiles. Replay shows queue,
 model, tool and finalization timing when recorded. An interrupted worker claim expires after three
 minutes without a heartbeat and gets one retry under a new execution ID.
@@ -650,6 +754,29 @@ Every other rejected row can become a rule too (`kuma_command_rule`, `kuma_comma
 
 Rules apply to any host unless "only on <host>" is ticked. Rows stopped by a limit (command budget, time, hard rule)
 offer nothing to allow.
+
+### Recurring fixes for health incidents
+
+After the native Dispatcher runs a repair and a fresh independent health check passes, an admin can choose
+**Auto-run this fix next time** in the run or Replay Theater. This option covers enrolled container starts,
+unhealthy Docker container restarts and failed systemd unit starts. The rule binds the same health check
+definition to the approved host and template. A Docker restart obtains the current container ID and the gate
+revalidates that the same container is still unhealthy.
+
+On a matching automatic dispatch, the hub attempts the repair before starting the Dispatcher. The Dispatcher
+receives the attempt outcome and fresh health evidence. An incident gets one automatic attempt, with a six-hour
+cooldown per host and template and the shared limit of six automatic commands per hour. Pauses, mutes,
+maintenance, park status, the SSH target policy and **Dangerous commands → Block** still apply. A changed
+health check pauses the old rule. Turn off saved rules in **Agent settings → Repair approvals → Recurring fixes**.
+
+Site operators can also set `ssh.recurring_repairs` in the private configuration. Each entry supplies an exact
+health check ID, its `lab_health_check.hash`, the target host and an enrolled template. For an interchangeable
+model stack, `compose_recover:<project>:<engine-service>:<proxy-service>` finds the existing containers by their
+Compose labels, starts crashed containers in dependency order and leaves clean stops, missing containers and
+multiple matches for investigation. Use an application-level check that exercises the proxy and its upstream.
+Before loading the site rule, pin the target's independently verified SSH host key as described under the native
+repair executor. Install the updated gate and apply `sql/repair_native.sql` and `sql/lab_agent.sql` before updating
+the hub. As for other repairs, the hub and gate must use the same enrolled templates.
 
 ### Safety judge
 
@@ -948,7 +1075,13 @@ Agents page → hub action `scout_run`) skips that check.
    sweep with < 5 answers skips all of this.
 3. AI polish (`scout.polish`): read-only tools (`cmdb_lookup`, `ssh_check`, knowledge). Returns JSON;
    `lab_scout_apply` writes names/descriptions as actor `scout`, never over text a person wrote.
-4. Inbox: open `new`/`missing`/`removal`/`changed` findings are attention items (slug `scout`) → phone notification. Buttons →
+4. Wiki handoff: the nightly run queues a page for observed CMDB hosts that have no linked documentation.
+   LAN aliases use their canonical CMDB host. The next eligible Wiki review prioritizes new stubs and waits up to
+   30 minutes for a queued Scout follow-up scan. Wiki can use the latest Scout identity and service observations
+   alongside existing CMDB discovery. **Settings → Scout → Suggest Reporting Client setup** adds setup recommendations
+   for review, including enrollment and which service-specific configs to consider for redacted sync. The toggle is off by default.
+   Use the host enrollment and **Settings → Reporting Client** to apply approved selections.
+5. Inbox: open `new`/`missing`/`removal`/`changed` findings are attention items (slug `scout`) → phone notification. Buttons →
    `scout_decide` (approve/dismiss). Removal is soft: `lab_cmdb_retired` hides the CI from `lab_cmdb_keys()` and
    retires its relations; the CI inspector has Restore; an answering device is restored.
    Scout reports a MAC pair only once per address, in either direction. **Expected** closes the current finding.
@@ -958,7 +1091,9 @@ Agents page → hub action `scout_run`) skips that check.
 The optional native Scout Watch timer runs every five minutes on the configured jumphost. It reads router ARP,
 Kea leases, and WireGuard activity through the topology worker's SSH path. It posts observations directly to the
 hub's private `/internal/scout-watch` endpoint. The hub checks the jumphost source IP and worker token, then calls
-PostgreSQL directly. Scout's existing inventory rules and one-scan-per-tick policy apply. A failed scan part
+PostgreSQL directly. Scout's existing inventory rules and one-scan-per-tick policy apply. First scans use full
+identification unless the device is on the Gentle list. Nightly rescan slots go to eligible devices without an
+open scan. A failed scan part
 does not age out known ports. The nightly Scout and its Run now action share the hub's native acquisition path.
 
 1. Apply `sql/scout_inventory.sql`, deploy the hub, and stage the units with `tools/deploy.sh scout-watch`.
@@ -1002,9 +1137,9 @@ importer for a `<service>/notes/*.md` docs tree (one page per service, generated
 
 ## Assistant
 
-Admins can open Assistant from the lower-right corner of any dashboard page. Dock it to the side or undock it into
-a floating window. On smaller screens the dock opens from the bottom. Minimize the window to get back to the
-dashboard. The browser tab remembers the window layout, selected conversation, and draft as you navigate.
+Admins can open Assistant from the top bar of any dashboard page. The window opens below the bar by default.
+Dock it to the side on desktop or expand it below the bar on smaller screens. The browser tab remembers the
+window layout, selected conversation, and draft as you navigate.
 
 ## Native agent settings
 

@@ -4,6 +4,7 @@
 -- The lab_overseer table lives in lab_agent.sql: the incident view (incidents.sql) reads it and is applied first.
 ALTER TABLE lab_overseer ADD COLUMN IF NOT EXISTS started_at timestamptz;
 ALTER TABLE lab_overseer ADD COLUMN IF NOT EXISTS native_approval_id int;
+ALTER TABLE lab_overseer ADD COLUMN IF NOT EXISTS native_retry_from bigint;
 ALTER TABLE lab_native_schedule ADD COLUMN IF NOT EXISTS next_patrol_at timestamptz;
 CREATE INDEX IF NOT EXISTS lab_overseer_queue ON lab_overseer (id) WHERE status = 'queued';
 CREATE UNIQUE INDEX IF NOT EXISTS lab_overseer_native_approval ON lab_overseer(native_approval_id)
@@ -162,11 +163,13 @@ BEGIN
     RETURN jsonb_build_object('start', false);
   END IF;
   PERFORM lab_overseer_sweep();
-  IF lab_maintenance_active() OR lab_overseer_error_cap()
+  IF lab_maintenance_active()
      OR EXISTS (SELECT FROM lab_overseer WHERE status = 'running') THEN
     RETURN jsonb_build_object('start', false);
   END IF;
-  SELECT * INTO r FROM lab_overseer WHERE status = 'queued' ORDER BY id LIMIT 1 FOR UPDATE;
+  SELECT * INTO r FROM lab_overseer WHERE status = 'queued'
+    AND (native_retry_from IS NOT NULL OR NOT lab_overseer_error_cap())
+    ORDER BY (native_retry_from IS NOT NULL) DESC, id LIMIT 1 FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('start', false); END IF;
   UPDATE lab_overseer SET status = 'running', exec_id = exec, started_at = now()
   WHERE id = r.id RETURNING * INTO r;
@@ -332,6 +335,7 @@ $$;
 CREATE OR REPLACE FUNCTION lab_overseer_native(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE job lab_native_schedule; t timestamptz; c jsonb; run lab_activity;
         case_id int; opts jsonb; plan jsonb; report jsonb; gate jsonb;
+        recovery_message constant text := 'Worker lease expired. One automatic retry was queued.';
         state text; stamp numeric; schedule jsonb :=
           '[{"node":"CMDB patrol","label":"Every 2 hours","field":"hours","every":2}]';
 BEGIN
@@ -345,9 +349,22 @@ BEGIN
     IF NOT lab_native_due(job, t) THEN RETURN jsonb_build_object('ok', true, 'claimed', false); END IF;
     PERFORM pg_advisory_xact_lock(hashtext('lab-overseer'));
     IF job.run_id IS NOT NULL THEN
-      PERFORM lab_native_expire('overseer', job.run_id, t);
-      UPDATE lab_overseer SET status = 'failed', finished_at = t, report = '{"summary":"Native worker lease expired"}'
-        WHERE exec_id = job.run_id AND status = 'running';
+      -- Finish/review and recovery take the same schedule lock. A retry gets a new
+      -- execution ID, so a late model response from the old worker cannot publish.
+      UPDATE lab_overseer SET status = 'queued', native_retry_from = job.run_id,
+        exec_id = NULL, started_at = NULL
+        WHERE exec_id = job.run_id AND status = 'running' AND native_retry_from IS NULL
+          AND native_approval_id IS NULL AND last_at >= t - interval '6 hours';
+      IF FOUND THEN
+        UPDATE lab_activity SET status = 'canceled', stopped_at = t,
+          path = lab_native_terminal_path(path, 'canceled', t),
+          native_trace = lab_native_terminal_trace(native_trace, 'canceled', recovery_message)
+          WHERE slug = 'overseer' AND exec_id = job.run_id AND status = 'running';
+      ELSE
+        PERFORM lab_native_expire('overseer', job.run_id, t);
+        UPDATE lab_overseer SET status = 'failed', finished_at = t, report = '{"summary":"Native worker lease expired"}'
+          WHERE exec_id = job.run_id AND status = 'running';
+      END IF;
     END IF;
     e := nextval('lab_native_run_seq');
     c := lab_overseer_error_next(e);
@@ -367,7 +384,8 @@ BEGIN
       THEN lab_overseer_options(c #>> '{event,detail,subject}') ELSE '[]'::jsonb END;
     PERFORM lab_native_start('overseer', e, t, job.next_at, interval '3 minutes', c #>> '{event,title}',
       jsonb_build_array(jsonb_build_object('n','Claim case','type','postgres','t',stamp,'s','success')),
-      jsonb_build_object('case', c->'id', 'options', opts), schedule);
+      jsonb_build_object('case', c->'id', 'options', opts)
+        || jsonb_strip_nulls(jsonb_build_object('previous_run_id', c #>> '{event,native_retry_from}')), schedule);
     RETURN c || jsonb_build_object('ok', true, 'claimed', true, 'id', e::text, 'options', opts);
   END IF;
 
