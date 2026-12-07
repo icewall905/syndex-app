@@ -457,10 +457,10 @@ function shell(current, pickCI) {
       <div class="navgrp syn" role="group" aria-label="Syndicate">
         <a href="${current === 'overview' ? '#overview' : '/'}" class="navlbl" data-nav="overview" title="Overview: approvals, Inbox and activity">Syndicate<span class="cnt" id="nav-attention" hidden></span></a>
         <a href="/agents.html" data-nav="agents" title="What every agent does and which workflows it triggers">Agents</a>
+        <button class="iconbtn assistant-launcher" id="assistant-launcher" type="button" aria-label="Assistant" title="Assistant" aria-controls="assistant-window" aria-expanded="false" hidden disabled>
+          ${ICONS.bot}
+        </button>
       </div>
-      <button class="iconbtn assistant-launcher" id="assistant-launcher" type="button" aria-label="Assistant" title="Assistant" aria-controls="assistant-window" aria-expanded="false" hidden disabled>
-        ${ICONS.bot}
-      </button>
       <div class="navgrp idx" role="group" aria-label="Index">
         <a href="/cmdb.html#/" class="navlbl" data-nav="cmdb" title="CMDB: every host, service and how they connect">Index</a>
         <a href="/cmdb.html#/health" data-nav="health" id="nav-health" title="Every CI with a health check">Service health<span class="cnt" id="nav-health-n" hidden></span></a>

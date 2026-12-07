@@ -3,8 +3,18 @@
 `deploy/up.sh` creates a private `deploy/.env` and starts the hub, PostgreSQL, SearXNG, the CMDB worker and metrics
 services. The hub binds to loopback by default at `http://localhost:9457`. Use a TLS reverse proxy for remote access.
 
-1. Copy `site.example` to `site` and configure the site. Check `SYNDEX_SITE` in `deploy/.env` if you created the
-   site directory after the first launch.
+1. On a host with Git, Docker Engine and the Compose plugin, clone the public repo and create your private site directory:
+
+   ```bash
+   git clone https://github.com/icewall905/syndex-app.git
+   cd syndex-app
+   cp -r site.example site
+   ```
+
+   Set your owner, allowed networks and domains in `site/syndex.toml`. Replace the example addresses in any
+   health checks you intend to run. Check `SYNDEX_SITE` in `deploy/.env` if you created the site directory after
+   the first launch. Compose supplies PostgreSQL and SearXNG. Configure a model for AI investigations and
+   enroll a jumphost when you want agents to use SSH.
 2. Run `deploy/up.sh`. Database initialization applies the schema and enables native ownership and schedules
    where unset. An existing site's overrides are preserved.
 3. Sign in with the generated dashboard credentials and set the model backend in Settings → AI models. For optional
@@ -12,8 +22,9 @@ services. The hub binds to loopback by default at `http://localhost:9457`. Use a
 4. Put the worker's probe key and any check credentials under the host's `WORKER_ETC` directory. Configure
    native SSH and optional Matrix and Wazuh feeds using the [split guide](../docs/SETUP.md) and
    [worker and webhook runbooks](../docs/OPERATIONS.md#worker-transport).
-5. Verify `/healthz`, then `/readyz` after the first worker pass. Review worker output with
-   `deploy/up.sh logs worker`.
+5. From the Docker host, run `curl -fsS http://localhost:9457/healthz` and
+   `curl -fsS http://localhost:9457/readyz`. Use your configured port if you changed it. Check the first worker
+   pass with `deploy/up.sh logs worker`, then confirm a check result in **Index → Service health**.
 
 The hub verifies private worker requests using both their lab token and source IP. The default Compose network
 uses `198.51.100.224/27` with the worker at `198.51.100.226`. If that overlaps another Docker network, configure

@@ -119,11 +119,10 @@ nav.tabs a .cnt.warn { background: var(--warning); color: #1a1a1a; }
 .iconbtn:hover { background: var(--surface-2); }
 .assistant-launcher {
   display: grid; place-items: center; flex: none; width: 44px; height: 44px; padding: 0;
-  margin-inline: auto; border-radius: 50%;
+  margin-inline-start: 4px; border-radius: 50%;
   border-color: color-mix(in srgb, var(--syn) 30%, var(--border));
   background: color-mix(in srgb, var(--syn) 8%, var(--surface));
 }
-.assistant-launcher:not([hidden]) + .navgrp.idx { margin-left: 0; }
 .assistant-launcher:hover, .assistant-launcher[aria-expanded="true"] {
   border-color: var(--syn); background: color-mix(in srgb, var(--syn) 16%, var(--surface));
 }
@@ -131,11 +130,6 @@ nav.tabs a .cnt.warn { background: var(--warning); color: #1a1a1a; }
 .assistant-launcher[hidden] { display: none; }
 @media (min-width: 1000px) {
   body.assistant-docked { --as-side: clamp(360px, 32vw, 460px); padding-right: var(--as-side); }
-}
-@media (max-width: 640px) {
-  nav.tabs:has(> .assistant-launcher:not([hidden])) > .navgrp.syn {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 /* Top bar icons stay together when the navigation moves to a second row. */
 .top-actions { display: flex; flex: none; align-items: center; margin-left: auto; }
@@ -647,10 +641,6 @@ input.search { min-width: min(100%, 200px); }
 }
 @container hub-header (min-width: 1760px) {
   nav.tabs { margin-inline-start: 8px; }
-  nav.tabs > .assistant-launcher {
-    position: absolute; left: 50%; transform: translateX(-50%); margin-inline: 0;
-  }
-  nav.tabs > .assistant-launcher:not([hidden]) + .navgrp.idx { margin-inline-start: auto; }
 }
 @container hub-header (max-width: 1450px) {
   nav.tabs { order: 1; flex-basis: 100%; overflow-x: auto; padding: 4px; scrollbar-width: thin; }
@@ -661,6 +651,9 @@ input.search { min-width: min(100%, 200px); }
   .topin > .live, .hub-search kbd { display: none; }
   nav.tabs { display: grid; gap: 6px; padding: 0 3px 3px; overflow: visible; }
   nav.tabs .navgrp { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; }
+  nav.tabs .navgrp.syn:has(> .assistant-launcher:not([hidden])) {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  }
   nav.tabs .navgrp.idx { margin-left: 0; }
   nav.tabs a { min-height: 40px; justify-content: center; white-space: normal; padding: 4px 5px; font-size: 12px; }
   nav.tabs a.navlbl { padding: 4px 5px; font-size: 10px; letter-spacing: .1em; }

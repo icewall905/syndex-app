@@ -80,9 +80,9 @@ runs health checks and discovery. Agent SSH goes through the jumphost's forced-c
 | | component | notes |
 |---|---|---|
 | required | PostgreSQL 13+ | holds the Syndex schema (`sql/`), accessed by the hub |
-| required | OpenAI-compatible LLM endpoint | chat models for the agents; the hub's `/v1` gateway can sit in front |
-| required | SearXNG | web research (CVE lookups, vendor advisories) |
-| required | a jumphost with SSH to your hosts | agents connect as `agent@<host>` through it |
+| for AI runs | OpenAI-compatible LLM endpoint | chat models for the agents; the hub's `/v1` gateway can sit in front |
+| for web research | SearXNG | CVE lookups and vendor advisories; included in the one-host Compose stack |
+| for agent SSH | a jumphost with SSH to your hosts | agents connect as `agent@<host>` through it |
 | required | Docker (Compose) | runs the hub container (or the whole stack: `deploy/`) |
 | required | Python 3.11+ | tools and the CMDB worker (`tomllib`) |
 | development | Node.js | frontend syntax checks and archived guard parity tests |
