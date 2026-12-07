@@ -8,7 +8,7 @@ OpenAI-compatible model backend for AI tasks and SearXNG for web research. Wazuh
 
 Run `cp -r site.example site` and configure `site/syndex.toml` for the hub, database, worker, jumphost and allowed
 networks. Keep `site/` out of the public repository. Verify that `python3 tools/siteconf.py path` points to your private
-config and install the repository hooks with `tools/install-hooks.sh`.
+config, run `python3 tools/preflight.py --mode split`, and install the repository hooks with `tools/install-hooks.sh`.
 
 ## 3. Database and hub
 

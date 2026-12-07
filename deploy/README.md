@@ -15,7 +15,8 @@ services. The hub binds to loopback by default at `http://localhost:9457`. Use a
    health checks you intend to run. Check `SYNDEX_SITE` in `deploy/.env` if you created the site directory after
    the first launch. Compose supplies PostgreSQL and SearXNG. Configure a model for AI investigations and
    enroll a jumphost when you want agents to use SSH.
-2. Run `deploy/up.sh`. Database initialization applies the schema and enables native ownership and schedules
+2. If Python 3.11 or newer is available, run `python3 tools/preflight.py` to validate the private configuration and Docker setup.
+   Then run `deploy/up.sh`. Database initialization applies the schema and enables native ownership and schedules
    where unset. An existing site's overrides are preserved.
 3. Sign in with the generated dashboard credentials and set the model backend in Settings → AI models. For optional
    Ollama, start the `llm` profile and configure the model at `http://ollama:11434/v1`.

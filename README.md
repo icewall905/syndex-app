@@ -188,6 +188,7 @@ Preview reads and writes go to the configured PostgreSQL database. Day-to-day co
 |---|---|
 | [docs/SETUP.md](docs/SETUP.md) | installing Syndex from scratch |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | how it works and how to run it: deploy, worker, agents, approvals, patching, backups, API/MCP, accounts |
+| [docs/OPERATOR-DESK.md](docs/OPERATOR-DESK.md) | installation preflight, inventory and probe review, filtered exports, and shift handoff |
 | [AGENTS.md](AGENTS.md) | instructions for coding agents installing or working on Syndex |
 | [health/README.md](health/README.md) | health check spec |
 | [android/README.md](android/README.md), [status-android/README.md](status-android/README.md) | the apps |

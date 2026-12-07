@@ -1,0 +1,36 @@
+.operator { max-width: 1280px; margin: auto; padding: 28px clamp(14px, 3vw, 40px) 48px; }
+.operator h1 { margin: 0 0 4px; }
+.operator h2 { margin: 0 0 4px; font-size: 1.1rem; }
+.operator p { color: var(--muted); margin: 0; }
+.operator-head, .operator-results > header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.operator-tabs, .operator-actions, .operator-filters, .operator-saved, .operator-feeds { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+.operator-tabs { margin: 24px 0 14px; border-bottom: 1px solid var(--line); }
+.operator-tabs a { padding: 9px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+.operator-tabs a[aria-current] { border-color: var(--syn); color: var(--ink); font-weight: 650; }
+.operator-feeds { font-size: .82rem; color: var(--muted); }
+.operator-feeds span { padding: 3px 8px; border-inline-start: 2px solid var(--line); }
+.operator-feeds [data-error] { border-color: var(--critical); }
+.operator-queues { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; margin: 18px 0; }
+.operator-queues button { text-align: left; min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.operator-queues button[aria-pressed=true] { border-color: var(--syn); }
+.operator-queues b { font-variant-numeric: tabular-nums; }
+.operator-filters, .operator-saved { margin-block: 14px; }
+.operator label { font-size: .85rem; }
+.operator-filters label, .operator-saved label, .operator dialog label { display: grid; gap: 4px; }
+.operator input[type=search], .operator select, .operator textarea { color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font: inherit; }
+.operator input[type=search] { min-width: min(260px, 70vw); }
+.operator-results { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); margin-top: 20px; }
+.operator-results > header { padding: 14px; border-bottom: 1px solid var(--line); }
+.operator-table { overflow: auto; }
+.operator table { width: 100%; border-collapse: collapse; font-size: .87rem; }
+.operator th, .operator td { padding: 9px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+.operator th { color: var(--muted); white-space: nowrap; }
+.operator td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.operator td a { font-weight: 600; }
+.operator .operator-group th { color: var(--ink); background: var(--surface-2); }
+.operator .operator-empty { padding: 16px; }
+.operator-more { margin: 12px; }
+.operator dialog { width: min(680px, calc(100vw - 28px)); }
+.operator dialog textarea { width: 100%; margin-top: 5px; resize: vertical; }
+.operator dialog label { margin: 12px 0; }
+.operator [hidden] { display: none; }

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="darkreader-lock">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operator desk · Syndex</title>
+<script src="/theme-start.js"></script>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/operator.css">
+</head>
+<body>
+<main class="operator">
+  <header class="operator-head">
+    <div><h1>Operator desk</h1><p>Audit coverage, review check failures, and prepare a shift handoff.</p></div>
+    <div class="operator-actions">
+      <label><input id="op-auto" type="checkbox"> Refresh every 60 s</label>
+      <button class="btn" type="button" id="op-refresh">Refresh data</button>
+    </div>
+  </header>
+  <nav class="operator-tabs" aria-label="Operator desk views">
+    <a href="?tab=inventory" data-op-tab="inventory">Inventory coverage</a>
+    <a href="?tab=health" data-op-tab="health">Probe triage</a>
+    <a href="?tab=incidents" data-op-tab="incidents">Incident review</a>
+  </nav>
+  <div id="op-feeds" class="operator-feeds" role="status">Loading sources…</div>
+  <div id="op-queues" class="operator-queues" aria-label="Review queues"></div>
+  <form id="op-filters" class="operator-filters" role="search">
+    <label>Search <input name="q" type="search" maxlength="160" placeholder="Name, identifier or host"></label>
+    <label><span id="op-kind-label">Type</span> <select name="kind"></select></label>
+    <label>Sort <select name="sort"></select></label>
+    <label>Group <select name="group"></select></label>
+    <button class="btn" type="button" id="op-reset">Reset filters</button>
+  </form>
+  <section class="operator-saved" aria-label="Saved views">
+    <label>Saved views <select id="op-saved"><option value="">Choose a view</option></select></label>
+    <button class="btn" id="op-save" type="button">Save this view</button>
+    <button class="btn" id="op-delete" type="button" disabled>Delete saved view</button>
+    <button class="btn" id="op-link" type="button">Copy view link</button>
+  </section>
+  <section class="operator-results" aria-labelledby="op-heading">
+    <header>
+      <div><h2 id="op-heading">Results</h2><p id="op-count" role="status"></p></div>
+      <div class="operator-actions">
+        <button class="btn" type="button" id="op-csv">Export CSV</button>
+        <button class="btn" type="button" id="op-json">Export JSON</button>
+        <button class="btn" type="button" id="op-clear" hidden>Clear selection</button>
+        <button class="btn" type="button" id="op-brief" disabled>Prepare handoff</button>
+      </div>
+    </header>
+    <div id="op-results"></div>
+    <button class="btn operator-more" type="button" id="op-more" hidden>Show more</button>
+  </section>
+  <dialog id="op-handoff" aria-labelledby="op-handoff-heading">
+    <form method="dialog">
+      <h2 id="op-handoff-heading">Shift handoff</h2>
+      <p>Review and edit before sharing. The draft includes internal links and may contain private infrastructure details.</p>
+      <label>Handoff draft <textarea id="op-draft" rows="12"></textarea></label>
+      <div class="operator-actions">
+        <button class="btn" id="op-copy" type="button">Copy Markdown</button>
+        <button class="btn" id="op-download" type="button">Download Markdown</button>
+        <button class="btn">Close</button>
+      </div>
+    </form>
+  </dialog>
+</main>
+<script src="/common.js"></script>
+<script src="/operator.js"></script>
+</body>
+</html>

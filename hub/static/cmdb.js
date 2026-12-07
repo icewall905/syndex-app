@@ -948,6 +948,7 @@ CM.views.overview = async el => {
   const maxHot = Math.max(1, ...s.hotspots.map(x => x.guests + x.services));
   const refreshAge = s.refresh?.finished_at ? Date.now() - Date.parse(s.refresh.finished_at) : Infinity;
   el.innerHTML = `<div class="cm-pad">
+    <div class="cm-tools"><a href="/operator.html" class="btn sm">Operator desk</a></div>
     <div class="cm-kpis">
       <a class="cm-kpi" href="#/cis"><span class="k">${cmI('cis')} Configuration items</span><span class="v">${num(s.ci_total)}</span><span class="n">${num(s.cis.server || 0)} servers · ${num(s.cis.guest || 0)} guests · ${num(s.cis.service || 0)} services</span></a>
       <a class="cm-kpi" href="#/map"><span class="k">${cmI('map')} Relationships</span><span class="v">${num(e.total)}</span><span class="n">${num(e.changed_7d)} changes in 7 days</span></a>
