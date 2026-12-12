@@ -929,17 +929,19 @@ function approvalsHTML(pending, timeoutMin, late = []) {
     const saved = !shadow && !nativeRepair && plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
     const actionLabel = shadow ? 'Confirm dry run' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
       ? 'Fix and snooze' : 'Approve & run';
-    const finding = c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null;
+    const finding = c.wazuh_finding_id || (c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null);
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
     return `<div class="appr" data-id="${c.id}"${shadow ? ' data-shadow="true"' : ''}>
-      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
       <div class="term">${cmdb ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
       <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
-      <div class="btns"><button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button><button class="btn big no" data-a="deny">✕ Deny</button>${snoozeBtns(c)}
+      ${c.review_expired ? '<div class="why">Dismiss this request and re-investigate for a fresh plan.</div>' : ''}
+      <div class="btns">${c.review_expired ? '' : `<button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button>`}
+        <button class="btn big no" data-a="deny">${c.review_expired ? 'Dismiss expired repair' : '✕ Deny'}</button>${snoozeBtns(c)}
         ${context}</div>
     </div>`;
   }).join('')}</div>`;
@@ -1379,7 +1381,7 @@ function dispatchDraftHTML(draft) {
   if (!draft?.change) return '';
   const fields = [['Target', draft.target], ['Change', draft.change], ['Before changing', draft.preconditions],
     ['Verify', draft.verification], ['Rollback', draft.rollback]];
-  return `<details class="small"><summary>Review repair draft</summary>
+  return `<details class="small" open><summary><b>Repair draft ready for review</b></summary>
     <p>Operator review required. This draft cannot run from the Inbox.</p>
     ${fields.map(([label, value]) => `<div><b>${label}:</b> ${esc(value)}</div>`).join('')}
     ${draft.script ? `<pre class="term">${esc(draft.script)}</pre>` : ''}</details>`;

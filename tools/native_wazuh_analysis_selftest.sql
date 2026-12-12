@@ -1057,6 +1057,13 @@ BEGIN
           'patch_available',false,'summary','Keep this evidence')
       WHERE id=gid;
     END LOOP;
+    UPDATE kuma_command SET requested_at = now() - interval '1 day' WHERE id = cid;
+    IF NOT EXISTS (SELECT FROM jsonb_array_elements(kuma_pending_plans()) p
+      WHERE p->>'id'=cid::text AND p->>'review_expired'='true' AND (p->>'wazuh_finding_id')::bigint=ANY(gids)) THEN
+      RAISE EXCEPTION 'Expired native proposal disappeared from review';
+    END IF;
+    r := lab_action(lab_tok,jsonb_build_object('action','native_repair_authorize','id',cid));
+    IF r->>'error' IS DISTINCT FROM 'Standard repair is no longer pending' THEN RAISE EXCEPTION 'Expired repair remained executable: %',r; END IF;
     IF route = 'reject_plan' THEN
       r := wazuh_action(tok,jsonb_build_object('action',route,'group_id',gid,'note','Wrong module'),'fixture');
     ELSE

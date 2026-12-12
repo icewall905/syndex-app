@@ -1054,13 +1054,21 @@ $$;
 -- Approvals feed (web + phone): live requests plus saved repair plans nobody has answered yet. No deadline on the saved ones.
 CREATE OR REPLACE FUNCTION kuma_pending_plans() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT coalesce(jsonb_agg(to_jsonb(c) - 'late_output' || jsonb_build_object(
-    'snooze', CASE WHEN c.class NOT IN ('repair_shadow', 'repair_native') THEN kuma_snooze_target(c) END, 'saved', c.status = 'expired') ORDER BY c.id), '[]')
+    'snooze', CASE WHEN c.class NOT IN ('repair_shadow', 'repair_native') THEN kuma_snooze_target(c) END,
+    'saved', c.status = 'expired',
+    'review_expired', c.class = 'repair_native' AND deadline.at <= now(),
+    'wazuh_finding_id', CASE WHEN c.class = 'repair_native' THEN (
+      SELECT g.id FROM wazuh_alert_group g
+      WHERE g.analysis->>'native_repair_request' = c.id::text AND g.status IN ('needs_action','remediating')
+      ORDER BY g.id LIMIT 1
+    ) END) ORDER BY c.id), '[]')
   FROM kuma_command c
-  WHERE (c.status = 'pending' AND (c.class NOT IN ('repair_shadow', 'repair_native') OR (
-    (EXISTS (SELECT 1 FROM kuma_repair_shadow WHERE command_id = c.id)
-     OR EXISTS (SELECT 1 FROM kuma_repair_native WHERE command_id = c.id)) AND
-    c.requested_at + make_interval(mins => coalesce(
-      (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) > now())))
+  CROSS JOIN LATERAL (SELECT c.requested_at + make_interval(mins => coalesce(
+    (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) AS at) deadline
+  WHERE (c.status = 'pending' AND CASE c.class
+    WHEN 'repair_native' THEN EXISTS (SELECT FROM kuma_repair_native WHERE command_id = c.id)
+    WHEN 'repair_shadow' THEN deadline.at > now() AND EXISTS (SELECT FROM kuma_repair_shadow WHERE command_id = c.id)
+    ELSE true END)
   OR (c.status = 'expired' AND c.late_status IS NULL AND kuma_saved_plan_current(c));
 $$;
 

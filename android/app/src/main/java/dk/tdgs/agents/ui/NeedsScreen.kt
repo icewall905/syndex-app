@@ -527,6 +527,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
             AgentBadge(a.agent, agents)
             Spacer(Modifier.weight(1f))
             when {
+                a.reviewExpired -> Tag("Approval expired", h.crit)
                 left != null -> Countdown(left, timeoutMin)
                 a.lateStatus == "failed" -> Tag("ran late · failed", h.crit)
                 a.lateStatus == "running" -> Tag("running…", h.series("--s1"))
@@ -543,6 +544,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         Terminal(prompt(a.host, a.command), Modifier.padding(top = Space.s))
         if (a.lateStatus == "failed" && !a.lateOutput.isNullOrBlank()) Terminal(androidx.compose.ui.text.AnnotatedString(a.lateOutput), Modifier.padding(top = Space.s), maxLines = 12)
         Text(when {
+            a.reviewExpired -> "Dismiss this request and re-investigate for a fresh plan."
             a.lateStatus == "failed" -> "The late run did not pass its own verification. Requested ${ago(a.requestedAt)}."
             a.saved -> "The agent stopped waiting, but the plan checks its preconditions before making changes and stops if they changed. Requested ${ago(a.requestedAt)}."
             a.planSummary != null -> "Requested ${ago(a.requestedAt)}"
@@ -550,7 +552,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.s))
         Spacer(Modifier.height(Space.m))
         Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            if (!lateBusy) Button(onClick = onApprove, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
+            if (!lateBusy && !a.reviewExpired) Button(onClick = onApprove, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
                 Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
                     a.dryRun -> "Confirm dry run"
@@ -560,7 +562,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
             }
             Button(onClick = onDeny, colors = ButtonDefaults.buttonColors(containerColor = h.crit, contentColor = onColor(h.crit)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
-                Icon(Icons.Default.Close, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(if (a.saved) "Dismiss" else "Deny")
+                Icon(Icons.Default.Close, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(if (a.saved || a.reviewExpired) "Dismiss" else "Deny")
             }
         }
         if (canSnooze || onContext != null) Row(Modifier.padding(top = Space.xs), verticalAlignment = Alignment.CenterVertically) {
