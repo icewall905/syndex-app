@@ -1136,6 +1136,8 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         payload.update(action="native_assistant_repair", run_id=assistant_run)
     if dispatch is not None:
         payload.update(action="native_dispatch_propose", id=dispatch["id"], report=dispatch["report"])
+    if isinstance(body.get("covers"), list):
+        payload["covers"] = body["covers"]   # CVE ids a grouped CVE mitigation covers (approval text has them too)
     if wazuh_run is not None:
         payload.update(action="native_wazuh_propose", slug="wazuh", id=wazuh_run)
     if matrix_run is not None:
@@ -3715,6 +3717,17 @@ def wazuh_mitigation_tick():
     _wazuh_native_wake.clear()
 
 
+def wazuh_kernel_sweep_tick():
+    """Deterministic kernel CVE mitigation sweep (wazuh_kernel_sweep_claim throttles it to every 6 h)."""
+    from wazuh_native import run_kernel_mitigation_sweep
+
+    run_kernel_mitigation_sweep(
+        lab_act, lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), wazuh_fetch,
+        propose=lambda run_id, fields: repair_shadow_request(fields, native=True, wazuh_run=run_id),
+        networks=site("site.networks", []), protected_hosts=site("ssh.protected_hosts", []))
+    time.sleep(1800)
+
+
 def assist_native_reply(job, messages, text):
     from native_agents import assistant_approval_chat, assistant_readonly
 
@@ -5906,4 +5919,6 @@ if __name__ == "__main__":
                              daemon=True, name="native-wazuh-check").start()
             threading.Thread(target=run_agent_loop, args=("wazuh-mitigation", wazuh_mitigation_tick, 1),
                              daemon=True, name="native-wazuh-mitigation").start()
+            threading.Thread(target=run_agent_loop, args=("wazuh-kernel-sweep", wazuh_kernel_sweep_tick, 1),
+                             daemon=True, name="native-wazuh-kernel-sweep").start()
     httpd.serve_forever()

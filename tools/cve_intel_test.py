@@ -153,7 +153,7 @@ assert {s["text"] for s in ub[1]["statements"]} >= {"race in sshd", "n1", "n2", 
 assert cve_intel._source_ubuntu("CVE-1", lambda url: (200, {}))[0] == "unavailable"
 
 # 5. kernel .patch path extraction (the fix commit's diff --git lines become kernel_paths).
-patch_text = load("CVE-2022-2588")["text"]["git.kernel.org/stable/p/2b9c5a1d0e4f6a7b8c9d0e1f2a3b4c5d6e7f8091.patch"]["text"]
+patch_text = load("CVE-2022-2588")["text"]["git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/patch/?id=2b9c5a1d0e4f6a7b8c9d0e1f2a3b4c5d6e7f8091"]["text"]
 status, part = cve_intel._source_kernel(["2b9c5a1d0e4f6a7b8c9d0e1f2a3b4c5d6e7f8091"], lambda url, allow=None: (200, patch_text))
 assert status == "ok" and part["kernel_paths"] == ["net/sched/cls_route.c", "net/sched/cls_api.c"], part
 assert cve_intel._source_kernel(["x"], lambda url, allow=None: (200, "no diffs here"))[0] == "unavailable"
@@ -280,3 +280,11 @@ _f, _t, _calls = fixture_transports(load("CVE-2024-6387"))
 _intel = cve_intel.collect("CVE-2024-6387", _f, _t)
 assert any(s.get("name") == "ubuntu" and s.get("status") == "ok" for s in _intel["sources"]), _intel["sources"]
 assert any("LoginGraceTime" in (w.get("text") or "") for w in _intel["workarounds"]), _intel["workarounds"]
+
+# kernel CVEs: the fix patch comes from the canonical (non-redirecting) URL and yields the touched paths
+for _cve in ("CVE-2022-2588", "CVE-2024-1086"):
+    fresh_caches()
+    _f, _t, _calls = fixture_transports(load(_cve))
+    _intel = cve_intel.collect(_cve, _f, _t)
+    assert _intel["kernel_paths"], (_cve, _intel["sources"])
+    assert any(u.startswith(cve_intel.KERNEL_PATCH_URL) and not u.endswith(".patch") for u in _calls), _calls

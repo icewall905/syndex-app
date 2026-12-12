@@ -917,3 +917,82 @@ BEGIN
   IF kuma_repair_native_valid(c, rr) THEN RAISE EXCEPTION 'A non-cve template was accepted without enrollment'; END IF;
 END $$;
 ROLLBACK;
+
+-- Kernel packages skip the LLM queue, sibling CVEs of one package version ride along, the backfill is
+-- throttled, and the kernel sweep claims only enrolled hosts with open kernel findings.
+BEGIN;
+DO $$
+DECLARE
+  lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  tok text := wazuh_setting('webhook_token');
+  base jsonb := '{"agent":{"id":"081","name":"fixture-k1","ip":"192.0.2.30"},"rule":{"id":"23505","level":13,"groups":[]},"data":{"vulnerability":{"severity":"High","package":{"name":"linux-image-7.0.0-48-generic","version":"7.0.0-48.48","type":"deb"}}}}';
+  alert jsonb; r jsonb; claim jsonb; e bigint;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES
+    ('wazuh.runtime', 'native'), ('site.site.networks', '["192.0.2.0/24"]'),
+    ('site.ssh.protected_hosts', '[]'), ('site.ssh.native_repair_targets', '{}'),
+    ('site.ssh.cve_mitigation_hosts', '{"192.0.2.30": ["cve_module_block"]}')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  DELETE FROM wazuh_mitigation_research;
+  DELETE FROM wazuh_agent_settings WHERE key IN ('kernel_sweep_at', 'mitigation_backfill_at');
+  -- a kernel CVE group
+  alert := jsonb_set(jsonb_set(base, '{rule,description}', '"CVE-2026-7701 affects linux-image-7.0.0-48-generic"'),
+                     '{data,vulnerability,cve}', '"CVE-2026-7701"');
+  PERFORM wazuh_native_ingest(alert, tok);
+  UPDATE wazuh_alert_group SET status = 'needs_action', severity = 'high' WHERE fingerprint LIKE 'fixture-k1|%|CVE-2026-7701';
+  r := wazuh_queue_mitigation_research('CVE-2026-7701');
+  IF (r->>'queued')::int <> 0 OR EXISTS (SELECT FROM wazuh_mitigation_research WHERE cve = 'CVE-2026-7701') THEN
+    RAISE EXCEPTION 'A kernel package was queued for LLM research: %', r;
+  END IF;
+  -- three userland CVEs of one package version: one claim takes the oldest, the others ride along
+  FOR i IN 1..3 LOOP
+    alert := jsonb_set(jsonb_set(jsonb_set(base, '{rule,description}', to_jsonb('CVE-2026-771' || i || ' affects fixture-lib')),
+                       '{data,vulnerability,cve}', to_jsonb('CVE-2026-771' || i)),
+                       '{data,vulnerability,package}', '{"name":"fixture-lib","version":"1.2","type":"deb"}');
+    PERFORM wazuh_native_ingest(alert, tok);
+  END LOOP;
+  UPDATE wazuh_alert_group SET status = 'needs_action', severity = 'high' WHERE fingerprint ~ '^fixture-k1\|.*\|CVE-2026-771[123]$';
+  -- the backfill queues them (no research row yet) and is throttled for an hour afterwards
+  r := wazuh_mitigation_backfill(50);
+  IF (r->>'queued')::int <> 3 THEN RAISE EXCEPTION 'Backfill did not queue the three userland CVEs: %', r; END IF;
+  IF wazuh_mitigation_backfill(50)->>'skipped' IS DISTINCT FROM 'throttled' THEN
+    RAISE EXCEPTION 'A second backfill within the hour was not throttled';
+  END IF;
+  claim := lab_action(lab_tok, '{"action":"native_wazuh_mitigation_claim"}');
+  e := (claim->>'id')::bigint;
+  IF claim->>'claimed' IS DISTINCT FROM 'true' OR jsonb_array_length(claim#>'{payload,sibling_cves}') <> 2
+     OR (SELECT count(*) FROM wazuh_mitigation_research WHERE state = 'running') <> 3 THEN
+    RAISE EXCEPTION 'The claim did not take the siblings of the same package version: %', claim;
+  END IF;
+  -- a package-level option settles the siblings too
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e::text,
+    'research', '{"status":"documented_workaround","sources":[],"blocker":""}'::jsonb,
+    'checklist', '{"a":"found","b":"none","c":"none","d":"none","e":"found","f":"none"}'::jsonb,
+    'options', '[{"template":"cve_pkg_remove:fixture-lib","source_url":"https://example.net/a"}]'::jsonb, 'proposals', '[]'::jsonb));
+  IF (SELECT count(*) FROM wazuh_mitigation_research WHERE state = 'done') <> 3
+     OR (SELECT count(*) FROM wazuh_mitigation_research WHERE result ? 'shared_from') <> 2 THEN
+    RAISE EXCEPTION 'A package-level result did not settle the siblings: %', r;
+  END IF;
+  -- kernel sweep: claims the enrolled host with its open kernel group, then throttles for 6 h
+  claim := lab_action(lab_tok, '{"action":"native_wazuh_kernel_sweep_claim"}');
+  IF claim->>'claimed' IS DISTINCT FROM 'true' OR claim#>>'{hosts,0,host}' <> '192.0.2.30'
+     OR claim#>>'{hosts,0,groups,0,cve}' <> 'CVE-2026-7701' OR jsonb_array_length(claim#>'{hosts,0,groups}') <> 1 THEN
+    RAISE EXCEPTION 'The kernel sweep claim is wrong: %', claim;
+  END IF;
+  e := (claim->>'id')::bigint;
+  IF lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_check', 'slug', 'wazuh', 'id', e::text))->>'ok' IS DISTINCT FROM 'true'
+     OR lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_propose', 'slug', 'wazuh', 'id', e::text,
+          'host', '192.0.2.30', 'template', 'cve_sysctl:kernel.unprivileged_bpf_disabled=1'))->>'ok' IS DISTINCT FROM 'false'
+     OR lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_propose', 'slug', 'wazuh', 'id', e::text,
+          'host', '192.0.2.30', 'template', 'cve_module_block:sctp', 'covers', '["CVE-2026-9999"]'::jsonb))->>'ok' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'The kernel sweep accepted a non-module template or uncovered CVEs';
+  END IF;
+  PERFORM lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e::text, 'summary', 'ok'));
+  IF (SELECT status FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e) <> 'success' THEN
+    RAISE EXCEPTION 'The kernel sweep did not finish';
+  END IF;
+  IF lab_action(lab_tok, '{"action":"native_wazuh_kernel_sweep_claim"}')->>'claimed' IS DISTINCT FROM 'false' THEN
+    RAISE EXCEPTION 'A second kernel sweep within 6 h was claimed';
+  END IF;
+END $$;
+ROLLBACK;

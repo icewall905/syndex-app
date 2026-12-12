@@ -38,7 +38,7 @@ OSV_URL = "https://api.osv.dev/v1/vulns/"
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"  # leakscan: ok
 EPSS_URL = "https://api.first.org/data/v1/epss?cve="  # leakscan: ok
 DEBIAN_URL = "https://security-tracker.debian.org/tracker/"
-KERNEL_PATCH_URL = "https://git.kernel.org/stable/p/"  # leakscan: ok
+KERNEL_PATCH_URL = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/patch/?id="  # canonical, no redirect (stable/p/ answers 301)
 CVE_PAGE_URL = "https://www.cve.org/CVERecord?id="
 
 GHSA_TTL = 6 * 3600    # api.github.com without a token allows 60 requests/h: cache parsed advisories
@@ -339,8 +339,8 @@ def _source_debian(cve, fetch_text):
 
 
 def _source_kernel(shas, fetch_text):
-    """Kernel CVEs (CNA "Linux"): the fix commit's .patch, reduced to the touched file paths."""
-    url = KERNEL_PATCH_URL + shas[0] + ".patch"
+    """Kernel CVEs (CNA "Linux"): the fix commit's patch, reduced to the touched file paths."""
+    url = KERNEL_PATCH_URL + shas[0]
     status, text = fetch_text(url)
     if status != 200 or not isinstance(text, str):
         return _status_of(status), {}
@@ -403,7 +403,7 @@ def collect(cve, fetch, fetch_text):
     if kernel and str(kernel.get("cna") or "").lower() == "linux" and kernel.get("shas"):
         with ThreadPoolExecutor(max_workers=1) as pool:
             name, url, status, part, at = list(pool.map(_run, [
-                ("kernel_patch", KERNEL_PATCH_URL + kernel["shas"][0] + ".patch",
+                ("kernel_patch", KERNEL_PATCH_URL + kernel["shas"][0],
                  lambda: _source_kernel(kernel["shas"], fetch_text))]))[0]
         intel["sources"].append({"name": name, "status": status, "url": url, "fetched_at": at})
         _merge(intel, part)

@@ -1351,6 +1351,14 @@ BEGIN
     RETURN wazuh_native_check_claim();
   ELSIF act = 'native_wazuh_mitigation_claim' THEN
     RETURN wazuh_mitigation_research_claim();
+  ELSIF act = 'native_wazuh_kernel_sweep_claim' THEN
+    RETURN wazuh_kernel_sweep_claim(coalesce((a->>'force')::boolean, false));
+  ELSIF act IN ('native_wazuh_check', 'native_wazuh_step', 'native_wazuh_heartbeat', 'native_wazuh_propose',
+                'native_wazuh_finish', 'native_cancel')
+        AND e IS NOT NULL AND coalesce(s, 'wazuh') = 'wazuh'
+        AND EXISTS (SELECT FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e AND status = 'running'
+                     AND trigger = 'Wazuh kernel mitigation sweep') THEN
+    RETURN wazuh_kernel_sweep_action(act, e, a);
   ELSIF act IN ('native_wazuh_cve_intel_get', 'native_wazuh_cve_intel_save') THEN
     RETURN wazuh_native_cve_intel_action(act, a);
   ELSIF act IN ('native_wazuh_check', 'native_wazuh_step', 'native_wazuh_heartbeat', 'native_wazuh_propose', 'native_wazuh_finish')

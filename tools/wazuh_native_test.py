@@ -515,6 +515,41 @@ res = w.repair_stage({"cve": "CVE-1", "host": "h", "mitigation_applied": ""}, ""
     "proposed_fix": {"cve_change": "mitigate", "command": "rm -rf /"}}, None, None)
 assert res["proposed_fix"] is None and res["mitigation_research"]["status"] == "manual_review"
 
+# 14. kernel mitigation sweep: intel paths -> one probe per host -> one cve_module_block per unused module
+sweep_calls = []
+sweep_intel = {"CVE-2026-10001": ["net/sctp/sm_make_chunk.c"], "CVE-2026-10002": ["net/sctp/outqueue.c"],
+               "CVE-2026-10003": ["net/sched/cls_route.c"], "CVE-2026-10004": ["drivers/gpu/drm/i915/x.c"]}
+
+
+def sweep_action(body):
+    sweep_calls.append(body)
+    act = body["action"]
+    if act == "native_wazuh_kernel_sweep_claim":
+        return {"ok": True, "claimed": True, "id": "77", "hosts": [{"host": "192.0.2.9", "groups": [
+            {"id": i, "cve": c, "package": "linux-image-7.0.0-48-generic"} for i, c in enumerate(sweep_intel, 1)]}]}
+    if act == "native_wazuh_cve_intel_get":
+        return {"ok": True, "intel": {"kernel_paths": sweep_intel[body["cve"]]}, "refresh_after": "2999-01-01T00:00:00Z"}
+    return {"ok": True}
+
+
+probe_out = ("sctp: /lib/modules/7.0/kernel/net/sctp/sctp.ko\ncls_route: /lib/modules/7.0/kernel/net/sched/cls_route.ko\n"
+             "i915: /lib/modules/7.0/kernel/drivers/gpu/drm/i915/i915.ko\n--builtin--\n--lsmod--\n"
+             "Module                  Size  Used by\ni915  4000000  3\n")
+sweep_props = []
+res = w.run_kernel_mitigation_sweep(
+    sweep_action, lambda host, cmd, run_id: probe_out, lambda url: (404, None),
+    propose=lambda run_id, fields: (sweep_props.append(fields), {"ok": True, "id": "1"})[1],
+    networks=["192.0.2.0/24"], protected_hosts=(), fetch_text=lambda url, allow=None: (404, None), read_page_extra_hosts=[])
+by_mod = {p["template"]: p for p in sweep_props}
+assert set(by_mod) == {"cve_module_block:sctp", "cve_module_block:cls_route"}, by_mod
+assert by_mod["cve_module_block:sctp"]["covers"] == ["CVE-2026-10001", "CVE-2026-10002"]
+assert "i915" not in json.dumps(sweep_props), "a loaded (in use) module is never proposed"
+finish = [c for c in sweep_calls if c["action"] == "native_wazuh_finish"][-1]
+assert "2 module block(s) proposed" in finish["summary"] and finish["report"][0]["skipped"][0]["module"] == "i915"
+assert w.run_kernel_mitigation_sweep(lambda b: {"ok": True, "claimed": False}, None, None,
+                                     fetch_text=lambda *a: (0, None), read_page_extra_hosts=[]) == \
+    {"ok": True, "claimed": False}
+
 print("Native Wazuh analysis: prompt, CVE intel digest and cache, tool loop and budgets, verdict parsing, "
       "mitigation-research checklist rule, probe matching, template-mitigation repair stage, stop handling, "
       "follow-up checks, shadow.")

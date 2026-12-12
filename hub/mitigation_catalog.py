@@ -75,11 +75,16 @@ def path_candidates(path):
     for prefix, module in SUBSYSTEM_MODULES.items():
         if p.startswith(prefix) and module:
             return [module]
-    stem = re.sub(r'\.(c|h|s|S)$', '', p.rsplit('/', 1)[-1]).replace('-', '_')
-    return [stem] if re.fullmatch(r'[A-Za-z0-9_]+', stem) else []
+    out = []
+    parts = p.split('/')
+    if parts[0] == 'drivers' and len(parts) >= 3:   # drivers/gpu/drm/i915/x.c -> i915 (the driver's own dir)
+        out.append(parts[-2].replace('-', '_'))
+    stem = re.sub(r'\.(c|h|s|S)$', '', parts[-1]).replace('-', '_')
+    out.append(stem)
+    return [m for i, m in enumerate(out) if re.fullmatch(r'[A-Za-z0-9_]+', m) and m not in out[:i]]
 
 
-def kernel_modules(kernel_paths, host):
+def kernel_modules(kernel_paths, host, limit=12):
     """Map a fix commit's kernel paths to candidate modules and build ONE read-only ssh_check probe:
     modinfo -n per candidate, the modules.builtin check and lsmod. Returns
     {'host': ..., 'command': ..., 'candidates': [...]} or None."""
@@ -90,14 +95,22 @@ def kernel_modules(kernel_paths, host):
         for candidate in path_candidates(path):
             if candidate not in candidates:
                 candidates.append(candidate)
-    candidates = candidates[:12]
+    candidates = candidates[:max(1, int(limit))]
     if not candidates:
+        return None
+    return module_probe(candidates, host)
+
+
+def module_probe(candidates, host):
+    """ONE read-only ssh_check probe for the given candidate module names (see kernel_modules)."""
+    candidates = [c for c in candidates if isinstance(c, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', c)]
+    if not candidates or not isinstance(host, str) or not host.strip():
         return None
     mods, alt = ' '.join(candidates), '|'.join(candidates)
     command = (
         f'for m in {mods}; do printf "%s: " "$m"; modinfo -n "$m" 2>/dev/null || echo none; done; '
-        f'echo --builtin--; grep -E "/(?:{alt})[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null; '
-        f'echo --lsmod--; lsmod | grep -E "^(?:{alt}) "'
+        f'echo --builtin--; grep -E "/({alt})[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null; '
+        f'echo --lsmod--; lsmod | grep -E "^({alt}) "'
     )
     return {'host': host.strip(), 'command': command, 'candidates': candidates}
 
