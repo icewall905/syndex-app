@@ -273,3 +273,10 @@ assert kev_intel["kev"] is False and "kev_required_action" not in kev_intel
 
 print("cve_intel: fixture-driven collect, GHSA/CVE-record/Red Hat/Ubuntu/Debian/kernel-patch parsing, "
       "path->module mapping, wazuh_fetch_text allowlist + HTML stripping + redirect refusal (offline).")
+
+# the Ubuntu CVE JSON lives under /security/cves/ (the bare /security/<id>.json form is a 404)
+fresh_caches()
+_f, _t, _calls = fixture_transports(load("CVE-2024-6387"))
+_intel = cve_intel.collect("CVE-2024-6387", _f, _t)
+assert any(s.get("name") == "ubuntu" and s.get("status") == "ok" for s in _intel["sources"]), _intel["sources"]
+assert any("LoginGraceTime" in (w.get("text") or "") for w in _intel["workarounds"]), _intel["workarounds"]

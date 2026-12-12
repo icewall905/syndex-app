@@ -32,7 +32,7 @@ DEBIAN_STATUS = re.compile(r"(?im)^\s*([a-z][a-z0-9-]{1,24})\s+"
 
 CVE_RECORD_URL = "https://cveawg.mitre.org/api/cve/"
 REDHAT_URL = "https://access.redhat.com/hydra/rest/securitydata/cve/"  # leakscan: ok
-UBUNTU_URL = "https://ubuntu.com/security/"
+UBUNTU_URL = "https://ubuntu.com/security/cves/"
 GHSA_URL = "https://api.github.com/advisories?cve_id="
 OSV_URL = "https://api.osv.dev/v1/vulns/"
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"  # leakscan: ok

@@ -356,7 +356,7 @@ class _Check:
                 return f"curl: {token} is not allowed (read-only GET/HEAD; no -d, -F, -T, -K, -O)"
             if not self.lab_url.search(url) and not CVE_URL.search(url) and not ("--unix-socket" in tk and t(r"^https?:\/\/(localhost|docker)\/", url)):
                 return ("curl: lab addresses (localhost, 10.x, 192.168.x, *.example.net, *.lan) or one CVE page "
-                        "(https://security-tracker.debian.org/tracker/CVE-..., https://ubuntu.com/security/CVE-....json, "
+                        "(https://security-tracker.debian.org/tracker/CVE-..., https://ubuntu.com/security/cves/CVE-....json, "
                         "https://cveawg.mitre.org/api/cve/CVE-..., https://nvd.nist.gov/vuln/detail/CVE-...); use web_search for anything else")
             urls += 1; i += 1
         return None if urls else "curl: give a URL"
