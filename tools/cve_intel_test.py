@@ -178,6 +178,24 @@ assert parsed == {"loadable": {"cls_route": "/lib/modules/6.1.0/kernel/net/sched
 assert mitigation_catalog.parse_kernel_probe(None) == {"loadable": {}, "builtin": [], "loaded": []}
 assert mitigation_catalog.kernel_in_container("6.8.0-41-pve") and not mitigation_catalog.kernel_in_container("6.8.0-41-generic")
 
+# modinfo can resolve a generic source stem to a different subsystem.
+module_root = "/lib/modules/6.1.0/kernel/"
+for module_path, source, expected in (
+    ("net/sctp/sctp.ko", "net/sctp/sm_make_chunk.c", True),
+    ("fs/smb/client/cifs.ko", "fs/smb/client/smb2pdu.c", True),
+    ("drivers/gpu/drm/amd/amdgpu/amdgpu.ko", "drivers/gpu/drm/amd/display/dc/core/dc.c", True),
+    ("drivers/misc/c2port/core.ko", "drivers/net/ethernet/mellanox/mlx5/core/en_main.c", False),
+    ("drivers/net/phy/amd.ko", "drivers/gpu/drm/amd/display/dc/dc.c", False),
+):
+    assert mitigation_catalog.module_matches_source(module_root + module_path, source) is expected
+
+paths = {"CVE-2022-2588": ["drivers/net/ethernet/mellanox/mlx5/core/core.c", "net/sctp/sctp.c"]}
+proposals = mitigation_catalog.module_proposals(
+    paths, "192.0.2.20", networks=["192.0.2.0/24"],
+    probe_output=f"core: {module_root}drivers/misc/c2port/core.ko\nsctp: {module_root}net/sctp/sctp.ko",
+)
+assert len(proposals) == 1 and proposals[0]["template"] == "cve_module_block:sctp", proposals
+
 # 7. wazuh_fetch_text (hub/server.py): allowlist, no redirects, HTML stripping, size cap - all offline.
 class FakeResp:
     def __init__(self, data, status=200, ctype="text/html; charset=utf-8"):

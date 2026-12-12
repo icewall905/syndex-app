@@ -290,6 +290,22 @@ def candidates(intel, facts, host, *, cve=None, networks=(), protected_hosts=())
     return entries
 
 
+def module_matches_source(ko_path, source_path):
+    """True when the module file modinfo found lives where the fixed source file does. A bare stem such as
+    core or amd resolves to an unrelated module elsewhere in the tree (misc/c2port/core.ko for a
+    drivers/net/.../core.c fix), and blocking that would mitigate nothing."""
+    if not isinstance(ko_path, str) or '/kernel/' not in ko_path or not isinstance(source_path, str):
+        return False
+    ko_dir = ko_path.split('/kernel/', 1)[1].rsplit('/', 1)[0].split('/')
+    src_dir = source_path.strip().strip('/').rsplit('/', 1)[0].split('/')
+    common = 0
+    for a, b in zip(ko_dir, src_dir):
+        if a != b:
+            break
+        common += 1
+    return common == min(len(ko_dir), len(src_dir)) or common >= 4
+
+
 def module_proposals(cve_paths, host, *, networks=(), protected_hosts=(), probe_output=None):
     """Group kernel CVEs by loadable module: cve_paths = {cve: [kernel paths]} -> one cve_module_block:<mod>
     entry per module whose `covers` lists every CVE on that host the block mitigates. With probe_output (the
@@ -306,7 +322,8 @@ def module_proposals(cve_paths, host, *, networks=(), protected_hosts=(), probe_
         if not probe:
             continue
         for module in probe['candidates']:
-            if parsed is not None and module not in parsed['loadable']:
+            if parsed is not None and not any(module in path_candidates(p) and module_matches_source(parsed['loadable'].get(module), p)
+                                              for p in paths if isinstance(p, str)):
                 continue
             group = groups.setdefault(module, {'covers': [], 'probe': probe['command']})
             if cve.upper() not in group['covers']:
