@@ -110,7 +110,7 @@ def module_probe(candidates, host):
     command = (
         f'for m in {mods}; do printf "%s: " "$m"; modinfo -n "$m" 2>/dev/null || echo none; done; '
         f'echo --builtin--; grep -E "/({alt})[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null; '
-        f'echo --lsmod--; lsmod | grep -E "^({alt}) "'
+        f'echo --lsmod--; lsmod | grep -E "^({alt}) "; true'   # no match is a normal answer, not a failed probe
     )
     return {'host': host.strip(), 'command': command, 'candidates': candidates}
 
