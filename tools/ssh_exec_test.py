@@ -194,6 +194,22 @@ for granted in (False, True):
             assert "StrictHostKeyChecking=yes" in args and "UserKnownHostsFile=" + str(known_hosts) in args
 print("Native repair gate refuses a changed plan and opens pinned target SSH only after a claim.")
 
+# Result classification runs with synthetic stdout only. No target SSH or claim.
+for template, code, marker, expected in (
+    ("cve_module_block:sctp", 0, "PLAN_CVE_MITIGATED", "verified"),
+    ("cve_module_block:sctp", 1, "PLAN_CVE_MITIGATED", "failed"),
+    ("unit_start:fixture.service", 0, "PLAN_CVE_MITIGATED", "failed"),
+    ("unit_start:fixture.service", 0, "PLAN_OK", "verified"),
+    ("cve_module_block:sctp", 1, "PLAN_STALE", "stale"),
+):
+    fixture = {"id": 12, "host": "192.0.2.20", "template": template, "restart_id": "", "preview_sha256": "0"*64}
+    with patch.object(server, "ssh_gate_process", return_value=types.SimpleNamespace(
+        returncode=0, stdout=json.dumps({"code": code, "stdout": marker + "\n"})
+    )), patch.object(server, "lab_act") as store_result:
+        server.run_native_repair(fixture, "fixture", "fixture")
+        assert store_result.call_args.args[0]["status"] == expected
+print("Native repair result handling accepts the success marker for its template and a zero exit.")
+
 # Timer and Run now share the same database claim, with an asynchronous manual execution.
 scout_id = "8000000000000000"
 scout_claim = {"start": True, "runtime": "native", "exec_id": scout_id, "polish": False}

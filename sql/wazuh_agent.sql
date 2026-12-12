@@ -787,7 +787,9 @@ BEGIN
     CONTINUE WHEN rr->>'status' IN ('pending', 'approved', 'running');
     PERFORM wazuh_finish_guarded_plan(g.id, g.exec_id, rr->>'status' = 'verified',
       CASE rr->>'status'
-        WHEN 'verified' THEN 'Repair verified: the container is running again. Application health and recurrence need follow-up.'
+        WHEN 'verified' THEN CASE WHEN g.analysis->>'cve_change' = 'mitigate'
+          THEN 'Mitigation verified on the affected host.'
+          ELSE 'Repair verified on the affected host. Application health and recurrence need follow-up.' END
         WHEN 'denied' THEN 'Repair denied.'
         WHEN 'expired' THEN 'Repair request expired without a decision.'
         WHEN 'stale' THEN 'Repair skipped: the container was no longer stopped.'

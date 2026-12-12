@@ -1147,16 +1147,19 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
 
 def run_native_repair(plan, capability, claim_hash):
     import subprocess
+    from repair_templates import CVE_KINDS
 
     request = {key: plan[key] for key in ("id", "host", "template", "restart_id", "preview_sha256")}
     request.update(mode="repair_execute", capability=capability)
     outcome = "indeterminate"
+    kind = plan["template"].partition(":")[0]
+    success_marker = "PLAN_CVE_MITIGATED" if kind in CVE_KINDS else "PLAN_OK"
     try:
         process = ssh_gate_process(request, timeout=235)
         reply = json.loads(process.stdout)
         if not process.returncode and isinstance(reply, dict):
             output = str(reply.get("stdout", "")).splitlines()
-            if reply.get("code") == 0 and "PLAN_OK" in output:
+            if reply.get("code") == 0 and success_marker in output:
                 outcome = "verified"
             elif reply.get("code") == 1 and "PLAN_STALE" in output:
                 outcome = "stale"
