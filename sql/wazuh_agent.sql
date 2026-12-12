@@ -420,8 +420,8 @@ END $$;
 -- ---------------------------------------------------------------- vulnerability shortcuts (no LLM run)
 -- Three patterns that made up most Wazuh agent spend (gap review 2026-11-29) are decided here, before the
 -- analyst is called. Each writes a normal verdict with analysis.policy so the UI and the brief show why.
--- 1 kernel_in_container: a linux-image/headers/modules CVE on a host whose running kernel is a Proxmox
---   -pve kernel (CMDB) is an LXC container: it never boots that package; the node's own agent covers the kernel.
+-- 1 kernel_in_container: an LXC guest never boots its installed kernel packages. Use explicit CMDB
+--   virtualization evidence where present, or the existing Proxmox kernel heuristic.
 -- 2 covered_by: another CVE in the same package version on the same host already has an open finding
 --   (needs_action) whose CVE Wazuh rates at least as severe - it joins that finding as 'known' until the version changes.
 -- 3 same_cve_version: the same CVE in the same package version was judged a false positive (LLM verdict,
@@ -437,6 +437,7 @@ DECLARE
   v_ver text := p#>>'{data,vulnerability,package,version}';
   v_sev text := lower(coalesce(p#>>'{data,vulnerability,severity}', ''));
   v_kernel text;
+  v_lxc boolean;
   v_kpkg boolean;
   v_level int := coalesce((p->'rule'->>'level')::int, 0);
   v_policy text; v_summary text; v_status text; v_conf numeric := 1;
@@ -447,15 +448,20 @@ BEGIN
   END IF;
   SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
   IF NOT FOUND OR g.mitigation_applied_at IS NOT NULL OR g.recheck_requested_at IS NOT NULL THEN RETURN NULL; END IF;
-  SELECT substring(e.details->>'description' FROM 'kernel Linux ([^ ,)]+)') INTO v_kernel
+  SELECT substring(e.details->>'description' FROM 'kernel Linux ([^ ,)]+)'),
+         (e.details->>'description') ~ '(^|[ ,(])virt lxc([ ,)]|$)'
+    INTO v_kernel, v_lxc
     FROM lab_cmdb_entity e
-   WHERE e.entity IN ('server:' || g.agent, 'server:' || coalesce(p->'agent'->>'ip', '')) LIMIT 1;
+   WHERE e.entity IN ('server:' || g.agent, 'server:' || coalesce(p->'agent'->>'ip', ''))
+   ORDER BY ((e.details->>'description') ~ '(^|[ ,(])virt lxc([ ,)]|$)') DESC NULLS LAST,
+            (e.entity = 'server:' || coalesce(p->'agent'->>'ip', '')) DESC
+   LIMIT 1;
   v_kpkg := v_pkg ~ '^linux-(image|headers|modules)(-|$)';
 
-  IF v_kpkg AND v_kernel ~ '-pve$' AND v_pkg !~ 'pve' THEN
+  IF v_kpkg AND (v_lxc OR (v_kernel ~ '-pve$' AND v_pkg !~ 'pve')) THEN
     v_policy := 'kernel_in_container'; v_status := 'false_positive';
-    v_summary := format('%s %s is installed in a container: this host runs the Proxmox node kernel %s and never boots this package, so %s does not apply here. The node''s own agent reports kernel CVEs.',
-                        v_pkg, v_ver, v_kernel, v_cve);
+    v_summary := format('%s %s is not applicable to %s in this container: it uses the host kernel%s and never boots this package. Track kernel CVEs on the host.',
+                        v_pkg, v_ver, v_cve, coalesce(' (' || v_kernel || ')', ''));
   END IF;
 
   IF v_policy IS NULL THEN

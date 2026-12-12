@@ -996,3 +996,33 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+
+-- An LXC can share a kernel without the Proxmox suffix. Match the alert IP's
+-- inventory even when a separate CMDB record exists for its agent name.
+BEGIN;
+DO $$
+DECLARE
+  tok text := wazuh_setting('webhook_token');
+  alert jsonb := '{"agent":{"id":"082","name":"fixture-lxc","ip":"192.0.2.31"},"rule":{"id":"23505","level":13,"groups":[]},"data":{"vulnerability":{"cve":"CVE-2026-7721","severity":"High","package":{"name":"linux-image-rt-amd64","version":"6.1.1","type":"deb"}}}}';
+  r jsonb;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('wazuh.runtime', 'native')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  INSERT INTO lab_cmdb_entity (entity, details) VALUES
+    ('server:fixture-lxc', '{"description":"Alias without virtualization evidence"}'),
+    ('server:192.0.2.31', '{"description":"Debian (kernel Linux 6.1.0-custom, virt lxc)."}');
+  r := wazuh_native_ingest(alert, tok);
+  IF r->>'disposition' IS DISTINCT FROM 'false_positive' OR NOT EXISTS (
+    SELECT FROM wazuh_alert_group
+    WHERE fingerprint LIKE 'fixture-lxc|%|CVE-2026-7721'
+      AND status = 'false_positive' AND analysis->>'policy' = 'kernel_in_container'
+  ) THEN
+    RAISE EXCEPTION 'LXC kernel package not closed by the container policy: %', r;
+  END IF;
+  r := wazuh_native_ingest(jsonb_set(jsonb_set(alert, '{data,vulnerability,cve}', '"CVE-2026-7722"'),
+                                    '{data,vulnerability,package,name}', '"fixture-lib"'), tok);
+  IF r->>'disposition' = 'false_positive' THEN
+    RAISE EXCEPTION 'LXC userland package was closed by the kernel policy: %', r;
+  END IF;
+END $$;
+ROLLBACK;
