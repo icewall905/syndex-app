@@ -288,3 +288,7 @@ for _cve in ("CVE-2022-2588", "CVE-2024-1086"):
     _intel = cve_intel.collect(_cve, _f, _t)
     assert _intel["kernel_paths"], (_cve, _intel["sources"])
     assert any(u.startswith(cve_intel.KERNEL_PATCH_URL) and not u.endswith(".patch") for u in _calls), _calls
+
+# CVE records from the Linux CNA link fixes as git.kernel.org/stable/c/<sha>
+assert cve_intel._kernel_shas(["https://git.kernel.org/stable/c/a076d745dca8a5f6535cc169e5a06d98beaf5fca"]) == \
+    ["a076d745dca8a5f6535cc169e5a06d98beaf5fca"]

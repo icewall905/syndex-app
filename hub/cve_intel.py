@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 CVE_ID = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 HTTPS = re.compile(r"^https://[a-z0-9.-]+\.[a-z]{2,}(?:[/?#][^\s<>]*)?$", re.I)
 COMMIT_URL = re.compile(r"^https://(?:git\.kernel\.org/|(?:www\.)?github\.com/[^/]+/[^/]+/commit/)", re.I)
-KERNEL_SHA = re.compile(r"(?:[?&]id=|/commit/)([0-9a-f]{7,40})\b", re.I)
+KERNEL_SHA = re.compile(r"(?:[?&]id=|/commit/|/stable/[cp]/)([0-9a-f]{7,40})\b", re.I)   # stable/c/<sha> is the CVE-record form
 PATCH_LINE = re.compile(r"^diff --git a/(\S+) b/\S+\s*$", re.M)
 GHSA_SECTION = re.compile(r"(?im)^#{1,6}\s*(?:workarounds?|mitigations?)\s*:?\s*$")
 ANY_HEADING = re.compile(r"(?m)^#{1,6}\s+\S")
