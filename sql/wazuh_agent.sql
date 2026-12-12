@@ -1587,6 +1587,10 @@ BEGIN
   IF NOT EXISTS (SELECT FROM wazuh_mitigation_research WHERE state = 'queued') THEN
     PERFORM wazuh_mitigation_backfill(50);
   END IF;
+  -- kernel packages queued before the kernel sweep existed are retired, not researched by the LLM
+  UPDATE wazuh_mitigation_research SET state = 'done', finished_at = t, exec_id = NULL, claimed_at = NULL,
+         result = jsonb_build_object('handled_by', 'kernel mitigation sweep', 'at', t)
+   WHERE state = 'queued' AND package ~ '^linux-(image|headers|modules)';
   SELECT * INTO q FROM wazuh_mitigation_research
    WHERE state = 'queued' AND (backoff_until IS NULL OR backoff_until <= t)
    ORDER BY queued_at LIMIT 1 FOR UPDATE SKIP LOCKED;
