@@ -2609,7 +2609,7 @@ WORKER_ONLY_PREFIX = ("patch_", "native_")   # Worker-only SQL APIs.
 
 def native_execution(execution_id):
     return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
-TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
+TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_revalidate", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
 TOKEN_DENY.update({"recurring_repair_set", "recurring_repair_rules"})
 
@@ -5341,7 +5341,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
-        if self.path == "/api/lab/action" and a == "recurring_repair_set":
+        if self.path == "/api/lab/action" and a in ("recurring_repair_set", "kuma_revalidate"):
             if self.headers.get_content_type() != "application/json":
                 return self.send_json(415, b'{"error":"Send an application/json body."}')
             j["by"] = me
@@ -5421,7 +5421,9 @@ class Handler(SimpleHTTPRequestHandler):
             report_error("server", f"{self.path}: {e}", {"path": self.path})
             return self.send_json(502, json.dumps({"ok": False, "error": str(e)}).encode())
         invalidate(self.path, a)
-        if cancel_run:
+        if a == "kuma_revalidate" and self.path == "/api/lab/action":
+            audit(me, "kuma_revalidate", j, json.loads(out))
+        elif cancel_run:
             try:
                 audit(me, "cancel_run", j, json.loads(out))
             except ValueError:

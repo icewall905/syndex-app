@@ -174,6 +174,10 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                     }) }, onFail = unhide,
                         body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to ""))
                 },
+                onRevalidate = {
+                    vm.act({ "Repair ready for approval" },
+                        body = arrayOf("action" to "kuma_revalidate", "command_id" to a.id))
+                },
                 onDeny = {
                     if (a.saved && !a.nativeRepair) { hide(); vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to a.id)) }
                     else dlg = Dlg.Deny(a)
@@ -514,7 +518,7 @@ private fun Countdown(left: Long, timeoutMin: Int) {
 
 @Composable
 fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boolean, onApprove: () -> Unit, onDeny: () -> Unit,
-                 onSnooze: ((Int) -> Unit)? = null, onContext: (() -> Unit)?) {
+                 onRevalidate: () -> Unit, onSnooze: ((Int) -> Unit)? = null, onContext: (() -> Unit)?) {
     val h = LocalHub.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(a.id) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
@@ -544,7 +548,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         Terminal(prompt(a.host, a.command), Modifier.padding(top = Space.s))
         if (a.lateStatus == "failed" && !a.lateOutput.isNullOrBlank()) Terminal(androidx.compose.ui.text.AnnotatedString(a.lateOutput), Modifier.padding(top = Space.s), maxLines = 12)
         Text(when {
-            a.reviewExpired -> "Dismiss this request and re-investigate for a fresh plan."
+            a.reviewExpired -> "Revalidate the plan to reopen its approval window."
             a.lateStatus == "failed" -> "The late run did not pass its own verification. Requested ${ago(a.requestedAt)}."
             a.saved -> "The agent stopped waiting, but the plan checks its preconditions before making changes and stops if they changed. Requested ${ago(a.requestedAt)}."
             a.planSummary != null -> "Requested ${ago(a.requestedAt)}"
@@ -552,6 +556,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.s))
         Spacer(Modifier.height(Space.m))
         Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            if (a.reviewExpired) OutlinedButton(onClick = onRevalidate) { Text("Revalidate") }
             if (!lateBusy && !a.reviewExpired) Button(onClick = onApprove, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
                 Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {

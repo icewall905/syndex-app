@@ -939,8 +939,8 @@ function approvalsHTML(pending, timeoutMin, late = []) {
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
       <div class="term">${cmdb ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
       <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
-      ${c.review_expired ? '<div class="why">Dismiss this request and re-investigate for a fresh plan.</div>' : ''}
-      <div class="btns">${c.review_expired ? '' : `<button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button>`}
+      ${c.review_expired ? '<div class="why">Revalidate the plan to reopen its approval window.</div>' : ''}
+      <div class="btns">${c.review_expired ? '<button class="btn big" data-a="revalidate">Revalidate</button>' : `<button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button>`}
         <button class="btn big no" data-a="deny">${c.review_expired ? 'Dismiss expired repair' : '✕ Deny'}</button>${snoozeBtns(c)}
         ${context}</div>
     </div>`;
@@ -964,7 +964,8 @@ function wireApprovals(root, after) {
     card.querySelectorAll('button').forEach(x => x.disabled = true);
     const msg = { approve: card.dataset.shadow ? 'Dry run confirmed' : 'Approved - the agent runs it within 15 s',
       deny: card.dataset.shadow ? 'Dry run denied' : 'Denied - the agent has been told',
-      run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed' }[a];
+      run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed',
+      revalidate: 'Repair ready for approval' }[a];
     try {
       const result = await act({ action: 'kuma_' + a, command_id: id, note });
       if (result.ok === false || (['deny', 'dismiss_late'].includes(a)

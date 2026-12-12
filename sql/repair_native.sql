@@ -273,7 +273,7 @@ BEGIN
   END IF;
   cid := (a->>'id')::int;
   -- Match the lock order of Wazuh workers before locking the repair row.
-  IF op = 'native_repair_reject' THEN
+  IF op IN ('native_repair_reject','native_repair_revalidate') THEN
     PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   END IF;
   SELECT * INTO c FROM kuma_command WHERE id = cid AND class = 'repair_native' FOR UPDATE;
@@ -290,6 +290,41 @@ BEGIN
       WHEN c.status = 'running' AND c.claimed_at <= now() - interval '5 minutes' THEN 'indeterminate'
       ELSE c.status END;
     RETURN jsonb_build_object('ok', true, 'status', outcome, 'id', cid, 'host', c.host, 'template', r.template);
+  END IF;
+
+  IF op = 'native_repair_revalidate' THEN
+    IF c.status <> 'pending' OR c.claimed_at IS NOT NULL OR r.claim_hash IS NOT NULL
+       OR c.requested_at + make_interval(mins => coalesce(
+          (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) > now() THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Only an expired, unclaimed repair can be revalidated');
+    END IF;
+    IF nullif(a->>'by', '') IS NULL OR NOT kuma_repair_native_valid(c, r)
+       OR (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode') IS DISTINCT FROM 'ask' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'The repair is outside current approval policy');
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-native-repair'), hashtext(c.host));
+    IF EXISTS (SELECT FROM kuma_command n
+        WHERE n.id > cid AND n.host = c.host AND n.class = 'repair_native' AND n.service = c.service
+          AND n.status NOT IN ('canceled','denied','expired')) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'A newer repair exists for this target and template');
+    END IF;
+    IF EXISTS (SELECT FROM lab_dispatch d WHERE d.exec_id = c.exec_id AND d.status <> 'running') THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'The Dispatcher run ended. Re-investigate for a new plan.');
+    END IF;
+    IF r.template LIKE 'cve\_%' AND NOT EXISTS (
+      SELECT FROM wazuh_alert_group g
+      WHERE g.analysis->>'native_repair_request' = cid::text
+        AND g.analysis#>>'{mitigation,template}' = r.template
+        AND g.analysis->>'guarded_plan_ready' = 'true'
+        AND g.analysis->>'patch_available' IS DISTINCT FROM 'true'
+        AND g.status IN ('needs_action','remediating') AND g.mitigation_applied_at IS NULL
+    ) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'No open finding still supports this mitigation. Re-investigate for a new plan.');
+    END IF;
+    UPDATE kuma_command SET requested_at = clock_timestamp(),
+      note = lab_left(format('Approval window reopened by %s (previous request %s)', a->>'by', c.requested_at), 1000)
+    WHERE id = cid;
+    RETURN jsonb_build_object('ok', true, 'status', 'pending', 'id', cid);
   END IF;
 
   IF op = 'native_repair_authorize' THEN

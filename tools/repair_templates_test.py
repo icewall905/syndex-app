@@ -688,6 +688,18 @@ BEGIN
           IS DISTINCT FROM 'false' THEN
       RAISE EXCEPTION 'Legacy approval could authorize a native repair';
     END IF;
+    UPDATE kuma_command SET requested_at = now() - interval '1 day' WHERE id = cid;
+    pending := lab_action(lab_tok, jsonb_build_object('action','kuma_revalidate','command_id',cid,
+        'by','fixture operator'));
+    IF pending->>'status' IS DISTINCT FROM 'pending'
+       OR NOT EXISTS (SELECT FROM kuma_command c JOIN kuma_repair_native r ON r.command_id=c.id
+         WHERE c.id=cid AND c.requested_at >= now() AND c.claimed_at IS NULL AND r.claim_hash IS NULL) THEN
+      RAISE EXCEPTION 'Revalidation did not reopen an unclaimed review window: %', pending;
+    END IF;
+    IF lab_action(lab_tok, jsonb_build_object('action','kuma_revalidate','command_id',cid,
+         'by','fixture operator'))->>'ok' IS DISTINCT FROM 'false' THEN
+      RAISE EXCEPTION 'Revalidation reopened a live window twice';
+    END IF;
     approved := lab_action(lab_tok, jsonb_build_object('action','native_repair_authorize','id',cid,
        'claim_hash',proof,'by','fixture operator'));
     IF approved->>'status' IS DISTINCT FROM 'approved' OR approved->>'command' IS NOT NULL

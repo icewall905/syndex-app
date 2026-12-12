@@ -287,6 +287,9 @@ BEGIN
     DELETE FROM kuma_mute WHERE monitor = mon;
     UPDATE kuma_agent_run SET ack_at = NULL, ack_note = NULL WHERE monitor = mon AND ack_note LIKE 'muted:%';
     GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF act = 'revalidate' THEN
+    RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_revalidate',
+      'id', a->>'command_id', 'by', a->>'by'));
   ELSIF act IN ('approve', 'deny') THEN
     IF EXISTS (SELECT 1 FROM kuma_command WHERE id = (a->>'command_id')::int AND class = 'repair_native') THEN
       IF act = 'deny' THEN
