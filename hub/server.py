@@ -3385,6 +3385,7 @@ def native_host_diagnostics(agent, exec_id, request):
         "uptime": "uptime",
         "disk_usage": "df -h",
         "failed_units": "systemctl list-units --type=service --state=failed --no-pager",
+        "recent_service_errors": "journalctl -b -p warning -n 40 --no-pager",
         "running_containers": "docker ps",
     }
     command = commands.get(request["check"])

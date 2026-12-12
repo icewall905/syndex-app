@@ -561,6 +561,22 @@ with patch.object(server, "local_agent_completion", return_value={
     propose.assert_called_once()
 print("Dispatcher worker leaves a successfully queued plan waiting for manual review.")
 
+recommendation = "Restore the missing fixture package, then verify its listener from the monitor."
+rejection = "Select a standard repair template and a permitted target"
+with patch.object(server, "local_agent_completion", return_value={
+    "choices": [{"message": {"content": json.dumps({
+        **response, "recommendations": [recommendation], "needs_action": [rejection],
+    })}}]
+}) as complete:
+    report = run_dispatcher_investigation(
+        lambda body: body["report"] if body["action"] == "native_dispatch_finish" else dispatch_action(body),
+        complete, lambda *args: {}, lambda *args: {"ok": False, "error": rejection},
+    )
+    assert report["fix_status"] == "needs_human"
+    assert report["needs_action"] == [recommendation]
+    assert any(rejection in check for check in report["checks"])
+print("Dispatcher surfaces the operator recommendation when its template is rejected.")
+
 with patch.object(server, "lab_act", side_effect=[
     {"id": scout_id}, {"ok": True, "waiting": True}, {"kind": "none", "why": "empty"},
 ]) as dispatch:
