@@ -68,7 +68,8 @@ LANGUAGE sql STABLE AS $$
         AND c.command LIKE '%PLAN_STALE%'
         AND c.command LIKE '%' || split_part(r.template, ':', 2) || '%'
         AND c.command LIKE '%' || E'\necho PLAN_CVE_MITIGATED'
-        AND lab_site_addr_ok(c.host) AND NOT (c.host = ANY(lab_site_list('ssh.protected_hosts')))))
+        -- protected hosts allowed here: CVE templates still need the enrollment check below
+        AND lab_site_addr_ok(c.host)))
     AND (jsonb_typeof(lab_site('ssh.native_repair_targets')->c.host) = 'array'
          AND (lab_site('ssh.native_repair_targets')->c.host) ? r.template
       OR r.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'

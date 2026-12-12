@@ -405,7 +405,10 @@ def check_cve_templates():
                          covers=['nope']) is None
     assert template_plan('cve_module_block:sctp', host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
                          covers='CVE-2024-1086') is None
-    assert template_plan('cve_module_block:sctp', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+    # protected hosts accept the fixed CVE templates (kind enrollment still gates them) but no other template
+    assert template_plan('cve_module_block:sctp', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
+    assert template_plan('container_start:web', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+    assert not repair_target_allowed({}, PROTECTED, 'cve_module_block:sctp', {})
     assert template_plan('cve_module_block:sctp', host='203.0.113.23', networks=NETWORKS,
                          protected_hosts={PROTECTED}) is None
     # enrollment: exact native_repair_targets pairs keep working; cve_mitigation_hosts enrolls KINDS

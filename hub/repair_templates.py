@@ -428,7 +428,11 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
     host = host.strip()
     template = template.strip()
     match = TEMPLATE.fullmatch(template)
-    if host in protected_hosts or not (match or COMPOSE_RECOVERY.fullmatch(template)):
+    if not (match or COMPOSE_RECOVERY.fullmatch(template)):
+        return None
+    # protected hosts take no standard repair, except the fixed CVE mitigation templates: those still need the
+    # host's kind enrollment (ssh.cve_mitigation_hosts, checked by hub, gate and SQL) and operator approval
+    if host in protected_hosts and not (match and match.group(3)):
         return None
     try:
         address = IPv4Address(host)
