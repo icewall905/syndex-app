@@ -122,7 +122,7 @@ private fun inboxRows(o: Overview, hidden: Set<String>): Pair<List<Attention>, L
 private fun needsKeys(o: Overview, hidden: Set<String>, err: Boolean): List<String> {
     val keys = mutableListOf<String>()
     if (err) keys += "__error"
-    keys += "hero"; keys += "t1"
+    keys += "hero"; keys += "t1"; keys += "approval-batch"
     (o.late + o.pending).distinctBy { it.id }.filter { "appr:${it.id}" !in hidden }.forEach { keys += "appr:" + it.id }
     val (_, inbox) = inboxRows(o, hidden)
     keys += "t2"; if (inbox.any { it.slug == "kuma" && it.nowUp == true }) keys += "bulk"
@@ -139,6 +139,52 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
     val hidden = remember { mutableStateOf(setOf<String>()) } // optimistic removal after an action
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    var batchBusy by remember { mutableStateOf(false) }
+    var batchToApprove by remember { mutableStateOf<List<Approval>>(emptyList()) }
+    fun runApprovalBatch(requests: List<Approval>, approve: Boolean) {
+        if (batchBusy || requests.isEmpty()) return
+        batchBusy = true
+        scope.launch {
+            var accepted = 0
+            val failed = mutableListOf<String>()
+            try {
+                for (request in requests) {
+                    try {
+                        vm.api.act("action" to (if (approve) "kuma_approve" else "kuma_revalidate"),
+                            "command_id" to request.id)
+                        accepted++
+                        if (approve) {
+                            for (attempt in 0 until 62) {
+                                delay(5000)
+                                val status = vm.api.act("action" to "native_repair_status", "id" to request.id).str("status")
+                                if (status != "approved" && status != "running") break
+                            }
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed += request.id
+                    }
+                }
+                val detail = if (failed.isEmpty()) "" else " · Check requests " + failed.joinToString { "#$it" }
+                vm.snack("$accepted " + (if (approve) "approved" else "revalidated") + detail, failed.isNotEmpty())
+            } finally {
+                batchBusy = false
+                vm.refresh(true)
+            }
+        }
+    }
+    if (batchToApprove.isNotEmpty()) AlertDialog(
+        onDismissRequest = { batchToApprove = emptyList() },
+        title = { Text("Approve all current native repairs?") },
+        text = { Text("Run ${batchToApprove.size} listed repairs in order? Each can change its target host.") },
+        confirmButton = { TextButton(onClick = {
+            val requests = batchToApprove
+            batchToApprove = emptyList()
+            runApprovalBatch(requests, approve = true)
+        }) { Text("Approve All") } },
+        dismissButton = { TextButton(onClick = { batchToApprove = emptyList() }) { Text("Cancel") } },
+    )
     val o = ov
     LaunchedEffect(o) { hidden.value = emptySet() } // fresh data from the hub replaces optimistic hiding
     fun scrollTo(key: String) {
@@ -159,6 +205,21 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 onApprovals = { scrollTo("t1") }, onInbox = { scrollTo("t2") }, onAgents = { vm.home(Tab.Agents) })
         }
         item(key = "t1") { SectionHeader("Approvals", if (pend.isEmpty()) "Nothing waiting for approval." else "${pend.size} request${if (pend.size > 1) "s" else ""} paused until you decide") }
+        val expiredNative = pend.filter { it.nativeRepair && it.reviewExpired }
+        val currentNative = pend.filter {
+            it.nativeRepair && !it.reviewExpired &&
+                (it.expiresAt(o.approvalTimeout) ?: 0L) > System.currentTimeMillis()
+        }
+        item(key = "approval-batch") {
+            if (expiredNative.isNotEmpty() || currentNative.isNotEmpty()) Row {
+                if (expiredNative.isNotEmpty()) TextButton(
+                    enabled = !batchBusy, onClick = { runApprovalBatch(expiredNative, approve = false) }
+                ) { Text("Revalidate all") }
+                if (currentNative.isNotEmpty()) TextButton(
+                    enabled = !batchBusy, onClick = { batchToApprove = currentNative }
+                ) { Text("Approve All") }
+            }
+        }
         items(pend, key = { "appr:" + it.id }) { a ->
             val hide = { hidden.value += "appr:${a.id}" }
             val unhide = { hidden.value -= "appr:${a.id}" }

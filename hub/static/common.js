@@ -920,7 +920,12 @@ function latePlanHTML(c) {
 }
 function approvalsHTML(pending, timeoutMin, late = []) {
   if (!pending.length && !late.length) return `<div class="noappr">Nothing waiting for approval.</div>`;
-  return `<div class="approvals">${late.map(latePlanHTML).join('')}${pending.map(c => {
+  const native = pending.filter(c => c.class === 'repair_native');
+  const controls = native.length ? `<div class="btns">
+    ${native.some(c => c.review_expired) ? '<button class="btn" data-bulk-repair="revalidate">Revalidate all</button>' : ''}
+    ${native.some(c => !c.review_expired) ? '<button class="btn" data-bulk-repair="approve">Approve All</button>' : ''}
+  </div>` : '';
+  return `<div class="approvals">${controls}${late.map(latePlanHTML).join('')}${pending.map(c => {
     const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
     const cmdb = c.class === 'cmdb_change';
     const shadow = c.class === 'repair_shadow';
@@ -933,7 +938,7 @@ function approvalsHTML(pending, timeoutMin, late = []) {
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
-    return `<div class="appr" data-id="${c.id}"${shadow ? ' data-shadow="true"' : ''}>
+    return `<div class="appr" data-id="${c.id}"${nativeRepair ? ' data-native-repair="true"' : ''}${shadow ? ' data-shadow="true"' : ''}>
       <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
@@ -946,7 +951,44 @@ function approvalsHTML(pending, timeoutMin, late = []) {
     </div>`;
   }).join('')}</div>`;
 }
+let bulkRepairBusy = false;
+function wireBulkRepairs(root, after) {
+  root.querySelectorAll('[data-bulk-repair]').forEach(button => button.onclick = async () => {
+    if (bulkRepairBusy) return;
+    const action = button.dataset.bulkRepair;
+    const cards = [...root.querySelectorAll('[data-native-repair]')].filter(card => {
+      const control = card.querySelector(`[data-a="${action}"]`);
+      const deadline = card.querySelector('[data-count]')?.dataset.count;
+      return control && !control.disabled && (action !== 'approve' || Date.parse(deadline) > Date.now());
+    });
+    if (!cards.length) return;
+    bulkRepairBusy = true;
+    try {
+      if (action === 'approve' && await ask('Approve all current native repairs?',
+        `Run ${cards.length} listed repairs in order? Each can change its target host.`, '', 'Approve All', false, '', true) === null) return;
+      let accepted = 0;
+      const failed = [];
+      for (const card of cards) {
+        const id = card.dataset.id;
+        try {
+          const result = await act({action: 'kuma_' + action, command_id: id});
+          if (!result.ok) throw new Error(result.error || 'Request refused');
+          accepted++;
+          if (action === 'approve') {
+            for (let i = 0; i < 62; i++) {
+              await new Promise(resolve => setTimeout(resolve, 5000));
+              const status = await act({action: 'native_repair_status', id});
+              if (!['approved', 'running'].includes(status.status)) break;
+            }
+          }
+        } catch { failed.push(id); }
+      }
+      toast(`${accepted} ${action === 'approve' ? 'approved' : 'revalidated'}${failed.length ? ' · Check requests #' + failed.join(', #') : ''}`);
+    } finally { bulkRepairBusy = false; if (after) after(); }
+  });
+}
 function wireApprovals(root, after) {
+  wireBulkRepairs(root, after);
   root.querySelectorAll('.appr').forEach(card => card.querySelectorAll('button').forEach(b => b.onclick = async () => {
     const id = card.dataset.id, a = b.dataset.a;
     if (a === 'ctx') return openContext(b.dataset.agent, b.dataset.exec);
