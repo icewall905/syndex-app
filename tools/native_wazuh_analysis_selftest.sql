@@ -772,6 +772,11 @@ BEGIN
   IF claim#>>'{payload,version}' <> '1.0' OR q.attempts <> 2 THEN
     RAISE EXCEPTION 'The requeued row was not reclaimed with attempts=2: % / %', claim, to_jsonb(q);
   END IF;
+  -- the per-tool claim check (native_wazuh_check) must reach the research run, not the group-run path
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_check', 'slug', 'wazuh', 'id', e2::text));
+  IF r->>'ok' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'native_wazuh_check on a running research run is not ok: %', r;
+  END IF;
   r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_finish', 'slug', 'wazuh', 'id', e2::text,
     'research', '{"status":"no_verified_option","sources":[{"url":"https://ubuntu.com/security/CVE-2026-6601.json","finding":"checked, no workaround"}],"blocker":""}'::jsonb,
     'checklist', '{"a":"none","b":"none","c":"none","d":"none","e":"none","f":"none"}'::jsonb, 'options', '[]'::jsonb, 'proposals', '[]'::jsonb));

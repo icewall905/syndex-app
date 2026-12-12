@@ -1599,7 +1599,7 @@ BEGIN
      OR (act <> 'native_cancel' AND coalesce(q.claimed_at, t) <= t - interval '30 minutes') THEN
     RETURN '{"ok":false,"error":"Mitigation research run is no longer active"}'::jsonb;
   END IF;
-  IF act = 'native_wazuh_heartbeat' THEN
+  IF act IN ('native_wazuh_heartbeat', 'native_wazuh_check') THEN   -- check = still claimed (before every tool)
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_wazuh_step' THEN
     step := a->'step';
