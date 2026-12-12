@@ -976,6 +976,7 @@ END $$;
 CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
     'needs_action', CASE WHEN jsonb_typeof(d.report->'needs_action') = 'array' THEN d.report->'needs_action' END,
+    'repair_draft', d.report->'repair_draft',
     'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
     'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
     'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
@@ -1079,7 +1080,7 @@ BEGIN
                 AND (p.status = 'pending' OR (kuma_saved_plan_current(p) AND p.late_status IS NULL)))
               THEN 'approval' ELSE d.status END AS status,
             lab_left(lab_dispatch_summary(d.report), 330) AS summary,
-            d.report->>'fix_status' AS fix_status, d.report->'needs_action' AS needs_action,
+            d.report->>'fix_status' AS fix_status, d.report->'needs_action' AS needs_action, d.report->'repair_draft' AS repair_draft,
             CASE WHEN d.status = 'done' THEN lab_dispatch_monitoring_options(d) END AS monitoring,
             d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)) AS replay
           FROM lab_dispatch d WHERE d.context->>'repair_storm' = i.id::text

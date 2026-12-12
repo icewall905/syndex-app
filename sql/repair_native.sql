@@ -250,6 +250,7 @@ END $$;
 CREATE OR REPLACE FUNCTION kuma_repair_native_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; cid int; gate jsonb; c kuma_command; r kuma_repair_native;
   is_expired boolean; outcome text; approval_mode text; attempt lab_recurring_attempt; candidate jsonb;
+  rejection_note text; changed int;
 BEGIN
   IF op = 'native_repair_submit' THEN
     c.host := a->>'host'; c.service := a->>'template'; c.command := a->>'command';
@@ -271,6 +272,10 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'Invalid repair ID');
   END IF;
   cid := (a->>'id')::int;
+  -- Match the lock order of Wazuh workers before locking the repair row.
+  IF op = 'native_repair_reject' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  END IF;
   SELECT * INTO c FROM kuma_command WHERE id = cid AND class = 'repair_native' FOR UPDATE;
   IF NOT FOUND THEN
     RETURN jsonb_build_object('ok', false, 'handled', false, 'error', 'No native repair request');
@@ -309,12 +314,39 @@ BEGIN
       'host', c.host, 'template', r.template, 'restart_id', r.restart_id, 'preview_sha256', r.fingerprint);
   END IF;
 
-  IF op = 'native_repair_cancel' THEN
-    IF c.status NOT IN ('pending', 'approved') THEN
+  IF op IN ('native_repair_cancel','native_repair_reject') THEN
+    IF c.status NOT IN ('pending', 'approved') AND NOT (op = 'native_repair_reject' AND c.status = 'canceled') THEN
       RETURN jsonb_build_object('ok', false, 'error', 'Standard repair can no longer be canceled');
     END IF;
-    UPDATE kuma_command SET status = 'canceled', decided_at = now(), note = 'Native repair canceled before claim' WHERE id = cid;
-    UPDATE kuma_repair_native SET claim_hash = NULL, finished_at = now() WHERE command_id = cid;
+    rejection_note := nullif(btrim(lab_left(a->>'note', 900)), '');
+    IF c.status <> 'canceled' THEN
+      UPDATE kuma_command SET status = 'canceled', decided_at = now(),
+        note = CASE WHEN op = 'native_repair_reject' THEN
+          'Rejected by operator' || coalesce(': ' || rejection_note, '')
+          ELSE 'Native repair canceled before claim' END
+      WHERE id = cid;
+      UPDATE kuma_repair_native SET claim_hash = NULL, finished_at = now() WHERE command_id = cid;
+    END IF;
+    IF op = 'native_repair_reject' THEN
+      WITH updated AS (
+        UPDATE wazuh_alert_group g SET status = 'needs_action',
+          -- Keep the underlying assessment and any already applied control. Only remove the rejected plan.
+          analysis = g.analysis - (ARRAY['native_repair_request','guarded_plan_ready','plan_decided','cve_change']
+                     || CASE WHEN g.analysis->>'cve_change' = 'mitigate' THEN ARRAY['mitigation'] ELSE ARRAY[]::text[] END),
+          snoozed_until = CASE WHEN g.mitigation_applied_at IS NOT NULL
+                               THEN coalesce(g.snoozed_until, now() + interval '7 days') ELSE g.snoozed_until END
+        WHERE g.analysis->>'native_repair_request' = cid::text
+          AND g.status IN ('needs_action','remediating')
+        RETURNING g.id, g.exec_id
+      )
+      INSERT INTO wazuh_group_activity (group_id,kind,actor,text,exec_id,data)
+      SELECT id,'status','human',
+             format('Repair #%s rejected by operator',cid) || coalesce(': ' || rejection_note, ''),
+             exec_id,jsonb_build_object('repair_id',cid,'template',r.template,'status','canceled')
+      FROM updated;
+      GET DIAGNOSTICS changed = ROW_COUNT;
+      RETURN jsonb_build_object('ok', true, 'status', 'canceled', 'changed', changed);
+    END IF;
     RETURN jsonb_build_object('ok', true, 'status', 'canceled');
   END IF;
 

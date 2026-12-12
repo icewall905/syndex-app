@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS wazuh_false_positive (
 );
 CREATE INDEX IF NOT EXISTS wazuh_false_positive_rule_idx ON wazuh_false_positive (rule_id) WHERE active;
 
-INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_tool_calls', '25') ON CONFLICT DO NOTHING;
+INSERT INTO wazuh_agent_settings (key, value) VALUES ('max_tool_calls', '40') ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS wazuh_tool_calls (exec_id text PRIMARY KEY, n int NOT NULL DEFAULT 0, last_at timestamptz NOT NULL DEFAULT now());
 CREATE OR REPLACE FUNCTION wazuh_tool_tick(p_exec text) RETURNS int LANGUAGE sql AS $$
   INSERT INTO wazuh_tool_calls (exec_id, n) VALUES (coalesce(nullif(p_exec,''),'unknown'), 1)
@@ -866,7 +866,7 @@ BEGIN
             'previous_run_id', q.payload->>'previous_run_id'))), lab_native_graph('wazuh'))
   ON CONFLICT (slug, exec_id) DO NOTHING;
   RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', q.exec_id::text, 'payload', q.payload,
-    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 15));
+    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 40));
 END $$;
 
 CREATE OR REPLACE FUNCTION wazuh_native_claim() RETURNS jsonb LANGUAGE sql AS $$
@@ -893,7 +893,7 @@ BEGIN
     RETURN '{"ok":false,"error":"Native Wazuh run is no longer active"}'::jsonb;
   END IF;
   IF act = 'native_wazuh_heartbeat' THEN
-    UPDATE wazuh_native_analysis SET lease_until = least(t + interval '3 minutes', claimed_at + interval '22 minutes')
+    UPDATE wazuh_native_analysis SET lease_until = least(t + interval '3 minutes', claimed_at + interval '27 minutes')
      WHERE exec_id = e;
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_wazuh_check' THEN
@@ -1621,7 +1621,7 @@ BEGIN
             'queue_s', greatest(0, extract(epoch FROM t - q.queued_at))))), lab_native_graph('wazuh'))
   ON CONFLICT (slug, exec_id) DO NOTHING;
   RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', e::text,
-    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 15),
+    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 40),
     'payload', jsonb_build_object('cve', q.cve, 'package', q.package, 'version', q.version,
       'intel_sha', q.intel_sha, 'attempts', q.attempts + 1,
       'sibling_cves', coalesce((SELECT jsonb_agg(cve ORDER BY cve) FROM wazuh_mitigation_research
@@ -2360,14 +2360,10 @@ BEGIN
   WHEN 'approve_plan' THEN
     RETURN jsonb_build_object('ok',false,'error','This legacy plan cannot be executed. Re-investigate to request a new repair plan.');
   WHEN 'reject_plan' THEN
-    UPDATE wazuh_remediation SET status = 'rejected', finished_at = now(), summary = coalesce('Rejected: ' || v_txt, 'Plan rejected')
-     WHERE group_id = g.id AND status = 'awaiting_approval' RETURNING id INTO v_id;
-    IF v_id IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no plan waiting for approval'); END IF;
-    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data) VALUES (g.id, 'status', 'human', v_txt, '{"to":"plan rejected"}');
-
-  WHEN 'approve_plan' THEN
-    RETURN jsonb_build_object('ok',false,'error','This legacy plan cannot be executed. Re-investigate to request a new repair plan.');
-  WHEN 'reject_plan' THEN
+    IF g.analysis->>'native_repair_request' ~ '^[1-9][0-9]{0,8}$' THEN
+      RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_reject',
+        'id', g.analysis->>'native_repair_request', 'note', v_txt));
+    END IF;
     UPDATE wazuh_remediation SET status = 'rejected', finished_at = now(), summary = coalesce('Rejected: ' || v_txt, 'Plan rejected')
      WHERE group_id = g.id AND status = 'awaiting_approval' RETURNING id INTO v_id;
     IF v_id IS NULL THEN RETURN jsonb_build_object('ok',false,'error','no plan waiting for approval'); END IF;

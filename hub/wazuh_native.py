@@ -43,7 +43,8 @@ from repair_templates import TEMPLATE as REPAIR_TEMPLATE
 CVE_ID = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 HTTPS = re.compile(r"^https://[a-z0-9.-]+\.[a-z]{2,}(?:[/?#][^\s<>]*)?$", re.I)
 VERDICTS = ("needs_action", "benign", "false_positive")
-MAX_TURNS, MAX_TOOL_CALLS, MAX_SEARCHES, MAX_PAGES = 30, 40, 6, 8
+MAX_SEARCHES, MAX_PAGES = 6, 8
+DEFAULT_SSH_BUDGET = 40
 READ_PAGE_CHARS = 6000     # read_page returns the first 6000 chars of the page text plus a truncated flag
 NOTES_LIMIT = 3000         # the model's running notes list, carried into every compacted turn
 STEP_MAX_TOKENS = 4096     # the wazuh role's per-step output cap (hub/server.py LLM_STEP_MAX_TOKENS default)
@@ -57,9 +58,10 @@ READ_PAGE_HOSTS = frozenset((
     "github.com", "www.openwall.com", "lore.kernel.org", "git.kernel.org", "nvd.nist.gov", "www.cve.org",
     "cisa.gov", "kb.cert.org"))
 GITHUB_PAGE = re.compile(r"^/(?:advisories/ghsa-[0-9a-z-]+|[^/]+/[^/]+/(?:commit|security)(?:/|$))", re.I)
-RUN_SECONDS = 20 * 60
+RUN_SECONDS = 25 * 60
 MODEL_SECONDS = 180
-TOOL_RESERVE_SECONDS = 320  # The SSH gate, optional safety judge, and their database calls.
+SSH_RESERVE_SECONDS = 320  # The SSH gate, optional safety judge, and their database calls.
+DATA_RESERVE_SECONDS = 40  # A local data or HTTP read.
 HEARTBEAT_SECONDS = 30
 PACKAGE_TTL = 300
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{1,127}(?::[a-z0-9][a-z0-9-]{0,31})?")
@@ -647,7 +649,7 @@ def evidence_limit(name, args, prompt):
 
 
 def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, model_step="Analyze alert",
-            budget="TOOL BUDGET USED: answer with the JSON object now.", deadline=None, state=None, ssh_remaining=None,
+            deadline=None, state=None, ssh_remaining=None,
             fetch_text=None, page_allow=None):
     """The Wazuh Analyst (or, with tools=CHECK_TOOLS, the Investigator): a bounded tool loop.
     fetch_text is the one-arg page-reader transport (wazuh_fetch_text with the allowlist bound); page_allow is
@@ -659,9 +661,9 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
     state = state if compact else {}
     state["evidence"] = evidence
     notes = state.setdefault("notes", [])   # the model's optional "notes" string per tool-call turn
-    calls_used, searches, pages, search_down = 0, 0, 0, False
+    searches, pages, search_down = 0, 0, False
     deadline = deadline if deadline is not None else time.monotonic() + RUN_SECONDS
-    stop_tools = False
+    ssh_unavailable = False
 
     def compacted(retained):
         msgs = list(initial)
@@ -674,36 +676,41 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
             + json.dumps(retained, ensure_ascii=False)})
         return msgs
 
-    for turn in range(MAX_TURNS):
+    while True:
         started, at = time.monotonic(), round(time.time() * 1000)
         if deadline - started < MODEL_SECONDS:
             return "", "The investigation reached its time limit before producing a report."
-        offer = (not stop_tools and turn < MAX_TURNS - 1 and calls_used < MAX_TOOL_CALLS
-                 and deadline - started > MODEL_SECONDS + TOOL_RESERVE_SECONDS)
         messages = conversation
-        if compact and turn:
+        if compact and evidence:
             retained = evidence[:3] + evidence[3:][-9:]
-            # Budget-check the compacted prompt size (against the role's step output cap) by dropping the
-            # oldest retained results beyond the first three.
             while len(retained) > 4 and len(json.dumps(compacted(retained), ensure_ascii=False)) > PROMPT_BUDGET_CHARS:
                 retained = retained[:3] + retained[4:]
             messages = compacted(retained)
-        offered = tools
-        if ssh_remaining is not None:
-            remaining = ssh_remaining()
-            if remaining <= 0:
-                offered = [tool for tool in tools if tool["function"]["name"] not in ("ssh_check", "service_state")]
-            if offer:
-                messages = [*messages, {"role": "user", "content":
-                    f"Remaining guarded SSH calls: {remaining}. Remaining tool calls: {MAX_TOOL_CALLS - calls_used}. "
-                    f"Remaining pages (read_page): {MAX_PAGES - pages}. "
-                    "Ask only for evidence that could change the decision."}]
-        if not offer:
-            state["limited"] = "Time or tool budget exhausted"
+        remaining = ssh_remaining() if ssh_remaining is not None else None
+        offered = []
+        time_left = deadline - started - MODEL_SECONDS
+        for tool in tools:
+            name = tool["function"]["name"]
+            if name in ("ssh_check", "service_state"):
+                if ssh_unavailable or remaining == 0 or time_left <= SSH_RESERVE_SECONDS:
+                    continue
+            elif time_left <= DATA_RESERVE_SECONDS:
+                continue
+            elif name == "web_search" and (search_down or searches >= MAX_SEARCHES):
+                continue
+            elif name == "read_page" and (fetch_text is None or pages >= MAX_PAGES):
+                continue
+            offered.append(tool)
+        offered_names = {tool["function"]["name"] for tool in offered}
+        if not offered:
             messages = [*messages, {"role": "user", "content":
                 "Finish now in the required format using the evidence gathered. List what could not be verified."}]
+        elif remaining is not None:
+            messages = [*messages, {"role": "user", "content":
+                f"Remaining guarded SSH calls: {remaining}. Remaining page reads: {MAX_PAGES - pages}. "
+                "Ask only for evidence that could change the decision."}]
         step({"n": model_step, "type": "lmChatOpenAi", "t": at, "s": "running"})   # Live shows the model working
-        completion = complete(messages, offered if offer else None)
+        completion = complete(messages, offered or None)
         message = completion["choices"][0]["message"]
         usage = completion.get("usage") if isinstance(completion.get("usage"), dict) else {}
         step({"n": model_step, "type": "lmChatOpenAi", "t": at, "s": "success",
@@ -714,24 +721,19 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
         calls = message.get("tool_calls") or []
         if not calls:
             return message.get("content") or "", None
-        if not offer:
+        if not offered:
             return "", "The analyst requested more tools after being asked for its final report."
         note = message.get("notes")
         if isinstance(note, str) and note.strip():
             notes.append(_clip(note, 600))
             while sum(len(n) for n in notes) + len(notes) > NOTES_LIMIT and len(notes) > 1:
                 notes.pop(0)
-        conversation.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
+        if not compact:
+            conversation.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
         for call in calls:
-            low_time = deadline - time.monotonic() <= MODEL_SECONDS + TOOL_RESERVE_SECONDS
-            if stop_tools or calls_used >= MAX_TOOL_CALLS or low_time:
-                stop_tools = True
-                conversation.append({"role": "tool", "tool_call_id": call.get("id"), "content":
-                    "TIME LIMIT: Finish the report with the evidence gathered." if low_time else budget})
-                continue
-            calls_used += 1
             fn = call.get("function") or {}
             name, started, at, ok = fn.get("name"), time.monotonic(), round(time.time() * 1000), False
+            reserve = SSH_RESERVE_SECONDS if name in ("ssh_check", "service_state") else DATA_RESERVE_SECONDS
             try:
                 args = json.loads(fn.get("arguments") or "{}")
                 args = args if isinstance(args, dict) else {}
@@ -745,7 +747,9 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
             step({"n": label[0], "type": label[1], "t": at, "s": "running", "tool": str(name or "unknown")[:60],
                   "input": inputs})   # Live shows the command while it runs
             key = (name, json.dumps(args, sort_keys=True))
-            if name not in {tool["function"]["name"] for tool in offered}:
+            if deadline - started <= MODEL_SECONDS + reserve:
+                output = f"Insufficient time for {name}. Continue with available evidence and document any gaps."
+            elif name not in offered_names:
                 output = "Tool unavailable for this turn."
             elif compact and key in seen:
                 output = "This exact read has already been attempted. Use its recorded result or finish the report."
@@ -756,7 +760,7 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                   or name == "service_state" and isinstance(args.get("unit"), str) and SYSTEMD_SERVICE.fullmatch(args["unit"])):
                 host, command = (args["host"].strip()[:255], args["command"][:8000]) if name == "ssh_check" else (
                     prompt["host"], "systemctl show -p LoadState -p ActiveState -p SubState " + args["unit"])
-                if ssh_remaining is not None and ssh_remaining() <= 0:
+                if ssh_unavailable or (ssh_remaining is not None and ssh_remaining() <= 0):
                     output = "TOOL BUDGET USED: guarded SSH limit reached."
                 else:
                     output = ssh(host, command)
@@ -766,10 +770,8 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                     state["live_host_read"] = True
                 if compact and host == prompt["host"] and issue == "offline":
                     state["offline"] = True
-                    stop_tools = True
                 if any(reason in output for reason in ("TOOL BUDGET USED", "TIME LIMIT", "Stop calling ssh_check")):
-                    state["limited"] = "Guarded SSH budget exhausted"
-                    stop_tools = True
+                    ssh_unavailable = True
                 if ok and name == "service_state":
                     output = json.dumps(dict(re.findall(r"^(LoadState|ActiveState|SubState)=([\w-]+)$", output, re.M)))
             elif name == "web_search" and isinstance(args.get("query"), str) and args["query"].strip():
@@ -851,7 +853,6 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                 conversation.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
             if state.get("offline"):
                 return "", "The affected host could not be reached."
-    return "", "the analyst used its whole turn budget without an answer"
 
 
 DOCKER_OOM = re.compile(r"\boom_memcg=\S*?docker-([a-f0-9]{64})\.scope\b")
@@ -1119,7 +1120,7 @@ def run_wazuh_analysis(action, complete, ssh, fetch, read, *, owner, lab="", sea
         return claim
     run = {"slug": "wazuh", "id": claim["id"]}
     deadline = time.monotonic() + RUN_SECONDS
-    ssh_budget = max(0, int(claim.get("ssh_budget", MAX_TOOL_CALLS)))
+    ssh_budget = max(0, int(claim.get("ssh_budget", DEFAULT_SSH_BUDGET)))
     done, lost = threading.Event(), threading.Event()
     facts, advisory, state = {}, {}, {}
 
@@ -1244,8 +1245,8 @@ def run_wazuh_analysis(action, complete, ssh, fetch, read, *, owner, lab="", sea
         result = parse_verdict(answer, prompt, error)
         if result.get("host_reachable") is False:
             state["offline"] = True
-        if result.get("parse_failed") or state.get("limited") or state.get("offline"):
-            result = partial_report(prompt, state, error or state.get("limited"), facts, advisory)
+        if result.get("parse_failed") or state.get("offline"):
+            result = partial_report(prompt, state, error, facts, advisory)
             previous = claim["payload"].get("previous_package_evidence")
             if previous and state.get("offline"):
                 result["last_verified_package"] = previous
@@ -1490,7 +1491,7 @@ def run_mitigation_research(action, complete, ssh, fetch, read, *, owner, lab=""
     package = {"name": str(payload.get("package") or ""), "version": str(payload.get("version") or ""), "type": "deb"}
     groups = [g for g in payload.get("groups") or [] if isinstance(g, dict) and g.get("id") is not None]
     deadline = time.monotonic() + RUN_SECONDS
-    ssh_budget = max(0, int(claim.get("ssh_budget", MAX_TOOL_CALLS)))
+    ssh_budget = max(0, int(claim.get("ssh_budget", DEFAULT_SSH_BUDGET)))
     done, lost = threading.Event(), threading.Event()
     cache = package_cache if package_cache is not None else {}
 
@@ -1864,8 +1865,7 @@ def run_wazuh_check(action, complete, ssh, *, owner):
               "ms": round((time.monotonic() - started) * 1000)})
         try:
             answer, error = analyst(prompt, steering.wrap(complete), step, lambda host, command: ssh(host, command, run["id"]),
-                                    None, None, "", tools=CHECK_TOOLS, model_step="Investigate",
-                                    budget="TOOL BUDGET USED: answer in the plain-text format now.")
+                                    None, None, "", tools=CHECK_TOOLS, model_step="Investigate")
         except RunStopped:
             raise
         except Exception as e:   # Parse Check: a failed model call is stored as the answer

@@ -316,7 +316,43 @@ with patch.object(w.time, "monotonic", side_effect=lambda: clock[0]):
                              lambda step: None, slow_read, None, None, "", deadline=600)
 assert (answer, error) == ("The host is reachable.", None) and commands == ["uptime"]
 messages, offered = complete.seen[-1]
-assert offered is None and any("TIME LIMIT" in message["content"] for message in messages if message["role"] == "tool")
+assert all(tool["function"]["name"] != "ssh_check" for tool in offered)
+assert any("Insufficient time" in message["content"] for message in messages if message["role"] == "tool")
+
+# More than the former whole-run limit of 40 tool calls / 30 model turns can
+# finish normally. A guarded SSH refusal still leaves other evidence accessible.
+reads = []
+complete = model(
+    tool_call("ssh_check", host="192.0.2.20", command="uptime"),
+    *(tool_call("wiki_search", query=f"fixture {i}") for i in range(45)),
+    {"content": "Report completed with Syndex evidence."},
+)
+answer, error = w.analyst(
+    {"system": "Use the tools.", "user": "Check the host.", "host": "192.0.2.20"}, complete,
+    lambda step: None, lambda host, command: "BLOCKED: TOOL BUDGET USED", None,
+    lambda name, value: reads.append(value) or {}, "", state={},
+)
+assert (answer, error) == ("Report completed with Syndex evidence.", None)
+assert len(reads) == 45 and all(
+    "ssh_check" not in {tool["function"]["name"] for tool in offered} for _, offered in complete.seen[1:]
+)
+
+# A valid final report made with tools disabled by time is kept as a verdict.
+lab = Lab(payload=plain)
+clock = [0]
+answer_only = model({"content": json.dumps(VERDICT)})
+
+run_analyst = w.analyst
+
+def enter_report_window(*args, **kwargs):
+    clock[0] = w.RUN_SECONDS - w.MODEL_SECONDS - 1
+    return run_analyst(*args, **kwargs)
+
+with patch.object(w, "analyst", enter_report_window), \
+     patch.object(w.time, "monotonic", side_effect=lambda: clock[0]):
+    w.run_wazuh_analysis(lab.action, answer_only, ssh, fetch, read, owner="Robin")
+assert answer_only.seen[0][1] is None
+assert lab.finish["result"]["summary"].endswith(VERDICT["summary"]) and not lab.finish["result"].get("triage"), lab.finish
 
 # 5. Parse Verdict edge cases.
 p = {"cve": None}

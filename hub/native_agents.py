@@ -800,6 +800,8 @@ failures. A cleared gateway error or a reachable route does not establish applic
 Use the configured HTTP contract and report repeated transitions as intermittent. A configuration snapshot contains selected fields and can be stale. Do not repair hosts.
 If a failed unit is the likely cause and its startup error is unknown, read recent service errors
 before choosing a fix. A failed-unit listing alone does not establish why a service failed.
+For a refused TCP connection, try tcp_listeners on the affected host first. Compare the observed
+bind addresses with the check target and verify the intended exposure before proposing a change.
 For an unresolved issue, give a concrete, evidence-backed operator recommendation even when
 proposing a standard repair. Name the affected host and component, the corrective action and
 how to verify recovery. For example, if startup logs confirm a missing package configuration,
@@ -808,9 +810,15 @@ listeners from the monitor. If the cause remains uncertain, name the specific ch
 decide the next action. Use needs_human when the fix falls outside the available templates.
 Put the action the operator should take in needs_action, without asking them to select a template.
 If exactly one enrolled standard workload start or restart would
-help, propose its IPv4 host, template and observed restart_id (empty for start). Do not produce
-a shell script. Return JSON with summary, root_cause, checks, recommendations, needs_action,
-fix_status (not_needed, needs_fix, needs_human or failed), and proposed_fix or null.
+help, propose its IPv4 host, template and observed restart_id (empty for start).
+When evidence supports a change outside the templates, or a proposed template may be unavailable,
+include a repair_draft for operator review. Include the exact affected host or check in target, what
+will change, the preconditions that would make it safe, independent verification, and rollback.
+Provide a short shell draft only if the exact host configuration and safe command sequence have
+been verified. Otherwise leave script empty. A draft cannot execute. If policy or intent is unclear,
+ask for the narrow decision and give a conditional plan; do not assume remote access should be enabled.
+Return JSON with summary, root_cause, checks, recommendations, needs_action, fix_status
+(not_needed, needs_fix, needs_human or failed), proposed_fix or null, and repair_draft or null.
 Use not_needed only when current evidence shows recovery. For a retry, use the previous repair
 outcome as evidence. Propose a materially different standard template on the same host only if
 the updated evidence supports it. Otherwise report what needs human review."""
@@ -824,8 +832,12 @@ INVENTORY_READ_TOOLS = {name: ASSISTANT_READ_TOOLS[name] for name in
                         ("cmdb_search", "cmdb_item", "wiki_search", "wiki_page")}
 DISPATCH_TOOLS = {**INVENTORY_READ_TOOLS, "host_diagnostics": (
     "host_diagnostics", ("host", "check"),
-    "Read uptime, disk_usage, failed_units, recent_service_errors or running_containers on a known host IPv4.",
+    "Read uptime, disk_usage, failed_units, recent_service_errors, running_containers or tcp_listeners on a known host IPv4.",
 )}
+
+
+DISPATCH_DRAFT_FIELDS = {"target": 200, "change": 900, "preconditions": 600,
+                         "verification": 600, "rollback": 600, "script": 3000}
 
 
 DISPATCH_REPORT_PROPERTIES = {
@@ -834,6 +846,11 @@ DISPATCH_REPORT_PROPERTIES = {
     **{field: {"type": "array", "items": {"type": "string"}}
        for field in ("checks", "recommendations", "needs_action")},
     "fix_status": {"type": "string", "enum": ["not_needed", "needs_fix", "needs_human", "failed"]},
+    "repair_draft": {"anyOf": [{"type": "null"}, {
+        "type": "object", "additionalProperties": False,
+        "properties": {field: {"type": "string"} for field in DISPATCH_DRAFT_FIELDS},
+        "required": list(DISPATCH_DRAFT_FIELDS),
+    }]},
     "proposed_fix": {"anyOf": [{"type": "null"}, {
         "type": "object", "additionalProperties": False,
         "properties": {field: {"type": "string"} for field in ("host", "template", "restart_id")},
@@ -862,6 +879,14 @@ def dispatch_report(answer):
     for name in ("checks", "recommendations", "needs_action"):
         entries = result.get(name)
         report[name] = [trace_text(item, 600) for item in entries[:12] if isinstance(item, str)] if isinstance(entries, list) else []
+    draft = result.get("repair_draft")
+    if status in ("needs_fix", "needs_human") and isinstance(draft, dict):
+        fields = {key: trace_text(draft.get(key), limit).strip()
+                  for key, limit in DISPATCH_DRAFT_FIELDS.items()}
+        if len(fields["script"]) > DISPATCH_DRAFT_FIELDS["script"] or "[redacted]" in fields["script"]:
+            fields["script"] = ""
+        if all(fields[key] for key in DISPATCH_DRAFT_FIELDS if key != "script"):
+            report["repair_draft"] = fields
     proposed = result.get("proposed_fix")
     if status == "needs_fix" and isinstance(proposed, dict):
         report["proposed_fix"] = {key: value for key, value in proposed.items()
@@ -1024,6 +1049,24 @@ def dispatch_fast_report(context):
             "verified_checks": {check["check_id"]: check["current"]["at"] for check in checks}}
 
 
+def dispatch_next_check(evidence):
+    check = evidence.get("check") or {}
+    target = next((trace_text(value, 200) for value in (evidence.get("check_id"), evidence.get("ci"),
+                  check.get("url"), check.get("host")) if isinstance(value, str) and value.strip()), None)
+    if not target:
+        return "Open the incident and identify the affected check or workload before retrying the investigation."
+    kind = evidence.get("kind") or check.get("kind")
+    detail = {
+        "tcp": "compare the monitor's destination with the target host's active TCP listener and bind address",
+        "http": "repeat the exact URL, host header, expected status and response check from the monitor",
+        "systemd": "read the unit's current state and its latest startup errors on the affected host",
+        "container": "read the container state, health and latest startup errors",
+        "tls": "check the certificate and SNI used by the monitor",
+        "dns": "check the configured name and resolver from the monitor",
+    }.get(kind, "repeat the exact check from the monitor and record its current result")
+    return f"For {target}, {detail} before choosing a repair."
+
+
 def dispatch_partial(reason, evidence, reads):
     current = evidence.get("current") or {}
     checks = []
@@ -1034,7 +1077,7 @@ def dispatch_partial(reason, evidence, reads):
         checks.append(f"{len(reads)} evidence reads are available in Replay.")
     return {"summary": f"Dispatcher returned a partial investigation ({reason}). "
                        + (checks[0] if current.get("status") and checks else "Review the evidence in Replay."),
-            "checks": checks, "recommendations": [], "needs_action": ["Review the available evidence before taking action."],
+            "checks": checks, "recommendations": [], "needs_action": [dispatch_next_check(evidence)],
             "fix_status": "needs_human", "partial": True, "partial_reason": reason}
 
 
@@ -1056,7 +1099,7 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None):
         reason = failure_kind(error)
         if isinstance(error, urllib.error.HTTPError):
             error.close()
-        if not reads and not compact.get("recorded_reads") and (
+        if not evidence and not reads and not compact.get("recorded_reads") and (
                 deadline is None or time.monotonic() < deadline - DISPATCH_REPORT_RESERVE):
             raise
         recovery = {
@@ -1079,11 +1122,12 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None):
             partial = dispatch_partial(reason, evidence, [])
             partial["summary"] = f"Model gateway interrupted the investigation ({reason}). {partial['summary']}"
         partial.pop("proposed_fix", None)
+        partial.pop("repair_draft", None)
         partial.update(fix_status="needs_human", partial=True, partial_reason=reason)
         partial["checks"].extend(f"{read['tool']} failed and its evidence was unavailable."
                                  for read in reads if not read["ok"])
         if not partial["needs_action"]:
-            partial["needs_action"].append("Review the available evidence before taking action.")
+            partial["needs_action"].append(dispatch_next_check(evidence))
         return partial
     try:
         report = dispatch_report(answer)
@@ -1174,24 +1218,34 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
             if key:
                 cached[target, json.dumps(key, sort_keys=True)] = {"checkpoint": record.get("output")}
         report = investigate_dispatch(context, steering.wrap(complete), read, check, deadline=deadline)
-        if DISPATCH_VERIFY_ONLY.fullmatch((context.get("instructions") or "").strip()) and report["fix_status"] == "needs_fix":
-            report["fix_status"] = "needs_human"
-            report["needs_action"].append("Verification found an issue requiring review.")
+        if DISPATCH_VERIFY_ONLY.fullmatch((context.get("instructions") or "").strip()):
+            report.pop("repair_draft", None)
+            if report["fix_status"] == "needs_fix":
+                report["fix_status"] = "needs_human"
+                report["needs_action"].append("Verification found an issue requiring review.")
         proposed = report.pop("proposed_fix", None)
         if report["fix_status"] == "needs_fix":
-            queued = propose(run, report, proposed) if proposed else {}
+            approval_report = {key: value for key, value in report.items() if key != "repair_draft"}
+            try:
+                queued = propose(run, approval_report, proposed) if proposed else {}
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                queued = {"error": f"Approval service unavailable ({failure_kind(error)})"}
             if queued.get("ok"):
                 return queued
             report["fix_status"] = "needs_human"
             if reason := trace_text(queued.get("error"), 400):
                 report["checks"].append(f"Repair proposal could not be queued. {reason}")
                 report["needs_action"] = [item for item in report["needs_action"] if item != reason]
+        if report["fix_status"] == "failed":
+            report.update(fix_status="needs_human", partial=True, partial_reason="investigation incomplete")
+            report.pop("repair_draft", None)
         if report["fix_status"] == "needs_human" and not report["needs_action"]:
             report["needs_action"] = report["recommendations"] or [
-                "Review the failing check and the recorded evidence before making a change."
+                "Review the proposed change, preconditions, verification and rollback in the repair draft."
+                if report.get("repair_draft") else dispatch_next_check(context.get("evidence") or {})
             ]
-        if report["fix_status"] == "failed":
-            return action({**run, "action": "native_dispatch_finish", "error": report["summary"]})
         return action({**run, "action": "native_dispatch_finish", "report": report})
     except Exception as error:
         return action({**run, "action": "native_dispatch_finish",

@@ -965,6 +965,10 @@ function wireApprovals(root, after) {
       run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed' }[a];
     try {
       const result = await act({ action: 'kuma_' + a, command_id: id, note });
+      if (result.ok === false || (['deny', 'dismiss_late'].includes(a)
+          && result.status !== 'canceled' && result.changed === 0)) {
+        throw new Error(result.error || 'The hub did not confirm the decision');
+      }
       if (result?.native_repair) {
         toast(`Native repair #${id} approved`);
         reportNativeRepair(id);
@@ -1371,10 +1375,19 @@ function wazuhEvidenceLabels(analysis) {
   const patch = analysis.patch_available === true ? 'Available' : analysis.patch_available === false ? 'Unavailable' : 'Unknown';
   return `Patch ${patch.toLowerCase()} · Host exposure ${(exposure[analysis.local_exposure] || 'Unknown').toLowerCase()} · Evidence ${(freshness[analysis.evidence_freshness] || 'Unverified').toLowerCase()}`;
 }
+function dispatchDraftHTML(draft) {
+  if (!draft?.change) return '';
+  const fields = [['Target', draft.target], ['Change', draft.change], ['Before changing', draft.preconditions],
+    ['Verify', draft.verification], ['Rollback', draft.rollback]];
+  return `<details class="small"><summary>Review repair draft</summary>
+    <p>Operator review required. This draft cannot run from the Inbox.</p>
+    ${fields.map(([label, value]) => `<div><b>${label}:</b> ${esc(value)}</div>`).join('')}
+    ${draft.script ? `<pre class="term">${esc(draft.script)}</pre>` : ''}</details>`;
+}
 function dispatchLine(x) {
   const d = x.dispatch; if (!d) return '';
   const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}</div>`;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${dispatchDraftHTML(d.repair_draft)}</div>`;
 }
 function inboxHTML(items) {
   if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';
@@ -1394,7 +1407,7 @@ function inboxHTML(items) {
         ${r.exec_id && r.replay ? `<a href="#" data-replay="${esc(r.exec_id)}" data-live="${r.status === 'running' ? 1 : 0}">watch ▶</a>` : ''}
         ${r.summary ? `<div>${esc(r.summary)}</div>` : ''}
         ${Array.isArray(r.needs_action) ? r.needs_action.map(note => `<div>${esc(note)}</div>`).join('') : ''}
-        ${monitoring}</div>`;
+        ${monitoring}${dispatchDraftHTML(r.repair_draft)}</div>`;
     }).join('');
     const ev = [x.detail && !['wazuh', 'scout'].includes(x.slug) ? `<div><b>Alert:</b> ${esc(short(x.detail, 400))}</div>` : '', x.root_cause ? `<div><b>Root cause (agent):</b> ${esc(x.root_cause)}</div>` : '',
       x.error ? `<div class="mono small">${esc(x.error)}</div>` : '', x.next_steps ? `<div><b>Agent's next steps:</b> ${esc(x.next_steps)}</div>` : ''].filter(Boolean).join('');

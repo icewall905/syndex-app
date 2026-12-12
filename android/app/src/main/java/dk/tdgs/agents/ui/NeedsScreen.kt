@@ -175,7 +175,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                         body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to ""))
                 },
                 onDeny = {
-                    if (a.saved) { hide(); vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to a.id)) }
+                    if (a.saved && !a.nativeRepair) { hide(); vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to a.id)) }
                     else dlg = Dlg.Deny(a)
                 },
                 onSnooze = { days ->
@@ -335,7 +335,15 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
         is Dlg.Deny -> PromptDialog("Deny this request?", "Optional: tell the agent why or what to do instead - it reads this.",
             "e.g. restart only the app container, not the database", "Deny") { t ->
             dlg = null
-            if (t != null) { hidden.value += "appr:${d.a.id}"; vm.act({ "Denied - the agent has been told" }, onFail = { hidden.value -= "appr:${d.a.id}" }, body = arrayOf("action" to "kuma_deny", "command_id" to d.a.id, "note" to t)) }
+            if (t != null) {
+                val key = "appr:${d.a.id}"
+                hidden.value += key
+                vm.act({ r ->
+                    check(!d.a.nativeRepair || r.str("status") == "canceled") { "The hub did not confirm the repair was rejected" }
+                    "Denied - the agent has been told"
+                }, onFail = { hidden.value -= key },
+                    body = arrayOf("action" to "kuma_deny", "command_id" to d.a.id, "note" to t))
+            }
         }
         is Dlg.DispatchD -> PromptDialog("Dispatch an agent",
             "The Dispatcher gets this item's full context (alert, previous agent's report, tool calls, notes) and works it over SSH: it diagnoses, fixes simple things, verifies and reports back. Dangerous commands still wait for your approval.",

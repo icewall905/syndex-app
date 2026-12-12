@@ -1026,3 +1026,58 @@ BEGIN
   END IF;
 END $$;
 ROLLBACK;
+
+-- Reject from the app's Approvals card, the compatibility dismissal route,
+-- or the Wazuh finding. The repair and every live link change together.
+BEGIN;
+DO $$
+DECLARE
+  lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  tok text := wazuh_setting('webhook_token');
+  base jsonb := '{"agent":{"id":"083","name":"fixture-reject","ip":"192.0.2.32"},"rule":{"id":"23505","level":13,"groups":[]},"data":{"vulnerability":{"severity":"High","package":{"name":"linux-image-generic","version":"6.1.1","type":"deb"}}}}';
+  cid int; gids bigint[]; gid bigint; r jsonb; route text;
+BEGIN
+  INSERT INTO lab_settings (key,value) VALUES ('wazuh.runtime','native')
+  ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+  FOREACH route IN ARRAY ARRAY['kuma_deny','kuma_dismiss_late','reject_plan'] LOOP
+    INSERT INTO kuma_command (host,agent,service,command,class,status)
+    VALUES ('192.0.2.32','repair-native','cve_module_block:sctp','fixture','repair_native','pending')
+    RETURNING id INTO cid;
+    INSERT INTO kuma_repair_native (command_id,template,restart_id,fingerprint)
+    VALUES (cid,'cve_module_block:sctp','fixture',repeat('0',64));
+    gids := '{}';
+    FOR i IN 1..2 LOOP
+      PERFORM wazuh_native_ingest(jsonb_set(base, '{data,vulnerability,cve}', to_jsonb('CVE-2026-' || (cid * 10 + i))), tok);
+      SELECT id INTO STRICT gid FROM wazuh_alert_group
+      WHERE fingerprint = 'fixture-reject|23505||CVE-2026-' || (cid * 10 + i);
+      gids := array_append(gids,gid);
+      UPDATE wazuh_alert_group SET status = CASE i WHEN 1 THEN 'needs_action' ELSE 'remediating' END,
+        analysis = jsonb_build_object('native_repair_request',cid::text,'guarded_plan_ready','true',
+          'plan_decided',false,'cve_change','mitigate','mitigation',jsonb_build_object('template','cve_module_block:sctp'),
+          'patch_available',false,'summary','Keep this evidence')
+      WHERE id=gid;
+    END LOOP;
+    IF route = 'reject_plan' THEN
+      r := wazuh_action(tok,jsonb_build_object('action',route,'group_id',gid,'note','Wrong module'),'fixture');
+    ELSE
+      r := lab_action(lab_tok,jsonb_build_object('action',route,'command_id',cid,'note','Wrong module'));
+    END IF;
+    IF r->>'status' IS DISTINCT FROM 'canceled' OR (r->>'changed')::int IS DISTINCT FROM 2
+       OR (SELECT status FROM kuma_command WHERE id=cid) IS DISTINCT FROM 'canceled'
+       OR NOT EXISTS (SELECT FROM kuma_repair_native WHERE command_id=cid AND finished_at IS NOT NULL AND claim_hash IS NULL)
+       OR (SELECT count(*) FROM wazuh_kernel_groups('192.0.2.32') WHERE id=ANY(gids)) <> 2
+       OR EXISTS (SELECT FROM wazuh_alert_group WHERE id=ANY(gids) AND
+         (analysis->>'summary' IS DISTINCT FROM 'Keep this evidence' OR analysis ?| ARRAY['native_repair_request','guarded_plan_ready','mitigation']))
+       OR (SELECT count(*) FROM wazuh_group_activity WHERE group_id=ANY(gids) AND data->>'repair_id'=cid::text
+           AND text LIKE '%Wrong module') <> 2 THEN
+      RAISE EXCEPTION 'Native rejection via % did not reconcile the repair and findings: %',route,r;
+    END IF;
+    r := lab_action(lab_tok,jsonb_build_object('action','kuma_deny','command_id',cid));
+    IF r->>'status' IS DISTINCT FROM 'canceled' OR (r->>'changed')::int IS DISTINCT FROM 0 THEN
+      RAISE EXCEPTION 'Native rejection retry was not idempotent: %',r;
+    END IF;
+  END LOOP;
+  r := lab_action(lab_tok,'{"action":"kuma_dismiss_late","command_id":2147483647}');
+  IF r->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'Dismissal of missing plan reported success: %',r; END IF;
+END $$;
+ROLLBACK;

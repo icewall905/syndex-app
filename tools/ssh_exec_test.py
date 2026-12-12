@@ -563,9 +563,13 @@ print("Dispatcher worker leaves a successfully queued plan waiting for manual re
 
 recommendation = "Restore the missing fixture package, then verify its listener from the monitor."
 rejection = "Select a standard repair template and a permitted target"
+draft = {"target": "192.0.2.20", "change": "Restore package configuration",
+         "preconditions": "Verify the package version and its missing file",
+         "verification": "Check the listener from the monitor", "rollback": "Restore the previous file",
+         "script": ""}
 with patch.object(server, "local_agent_completion", return_value={
     "choices": [{"message": {"content": json.dumps({
-        **response, "recommendations": [recommendation], "needs_action": [rejection],
+        **response, "recommendations": [recommendation], "needs_action": [rejection], "repair_draft": draft,
     })}}]
 }) as complete:
     report = run_dispatcher_investigation(
@@ -574,8 +578,28 @@ with patch.object(server, "local_agent_completion", return_value={
     )
     assert report["fix_status"] == "needs_human"
     assert report["needs_action"] == [recommendation]
+    assert report["repair_draft"] == draft
     assert any(rejection in check for check in report["checks"])
 print("Dispatcher surfaces the operator recommendation when its template is rejected.")
+
+# A broken approval transport must preserve an evidence-backed draft; a report
+# without enough evidence must identify the exact next check.
+def unavailable_approval(*args):
+    raise OSError("approval service unavailable")
+
+with patch.object(server, "local_agent_completion", return_value={
+    "choices": [{"message": {"content": json.dumps({**response, "repair_draft": draft})}}]
+}) as complete:
+    report = run_dispatcher_investigation(
+        lambda body: body["report"] if body["action"] == "native_dispatch_finish" else dispatch_action(body),
+        complete, lambda *args: {}, unavailable_approval,
+    )
+    assert report["fix_status"] == "needs_human" and report["repair_draft"] == draft
+    assert any("Approval service unavailable" in check for check in report["checks"])
+from native_agents import dispatch_partial
+
+partial = dispatch_partial("gateway unavailable", {"kind": "tcp", "check_id": "fixture#port"}, [])
+assert "fixture#port" in partial["needs_action"][0] and "bind address" in partial["needs_action"][0]
 
 with patch.object(server, "lab_act", side_effect=[
     {"id": scout_id}, {"ok": True, "waiting": True}, {"kind": "none", "why": "empty"},

@@ -290,7 +290,7 @@ BEGIN
   ELSIF act IN ('approve', 'deny') THEN
     IF EXISTS (SELECT 1 FROM kuma_command WHERE id = (a->>'command_id')::int AND class = 'repair_native') THEN
       IF act = 'deny' THEN
-        RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', a->>'command_id'));
+        RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_reject', 'id', a->>'command_id', 'note', a->>'note'));
       END IF;
       RETURN jsonb_build_object('ok', false, 'error', 'Native repairs require an approval through the configured hub');
     END IF;
@@ -330,9 +330,13 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'run', 'late_plan', 'command_id', lc.id, 'host', lc.host, 'command', lc.command,
       'agent', lc.agent, 'service', coalesce(lc.service, ''), 'force_approval', lc.reason);
   ELSIF act = 'dismiss_late' THEN
+    IF EXISTS (SELECT FROM kuma_command WHERE id = (a->>'command_id')::int AND class = 'repair_native') THEN
+      RETURN kuma_repair_native_action(jsonb_build_object('action', 'native_repair_reject', 'id', a->>'command_id', 'note', a->>'note'));
+    END IF;
     UPDATE kuma_command SET late_status = 'dismissed', late_at = now()
      WHERE id = (a->>'command_id')::int AND status = 'expired' AND class = 'repair_plan' AND (late_status IS NULL OR late_status = 'failed');
     GET DIAGNOSTICS n = ROW_COUNT;
+    IF n = 0 THEN RETURN jsonb_build_object('ok', false, 'error', 'No saved repair was waiting to be dismissed'); END IF;
   ELSIF act = 'snooze' THEN
     -- Approval card "Snooze 1 day / 7 days": decline this plan and leave its source alone until then (no new
     -- automatic investigation, no Inbox item). A pending plan is denied, an expired one dismissed.
