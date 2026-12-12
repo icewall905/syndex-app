@@ -1349,6 +1349,17 @@ BEGIN
     RETURN wazuh_native_digest_action(act,a);
   ELSIF act = 'native_wazuh_check_claim' THEN
     RETURN wazuh_native_check_claim();
+  ELSIF act = 'native_wazuh_mitigation_claim' THEN
+    RETURN wazuh_mitigation_research_claim();
+  ELSIF act IN ('native_wazuh_cve_intel_get', 'native_wazuh_cve_intel_save') THEN
+    RETURN wazuh_native_cve_intel_action(act, a);
+  ELSIF act IN ('native_wazuh_step', 'native_wazuh_heartbeat', 'native_wazuh_propose', 'native_wazuh_finish')
+        AND e IS NOT NULL
+        AND EXISTS (SELECT FROM wazuh_mitigation_research WHERE exec_id = e::text AND state = 'running') THEN
+    RETURN wazuh_mitigation_research_action(act, e, a);
+  ELSIF act = 'native_cancel' AND s = 'wazuh' AND e IS NOT NULL
+        AND EXISTS (SELECT FROM wazuh_mitigation_research WHERE exec_id = e::text AND state = 'running') THEN
+    RETURN wazuh_mitigation_research_action('native_cancel', e, a);
   ELSIF act IN ('native_wazuh_check', 'native_wazuh_heartbeat', 'native_wazuh_cve_context', 'native_wazuh_cve_save', 'native_wazuh_step',
                 'native_wazuh_propose', 'native_wazuh_finish', 'native_wazuh_answer') OR (act = 'native_cancel' AND s = 'wazuh') THEN
     IF e IS NULL THEN RETURN '{"ok":false,"error":"Invalid Wazuh run"}'::jsonb; END IF;

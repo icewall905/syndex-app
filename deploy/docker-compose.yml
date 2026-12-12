@@ -92,6 +92,8 @@ services:
       - ../hub/repair_templates.py:/app/repair_templates.py:ro
       - ../hub/scout_nightly.py:/app/scout_nightly.py:ro
       - ../hub/wazuh_native.py:/app/wazuh_native.py:ro
+      - ../hub/cve_intel.py:/app/cve_intel.py:ro
+      - ../hub/mitigation_catalog.py:/app/mitigation_catalog.py:ro
       - ../hub/matrix_native.py:/app/matrix_native.py:ro
       - ../hub/scout_watch.py:/app/scout_watch.py:ro
       - ../hub/static:/app/static:ro

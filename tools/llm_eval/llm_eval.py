@@ -13,7 +13,7 @@ the agent has, answers tool calls from scripted mocks, and grades the final answ
 --thinking-switch mimics the hub gateway (llm_shape in hub/server.py): per-role thinking mode, max_tokens and
 temperature and effort, read from server.py so the numbers stay in step. Leave it off when going through the gateway.
 """
-import argparse, ast, glob, json, os, re, statistics, subprocess, sys, time, urllib.error, urllib.request
+import argparse, ast, glob, importlib, inspect, json, os, re, statistics, subprocess, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -113,6 +113,17 @@ def build_prompt(case):
     p = case["prompt"]
     if "system" in p:
         return p["system"], p["user"]
+    if "native" in p:   # a native role prompt read live from hub/*.py (wazuh_native.SYSTEM_PROMPT / MITIGATION_PROMPT / CHECK_PROMPT)
+        mod, _, var = p["native"].rpartition(".")
+        sys.path.insert(0, os.path.join(ROOT, "hub"))
+        m = importlib.import_module(mod)
+        if p.get("call"):   # the user prompt is built by the module itself (build_prompt / build_check_prompt)
+            fn = getattr(m, p["call"])
+            kwargs = {k: v for k, v in (("owner", p.get("owner", "Robin")), ("lab", p.get("lab", "")))
+                      if k in inspect.signature(fn).parameters}
+            out = fn(p.get("args") or {}, **kwargs)
+            return out["system"], out["user"]
+        return getattr(m, var), render_template(p["user"], p.get("vars", {}))
     if "agent_node" in p:   # system message stored on the agent node itself (Matrix chat agent)
         wf = json.load(open(os.path.join(ROOT, p["workflow"])))
         n = next(x for x in wf["nodes"] if x["name"] == p["agent_node"])

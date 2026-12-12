@@ -15,6 +15,8 @@ services:
       - ./repair_templates.py:/app/repair_templates.py:ro
       - ./scout_nightly.py:/app/scout_nightly.py:ro
       - ./wazuh_native.py:/app/wazuh_native.py:ro
+      - ./cve_intel.py:/app/cve_intel.py:ro
+      - ./mitigation_catalog.py:/app/mitigation_catalog.py:ro
       - ./matrix_native.py:/app/matrix_native.py:ro
       - ./scout_watch.py:/app/scout_watch.py:ro
       - ./static:/app/static:ro

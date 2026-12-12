@@ -5,9 +5,34 @@ import re
 
 
 TEMPLATE = re.compile(r'(container_start|unit_start|unit_start_inactive|container_restart|unit_restart):'
-                      r'([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})')
+                      r'([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})'
+                      r'|(cve_module_block|cve_sysctl|cve_pkg_remove|cve_unit_mask|cve_sshd_option|cve_setuid_strip):'
+                      r'([^\s:]{1,127})')
 COMPOSE_RECOVERY = re.compile(r'compose_recover(?::[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}')
 UNIT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service')
+CVE_KINDS = ('cve_module_block', 'cve_sysctl', 'cve_pkg_remove', 'cve_unit_mask', 'cve_sshd_option', 'cve_setuid_strip')
+CVE_ID = re.compile(r'CVE-\d{4}-\d{4,7}', re.I)
+MODULE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
+PKG_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]{0,63}')
+SYSCTL_NAME = re.compile(r'[a-z][a-z0-9_.]{1,62}=[0-9]{1,5}')
+SSHD_NAME = re.compile(r'[A-Za-z]{2,32}=[^\s=]{0,63}')
+SETUID_NAME = re.compile(r'/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,126}')
+# allowlists for the CVE mitigation templates: only these keys / options / paths can ever be planned
+SYSCTL_ALLOWLIST = {
+    'kernel.unprivileged_bpf_disabled': frozenset({'1'}),
+    'kernel.io_uring_disabled': frozenset({'2'}),
+    'user.max_user_namespaces': frozenset({'0'}),
+    'kernel.unprivileged_userns_clone': frozenset({'0'}),
+    'net.ipv4.conf.all.accept_redirects': frozenset({'0'}),
+}
+USERNS_SYSCTLS = frozenset({'user.max_user_namespaces', 'kernel.unprivileged_userns_clone'})
+SSHD_OPTIONS = {
+    'AcceptEnv': frozenset({'-'}),           # '-' = remove every AcceptEnv entry
+    'LoginGraceTime': frozenset({'0'}),
+    'AllowAgentForwarding': frozenset({'no'}),
+    'X11Forwarding': frozenset({'no'}),
+}
+SETUID_PATHS = frozenset({'/usr/bin/pkexec'})
 PROTECTED = re.compile(r'n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|'
                        r'authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync', re.I)
 JS_SPACE = re.compile(r'[\t-\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+')
@@ -152,7 +177,251 @@ def _compose_recovery_plan(template):
     ]
 
 
-def template_plan(template, *, host, networks, protected_hosts, service=None, issue='', restart_id=''):
+def _cve_name_valid(kind, name):
+    """Per-kind name validation. Path traversal and non-allowlisted names are rejected outright."""
+    if not isinstance(name, str) or '..' in name or name != name.strip():
+        return False
+    if kind == 'cve_module_block':
+        return bool(MODULE_NAME.fullmatch(name))
+    if kind == 'cve_sysctl':
+        key, _, val = name.partition('=')
+        return bool(SYSCTL_NAME.fullmatch(name)) and key in SYSCTL_ALLOWLIST and val in SYSCTL_ALLOWLIST[key]
+    if kind == 'cve_pkg_remove':
+        return bool(PKG_NAME.fullmatch(name))
+    if kind == 'cve_unit_mask':
+        return bool(UNIT.fullmatch(name))
+    if kind == 'cve_sshd_option':
+        option, _, val = name.partition('=')
+        return bool(SSHD_NAME.fullmatch(name)) and option in SSHD_OPTIONS and val in SSHD_OPTIONS[option]
+    if kind == 'cve_setuid_strip':
+        return bool(SETUID_NAME.fullmatch(name)) and name in SETUID_PATHS
+    return False
+
+
+def _cve_covers(covers):
+    """Validate the covers array (CVE ids the plan mitigates); None or [] -> [], invalid -> None."""
+    if covers is None:
+        return []
+    if not isinstance(covers, list) or len(covers) > 64:
+        return None
+    out = []
+    for cve in covers:
+        if not isinstance(cve, str) or not CVE_ID.fullmatch(cve):
+            return None
+        out.append(cve.upper())
+    return out
+
+
+def _cve_module_block_plan(mod):
+    conf = f'/etc/modprobe.d/syndex-cve-{mod}.conf'
+    pmod = mod.replace('-', '_')   # /proc/modules and modules.builtin spell dashes as underscores
+    command = [
+        f'grep -qE "/({mod}|{pmod})[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null && {{ echo PLAN_STALE; exit 1; }}',
+        f'line=$(grep -E "^{pmod} " /proc/modules | head -n 1)',
+        'if [ -n "$line" ]; then set -- $line; [ "$3" = "0" ] || { echo PLAN_STALE; exit 1; }; '
+        '[ -z "$4" ] || [ "$4" = "-" ] || { echo PLAN_STALE; exit 1; }; '
+        f'sudo -n rmmod {pmod} || {{ echo PLAN_STALE; exit 1; }}; fi',
+        f'printf "install {mod} /bin/false\\n" | sudo -n tee {conf} >/dev/null' + STALE,
+        f'modprobe -n -v {mod} 2>/dev/null | grep -q /bin/false' + STALE,
+        f'grep -q "^{pmod} " /proc/modules && {{ echo PLAN_STALE; exit 1; }}',
+        'echo PLAN_CVE_MITIGATED',
+    ]
+    verify = (f'modprobe -n -v {mod} 2>/dev/null | grep -q /bin/false && '
+              f'! grep -q "^{pmod} " /proc/modules && echo CVE_MITIGATED')
+    undo = [
+        f'sudo -n rm -f {conf} || exit 1',
+        f'sudo -n modprobe {mod} 2>/dev/null || true',
+        'echo PLAN_UNDONE',
+    ]
+    change = (f'block kernel module {mod} with {conf} ("install {mod} /bin/false"); '
+              f'rmmod {mod} only when its refcount is 0 and no module holds it')
+    guard = ('PLAN_STALE when the module is built in (modules.builtin), in use (refcount or holders), '
+             'or the block does not show up in modprobe -n -v')
+    verification = f'modprobe -n -v {mod} shows /bin/false and {mod} is absent from /proc/modules'
+    return command, verify, undo, change, guard, verification
+
+
+def _cve_sysctl_plan(key, val):
+    esc = key.replace('.', '[.]')
+    conf = '/etc/sysctl.d/90-syndex-cve.conf'
+    consumer = ''
+    if key in USERNS_SYSCTLS:
+        consumer = ('if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || '
+                    'command -v lxc >/dev/null 2>&1 || command -v lxc-start >/dev/null 2>&1 || '
+                    'pgrep -x dockerd >/dev/null 2>&1 || pgrep -x containerd >/dev/null 2>&1 || '
+                    'pgrep -x podman >/dev/null 2>&1 || pgrep -x lxc-monitord >/dev/null 2>&1; then '
+                    '{ echo PLAN_STALE; exit 1; }; fi')
+    command = [
+        f'cur=$(sysctl -n {key} 2>/dev/null)',
+        f'[ "$cur" != "{val}" ]' + STALE,
+        consumer,
+        f'grep -q "^{esc}[[:space:]]*=" {conf} 2>/dev/null && {{ echo PLAN_STALE; exit 1; }}',
+        f'printf "{key} = {val}\\n" | sudo -n tee -a {conf} >/dev/null' + STALE,
+        f'sudo -n sysctl -w {key}={val}' + STALE,
+        f'[ "$(sysctl -n {key})" = "{val}" ]' + STALE,
+        'echo PLAN_CVE_MITIGATED',
+    ]
+    verify = f'[ "$(sysctl -n {key})" = "{val}" ] && echo CVE_MITIGATED'
+    undo = [
+        f'sudo -n sed -i "\\|^[[:space:]]*{esc}[[:space:]]*=|d" {conf} || exit 1',
+        f'[ -s {conf} ] || sudo -n rm -f {conf}',
+        'sudo -n sysctl --system >/dev/null 2>&1 || true',
+        'echo PLAN_UNDONE',
+    ]
+    change = f'set {key}={val} persistently ({conf}) and live (sysctl -w)'
+    guard = ('PLAN_STALE when the current value is already the target, the key is already managed in the drop-in, '
+             + ('or a container runtime / rootless-userns consumer is detected (docker, podman, lxc, dockerd, '
+                'containerd, lxc-monitord)' if key in USERNS_SYSCTLS else 'or the value does not stick'))
+    verification = f'sysctl -n {key} prints {val}'
+    return command, verify, undo, change, guard, verification
+
+
+def _cve_pkg_remove_plan(pkg):
+    log = '/var/log/syndex-cve-mitigations.log'
+    command = [
+        f'n=$(apt-get -s remove {pkg} 2>/dev/null | grep -c "^Remv ")',
+        '[ -n "$n" ] && [ "$n" -le 1 ]' + STALE,
+        f'mapped=$(for f in $(dpkg -L {pkg} 2>/dev/null | grep -E "^/(usr/)?(s?bin|lib)/" | head -n 40); do '
+        f'grep -qs "$f" /proc/[0-9]*/maps 2>/dev/null && echo "$f"; done)',
+        '[ -z "$mapped" ]' + STALE,
+        f"ver=$(dpkg-query -W -f='${{Version}}' {pkg} 2>/dev/null)",
+        f'sudo -n apt-get -y remove {pkg}' + STALE,
+        f'printf "%s=%s\\n" {pkg} "$ver" | sudo -n tee -a {log} >/dev/null',
+        f"[ \"$(dpkg-query -W -f='${{db:Status-Status}}' {pkg} 2>/dev/null)\" != \"installed\" ]" + STALE,
+        'echo PLAN_CVE_MITIGATED',
+    ]
+    verify = (f"[ \"$(dpkg-query -W -f='${{db:Status-Status}}' {pkg} 2>/dev/null)\" != \"installed\" ] "
+              "&& echo CVE_MITIGATED")
+    undo = [
+        f'v=$(grep -E "^{pkg}=" {log} 2>/dev/null | tail -n 1 | cut -d= -f2-)',
+        f'[ -n "$v" ] || v=$(apt-cache policy {pkg} | sed -n "s/^ *Candidate: //p")',
+        f'sudo -n apt-get -y install "{pkg}=$v" || exit 1',
+        f"[ \"$(dpkg-query -W -f='${{db:Status-Status}}' {pkg} 2>/dev/null)\" = \"installed\" ] || exit 1",
+        'echo PLAN_UNDONE',
+    ]
+    change = f'remove the unused package {pkg} (apt-get -y remove)'
+    guard = ('PLAN_STALE when apt-get -s remove would remove more than the package itself (installed reverse deps, '
+             'more than one Remv line) or a running process maps its files')
+    verification = f'dpkg-query reports {pkg} as not installed'
+    return command, verify, undo, change, guard, verification
+
+
+def _cve_unit_mask_plan(unit):
+    command = [
+        f'systemctl is-enabled {unit} 2>/dev/null | grep -qx masked && {{ echo PLAN_STALE; exit 1; }}',
+        f'sudo -n systemctl disable --now {unit}' + STALE,
+        f'sudo -n systemctl mask {unit}' + STALE,
+        f'[ "$(systemctl is-active {unit})" = "inactive" ]' + STALE,
+        'echo PLAN_CVE_MITIGATED',
+    ]
+    verify = f'[ "$(systemctl is-active {unit})" = "inactive" ] && echo CVE_MITIGATED'
+    undo = [
+        f'sudo -n systemctl unmask {unit} || exit 1',
+        f'sudo -n systemctl enable {unit} 2>/dev/null || true',
+        'echo PLAN_UNDONE',
+    ]
+    change = f'disable --now and mask the systemd unit {unit}'
+    guard = 'PLAN_STALE when the unit is already masked or does not end up inactive'
+    verification = f'systemctl is-active {unit} reports inactive'
+    return command, verify, undo, change, guard, verification
+
+
+def _cve_sshd_option_plan(option, val):
+    dropin = '/etc/ssh/sshd_config.d/90-syndex-cve.conf'
+    if option == 'AcceptEnv':
+        # drop-ins cannot remove AcceptEnv entries (they accumulate), so the fixed script comments them out
+        command = [
+            'found=0; for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do [ -f "$f" ] || continue; '
+            'grep -q "^[[:space:]]*AcceptEnv" "$f" 2>/dev/null && { sudo -n sed -i -E '
+            '"s/^([[:space:]]*)AcceptEnv/# syndex-cve: \\1AcceptEnv/" "$f" || { echo PLAN_STALE; exit 1; }; found=1; }; done',
+            '[ "$found" = 1 ]' + STALE,
+            'sudo -n sshd -t' + STALE,
+            'sudo -n systemctl reload ssh' + STALE,
+            '[ -z "$(sudo -n sshd -T 2>/dev/null | grep -i "^acceptenv ")" ]' + STALE,
+            'echo PLAN_CVE_MITIGATED',
+        ]
+        verify = '[ -z "$(sshd -T 2>/dev/null | grep -i "^acceptenv ")" ] && echo CVE_MITIGATED'
+        undo = [
+            'for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do [ -f "$f" ] || continue; '
+            'sudo -n sed -i -E "s/^# syndex-cve: ([[:space:]]*)AcceptEnv/\\1AcceptEnv/" "$f" 2>/dev/null; done',
+            'sudo -n sshd -t || exit 1',
+            'sudo -n systemctl reload ssh || exit 1',
+            'echo PLAN_UNDONE',
+        ]
+        change = 'remove every AcceptEnv entry (comment them out in sshd_config and its drop-ins), sshd -t, reload'
+        guard = 'PLAN_STALE when there is no AcceptEnv entry left to remove or sshd -t fails'
+        verification = 'sshd -T lists no acceptenv line'
+    else:
+        command = [
+            f'printf "{option} {val}\\n" | sudo -n tee {dropin} >/dev/null' + STALE,
+            'sudo -n sshd -t' + STALE,
+            'sudo -n systemctl reload ssh' + STALE,
+            f'sudo -n sshd -T 2>/dev/null | grep -i "^{option} " | grep -qw "{val}"' + STALE,
+            'echo PLAN_CVE_MITIGATED',
+        ]
+        verify = f'sshd -T 2>/dev/null | grep -i "^{option} " | grep -qw "{val}" && echo CVE_MITIGATED'
+        undo = [
+            f'sudo -n rm -f {dropin} || exit 1',
+            'sudo -n sshd -t || exit 1',
+            'sudo -n systemctl reload ssh || exit 1',
+            'echo PLAN_UNDONE',
+        ]
+        change = f'set {option} {val} in the drop-in {dropin}, sshd -t, reload ssh'
+        guard = 'PLAN_STALE when sshd -t fails or sshd -T does not show the target value'
+        verification = f'sshd -T shows {option} {val}'
+    return command, verify, undo, change, guard, verification
+
+
+def _cve_setuid_strip_plan(path):
+    command = [
+        f'[ -u {path} ]' + STALE,
+        f'sudo -n chmod u-s {path}' + STALE,
+        f'[ ! -u {path} ]' + STALE,
+        'echo PLAN_CVE_MITIGATED',
+    ]
+    verify = f'[ ! -u {path} ] && stat -c "%a %n" {path} && echo CVE_MITIGATED'
+    undo = [
+        f'sudo -n chmod u+s {path} || exit 1',
+        f'[ -u {path} ] || exit 1',
+        'echo PLAN_UNDONE',
+    ]
+    change = f'remove the setuid bit from {path} (chmod u-s)'
+    guard = 'PLAN_STALE when the file is not setuid any more or the strip does not stick'
+    verification = f'stat shows {path} without the setuid bit'
+    return command, verify, undo, change, guard, verification
+
+
+CVE_PLAN_BUILDERS = {
+    'cve_module_block': lambda name: _cve_module_block_plan(name),
+    'cve_sysctl': lambda name: _cve_sysctl_plan(*name.partition('=')[::2]),
+    'cve_pkg_remove': lambda name: _cve_pkg_remove_plan(name),
+    'cve_unit_mask': lambda name: _cve_unit_mask_plan(name),
+    'cve_sshd_option': lambda name: _cve_sshd_option_plan(*name.partition('=')[::2]),
+    'cve_setuid_strip': lambda name: _cve_setuid_strip_plan(name),
+}
+
+
+def _cve_template_plan(kind, name, host, service, finding, covers):
+    if not _cve_name_valid(kind, name) or covers is None:
+        return None
+    command, verify, undo, change, guard, verification = CVE_PLAN_BUILDERS[kind](name)
+    approval = ['Repair plan (CVE mitigation)']
+    if finding:
+        approval.append('Issue: ' + finding)
+    approval.extend([
+        'Change: ' + change + '.',
+        'Before changing anything: ' + guard + '.',
+        'Verification: ' + verification + '.',
+        'Undo: a fixed reviewed script is attached (plan["undo"]).',
+        'Risk: low; fixed standard template, needs operator approval and a kind enrolled in ssh.cve_mitigation_hosts.',
+    ])
+    if covers:
+        approval.append('Covers: ' + ', '.join(covers) + '.')
+    return {'host': host, 'service': service, 'template': f'{kind}:{name}', 'command': '\n'.join(command),
+            'verify': verify, 'undo': '\n'.join(undo), 'covers': covers, 'force_approval': '\n'.join(approval)}
+
+
+def template_plan(template, *, host, networks, protected_hosts, service=None, issue='', restart_id='', covers=None):
     """Return a reviewable standard plan, or None for a target outside policy."""
     if not isinstance(host, str) or not isinstance(template, str):
         return None
@@ -176,12 +445,17 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
         command, approval = plan
         return {'host': host, 'service': service, 'template': template, 'command': '\n'.join(command),
                 'force_approval': '\n'.join(approval)}
-    kind, name = match.groups()
+    if match.group(1):
+        kind, name = match.group(1), match.group(2)
+    else:
+        kind, name = match.group(3), match.group(4)
     if PROTECTED.search(name) or (kind.startswith('unit_') and not UNIT.fullmatch(name)):
         return None
     if kind.startswith('container_') and '@' in name:
         return None
     finding = _issue_text(issue)
+    if kind in CVE_KINDS:
+        return _cve_template_plan(kind, name, host, service, finding, _cve_covers(covers))
     if kind.endswith('_restart'):
         if not isinstance(restart_id, str):
             return None
@@ -199,13 +473,33 @@ def build_repair_preview(request, networks, protected_hosts):
     """Rebuild the plan from typed input. Unknown or invalid input yields no plan."""
     plan = template_plan(request.get('template'), host=request.get('host'),
                          networks=tuple(map(ip_network, networks)), protected_hosts=protected_hosts,
-                         issue=request.get('issue'), restart_id=request.get('restart_id', ''))
+                         issue=request.get('issue'), restart_id=request.get('restart_id', ''),
+                         covers=request.get('covers'))
     if plan is not None:
         payload = '\n'.join(plan[key] for key in ('host', 'template', 'command'))
         plan['preview_sha256'] = sha256(payload.encode()).hexdigest()
     return plan
 
 
-def repair_target_allowed(targets, host, template):
+def template_undo(template, *, host, networks, protected_hosts):
+    """The fixed rollback script of a standard template (CVE mitigations carry one), or None."""
+    plan = template_plan(template, host=host, networks=networks, protected_hosts=protected_hosts)
+    if plan is None or not plan.get('undo'):
+        return None
+    return {'host': plan['host'], 'template': plan['template'], 'command': plan['undo']}
+
+
+def repair_target_allowed(targets, host, template, cve_hosts=None):
+    """Exact host -> [template] enrollment (ssh.native_repair_targets), plus kind enrollment for CVE
+    mitigations: ssh.cve_mitigation_hosts = { "<ip>" = ["cve_module_block", ...] } allows any
+    "cve_module_block:*" template on that host."""
     allowed = targets.get(host) if isinstance(targets, dict) else None
-    return isinstance(allowed, list) and template in allowed
+    if isinstance(allowed, list) and template in allowed:
+        return True
+    if isinstance(template, str) and isinstance(cve_hosts, dict):
+        kind = template.split(':', 1)[0]
+        if kind in CVE_KINDS:
+            enrolled = cve_hosts.get(host)
+            if isinstance(enrolled, list) and kind in enrolled:
+                return True
+    return False

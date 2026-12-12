@@ -374,6 +374,9 @@ CREATE OR REPLACE FUNCTION lab_mcp_items() RETURNS TABLE (cls text, j jsonb, ord
   wcls AS (
     SELECT w.*, CASE
       WHEN w.status IN ('analyzing', 'remediating') AND coalesce(w.analysis_started_at, w.last_seen) < now() - interval '2 hours' THEN 'agent_problem'
+      -- a queued CVE mitigation template waits for Robin's approval like any repair plan
+      WHEN w.status = 'remediating' AND w.analysis->>'guarded_plan_ready' = 'true'
+           AND w.analysis->>'cve_change' = 'mitigate' THEN 'needs_robin'
       WHEN w.status IN ('analyzing', 'remediating') OR w.recheck_requested_at IS NOT NULL THEN 'in_progress'
       WHEN w.status = 'error' THEN 'agent_problem'
       -- A verified temporary mitigation also marks the plan decided. Keep tracking the patch.
@@ -391,13 +394,23 @@ CREATE OR REPLACE FUNCTION lab_mcp_items() RETURNS TABLE (cls text, j jsonb, ord
       'what', CASE WHEN max(pkg) IS NOT NULL THEN count(*) || ' CVE' || CASE WHEN count(*) > 1 THEN 's' ELSE '' END || ' in ' || max(pkg) ELSE max(description) END,
       'severity', (array_agg(severity ORDER BY wazuh_sev_rank(severity) DESC))[1],
       'why', CASE cls
-        WHEN 'waiting_on_vendor' THEN 'no patch yet' || CASE WHEN bool_or(mitigation_applied_at IS NOT NULL) THEN ', mitigation applied' ELSE '' END
-                                    || coalesce(', next patch check ' || to_char(min(snoozed_until), 'YYYY-MM-DD'), '')
+        WHEN 'waiting_on_vendor' THEN CASE
+          WHEN bool_or(mitigation_applied_at IS NOT NULL AND coalesce(mitigation->>'kind', '') = 'existing_control')
+            THEN 'mitigated (existing control)'
+          WHEN bool_or(mitigation_applied_at IS NOT NULL)
+            THEN 'mitigated (applied ' || to_char(min(mitigation_applied_at), 'YYYY-MM-DD') || ')'
+          WHEN bool_or(analysis->>'guarded_plan_ready' = 'true' AND analysis->>'cve_change' = 'mitigate')
+            THEN 'mitigation ready for approval'
+          ELSE 'no mitigation: ' || coalesce(nullif(max(analysis->'mitigation_research'->>'blocker'), ''),
+                                              max(analysis->'mitigation_research'->>'status'), 'no patch yet') END
+            || coalesce(', next patch check ' || to_char(min(snoozed_until), 'YYYY-MM-DD'), '')
         WHEN 'scheduled' THEN CASE WHEN bool_or(analysis->>'batch_followup' IN ('evidence', 'host'))
                                     THEN 'automatic evidence recheck ' ELSE 'snoozed, re-check ' END
                                   || to_char(min(snoozed_until), 'YYYY-MM-DD HH24:MI')
         WHEN 'patchable' THEN 'patch available or unknown, not snoozed'
-        WHEN 'needs_robin' THEN 'repair plan answered (declined or failed), finding still open: close it out'
+        WHEN 'needs_robin' THEN CASE WHEN bool_or(analysis->>'guarded_plan_ready' = 'true' AND analysis->>'cve_change' = 'mitigate')
+                                     THEN 'mitigation ready for approval (' || coalesce(max(analysis->'mitigation'->>'template'), 'CVE template') || ')'
+                                     ELSE 'repair plan answered (declined or failed), finding still open: close it out' END
         WHEN 'likely_resolved' THEN 'no new alert since ' || to_char(max(last_seen), 'YYYY-MM-DD HH24:MI')
         WHEN 'in_progress' THEN string_agg(DISTINCT CASE WHEN recheck_requested_at IS NOT NULL THEN 're-check queued' ELSE status END, ', ')
         WHEN 'agent_problem' THEN CASE WHEN bool_or(status = 'error') THEN 'Wazuh analysis failed'
@@ -493,7 +506,7 @@ CREATE OR REPLACE FUNCTION lab_mcp_brief() RETURNS jsonb LANGUAGE sql STABLE AS 
   WITH sec AS (SELECT cls, jsonb_agg(j ORDER BY ord DESC NULLS LAST) a FROM lab_mcp_items() GROUP BY cls)
   SELECT jsonb_build_object(
     'generated_at', now(),
-    'legend', 'act_now: broken now, worth fixing. needs_robin: waits on a human decision in the app. agent_problem: the built-in agents failed. likely_resolved: open record but live state says fine (evidence in why) - verify, then incident_resolve. patchable: CVE with a patch, not urgent. waiting_on_vendor / scheduled: nothing to do until the date.',
+    'legend', 'act_now: broken now, worth fixing. needs_robin: waits on a human decision in the app (a pending CVE mitigation proposal is one). agent_problem: the built-in agents failed. likely_resolved: open record but live state says fine (evidence in why) - verify, then incident_resolve. patchable: CVE with a patch, not urgent. waiting_on_vendor / scheduled: nothing to do until the date; waiting_on_vendor why says mitigated (existing control / applied date), mitigation ready for approval, or no mitigation: <blocker>.',
     'act_now', lab_mcp_cap((SELECT a FROM sec WHERE cls = 'act_now'), 10),
     'needs_robin', lab_mcp_cap((SELECT a FROM sec WHERE cls = 'needs_robin'), 8),
     'agent_problems', lab_mcp_cap((SELECT a FROM sec WHERE cls = 'agent_problem'), 8),

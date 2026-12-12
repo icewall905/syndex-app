@@ -36,6 +36,10 @@ OK_HOSTS = {
     "opencode.ai", "openrouter.ai", "api.openai.com", "ntfy.sh", "api.pushover.net", "catppuccin.com",
     "rosepinetheme.com", "draculatheme.com", "docs.n8n.io", "n8n.io", "docs.docker.com", "developer.android.com",
     "claude.ai", "docs.anthropic.com", "www.google.com", "www.cve.org", "cve.org", "osv.dev", "api.osv.dev", "www.debian.org", "localhost",
+    # public CVE / advisory sources (hub/cve_intel.py, read_page allowlist, offline fixtures)
+    "access.redhat.com", "bugzilla.redhat.com", "www.suse.com", "www.openwall.com", "lore.kernel.org", "git.kernel.org",
+    "www.cisa.gov", "cisa.gov", "api.first.org", "kb.cert.org", "gitlab.com", "sourceware.org", "metacpan.org",
+    "www.qualys.com", "www.openssh.com",
 }
 OK_SUFFIXES = (".example", ".example.net", ".example.org", ".example.com", ".example.edu", ".home.arpa", ".localhost", ".test")
 OK_LAN = {"x.lan", "chat.lan"}      # test fixtures

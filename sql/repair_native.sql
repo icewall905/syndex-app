@@ -34,6 +34,27 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
   LEFT JOIN lab_recurring_repair saved ON saved.check_id = check_key;
 $$;
 
+-- Per-kind name validation for the CVE mitigation templates (mirrors _cve_name_valid and the allowlists in
+-- hub/repair_templates.py): only allowlisted names can ever be planned; path traversal and protected targets
+-- are rejected outright. Used by kuma_repair_native_valid for kind-enrolled cve_* templates.
+CREATE OR REPLACE FUNCTION kuma_cve_name_ok(p_template text) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce(p_template !~ '\.\.' AND CASE split_part(p_template, ':', 1)
+    WHEN 'cve_module_block' THEN split_part(p_template, ':', 2) ~ '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'
+         AND split_part(p_template, ':', 2) !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+    WHEN 'cve_sysctl' THEN p_template IN ('cve_sysctl:kernel.unprivileged_bpf_disabled=1',
+      'cve_sysctl:kernel.io_uring_disabled=2', 'cve_sysctl:user.max_user_namespaces=0',
+      'cve_sysctl:kernel.unprivileged_userns_clone=0', 'cve_sysctl:net.ipv4.conf.all.accept_redirects=0')
+    WHEN 'cve_pkg_remove' THEN split_part(p_template, ':', 2) ~ '^[a-z0-9][a-z0-9+.-]{0,63}$'
+         AND split_part(p_template, ':', 2) !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+    WHEN 'cve_unit_mask' THEN split_part(p_template, ':', 2) ~ '^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service$'
+         AND split_part(p_template, ':', 2) !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+    WHEN 'cve_sshd_option' THEN p_template IN ('cve_sshd_option:AcceptEnv=-', 'cve_sshd_option:LoginGraceTime=0',
+      'cve_sshd_option:AllowAgentForwarding=no', 'cve_sshd_option:X11Forwarding=no')
+    WHEN 'cve_setuid_strip' THEN p_template = 'cve_setuid_strip:/usr/bin/pkexec'
+    ELSE false END, false);
+$$;
+
 CREATE OR REPLACE FUNCTION kuma_repair_native_valid(c kuma_command, r kuma_repair_native) RETURNS boolean
 LANGUAGE sql STABLE AS $$
   SELECT coalesce(c.service = r.template
@@ -41,9 +62,19 @@ LANGUAGE sql STABLE AS $$
     AND (coalesce(kuma_start_template(c.host, c.command), kuma_restart_template(c.host, c.command)) IS NOT NULL
       OR (r.template ~ '^compose_recover(:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}$'
         AND r.template !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+        AND lab_site_addr_ok(c.host) AND NOT (c.host = ANY(lab_site_list('ssh.protected_hosts'))))
+      OR (r.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):[^\s:]{1,127}$'
+        AND kuma_cve_name_ok(r.template)
+        AND c.command LIKE '%PLAN_STALE%'
+        AND c.command LIKE '%' || split_part(r.template, ':', 2) || '%'
+        AND c.command LIKE '%' || E'\necho PLAN_CVE_MITIGATED'
         AND lab_site_addr_ok(c.host) AND NOT (c.host = ANY(lab_site_list('ssh.protected_hosts')))))
-    AND jsonb_typeof(lab_site('ssh.native_repair_targets')->c.host) = 'array'
-    AND (lab_site('ssh.native_repair_targets')->c.host) ? r.template, false);
+    AND (jsonb_typeof(lab_site('ssh.native_repair_targets')->c.host) = 'array'
+         AND (lab_site('ssh.native_repair_targets')->c.host) ? r.template
+      OR r.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
+         AND jsonb_typeof(coalesce(lab_site('ssh.cve_mitigation_hosts'), '{}'::jsonb)->c.host) = 'array'
+         AND (coalesce(lab_site('ssh.cve_mitigation_hosts'), '{}'::jsonb)->c.host) ? split_part(r.template, ':', 1)),
+    false);
 $$;
 
 CREATE OR REPLACE FUNCTION lab_recurring_option(execution bigint)

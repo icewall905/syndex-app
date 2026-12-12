@@ -20,6 +20,9 @@ td.log { font: 11px/1.4 var(--mono); color: var(--ink-2); overflow-wrap: anywher
 .tli .hd { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); align-items: center; } .tli .hd b { color: var(--ink); }
 .tli .body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #fpl { max-height: min(320px, 42vh); overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; }
+#mitkpis { margin-top: 12px; }
+/* .kpis sets display:grid, which would override the hidden attribute's UA rule */
+#mitkpis[hidden] { display: none; }
 .dlink { color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
 .dlink:hover { color: var(--s1); }
 @media (max-width: 640px) { #hero .head { flex-wrap: wrap; } #hero .switch { margin-left: 49px; } }
@@ -29,6 +32,7 @@ td.log { font: 11px/1.4 var(--mono); color: var(--ink-2); overflow-wrap: anywher
 <main>
   <section class="agent" id="hero" style="cursor:default"></section>
   <section class="kpis" id="kpis"></section>
+  <section class="kpis" id="mitkpis" hidden title="Unpatched high/critical CVE findings and what the mitigation research found for them"></section>
   <div class="grid21">
     <div class="card"><h2 id="attention">Needs your attention</h2><p class="sub">Issues the triage agent marked as needing action, with what it recommends.</p><div class="inbox" id="att"></div></div>
     <div class="card"><h2 id="rules">Not-an-issue rules</h2><p class="sub">Matching alerts are recorded but never analysed or notified.</p><div class="list" id="fpl"></div></div>
@@ -55,6 +59,13 @@ const DISP = { analyzed: ['Analysed by agent', '--s1'], deduped: ['Added to know
 const SEV = { critical: '--critical', high: '--serious', medium: '--warning', low: '--s1', info: '--neutral' };
 const QUICK = ['Is this still happening right now?', 'Show me the relevant recent log lines.', 'Which process or container is responsible?', 'Is this a real security risk or expected behaviour?'];
 const EV = { hours: 24, agent: '', rule_id: '', disposition: '', group_id: '', day: '' };
+// Mitigation KPI classes come from SQL (wazuh_mitigation_class): wazuh_stats counts the tiles with
+// wazuh_mitigation_stats over the same predicate, and each group carries mit_class, so a tile number
+// and its #f=mit_* filtered list can never disagree.
+const MITF = { mit_all: g => !!g.mit_class, mit_mitigated: g => g.mit_class === 'mitigated', mit_ready: g => g.mit_class === 'ready',
+  mit_manual: g => g.mit_class === 'manual', mit_no_option: g => g.mit_class === 'no_option', mit_researching: g => g.mit_class === 'researching' };
+const MITL = { mit_all: ['Unpatched high/crit', '--critical'], mit_mitigated: ['Mitigated', '--good'], mit_ready: ['Ready for approval', '--s5'],
+  mit_manual: ['Manual option', '--warning'], mit_no_option: ['No option', '--neutral'], mit_researching: ['Researching', '--s1'] };
 let data = null, ov = null, filter = 'all', openId = null, detail = null;
 const stBadge = s => { const [l, c] = STATUS[s] || [s, '--neutral']; return `<span class="st" style="--c:var(${c})">${esc(l)}</span>`; };
 const sevBadge = s => s ? `<span class="tag" style="color:var(${SEV[s] || '--neutral'})">${esc(s)}</span>` : '';
@@ -86,6 +97,21 @@ function render() {
   ];
   $('#kpis').innerHTML = K.map(([l, v, n, al, h]) => `<a class="kpi ${al ? 'alert' : ''}" href="#" data-go="${h}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
   $('#kpis').querySelectorAll('[data-go]').forEach(el => el.onclick = e => { e.preventDefault(); go(el.dataset.go); });
+
+  // CVE mitigation coverage row: numbers from wazuh_mitigation_stats (same predicate as mit_class)
+  const mk = d.mitigation;
+  $('#mitkpis').hidden = !(mk && mk.cve_open > 0);
+  if (mk) {
+    const M = [
+      ['Unpatched high/crit', num(mk.total), `${num(mk.researching)} still researching`, mk.total > 0, 'mit_all'],
+      ['Mitigated', num(mk.mitigated), `${num(mk.mitigated_existing_control)} existing control · ${num(mk.mitigated_applied)} applied`, false, 'mit_mitigated'],
+      ['Ready for approval', num(mk.ready), 'enrolled template, one approval', mk.ready > 0, 'mit_ready'],
+      ['Manual', num(mk.manual), 'steps to review by hand', false, 'mit_manual'],
+      ['No option', num(mk.no_option), 'checklist a-f documented', false, 'mit_no_option'],
+    ];
+    $('#mitkpis').innerHTML = M.map(([l, v, n, al, h]) => `<a class="kpi ${al ? 'alert' : ''}" href="#" data-go="f:${h}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
+    $('#mitkpis').querySelectorAll('[data-go]').forEach(el => el.onclick = e => { e.preventDefault(); go(el.dataset.go); });
+  }
 
   const items = ((ov || {}).attention || []).filter(x => x.slug === 'wazuh' && x.kind !== 'approval');
   if (!$('#att').matches(':focus-within')) {
@@ -124,13 +150,17 @@ const displayStatus = g => g.snoozed_until ? g.analysis?.triage === 'awaiting_ho
 function renderGroups() {
   const q = $('#q').value.toLowerCase(), counts = {};
   data.groups.forEach(g => { const status = displayStatus(g); counts[status] = (counts[status] || 0) + 1; });
-  const opts = [['all', 'All', data.groups.length], ['changed', 'Patch availability changed', data.groups.filter(g => g.patch_change).length], ...Object.keys(STATUS).filter(s => counts[s] || s === filter).map(s => [s, STATUS[s][0], counts[s] || 0])];
+  const mitN = {}; data.groups.forEach(g => { if (g.mit_class) mitN[g.mit_class] = (mitN[g.mit_class] || 0) + 1; });
+  const anyMit = Object.keys(mitN).length > 0 || filter.startsWith('mit_');
+  const opts = [['all', 'All', data.groups.length], ['changed', 'Patch availability changed', data.groups.filter(g => g.patch_change).length], ...Object.keys(STATUS).filter(s => counts[s] || s === filter).map(s => [s, STATUS[s][0], counts[s] || 0]),
+    ...(anyMit ? Object.keys(MITF).map(k => [k, MITL[k][0], k === 'mit_all' ? data.groups.filter(g => g.mit_class).length : (mitN[k.slice(4)] || 0)]) : [])];
   $('#chips').innerHTML = opts.map(([kk, l, n]) => `<button class="chip" data-k="${kk}" aria-pressed="${filter === kk}">${esc(l)}<span class="n">${n}</span></button>`).join('');
   $('#chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { filter = c.dataset.k; renderGroups(); });
-  const rows = data.groups.filter(g => (filter === 'all' || (filter === 'changed' ? g.patch_change : displayStatus(g) === filter)) && (!q || JSON.stringify(g).toLowerCase().includes(q)));
+  const mitF = filter.startsWith('mit_') ? MITF[filter] : null;
+  const rows = data.groups.filter(g => (mitF ? mitF(g) : (filter === 'all' || (filter === 'changed' ? g.patch_change : displayStatus(g) === filter))) && (!q || JSON.stringify(g).toLowerCase().includes(q)));
   $('#grows').innerHTML = rows.map(g => `<tr class="click" data-id="${g.id}"><td class="small mono" style="white-space:nowrap">${ago(g.last_seen)}</td><td>${esc(g.agent)}${g.srcip ? `<div class="small">← ${esc(g.srcip)}</div>` : ''}</td>
     <td><div style="font-weight:550">${esc(short(g.summary || g.display_description || g.description, 160))}</div>${filter === 'changed' ? `<div class="small">Patch available: ${String(g.patch_change.previous_patch_available) === 'true' ? 'yes' : 'no'} → ${String(g.patch_change.patch_available) === 'true' ? 'yes' : 'no'}</div>` : ''}<div class="small">rule ${esc(g.rule_id)} · level ${g.max_level} · ${esc(short(g.display_description || g.description, 80))}</div></td>
-    <td class="num"><a class="dlink" data-evg="${g.id}" title="Show these alerts">${num(g.count)}</a></td><td>${sevBadge(g.severity)}</td><td>${stBadge(displayStatus(g))}</td>
+    <td class="num"><a class="dlink" data-evg="${g.id}" title="Show these alerts">${num(g.count)}</a></td><td>${sevBadge(g.severity)}</td><td>${stBadge(displayStatus(g))}${g.mit_class ? `<div class="small" style="margin-top:2px;color:var(${MITL[g.mit_class][1]})">${esc(MITL[g.mit_class][0])}</div>` : ''}</td>
     <td>${g.exec_id && g.replay ? `<button class="thmini" data-th="${esc(g.exec_id)}" title="Replay the triage run">▶</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="7" class="empty">Nothing here${filter === 'needs_action' ? ' - all clear' : ''}.</td></tr>`;
   $('#grows').querySelectorAll('tr.click').forEach(tr => tr.onclick = e => {
     const th = e.target.closest('[data-th]'), ev = e.target.closest('[data-evg]');
@@ -206,6 +236,7 @@ function renderDetail() {
       </div></div>
     ${g.root_cause || ev.length ? `<div class="wsec"><h3>🧠 What the agent found</h3>${g.root_cause ? `<div class="md">${md(g.root_cause)}</div>` : ''}${ev.length ? `<details><summary class="small" style="cursor:pointer">Evidence · ${ev.length} observations</summary><div class="term">${ev.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}</div>` : ''}
     ${recs ? `<div class="wsec"><h3>Recommendations</h3>${recs}</div>` : ''}
+    ${mitHtml(g, detail)}
     ${detail.fp_rule ? `<div class="wsec"><h3>Not-an-issue rule</h3><div class="small">${esc(detail.fp_rule.reason || '')} · ${detail.fp_rule.agent ? 'on ' + esc(detail.fp_rule.agent) : 'all hosts'} · ${num(detail.fp_rule.hits)} alerts filtered <button class="btn" data-a="unfp" style="margin-left:6px">Remove rule</button></div></div>` : ''}
     <div class="wsec"><h3>Ask the agent <span class="tag">read-only</span></h3>
       <textarea id="askText" rows="2" placeholder="e.g. Is it still happening? Which process is it?"></textarea>
@@ -224,10 +255,59 @@ function renderDetail() {
   body.querySelectorAll('[data-q]').forEach(c => c.onclick = () => { $('#askText').value = c.dataset.q; $('#askText').focus(); });
   $('#dev').onclick = () => { closeDrawer(); showEvents({ hours: 24 * 30, group_id: g.id }); };
   body.querySelectorAll('[data-a]').forEach(b => b.onclick = () => groupAct(b.dataset.a, g, b));
+  body.querySelectorAll('[data-goto]').forEach(el => el.onclick = () => openGroup(el.dataset.goto));
+  body.querySelectorAll('[data-mit="approve"]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    const note = await ask('Approve this mitigation?', `The enrolled template runs on ${esc(g.agent)} through the jumphost gate. It re-checks its preconditions first and stops (PLAN_STALE) if anything changed.`, 'Optional note for the fix run', 'Approve & run');
+    if (note === null) { b.disabled = false; return; }
+    try {
+      const r = await act({ action: 'kuma_approve', command_id: +b.dataset.cmd, note: typeof note === 'string' ? note : '' });
+      if (r && r.native_repair) { toast(`Native repair #${b.dataset.cmd} approved - it runs within 15 s`); reportNativeRepair(+b.dataset.cmd); loadDetail(); }
+      else throw new Error((r && r.error) || 'approve failed');
+    } catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; }
+  });
 }
 function planHtml(p) {
   const steps = (p.steps || []).map((x, i) => `<div class="rec"><div><b>${i + 1}. ${esc(x.action || JSON.stringify(x))}</b> <span class="small">${x.risk ? esc(x.risk) + ' risk' : ''}${x.host ? ' · ' + esc(x.host) : ''}</span></div>${(x.commands || []).length ? `<div class="term">${x.commands.map(esc).join('\n')}</div>` : ''}</div>`).join('');
   return `${p.summary ? `<div class="md">${esc(p.summary)}</div>` : ''}${steps}${p.verification ? `<div class="small">Verify: ${esc(p.verification)}</div>` : ''}${p.rollback ? `<div class="small">Rollback: ${esc(p.rollback)}</div>` : ''}${p.allows_power ? '<div class="small" style="color:var(--critical)">⚠ Includes a reboot/shutdown</div>' : ''}${(p.findings || []).length ? `<details><summary class="small" style="cursor:pointer">Findings - ${p.findings.length}</summary><div class="term">${p.findings.map(x => esc(typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</div></details>` : ''}`;
+}
+// Mitigation section of the finding drawer: applied mitigation, research status + sources, the
+// a-f checklist, the options (template -> Approve, otherwise manual steps) and grouped coverage.
+const CHK = { a: 'vendor/distro mitigation fields (Red Hat, Ubuntu, SUSE, Debian notes)', b: 'CVE record workarounds/solutions + GHSA',
+  c: 'upstream fix commit: feature/config/code path and its off switch', d: 'official docs for that off switch',
+  e: 'catalog candidates vs probe results', f: 'exposure reduction (manual review only)' };
+const CHKV = { found: '--good', none: '--neutral', unavailable: '--warning' };
+function mitHtml(g, det) {
+  const a = g.analysis || {}, mit = g.mitigation || a.mitigation || null;
+  const research = a.mitigation_research || null, checklist = a.mitigation_checklist;
+  const options = Array.isArray(a.mitigation_options) ? a.mitigation_options : [];
+  if (!g.mit_class && !mit && !research && !checklist && !options.length) return '';
+  const cov = (det && det.mitigation_covered) || [], onHost = cov.filter(c => c.agent === g.agent);
+  const srcs = Array.isArray(research && research.sources) ? research.sources : [];
+  const chk = checklist ? Object.keys(CHK).map(k => `<div class="small"><span class="tag" style="color:var(${CHKV[checklist[k]] || '--neutral'})">${esc(checklist[k] || 'unavailable')}</span> <b>${k})</b> ${esc(CHK[k])}</div>`).join('') : '';
+  const opts = options.map(o => {
+    const canApprove = o.template && g.mit_class === 'ready' && !a.plan_decided && a.native_repair_request && mit && o.template === mit.template;
+    return `<div class="rec"><div><b>${o.template ? 'Template · ' + esc(o.template) : 'Manual steps'}</b>${o.source_url ? ` · <a class="small" href="${esc(o.source_url)}" target="_blank" rel="noopener">${esc(short(o.source_url, 60))}</a>` : ''}</div>
+      ${o.applicability ? `<div class="small">${esc(o.applicability)}</div>` : ''}
+      ${o.impact ? `<div class="small">Impact: ${esc(o.impact)}</div>` : ''}
+      ${o.manual_steps ? `<div class="term">${esc(o.manual_steps)}</div>` : ''}
+      ${o.verify ? `<div class="small">Verify: <code>${esc(o.verify)}</code></div>` : ''}
+      ${o.undo ? `<div class="small">Undo: <code>${esc(o.undo)}</code></div>` : ''}
+      ${canApprove ? `<div class="actions"><button class="btn primary" data-mit="approve" data-cmd="${esc(a.native_repair_request)}">Approve &amp; run ${esc(o.template)}</button></div>` : ''}</div>`;
+  }).join('');
+  return `<div class="wsec"><h3>Mitigation</h3>
+    ${g.mit_class ? `<div class="small">Coverage: <b>${esc((MITL[g.mit_class] || [g.mit_class])[0])}</b></div>` : ''}
+    ${g.mitigation_applied_at ? `<div class="rec"><div><b>Mitigation in place</b>${mit && mit.kind === 'existing_control' ? ' <span class="tag" style="color:var(--good)">existing control</span>' : mit && mit.template ? ` <span class="tag" style="color:var(--s5)">template ${esc(mit.template)}</span>` : ''}</div>
+      <div class="small">applied ${clock(g.mitigation_applied_at)}${mit && mit.change ? ' · ' + esc(mit.change) : ''}</div>
+      ${mit && mit.verify ? `<div class="small">Verify: <code>${esc(mit.verify)}</code></div>` : ''}
+      ${mit && mit.undo ? `<div class="small">Undo: <code>${esc(mit.undo)}</code></div>` : ''}</div>` : ''}
+    ${research ? `<div class="small">Research: <b>${esc(research.status || '')}</b>${research.blocker ? ' · blocker: ' + esc(research.blocker) : ''}${research.applicability ? ' · ' + esc(research.applicability) : ''}</div>` : ''}
+    ${srcs.length ? `<div class="small">Sources: ${srcs.map(s => `<a href="${esc(s.url || '#')}" target="_blank" rel="noopener">${esc(short(s.finding || s.url || '', 60))}</a>`).join(' · ')}</div>` : ''}
+    ${chk ? `<details><summary class="small" style="cursor:pointer">Checklist (a-f)</summary><div style="display:grid;gap:2px;margin-top:4px">${chk}</div></details>` : ''}
+    ${opts ? `<div style="display:grid;gap:6px;margin-top:6px">${opts}</div>` : ''}
+    ${cov.length ? `<div class="small" style="margin-top:6px"><b>${esc((mit && (mit.change || mit.template)) || 'This mitigation')}</b> → mitigates ${onHost.length} finding${onHost.length === 1 ? '' : 's'} on ${esc(g.agent)}${cov.length > onHost.length ? ` (${cov.length} across all hosts)` : ''}:</div>
+      <div class="list">${onHost.map(c => `<div class="item" data-goto="${c.id}" style="cursor:pointer"><span class="tag">#${c.id}</span><div class="ttl">${esc(short(c.summary || c.display_description || '', 90))}</div><div class="when">${c.mit_class ? esc((MITL[c.mit_class] || [c.mit_class])[0]) : ''}</div></div>`).join('')}</div>` : ''}
+  </div>`;
 }
 function timeline(items) {
   if (!items.length) return '<div class="small">Nothing yet.</div>';

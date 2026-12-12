@@ -96,6 +96,11 @@ protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0
 # Explicit host and workload allowlist for manually approved native repairs. Empty by default.
 native_repair_targets = {}
 # native_repair_targets = { "192.0.2.23" = ["unit_start:sample-worker.service"] }
+# CVE mitigation template KINDS enrolled per host (hub/mitigation_catalog.py): an entry "cve_module_block"
+# allows any "cve_module_block:<module>" template on that host, and so on. Kernel templates (cve_module_block)
+# only make sense on hosts that boot their own kernel, not on LXC guests. Empty by default.
+cve_mitigation_hosts = {}
+# cve_mitigation_hosts = { "192.0.2.23" = ["cve_module_block", "cve_sysctl"] }
 # Optional preauthorized repairs by exact health-check ID. Pin the check's hash and enroll
 # the host/template above. Compose recovery selects two existing services by Compose labels.
 recurring_repairs = {}
@@ -123,6 +128,11 @@ oom_repair_hosts = ["192.0.2.7"]         # agents (Proxmox nodes) whose containe
 dashboard_url = "https://secboard.example.net"   # links in Wazuh notifications (empty = none)
 lab_summary = "Proxmox guests on 192.0.2.0/24, firewall 198.51.100.1, Wazuh manager 192.0.2.41"   # native analyst prompt
 search_url = "https://search.example.net"   # SearXNG for the native analyst's web_search and CVE research (empty = none)
+# Extra hosts the native analyst's read_page tool may fetch besides its built-in allowlist (distro/vendor
+# trackers, GitHub advisory/commit/security pages) and the hosts named in the CVE's own references.
+# Bare hostnames, empty by default.
+read_page_extra_hosts = []
+# read_page_extra_hosts = ["tracker.example.edu"]
 
 [status]
 apex_labels = { "example.edu" = "examplehome" }  # status page component name for a bare site.domains name (no subdomain)

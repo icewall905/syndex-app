@@ -9,7 +9,8 @@ lab-ssh-guard does (agent@host with sudo -n -H sh, root@host for ssh.root_hosts,
 prints {"code", "stdout", "stderr"} or {"refused": reason}. With "mode": "judged" (the hub's safety judge allowed a
 command the parser refused) the check is lab-ssh-guard's safety filter and the hard rules instead. Every request is logged to syslog (tag syndex-ssh-gate).
 
-Config /etc/syndex-ssh-gate.json (tools/deploy.sh gate): {"networks": [...], "domains": [...], "root_hosts": [...]}.
+Config /etc/syndex-ssh-gate.json (tools/deploy.sh gate): {"networks": [...], "domains": [...], "root_hosts": [...],
+"protected_hosts": [...], "native_repair_targets": {...}, "cve_mitigation_hosts": {"<ip>": ["cve_module_block", ...]}}.
 Self-test: python3 ssh_gate.py --selftest
 """
 import base64
@@ -124,7 +125,7 @@ def decide(req, conf):
             claim_url = repair_claim_url(conf.get("native_repair_claim_url"))
             ssh_options = native_repair_options(conf)
             if not claim_url or not ssh_options or plan["host"] in conf.get("root_hosts", []) or not repair_target_allowed(
-                conf.get("native_repair_targets"), plan["host"], plan["template"]
+                conf.get("native_repair_targets"), plan["host"], plan["template"], conf.get("cve_mitigation_hosts")
             ):
                 return None, "native repair target is not enrolled"
             if mode == "repair_execute":
@@ -237,6 +238,19 @@ def selftest():
     assert decide(dict(lan, host="192.0.2.5"), scout)[1]
     assert decide(lan, conf)[1]
     assert decide({"mode": "scout_nightly", "source": "wireguard"}, scout)[0]["host"] == "192.0.2.1"
+    # CVE mitigation kinds are enrolled per host in cve_mitigation_hosts: a kind allows any "kind:*" template
+    from repair_templates import build_repair_preview
+    cve_conf = {**conf, "protected_hosts": [], "native_repair_claim_url": "http://192.0.2.164:9457/internal/repair-claim",
+                "native_repair_known_hosts": os.path.abspath(__file__), "native_repair_targets": {},
+                "cve_mitigation_hosts": {"192.0.2.5": ["cve_sysctl"]}}
+    cve_preview = build_repair_preview({"host": "192.0.2.5", "template": "cve_sysctl:kernel.unprivileged_bpf_disabled=1"},
+                                       conf["networks"], [])
+    cve_attempt = {"mode": "repair_execute", "host": cve_preview["host"], "template": cve_preview["template"],
+                   "preview_sha256": cve_preview["preview_sha256"], "capability": "a" * 43, "id": 7}
+    assert decide(cve_attempt, cve_conf)[0]
+    assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": {"192.0.2.5": ["cve_module_block"]}})[1]
+    assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": {}})[1]
+    assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": None})[1]
     cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
     assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")
     assert remote("192.0.2.1", "uptime", set(conf["root_hosts"]))[-2] == "root@192.0.2.1"

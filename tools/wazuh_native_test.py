@@ -21,9 +21,10 @@ PAYLOAD = {"group_id": 7, "agent": "192.0.2.20", "rule_id": "23505", "level": 13
 
 
 class Lab:
-    def __init__(self, payload=PAYLOAD, context=None):
+    def __init__(self, payload=PAYLOAD, context=None, intel=None):
         self.payload, self.context, self.calls, self.steps, self.finish = payload, context or {}, [], [], None
         self.running = []
+        self.intel, self.intel_saved = intel, []   # the cached cve_intel row (native_wazuh_cve_intel_get)
 
     def action(self, body):
         self.calls.append(body)
@@ -33,6 +34,14 @@ class Lab:
                 return {"ok": True, "claimed": False}
             payload, self.payload = self.payload, None
             return {"ok": True, "claimed": True, "id": "8000000000000001", "payload": payload}
+        if act == "native_wazuh_cve_intel_get":
+            row = {"ok": True}
+            if self.intel is not None:
+                row.update(intel=self.intel, fetched_at="2026-12-04T10:00:00Z", refresh_after="2027-01-01T00:00:00Z")
+            return row
+        if act == "native_wazuh_cve_intel_save":
+            self.intel_saved.append(body)
+            return {"ok": True}
         if act == "native_wazuh_step":
             if body["step"]["s"] == "running":   # SQL keeps a running entry only until the step finishes
                 self.running.append(body["step"])
@@ -103,10 +112,12 @@ assert done["status"] == "success" and result["verdict"] == "needs_action", lab.
 assert result["severity"] == "high", "the CVE's own high severity is the floor"
 assert result["mitigation_research"]["status"] == "research_incomplete"
 assert result["fix_status"] == "not_attempted" and result["actions_taken"] == []
-assert [x["source"] for x in result["cve_lookups"]] == ["CVE record", "Advisory and patch", "Vendor workaround", "CERT guidance"]
-saved = next(c for c in lab.calls if c["action"] == "native_wazuh_cve_save")
-assert saved["variant"] == "full" and saved["entries"][0]["references"] == [{"url": "https://openssl.example.net/adv", "name": ""}]
-assert len(saved["entries"][1]["results"]) == 1, "duplicate links are dropped"
+assert "cve_lookups" not in result, "the snippet bundle is gone; intel replaces it"
+saved = next(c for c in lab.calls if c["action"] == "native_wazuh_cve_intel_save")
+assert saved["cve"] == "CVE-2026-1234", "fresh collect is stored through native_wazuh_cve_intel_save"
+assert saved["intel"]["refs"] == [{"url": "https://openssl.example.net/adv", "name": ""}], \
+    "exploit/poc-tagged and plain-http references are dropped"
+assert [s["name"] for s in saved["intel"]["sources"] if s["status"] == "published"] == ["cve_record"]
 assert ssh_calls == [("192.0.2.20", "dpkg -l openssl", "8000000000000001")]
 system, user = complete.seen[0][0][0]["content"], complete.seen[0][0][1]["content"]
 assert system == w.build_prompt(dict(PAYLOAD, agent="192.0.2.21"), "Other operator", "Other lab")["system"]
@@ -114,6 +125,7 @@ assert all(messages[0]["content"] == system for messages, _ in complete.seen)
 assert "Use the Affected host field" in system and "{{.ID}}" in system
 assert "Operator: Robin\nLab: test lab\nAffected host: 192.0.2.20" in user
 assert "ROBIN'S NOTES" in user and "EARLIER ANALYSES OF THIS CVE" in user and "CVE research results (external data" in user
+assert "openssl.example.net/adv" in user, "the intel digest carries the surviving reference into the prompt"
 assert '"decoder"' not in user
 assert complete.seen[-1][1] is not None
 assert [s["n"] for s in lab.steps] == ["Build prompt", "CVE research", "Analyze alert", "Check host", "Analyze alert",
@@ -124,13 +136,16 @@ assert lab.steps[2]["calls"] == ["ssh_check"]   # Replay: the tool the model cho
 assert [s["n"] for s in lab.running] == [s["n"] for s in lab.steps[1:]], lab.running
 assert lab.running[2]["input"] == {"host": "192.0.2.20", "command": "dpkg -l openssl"}
 
-# 2. Cached full research: no fetch; a broken answer becomes a partial report.
+# 2. A fresh cached intel row (native_wazuh_cve_intel_get, refresh_after in the future): no fetch at all;
+#    a broken answer becomes a partial report.
 fetched.clear()
-lab = Lab(context={"research": [{"source": "CVE record", "status": "published"}], "research_variant": "full",
-                   "research_fetched_at": "2026-12-04T10:00:00Z"})
+lab = Lab(intel={"workarounds": [{"text": "Vendor workaround for CVE-2026-1234.", "source_url": "https://vendor.example.net/adv",
+                                   "publisher": "Vendor"}],
+                 "refs": [{"url": "https://vendor.example.net/adv", "name": "advisory"}], "sources": []})
 done = w.run_wazuh_analysis(lab.action, model({"content": "I think it is fine."}), ssh, fetch, read, owner="Robin",
                             search_url="https://search.example.net")
-assert fetched == [] and done["status"] == "partial" and lab.finish["result"]["verdict"] == "needs_action"
+assert fetched == [] and lab.intel_saved == [], "a fresh intel row is reused without collecting or saving"
+assert done["status"] == "partial" and lab.finish["result"]["verdict"] == "needs_action"
 assert "cve_lookups" not in lab.finish["result"]
 assert [s["n"] for s in lab.steps][:2] == ["Build prompt", "CVE research"] and lab.steps[1]["cached"] == "2026-12-04T10:00"
 
@@ -180,7 +195,8 @@ for cve, freshness in (("CVE-2026-1234", "live"), ("CVE-2026-1235", "cached")):
     result = lab.finish["result"]
     assert result["policy"] == "verified_distro_fix" and result["evidence_freshness"] == freshness
     assert not result.get("false_positive_rule") and cve in result["summary"]
-assert len(advisories) == 2 and sum(command.startswith("dpkg-query") for command in reads) == 1
+assert len([u for u in advisories if "-CVE-" in u]) == 2, "one distro OSV record per CVE" \
+    and sum(command.startswith("dpkg-query") for command in reads) == 1
 # Package state change invalidates the snapshot. A booted kernel must match before the deterministic verdict.
 fixture_stamp = fixture_stamp.replace("1:2:3:4", "1:2:3:5")
 lab = Lab(payload=deb)
@@ -271,7 +287,7 @@ assert all(len(message["content"]) < 4000 for message in complete.seen[-1][0][2:
 calls = [tool_call("web_search", query=f"q{i}") for i in range(6)] + [{"content": json.dumps({**VERDICT, "severity": "low"})}]
 lab, fetched[:] = Lab(payload=plain), []
 w.run_wazuh_analysis(lab.action, model(*calls), ssh, fetch, read, owner="Robin", search_url="https://search.example.net")
-assert len(fetched) == 4 and lab.finish["result"]["severity"] == "low"
+assert len(fetched) == w.MAX_SEARCHES == 6 and lab.finish["result"]["severity"] == "low"
 errors = lambda u: (fetched.append(u), (429, None))[1]
 lab, fetched[:] = Lab(payload=plain), []
 w.run_wazuh_analysis(lab.action, model(*calls), ssh, errors, read, owner="Robin", search_url="https://search.example.net")
@@ -421,4 +437,84 @@ bad = dict(row, group_id=8, native=dict(row["native"], verdict="error"))
 report = w.shadow_report([row, bad])
 assert (report["groups"], report["verdict_agree"], report["severity_agree"], report["native_errors"]) == (2, 1, 1, 1)
 assert report["disagreements"] == [bad]
-print("Native Wazuh analysis: prompt, CVE context and research, tool loop and budgets, verdict parsing, stop handling, follow-up checks, shadow.")
+# 11. WP4 mitigation research parsing: the checklist rule (no_verified_option only when a-e are all "none"
+#     and nothing is "unavailable"), status normalization and parse failures.
+assert w.checklist_allows_no_option({k: "none" for k in "abcdef"}) is True
+assert w.checklist_allows_no_option({**{k: "none" for k in "abcde"}, "f": "found"}) is True   # f is manual-only
+assert w.checklist_allows_no_option({**{k: "none" for k in "abcde"}, "f": "unavailable"}) is False
+assert w.checklist_allows_no_option({**{k: "none" for k in "bcdef"}, "a": "found"}) is False
+assert w.checklist_allows_no_option({"a": "none", "b": "none", "c": "none", "d": "none", "e": "unavailable", "f": "none"}) is False
+assert w.checklist_allows_no_option(None) is False and w.checklist_allows_no_option("x") is False
+
+
+def research_answer(status, checklist, options=None):
+    return json.dumps({"mitigation_research": {"status": status, "sources": [{"url": "https://vendor.example.net/a", "finding": "f"}],
+                                               "blocker": ""},
+                       "checklist": checklist, "options": options or []})
+
+
+all_none = {k: "none" for k in "abcdef"}
+parsed = w.parse_mitigation_research(research_answer("no_verified_option", all_none))
+assert parsed["mitigation_research"]["status"] == "no_verified_option" and parsed["checklist"] == all_none
+parsed = w.parse_mitigation_research(research_answer("no_verified_option", {**all_none, "b": "found"}))
+assert parsed["mitigation_research"]["status"] == "research_incomplete" and "Checklist" in parsed["mitigation_research"]["blocker"]
+parsed = w.parse_mitigation_research(research_answer("no_verified_option", {**all_none, "e": "unavailable"}))
+assert parsed["mitigation_research"]["status"] == "research_incomplete"
+parsed = w.parse_mitigation_research(research_answer("documented_workaround", {k: "found" for k in "abcde"} | {"f": "none"},
+                          [{"template": "cve_module_block:sctp", "source_url": "https://github.com/torvalds/linux/commit/e4b8b1c9a0d2f3e4a5b6c7d8e9f0a1b2c3d4e5f6"}]))
+assert parsed["mitigation_research"]["status"] == "documented_workaround" and parsed["options"][0]["template"] == "cve_module_block:sctp"
+parsed = w.parse_mitigation_research(research_answer("bogus_status", all_none))
+assert parsed["mitigation_research"]["status"] == "research_incomplete"
+parsed = w.parse_mitigation_research("not json at all", TimeoutError("timed out"))
+assert parsed["parse_failed"] is True and parsed["mitigation_research"]["status"] == "research_incomplete" \
+    and "timed out" in parsed["mitigation_research"]["blocker"]
+parsed = w.parse_mitigation_research('{"checklist": {"a": "maybe"}}')   # invalid values become "unavailable"
+assert parsed["checklist"] == {k: "unavailable" for k in "abcdef"}
+
+# 12. probe_matched: did a catalog probe match on the host (read-only output only)?
+entry = lambda kind, name: {"kind": kind, "name": name}
+assert w.probe_matched(entry("cve_module_block", "sctp"),
+                       "sctp: /lib/modules/6.1.0/kernel/net/sctp/sctp.ko\n--builtin--\n--lsmod--\n") is True
+assert w.probe_matched(entry("cve_module_block", "sctp"),
+                       "sctp: /lib/modules/6.1.0/kernel/net/sctp/sctp.ko\n--builtin--\nsctp.ko\n--lsmod--\n") is False
+assert w.probe_matched(entry("cve_module_block", "sctp"),
+                       "sctp: /lib/modules/6.1.0/kernel/net/sctp/sctp.ko\n--builtin--\n--lsmod--\nsctp 20480 0\n") is False
+assert w.probe_matched(entry("cve_module_block", "sctp"), "sctp: none\n--builtin--\n--lsmod--\n") is False
+assert w.probe_matched(entry("cve_module_block", "sctp"), "BLOCKED: no") is False
+assert w.probe_matched(entry("cve_sysctl", "user.max_user_namespaces=0"), "7\n") is True
+assert w.probe_matched(entry("cve_sysctl", "user.max_user_namespaces=0"), "0\n") is False
+assert w.probe_matched(entry("cve_sysctl", "user.max_user_namespaces=0"), "7\nconsumer:docker\n") is False
+assert w.probe_matched(entry("cve_sysctl", "user.max_user_namespaces=0"), "7\nrunning:podman\n") is False
+assert w.probe_matched(entry("cve_pkg_remove", "libjson-xs-perl"), "Remv libjson-xs-perl [4.030-1]\n") is True
+assert w.probe_matched(entry("cve_pkg_remove", "libjson-xs-perl"), "Remv a [1]\nRemv libjson-xs-perl [1]\n") is False
+assert w.probe_matched(entry("cve_pkg_remove", "libjson-xs-perl"), "Remv libjson-xs-perl [1]\nmapped:/usr/lib/x.so\n") is False
+assert w.probe_matched(entry("cve_sshd_option", "LoginGraceTime=0"), "logingracetime 120\n") is True
+assert w.probe_matched(entry("cve_sshd_option", "LoginGraceTime=0"), "logingracetime 0\n") is False
+assert w.probe_matched(entry("cve_sshd_option", "AcceptEnv=-"), "acceptenv LANG\n") is True
+assert w.probe_matched(entry("cve_sshd_option", "AcceptEnv=-"), "port 22\n") is False
+assert w.probe_matched(entry("cve_unit_mask", "sshd.service"), "active\nenabled\n") is True
+assert w.probe_matched(entry("cve_unit_mask", "sshd.service"), "inactive\ndisabled\n") is False
+assert w.probe_matched(entry("cve_setuid_strip", "/usr/bin/pkexec"), "4755 root /usr/bin/pkexec\nsetuid-present\n") is True
+assert w.probe_matched(entry("cve_setuid_strip", "/usr/bin/pkexec"), "755 root /usr/bin/pkexec\n") is False
+assert w.probe_matched(entry("unknown_kind", "x"), "anything") is False
+
+# 13. repair_stage keeps template-based cve_* mitigations (they have a native executor); LLM-script ones still
+#     drop to manual_review (covered above).
+assert w._cve_template_plan({"template": "cve_module_block:sctp"}) is True
+assert w._cve_template_plan({"template": "cve_sysctl:user.max_user_namespaces=0"}) is True
+assert w._cve_template_plan({"template": "container_start:web"}) is False
+assert w._cve_template_plan({"template": None}) is False and w._cve_template_plan({}) is False
+res = w.repair_stage({"cve": "CVE-1", "host": "h", "mitigation_applied": ""}, "", {
+    "verdict": "needs_action", "summary": "s", "mitigation_research": {"status": "compensating_control"},
+    "proposed_fix": {"cve_change": "mitigate", "template": "cve_module_block:sctp", "command": "...", "undo": "..."}},
+    None, None)
+assert res["proposed_fix"]["template"] == "cve_module_block:sctp", "template plans are not dropped any more"
+assert res["mitigation_research"]["status"] == "compensating_control"
+res = w.repair_stage({"cve": "CVE-1", "host": "h", "mitigation_applied": ""}, "", {
+    "verdict": "needs_action", "summary": "s",
+    "proposed_fix": {"cve_change": "mitigate", "command": "rm -rf /"}}, None, None)
+assert res["proposed_fix"] is None and res["mitigation_research"]["status"] == "manual_review"
+
+print("Native Wazuh analysis: prompt, CVE intel digest and cache, tool loop and budgets, verdict parsing, "
+      "mitigation-research checklist rule, probe matching, template-mitigation repair stage, stop handling, "
+      "follow-up checks, shadow.")

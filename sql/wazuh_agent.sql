@@ -302,8 +302,26 @@ LANGUAGE sql IMMUTABLE AS $$
       p_alert#>>'{data,vulnerability,package,name}', p_alert#>>'{data,vulnerability,package,version}') END;
 $$;
 
+-- Is the CVE's intel row (sql/cve_intel.sql, applied after this file) due for a refresh?
+-- Never fails when cve_intel.sql is not applied yet: the table and its functions are probed at
+-- runtime and the row lookup runs as dynamic SQL, so this file also applies to an empty database
+-- before cve_intel.sql exists.
+CREATE OR REPLACE FUNCTION wazuh_intel_refresh_due(p_cve text) RETURNS boolean
+LANGUAGE plpgsql STABLE AS $$
+DECLARE v_due boolean := false;
+BEGIN
+  IF coalesce(p_cve, '') !~ '^CVE-[0-9]{4}-[0-9]{4,}$' THEN RETURN false; END IF;
+  IF to_regclass('cve_intel') IS NULL OR to_regprocedure('cve_intel_get(text)') IS NULL
+     OR to_regprocedure('cve_intel_save(text, jsonb)') IS NULL THEN
+    RETURN false;
+  END IF;
+  EXECUTE 'SELECT NOT EXISTS (SELECT 1 FROM cve_intel WHERE cve = $1 AND (refresh_after IS NULL OR refresh_after > now()))'
+    INTO v_due USING upper(p_cve);
+  RETURN coalesce(v_due, false);
+END $$;
+
 CREATE OR REPLACE FUNCTION wazuh_claim_snoozed_owned(p_exec text, p_batch boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE g wazuh_alert_group; v_alert jsonb; v_retry boolean; maintenance boolean;
+DECLARE g wazuh_alert_group; v_alert jsonb; v_retry boolean; maintenance boolean; v_intel boolean;
 BEGIN
   IF wazuh_analyses_last_hour() >= wazuh_setting('max_analyses_per_hour')::int
      OR (SELECT count(DISTINCT exec_id) FROM wazuh_alert_group WHERE status = 'analyzing'
@@ -319,6 +337,15 @@ BEGIN
          OR (wazuh_runtime() = 'native' AND status = 'needs_action' AND snoozed_until IS NULL
              AND analysis->>'patch_available' = 'false' AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
              AND analyzed_at <= now() - interval '7 days')
+         -- scheduled recheck of an unpatched high/critical CVE whose patch state is unknown or
+         -- available but was not acted on: requeue after 72 h (the patch_available=false weekly
+         -- check above covers the known-unpatched case)
+         OR (wazuh_runtime() = 'native' AND status = 'needs_action' AND snoozed_until IS NULL
+             AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+             AND mitigation_applied_at IS NULL
+             AND wazuh_sev_rank(severity) >= wazuh_sev_rank('high')
+             AND coalesce(analysis->>'patch_available', '') IN ('', 'true')
+             AND coalesce(analyzed_at, last_seen) <= now() - interval '72 hours')
          OR (status = 'error' AND analyzed_at < now() - interval '30 minutes' AND wazuh_retry_pending(id))
          OR (p_batch AND batch_pending_at <= clock_timestamp() - interval '15 seconds'
              AND status = 'suppressed' AND snoozed_until IS NULL)
@@ -356,13 +383,25 @@ BEGIN
          WHEN g.analysis->>'triage' = 'awaiting_host' THEN 'Host evidence recheck started.'
          WHEN g.analysis->>'batch_followup' = 'evidence' THEN 'Automatic package evidence recheck started.'
          WHEN g.analysis->>'patch_available' = 'false' THEN 'Scheduled patch recheck started.'
+         WHEN g.snoozed_until IS NULL AND g.status = 'needs_action' AND g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+              AND g.mitigation_applied_at IS NULL AND wazuh_sev_rank(g.severity) >= wazuh_sev_rank('high')
+              AND coalesce(g.analysis->>'patch_available', '') IN ('', 'true')
+              AND coalesce(g.analyzed_at, g.last_seen) <= now() - interval '72 hours'
+           THEN 'Scheduled recheck of an unmitigated high/critical CVE started (72 h).'
          ELSE 'Snooze expired. Scheduled recheck started.' END, p_exec,
     CASE WHEN v_retry THEN '{"auto_retry":true}'::jsonb END);
+  -- A patch-variant recheck (known unpatched, or mitigated) also asks for an intel refresh when the
+  -- CVE's intel row is due: new vendor mitigations surface on the weekly check. The hub collects
+  -- (cve_intel_save requeues research on a sha change); the SQL only marks the claim.
+  v_intel := g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+             AND (g.analysis->>'patch_available' = 'false' OR g.mitigation_applied_at IS NOT NULL)
+             AND wazuh_intel_refresh_due(substring(g.fingerprint FROM 'CVE-[0-9]{4}-[0-9]+$'));
   RETURN wazuh_group_payload(g.id, v_alert, g.status, g.summary)
     || CASE WHEN g.recheck_requested_at IS NULL AND g.analysis->>'batch_followup' IN ('evidence', 'host', 'vendor')
             THEN '{"batch_seed":true,"batch_followup":true}'::jsonb
             WHEN g.recheck_requested_at IS NULL AND (g.maintenance_deferred_at IS NOT NULL OR g.batch_pending_at IS NOT NULL)
-            THEN '{"batch_seed":true}'::jsonb ELSE '{}'::jsonb END;
+            THEN '{"batch_seed":true}'::jsonb ELSE '{}'::jsonb END
+    || CASE WHEN v_intel THEN '{"needs_intel_refresh":true}'::jsonb ELSE '{}'::jsonb END;
 END $$;
 
 CREATE OR REPLACE FUNCTION wazuh_claim_snoozed_owned(p_exec text) RETURNS jsonb LANGUAGE sql AS $$
@@ -860,7 +899,7 @@ BEGIN
   ELSIF act = 'native_wazuh_step' THEN
     step := a->'step';
     IF coalesce(step->>'n', '') NOT IN ('Build prompt', 'CVE research', 'Analyze alert', 'Check host', 'Search web',
-                                        'Read Syndex data', 'Queue repair proposal')
+                                        'Read page', 'Read Syndex data', 'Queue repair proposal')
        OR coalesce(step->>'s', '') NOT IN ('running', 'success', 'error') THEN
       RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
     END IF;
@@ -1189,6 +1228,13 @@ BEGIN
                          THEN now() + interval '7 days' ELSE snoozed_until END
   WHERE id = g.id;
 
+  -- An unpatched, unmitigated CVE finding queues a fleet-wide mitigation research run, once per (CVE, package
+  -- version). wazuh_queue_mitigation_research applies the severity/KEV/research-status predicate per group.
+  IF g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$' AND v_verdict = 'needs_action' AND g.mitigation_applied_at IS NULL
+     AND lower(coalesce(r->>'patch_available', '')) <> 'true' THEN
+    PERFORM wazuh_queue_mitigation_research(substring(g.fingerprint FROM 'CVE-[0-9]{4}-[0-9]+$'));
+  END IF;
+
   INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
   VALUES (g.id, 'analysis', 'agent', lab_left(concat_ws(E'\n',
           CASE WHEN g.analysis->>'patch_available' = 'false' AND r->>'patch_available' = 'true'
@@ -1226,6 +1272,7 @@ DROP FUNCTION IF EXISTS wazuh_finish_guarded_plan(bigint, text, boolean, text);
 CREATE OR REPLACE FUNCTION wazuh_finish_guarded_plan(p_group bigint, p_exec text, p_verified boolean, p_result text,
                                                      p_decided boolean DEFAULT false)
 RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE v_mit jsonb; v_template text; v_cid bigint;
 BEGIN
   UPDATE wazuh_alert_group
      SET status = CASE WHEN p_verified AND analysis->>'cve_change' IS DISTINCT FROM 'mitigate'
@@ -1255,7 +1302,456 @@ BEGIN
   INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
   VALUES (p_group, 'status', 'agent', p_result, p_exec,
           jsonb_build_object('repair_plan', true, 'verified', p_verified, 'decided', p_decided));
+
+  -- A verified CVE mitigation template (cve_module_block / cve_sysctl / cve_pkg_remove /
+  -- cve_unit_mask / cve_sshd_option / cve_setuid_strip) mitigates every group listed in the
+  -- plan's covers array, not just this one: one module block covers many CVEs on the host.
+  SELECT g2.analysis->'mitigation', g2.analysis->'mitigation'->>'template'
+    INTO v_mit, v_template FROM wazuh_alert_group g2 WHERE g2.id = p_group;
+  IF p_verified AND v_mit IS NOT NULL
+     AND coalesce(v_template, '') ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
+     AND jsonb_typeof(v_mit->'covers') = 'array' THEN
+    FOR v_cid IN SELECT DISTINCT (x)::bigint FROM jsonb_array_elements_text(v_mit->'covers') AS x LOOP
+      UPDATE wazuh_alert_group
+         SET mitigation_applied_at = now(), mitigation = v_mit,
+             snoozed_until = now() + interval '7 days',
+             status = CASE WHEN status = 'remediating' AND exec_id = p_exec THEN 'needs_action' ELSE status END
+       WHERE id = v_cid AND id <> p_group
+         AND status IN ('needs_action', 'analyzing', 'remediating', 'error');
+      IF FOUND THEN
+        INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+        VALUES (v_cid, 'status', 'agent',
+                'Mitigated by the verified plan for group #' || p_group || ' (' || v_template || ').',
+                p_exec, jsonb_build_object('covered_by', p_group, 'template', v_template, 'verified', true));
+      END IF;
+    END LOOP;
+  END IF;
   RETURN true;
+END $$;
+
+-- ---------------------------------------------------------------- mitigation state
+-- A compensating control that already exists on the host and whose verify command PASSED in this
+-- run is recorded as the group's mitigation: mitigation_applied_at + mitigation (kept apart from
+-- analysis, which every new analysis replaces) plus a weekly snooze. The weekly patch check
+-- re-runs verify first; when it fails, wazuh_control_drift clears the mitigation and raises the
+-- severity (drift alert).
+CREATE OR REPLACE FUNCTION wazuh_record_existing_control(p_group bigint, p_exec text, p_control jsonb)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE g wazuh_alert_group; v_mit jsonb;
+BEGIN
+  IF jsonb_typeof(p_control) IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'p_control must be a jsonb object');
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'no group'); END IF;
+  IF g.status IN ('resolved', 'false_positive', 'benign') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'group is ' || g.status);
+  END IF;
+  v_mit := p_control || jsonb_build_object('kind', 'existing_control', 'verify', p_control->'verify');
+  UPDATE wazuh_alert_group SET mitigation_applied_at = now(), mitigation = v_mit,
+         snoozed_until = now() + interval '7 days'
+   WHERE id = p_group;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+  VALUES (p_group, 'status', 'agent',
+          'Existing control verified on the host and recorded as the mitigation: '
+            || lab_left(coalesce(p_control->>'description', p_control->>'summary', v_mit::text), 300),
+          p_exec, jsonb_build_object('kind', 'existing_control', 'verify', p_control->'verify', 'recorded_at', now()));
+  RETURN jsonb_build_object('ok', true, 'group', p_group, 'kind', 'existing_control', 'mitigation_applied_at', now());
+END $$;
+
+-- Drift alert: the weekly patch check re-ran the mitigation's verify command and it FAILED.
+-- The mitigation is cleared and the severity raised one rank, so the finding returns to the Inbox.
+CREATE OR REPLACE FUNCTION wazuh_control_drift(p_group bigint, p_exec text, p_detail text)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE g wazuh_alert_group;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'no group'); END IF;
+  IF g.mitigation_applied_at IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'no mitigation in place');
+  END IF;
+  UPDATE wazuh_alert_group SET mitigation_applied_at = NULL, mitigation = NULL,
+         severity = CASE WHEN wazuh_sev_rank(severity) >= 3 THEN 'critical'
+                         WHEN wazuh_sev_rank(severity) = 2 THEN 'high' ELSE 'medium' END,
+         snoozed_until = NULL, notified_at = NULL,
+         analysis = coalesce(analysis, '{}'::jsonb) || jsonb_build_object('control_drift',
+           jsonb_build_object('at', now(), 'exec', p_exec, 'detail', lab_left(coalesce(p_detail, ''), 500)))
+   WHERE id = p_group;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+  VALUES (p_group, 'status', 'agent',
+          'Mitigation drift detected: the verify command failed, the mitigation was cleared and the severity raised.',
+          p_exec, jsonb_build_object('control_drift', true, 'detail', lab_left(coalesce(p_detail, ''), 500),
+                                     'previous_mitigation', g.mitigation));
+  RETURN jsonb_build_object('ok', true, 'group', p_group, 'drift', true,
+                            'severity', (SELECT severity FROM wazuh_alert_group WHERE id = p_group));
+END $$;
+
+-- Native replacement for n8n's "Build repair plan": when a CVE mitigation template is queued for
+-- approval, write the plan onto every covered group so the existing finish path
+-- (wazuh_finish_guarded_plan) can mark them all mitigated once the plan is verified.
+--   p_group    the CVE group whose analysis queued the proposal
+--   p_exec     the wazuh run execution id (fencing: an analyzing group must be owned by it)
+--   p_template e.g. 'cve_module_block:sctp' (only the enrolled CVE template kinds are accepted)
+--   p_covers   every wazuh_alert_group id the plan mitigates; p_group is always included
+--   p_plan     optional {change, verify, undo} from repair_templates' template_plan()
+CREATE OR REPLACE FUNCTION wazuh_propose_cve_mitigation(p_group bigint, p_exec text, p_template text, p_covers bigint[],
+                                                        p_plan jsonb DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE g wazuh_alert_group; v_ids bigint[]; v_mit jsonb; v_changed int := 0; v_id bigint;
+BEGIN
+  IF coalesce(p_template, '') !~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):[^\s:]{1,127}$' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'not an enrolled CVE mitigation template');
+  END IF;
+  IF p_plan IS NOT NULL AND jsonb_typeof(p_plan) IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'p_plan must be a jsonb object');
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND OR g.fingerprint !~ '\|CVE-[0-9]{4}-[0-9]+$' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'group is not a CVE finding');
+  END IF;
+  IF g.status = 'analyzing' AND g.exec_id IS DISTINCT FROM p_exec THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'group is owned by another run');
+  END IF;
+  IF g.status IN ('resolved', 'false_positive', 'benign') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'group is ' || g.status);
+  END IF;
+  SELECT array_agg(DISTINCT x) INTO v_ids FROM (SELECT unnest(coalesce(p_covers, '{}'::bigint[]) || p_group) AS x) t;
+  v_mit := coalesce(p_plan, '{}'::jsonb) || jsonb_build_object(
+    'change', coalesce(nullif(p_plan->>'change', ''), p_template),
+    'template', p_template, 'covers', to_jsonb(v_ids));
+  FOR v_id IN SELECT unnest(v_ids) LOOP
+    UPDATE wazuh_alert_group SET
+        analysis = coalesce(analysis, '{}'::jsonb) || jsonb_build_object(
+          'cve_change', 'mitigate', 'mitigation', v_mit, 'guarded_plan_ready', 'true'),
+        status = 'remediating', exec_id = p_exec, snoozed_until = NULL
+     WHERE id = v_id AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+       AND status NOT IN ('resolved', 'false_positive', 'benign', 'known');
+    IF FOUND THEN
+      v_changed := v_changed + 1;
+      INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+      VALUES (v_id, 'status', 'agent',
+              'CVE mitigation queued for approval (' || p_template || '), covering ' || cardinality(v_ids) || ' finding(s).',
+              p_exec, jsonb_build_object('template', p_template, 'covers', to_jsonb(v_ids), 'proposed', true));
+    END IF;
+  END LOOP;
+  RETURN jsonb_build_object('ok', true, 'group', p_group, 'template', p_template,
+                            'covers', to_jsonb(v_ids), 'changed', v_changed);
+END $$;
+
+-- ---------------------------------------------------------------- mitigation research queue
+-- One research run per (CVE, package version) across the whole fleet, not per host. Queued when an open group
+-- with the CVE is high/critical (or KEV-listed), has no patch available, no mitigation applied and an open
+-- research status; re-queued when cve_intel.intel_sha changes (sql/cve_intel.sql cve_intel_save calls
+-- wazuh_queue_mitigation_research, guarded by to_regprocedure until this definition is applied).
+CREATE TABLE IF NOT EXISTS wazuh_mitigation_research (
+  cve text NOT NULL,
+  package text NOT NULL,
+  version text NOT NULL,
+  state text NOT NULL DEFAULT 'queued',   -- queued | running | done | backoff
+  attempts int NOT NULL DEFAULT 0,         -- claims so far; 3 tries then a 48 h backoff
+  queued_at timestamptz NOT NULL DEFAULT now(),
+  claimed_at timestamptz,
+  finished_at timestamptz,
+  backoff_until timestamptz,
+  intel_sha text,                          -- intel_sha the row was queued with; a change re-triggers
+  exec_id text,                            -- the running claim's execution id
+  result jsonb,
+  PRIMARY KEY (cve, package, version)
+);
+CREATE INDEX IF NOT EXISTS wazuh_mitigation_research_due_idx ON wazuh_mitigation_research (queued_at)
+  WHERE state = 'queued';
+
+-- Queue (or re-queue) mitigation research for one CVE. Every open group with this CVE that meets the trigger
+-- predicate contributes its (package, version); each pair yields at most one queue row. Idempotent: rows that
+-- are running, backing off, or already researched against the same intel_sha are left alone (a done row whose
+-- intel_sha changed is re-queued with its attempts reset).
+CREATE OR REPLACE FUNCTION wazuh_queue_mitigation_research(p_cve text) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_cve text := upper(coalesce(p_cve, ''));
+  v_kev boolean := false;
+  v_sha text;
+  t timestamptz := clock_timestamp();
+  q wazuh_mitigation_research;
+  r record;
+  v_queued int := 0;
+BEGIN
+  IF v_cve !~ '^CVE-[0-9]{4}-[0-9]{4,}$' THEN RETURN jsonb_build_object('queued', 0, 'cve', v_cve); END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  -- KEV and the current intel_sha live in cve_intel (sql/cve_intel.sql, applied after this file): probe at
+  -- runtime so this function also works before that file exists.
+  IF to_regclass('cve_intel') IS NOT NULL THEN
+    EXECUTE 'SELECT coalesce(intel_sha, ''''), coalesce(intel->>''kev'', ''false'') = ''true''
+               FROM cve_intel WHERE cve = $1' INTO v_sha, v_kev USING v_cve;
+  END IF;
+  FOR r IN
+    SELECT DISTINCT e.raw#>>'{data,vulnerability,package,name}' AS pkg,
+           e.raw#>>'{data,vulnerability,package,version}' AS ver
+    FROM wazuh_alert_group g
+    CROSS JOIN LATERAL (SELECT wazuh_latest_group_alert(g.id) AS raw) e
+    WHERE (g.fingerprint LIKE '%|' || v_cve OR g.description LIKE v_cve || ' affects %')
+      AND g.status NOT IN ('resolved', 'false_positive', 'benign', 'known')
+      AND g.mitigation_applied_at IS NULL
+      AND coalesce(g.analysis->>'patch_available', '') <> 'true'
+      AND (wazuh_sev_rank(g.severity) >= wazuh_sev_rank('high') OR v_kev)
+      AND coalesce(g.analysis#>>'{mitigation_research,status}', '')
+            IN ('', 'research_incomplete', 'no_verified_option', 'manual_review')
+      AND coalesce(e.raw#>>'{data,vulnerability,package,name}', '') <> ''
+      AND coalesce(e.raw#>>'{data,vulnerability,package,version}', '') <> ''
+  LOOP
+    SELECT * INTO q FROM wazuh_mitigation_research
+     WHERE cve = v_cve AND package = r.pkg AND version = r.ver FOR UPDATE;
+    IF FOUND THEN
+      IF q.state = 'running'
+         OR (q.state = 'backoff' AND q.backoff_until IS NOT NULL AND q.backoff_until > t)
+         OR (q.state = 'done' AND q.intel_sha IS NOT DISTINCT FROM v_sha) THEN
+        CONTINUE;
+      END IF;
+      UPDATE wazuh_mitigation_research
+         SET state = 'queued', queued_at = t, intel_sha = v_sha, exec_id = NULL, claimed_at = NULL,
+             attempts = CASE WHEN q.state = 'done' THEN 0 ELSE q.attempts END
+       WHERE cve = v_cve AND package = r.pkg AND version = r.ver;
+    ELSE
+      INSERT INTO wazuh_mitigation_research (cve, package, version, intel_sha, queued_at)
+      VALUES (v_cve, r.pkg, r.ver, v_sha, t);
+    END IF;
+    v_queued := v_queued + 1;
+  END LOOP;
+  RETURN jsonb_build_object('queued', v_queued, 'cve', v_cve);
+END $$;
+
+-- Claim one due mitigation research run (hub/wazuh_native.py run_mitigation_research), following the
+-- wazuh_native_check_claim pattern: expired claims are recovered first, then the oldest queued row is claimed.
+CREATE OR REPLACE FUNCTION wazuh_mitigation_research_claim() RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE q wazuh_mitigation_research; t timestamptz := clock_timestamp(); e bigint;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
+  -- a claim whose worker died goes back to the queue (or to backoff past the try limit)
+  FOR q IN SELECT * FROM wazuh_mitigation_research
+            WHERE state = 'running' AND claimed_at < t - interval '30 minutes' FOR UPDATE LOOP
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = 'Worker lease expired',
+      path = lab_native_terminal_path(path, 'crashed', t),
+      native_trace = lab_native_terminal_trace(native_trace, 'crashed', 'Worker lease expired')
+     WHERE slug = 'wazuh' AND exec_id = q.exec_id::bigint AND status = 'running';
+    IF q.attempts >= 3 THEN
+      UPDATE wazuh_mitigation_research SET state = 'backoff', backoff_until = t + interval '48 hours',
+             exec_id = NULL, claimed_at = NULL
+       WHERE cve = q.cve AND package = q.package AND version = q.version;
+    ELSE
+      UPDATE wazuh_mitigation_research SET state = 'queued', exec_id = NULL, claimed_at = NULL
+       WHERE cve = q.cve AND package = q.package AND version = q.version;
+    END IF;
+  END LOOP;
+  SELECT * INTO q FROM wazuh_mitigation_research
+   WHERE state = 'queued' AND (backoff_until IS NULL OR backoff_until <= t)
+   ORDER BY queued_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', true, 'claimed', false); END IF;
+  IF q.attempts >= 3 THEN   -- never claim past the try limit: 48 h backoff
+    UPDATE wazuh_mitigation_research SET state = 'backoff', backoff_until = t + interval '48 hours'
+     WHERE cve = q.cve AND package = q.package AND version = q.version;
+    RETURN jsonb_build_object('ok', true, 'claimed', false);
+  END IF;
+  e := nextval('lab_native_run_seq');
+  UPDATE wazuh_mitigation_research SET state = 'running', claimed_at = t, exec_id = e::text, attempts = q.attempts + 1
+   WHERE cve = q.cve AND package = q.package AND version = q.version;
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, trigger, path, native_trace, native_graph)
+  VALUES ('wazuh', e, t, 'running', 'native',
+          lab_left(format('Wazuh mitigation research: %s %s %s', q.cve, q.package, q.version), 300),
+          '[]', jsonb_build_object('timing', jsonb_strip_nulls(jsonb_build_object(
+            'queue_s', greatest(0, extract(epoch FROM t - q.queued_at))))), lab_native_graph('wazuh'))
+  ON CONFLICT (slug, exec_id) DO NOTHING;
+  RETURN jsonb_build_object('ok', true, 'claimed', true, 'id', e::text,
+    'ssh_budget', coalesce(wazuh_setting('max_tool_calls')::int, 15),
+    'payload', jsonb_build_object('cve', q.cve, 'package', q.package, 'version', q.version,
+      'intel_sha', q.intel_sha, 'attempts', q.attempts + 1,
+      'groups', coalesce((SELECT jsonb_agg(jsonb_build_object(
+          'id', g.id, 'agent', g.agent, 'host', coalesce(nullif(ev.raw#>>'{agent,ip}', ''), g.agent),
+          'status', g.status, 'severity', g.severity, 'patch_available', g.analysis->>'patch_available',
+          'research_status', g.analysis#>>'{mitigation_research,status}')
+        ORDER BY wazuh_sev_rank(g.severity) DESC, g.id)
+        FROM wazuh_alert_group g
+        CROSS JOIN LATERAL (SELECT wazuh_latest_group_alert(g.id) AS raw) ev
+        WHERE (g.fingerprint LIKE '%|' || q.cve OR g.description LIKE q.cve || ' affects %')
+          AND g.status NOT IN ('resolved', 'false_positive', 'benign', 'known')
+          AND coalesce(ev.raw#>>'{data,vulnerability,package,name}', '') = q.package
+          AND coalesce(ev.raw#>>'{data,vulnerability,package,version}', '') = q.version), '[]'::jsonb)));
+END $$;
+
+-- Mitigation research run actions (hub/wazuh_native.py run_mitigation_research): steps, heartbeat, one template
+-- proposal per host (native_wazuh_propose -> wazuh_propose_cve_mitigation), and the finish that stores the
+-- research result on every open group with the same CVE + package version (fleet memory) and settles the queue
+-- row (done, requeued, or backed off after 3 tries).
+CREATE OR REPLACE FUNCTION wazuh_mitigation_research_action(act text, e bigint, a jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE q wazuh_mitigation_research; run lab_activity; t timestamptz := clock_timestamp(); step jsonb;
+        terminal text; why text; v_status text; v_groups bigint[]; v_group bigint;
+        submitted jsonb; marked jsonb;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  SELECT * INTO q FROM wazuh_mitigation_research WHERE exec_id = e::text AND state = 'running';
+  SELECT * INTO run FROM lab_activity WHERE slug = 'wazuh' AND exec_id = e AND runtime = 'native' FOR UPDATE;
+  IF q.cve IS NULL OR run.status IS DISTINCT FROM 'running'
+     OR (act <> 'native_cancel' AND coalesce(q.claimed_at, t) <= t - interval '30 minutes') THEN
+    RETURN '{"ok":false,"error":"Mitigation research run is no longer active"}'::jsonb;
+  END IF;
+  IF act = 'native_wazuh_heartbeat' THEN
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_step' THEN
+    step := a->'step';
+    IF coalesce(step->>'n', '') NOT IN ('Build prompt', 'CVE research', 'Research mitigation', 'Check host',
+                                        'Search web', 'Read page', 'Read Syndex data', 'Queue repair proposal',
+                                        'Store research')
+       OR coalesce(step->>'s', '') NOT IN ('running', 'success', 'error') THEN
+      RETURN '{"ok":false,"error":"Invalid Wazuh step"}'::jsonb;
+    END IF;
+    PERFORM wazuh_native_trace(e, step, step->>'n' = 'Research mitigation');
+    RETURN '{"ok":true}'::jsonb;
+  ELSIF act = 'native_wazuh_propose' THEN
+    -- one enrolled CVE mitigation template proposal per host for this run; the covered groups are the open
+    -- findings of this CVE + package version on that host
+    IF coalesce(a->>'template', '') !~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):[^\s:]{1,127}$' THEN
+      RETURN '{"ok":false,"error":"Only enrolled CVE mitigation templates can be proposed here"}'::jsonb;
+    END IF;
+    IF EXISTS (SELECT FROM kuma_command WHERE exec_id = e AND class = 'repair_native' AND host = a->>'host') THEN
+      RETURN '{"ok":false,"error":"This run already queued a proposal for this host"}'::jsonb;
+    END IF;
+    SELECT array_agg(g.id ORDER BY g.id), min(g.id) INTO v_groups, v_group
+      FROM wazuh_alert_group g
+      CROSS JOIN LATERAL (SELECT wazuh_latest_group_alert(g.id) AS raw) ev
+     WHERE (g.fingerprint LIKE '%|' || q.cve OR g.description LIKE q.cve || ' affects %')
+       AND g.status NOT IN ('resolved', 'false_positive', 'benign', 'known', 'analyzing', 'remediating')
+       AND coalesce(ev.raw#>>'{data,vulnerability,package,name}', '') = q.package
+       AND coalesce(ev.raw#>>'{data,vulnerability,package,version}', '') = q.version
+       AND (coalesce(nullif(ev.raw#>>'{agent,ip}', ''), g.agent) = a->>'host' OR g.agent = a->>'host');
+    IF v_groups IS NULL THEN
+      RETURN '{"ok":false,"error":"No open finding for this CVE and package version on that host"}'::jsonb;
+    END IF;
+    submitted := kuma_repair_native_action(a || jsonb_build_object('action', 'native_repair_submit', 'exec', e));
+    IF submitted->>'ok' IS DISTINCT FROM 'true' THEN RETURN submitted; END IF;
+    -- the native "Build repair plan": cve_change='mitigate' + guarded_plan_ready on every covered group
+    marked := wazuh_propose_cve_mitigation(v_group, e::text, a->>'template', v_groups, a->'plan');
+    IF marked->>'ok' = 'true' AND submitted->>'id' IS NOT NULL THEN
+      UPDATE wazuh_alert_group
+         SET analysis = coalesce(analysis, '{}'::jsonb) || jsonb_build_object('native_repair_request', submitted->>'id')
+       WHERE id = ANY (v_groups);
+    END IF;
+    RETURN submitted || jsonb_build_object('propose', marked, 'covers', to_jsonb(v_groups));
+  ELSIF act NOT IN ('native_wazuh_finish', 'native_cancel') THEN
+    RETURN '{"ok":false,"error":"Unsupported mitigation research action"}'::jsonb;
+  END IF;
+  -- finish or cancel
+  IF act = 'native_cancel' OR a ? 'error' THEN
+    PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', c.id))
+      FROM kuma_command c WHERE c.exec_id = e AND c.class = 'repair_native' AND c.status IN ('pending', 'approved');
+    terminal := CASE WHEN act = 'native_cancel' THEN 'canceled' ELSE 'error' END;
+    why := coalesce(lab_left(a->>'error', 300), 'Canceled by an operator');
+    IF q.attempts >= 3 THEN
+      UPDATE wazuh_mitigation_research SET state = 'backoff', backoff_until = t + interval '48 hours',
+             exec_id = NULL, claimed_at = NULL, result = coalesce(a->'research', q.result)
+       WHERE cve = q.cve AND package = q.package AND version = q.version;
+    ELSE
+      UPDATE wazuh_mitigation_research SET state = 'queued', exec_id = NULL, claimed_at = NULL
+       WHERE cve = q.cve AND package = q.package AND version = q.version;
+    END IF;
+  ELSE
+    v_status := coalesce(a#>>'{research,status}', 'research_incomplete');
+    IF v_status NOT IN ('documented_workaround', 'compensating_control', 'manual_review', 'no_verified_option',
+                        'research_incomplete') THEN
+      v_status := 'research_incomplete';
+    END IF;
+    -- fleet memory: the research result goes onto every open group with the same CVE + package version
+    UPDATE wazuh_alert_group
+       SET analysis = coalesce(analysis, '{}'::jsonb) || jsonb_build_object(
+             'mitigation_research', a->'research', 'mitigation_checklist', a->'checklist',
+             'mitigation_options', a->'options')
+     WHERE (fingerprint LIKE '%|' || q.cve OR description LIKE q.cve || ' affects %')
+       AND status NOT IN ('resolved', 'false_positive', 'benign', 'known')
+       AND coalesce(wazuh_latest_group_alert(wazuh_alert_group.id)#>>'{data,vulnerability,package,name}', '') = q.package
+       AND coalesce(wazuh_latest_group_alert(wazuh_alert_group.id)#>>'{data,vulnerability,package,version}', '') = q.version;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+    SELECT g.id, 'analysis', 'agent',
+           'Mitigation research for ' || q.cve || ' (' || q.package || ' ' || q.version || '): ' || v_status || '.',
+           e::text, jsonb_build_object('mitigation_research', true, 'cve', q.cve, 'status', v_status,
+                                        'checklist', a->'checklist', 'options', a->'options')
+      FROM wazuh_alert_group g
+     WHERE (g.fingerprint LIKE '%|' || q.cve OR g.description LIKE q.cve || ' affects %')
+       AND g.status NOT IN ('resolved', 'false_positive', 'benign', 'known')
+       AND coalesce(wazuh_latest_group_alert(g.id)#>>'{data,vulnerability,package,name}', '') = q.package
+       AND coalesce(wazuh_latest_group_alert(g.id)#>>'{data,vulnerability,package,version}', '') = q.version;
+    IF v_status = 'research_incomplete' THEN
+      -- requeue, but after 3 tries back off for 48 h
+      IF q.attempts >= 3 THEN
+        UPDATE wazuh_mitigation_research SET state = 'backoff', backoff_until = t + interval '48 hours',
+               exec_id = NULL, claimed_at = NULL,
+               result = jsonb_build_object('research', a->'research', 'checklist', a->'checklist',
+                                           'options', a->'options', 'at', t)
+         WHERE cve = q.cve AND package = q.package AND version = q.version;
+      ELSE
+        UPDATE wazuh_mitigation_research SET state = 'queued', exec_id = NULL, claimed_at = NULL,
+               result = jsonb_build_object('research', a->'research', 'checklist', a->'checklist',
+                                           'options', a->'options', 'at', t)
+         WHERE cve = q.cve AND package = q.package AND version = q.version;
+      END IF;
+    ELSE
+      UPDATE wazuh_mitigation_research SET state = 'done', finished_at = t, exec_id = NULL, claimed_at = NULL,
+             result = jsonb_build_object('research', a->'research', 'checklist', a->'checklist', 'options', a->'options',
+                                         'proposals', a->'proposals', 'at', t)
+       WHERE cve = q.cve AND package = q.package AND version = q.version;
+    END IF;
+    terminal := 'success';
+    why := v_status;
+  END IF;
+  UPDATE lab_activity SET status = terminal, stopped_at = t,
+    path = CASE WHEN terminal = 'success' THEN lab_native_terminal_path(path, 'success', t) || jsonb_build_array(
+             jsonb_build_object('n', 'Store research', 'type', 'postgres', 't', round(extract(epoch FROM t) * 1000),
+                                'ms', 0, 's', 'success'))
+           ELSE lab_native_terminal_path(path, terminal, t) END,
+    output = CASE WHEN terminal = 'success' THEN
+                lab_left(q.cve || ' ' || q.package || ' ' || q.version || ': ' || why, 2000) END,
+    error = CASE WHEN terminal = 'error' THEN why END,
+    error_node = CASE WHEN terminal = 'error' THEN coalesce(a->>'stage', 'Store research') END,
+    native_trace = coalesce(native_trace, '{}') || jsonb_strip_nulls(jsonb_build_object(
+      'verdict', jsonb_strip_nulls(jsonb_build_object('mitigation_research', a->'research',
+                                                        'checklist', a->'checklist', 'options', a->'options')),
+      'end', why, 'timing', coalesce(native_trace->'timing', '{}') || jsonb_build_object(
+        'finalize_s', greatest(0, extract(epoch FROM clock_timestamp() - t)))))
+   WHERE slug = 'wazuh' AND exec_id = e;
+  RETURN jsonb_build_object('ok', true, 'status', terminal, 'research_status', coalesce(v_status, why));
+END $$;
+
+-- The CVE intel cache read/write for native runs (hub/wazuh_native.py cve_intel_load):
+-- native_wazuh_cve_intel_get returns the cached row (intel, fetched_at, refresh_after, intel_sha),
+-- native_wazuh_cve_intel_save stores a fresh collect through cve_intel_save (which sets intel_sha and requeues
+-- mitigation research on a change). No run id is needed: both are idempotent cache operations, so they work
+-- from analysis runs and mitigation research runs alike. Fails soft while sql/cve_intel.sql is not applied.
+CREATE OR REPLACE FUNCTION wazuh_native_cve_intel_action(act text, a jsonb) RETURNS jsonb
+LANGUAGE plpgsql AS $$
+DECLARE v_cve text := upper(coalesce(a->>'cve', ''));
+BEGIN
+  IF v_cve !~ '^CVE-[0-9]{4}-[0-9]{4,}$' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'bad cve id');
+  END IF;
+  IF to_regclass('cve_intel') IS NULL OR to_regprocedure('cve_intel_get(text)') IS NULL
+     OR to_regprocedure('cve_intel_save(text, jsonb)') IS NULL THEN
+    RETURN jsonb_build_object('ok', true);   -- cve_intel.sql not applied yet
+  END IF;
+  IF act = 'native_wazuh_cve_intel_get' THEN
+    RETURN jsonb_build_object('ok', true, 'intel', cve_intel_get(v_cve),
+      'fetched_at', (SELECT fetched_at FROM cve_intel WHERE cve = v_cve),
+      'refresh_after', (SELECT refresh_after FROM cve_intel WHERE cve = v_cve),
+      'intel_sha', (SELECT intel_sha FROM cve_intel WHERE cve = v_cve));
+  ELSIF act = 'native_wazuh_cve_intel_save' THEN
+    IF jsonb_typeof(a->'intel') IS DISTINCT FROM 'object' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'intel must be a jsonb object');
+    END IF;
+    RETURN coalesce(cve_intel_save(v_cve, a->'intel'), '{}'::jsonb) || jsonb_build_object('ok', true);
+  END IF;
+  RETURN jsonb_build_object('ok', false, 'error', 'unsupported action');
 END $$;
 
 -- ---------------------------------------------------------------- hourly digest + housekeeping
@@ -1365,6 +1861,71 @@ BEGIN
   RETURN '{"ok":false}'::jsonb;
 END $$;
 
+-- ---------------------------------------------------------------- mitigation KPI predicate
+-- ONE shared predicate for the Wazuh page's mitigation KPI tiles and their #f= list filters:
+-- wazuh_mitigation_stats counts with it, and every group in the wazuh_stats payload carries
+-- mit_class from the same function, so a tile number and its filtered list can never disagree.
+-- Scope: an open CVE finding (the fingerprint carries the CVE) with severity high/critical or a
+-- KEV-listed CVE, and no patch available yet. Classes, in precedence order:
+--   mitigated    mitigation_applied_at set (verified on the host: existing control or applied template)
+--   ready        guarded_plan_ready + cve_change='mitigate', still pending approval
+--   manual       a research option with manual_steps and no template
+--   no_option    research finished with status no_verified_option
+--   researching  in scope, none of the above yet (queued/running/incomplete)
+-- NULL = not in scope (closed, patch available, not high/crit and not KEV, or not a CVE finding).
+CREATE OR REPLACE FUNCTION wazuh_mitigation_class(p_group bigint) RETURNS text
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  g wazuh_alert_group;
+  v_cve text;
+  v_kev boolean := false;
+BEGIN
+  SELECT * INTO g FROM wazuh_alert_group WHERE id = p_group;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF g.status IN ('resolved', 'false_positive', 'benign', 'known') THEN RETURN NULL; END IF;
+  v_cve := upper(coalesce(substring(g.fingerprint FROM 'CVE-[0-9]{4}-[0-9]+$'), ''));
+  IF v_cve = '' THEN RETURN NULL; END IF;   -- only CVE findings have a patch/mitigation concept
+  IF coalesce(g.analysis->>'patch_available', '') = 'true' THEN RETURN NULL; END IF;
+  IF wazuh_sev_rank(g.severity) < wazuh_sev_rank('high') THEN
+    -- KEV-listed CVEs count at any severity (cve_intel is applied after this file: probe at runtime)
+    IF to_regclass('cve_intel') IS NOT NULL THEN
+      EXECUTE 'SELECT coalesce(intel->>''kev'', ''false'') = ''true'' FROM cve_intel WHERE cve = $1'
+        INTO v_kev USING v_cve;
+    END IF;
+    IF NOT coalesce(v_kev, false) THEN RETURN NULL; END IF;
+  END IF;
+  IF g.mitigation_applied_at IS NOT NULL THEN RETURN 'mitigated'; END IF;
+  IF g.analysis->>'guarded_plan_ready' = 'true' AND g.analysis->>'cve_change' = 'mitigate'
+     AND coalesce(g.analysis->>'plan_decided', '') <> 'true' THEN RETURN 'ready'; END IF;
+  IF jsonb_typeof(g.analysis->'mitigation_options') = 'array' AND EXISTS (
+       SELECT 1 FROM jsonb_array_elements(g.analysis->'mitigation_options') o
+        WHERE coalesce(o->>'manual_steps', '') <> '' AND coalesce(o->>'template', '') = '') THEN
+    RETURN 'manual';
+  END IF;
+  IF g.analysis#>>'{mitigation_research,status}' = 'no_verified_option' THEN RETURN 'no_option'; END IF;
+  RETURN 'researching';
+END $$;
+
+-- KPI numbers for the mitigation tile row, counted with the same wazuh_mitigation_class predicate
+-- the list filters use (mit_class on each group in wazuh_stats / wazuh_action 'detail').
+CREATE OR REPLACE FUNCTION wazuh_mitigation_stats() RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'cve_open', (SELECT count(*) FROM wazuh_alert_group g
+                  WHERE g.fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
+                    AND g.status NOT IN ('resolved', 'false_positive', 'benign', 'known')),
+    'total', count(*) FILTER (WHERE x.c IS NOT NULL),
+    'mitigated', count(*) FILTER (WHERE x.c = 'mitigated'),
+    'mitigated_existing_control', count(*) FILTER (WHERE x.c = 'mitigated' AND x.mit_kind = 'existing_control'),
+    'mitigated_applied', count(*) FILTER (WHERE x.c = 'mitigated' AND coalesce(x.mit_kind, '') <> 'existing_control'),
+    'ready', count(*) FILTER (WHERE x.c = 'ready'),
+    'manual', count(*) FILTER (WHERE x.c = 'manual'),
+    'no_option', count(*) FILTER (WHERE x.c = 'no_option'),
+    'researching', count(*) FILTER (WHERE x.c = 'researching'))
+  FROM (SELECT wazuh_mitigation_class(g.id) AS c, g.mitigation->>'kind' AS mit_kind
+          FROM wazuh_alert_group g) x;
+$$;
+
 -- ---------------------------------------------------------------- dashboard API
 CREATE OR REPLACE FUNCTION wazuh_stats(p_token text) RETURNS jsonb
 LANGUAGE plpgsql STABLE AS $$
@@ -1372,6 +1933,7 @@ BEGIN
   IF NOT wazuh_token_ok(p_token) THEN RETURN jsonb_build_object('error','unauthorized'); END IF;
   RETURN jsonb_build_object(
     'generated_at', now(),
+    'mitigation', wazuh_mitigation_stats(),
     'kpi', (SELECT jsonb_build_object(
         'events_total', (SELECT count(*) FROM wazuh_alert_event),
         'events_24h', (SELECT count(*) FROM wazuh_alert_event WHERE received_at > now() - interval '24 hours'),
@@ -1404,6 +1966,7 @@ BEGIN
         (SELECT rule_id, max(description) description, count(*) n FROM wazuh_alert_event WHERE received_at > now() - interval '14 days' GROUP BY 1 ORDER BY 3 DESC LIMIT 10) x),
     'groups', (SELECT coalesce(jsonb_agg((to_jsonb(x) - 'analysis')
                  || jsonb_build_object('replay', x.exec_id IS NOT NULL AND (x.status = 'analyzing' OR lab_replay_ok('wazuh', x.exec_id)), 'evidence', x.analysis->'evidence', 'actions_taken', x.analysis->'actions_taken',
+                      'mit_class', wazuh_mitigation_class(x.id),
                       'remediation', (SELECT to_jsonb(r) FROM wazuh_remediation r WHERE r.group_id = x.id ORDER BY requested_at DESC LIMIT 1),
                       'patch_change', (SELECT a.data FROM wazuh_group_activity a
                         WHERE a.group_id = x.id AND a.kind = 'analysis' AND a.ts > now() - interval '7 days'
@@ -1439,8 +2002,17 @@ BEGIN
   -- ------------------------------------------------ read
   WHEN 'detail' THEN
     RETURN jsonb_build_object('ok', true,
-      'group', to_jsonb(g) || jsonb_build_object('can_prepare_repair', wazuh_can_prepare_repair(g.id), 'replay', g.exec_id IS NOT NULL AND (g.status = 'analyzing' OR lab_replay_ok('wazuh', g.exec_id))),
+      'group', to_jsonb(g) || jsonb_build_object('can_prepare_repair', wazuh_can_prepare_repair(g.id), 'replay', g.exec_id IS NOT NULL AND (g.status = 'analyzing' OR lab_replay_ok('wazuh', g.exec_id)), 'mit_class', wazuh_mitigation_class(g.id)),
       'host_context', (SELECT context FROM wazuh_host_context WHERE agent = g.agent),
+      -- every finding a template plan on this group covers (analysis.mitigation.covers / mitigation.covers)
+      'mitigation_covered', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', c.id, 'agent', c.agent, 'severity', c.severity,
+                            'status', c.status, 'summary', c.summary, 'display_description', c.display_description,
+                            'mit_class', wazuh_mitigation_class(c.id)) ORDER BY c.id), '[]')
+        FROM wazuh_alert_group c
+        WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(coalesce(g.mitigation, g.analysis->'mitigation')->'covers') = 'array'
+                             THEN coalesce(g.mitigation, g.analysis->'mitigation')->'covers' ELSE '[]'::jsonb END) x
+                      WHERE x#>>'{}' = c.id::text)),
       'timeline', (SELECT coalesce(jsonb_agg(t ORDER BY t->>'ts' DESC), '[]') FROM (
           SELECT jsonb_build_object('id', id, 'ts', ts, 'kind', kind, 'actor', actor, 'text', text, 'status', status, 'exec_id', exec_id, 'replay', exec_id IS NOT NULL AND (status = 'running' OR lab_replay_ok('wazuh', exec_id)), 'data', data) t
             FROM wazuh_group_activity WHERE group_id = g.id
@@ -1784,6 +2356,8 @@ BEGIN
         SELECT jsonb_build_object('group', o.id, 'agent', o.agent, 'status', o.status, 'confidence', o.confidence,
                  'analyzed_at', to_char(o.analyzed_at, 'YYYY-MM-DD HH24:MI'),
                  'package', ev.pkg, 'version', ev.ver, 'patch_available', o.analysis->>'patch_available',
+                 'mitigation', o.mitigation, 'mitigation_applied_at', o.mitigation_applied_at,
+                 'cve_change', o.analysis->>'cve_change',
                  'summary', lab_left(o.summary, 450)) x
           FROM wazuh_alert_group o
           LEFT JOIN LATERAL (SELECT e.raw#>>'{data,vulnerability,package,name}' pkg, e.raw#>>'{data,vulnerability,package,version}' ver

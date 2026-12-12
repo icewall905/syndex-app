@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from functools import lru_cache
+from html.parser import HTMLParser
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 try:
     from syndex_reporting import (
@@ -1112,8 +1113,9 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
     if plan is None:
         return {"ok": False, "error": "Select a standard repair template and a permitted target"}
     if native and (plan["host"] in site("ssh.root_hosts", {}) or not repair_target_allowed(
-        site("ssh.native_repair_targets", {}), plan["host"], plan["template"]
-    )):
+        site("ssh.native_repair_targets", {}), plan["host"], plan["template"],
+        cve_hosts=site("ssh.cve_mitigation_hosts", {}))
+    ):
         return {"ok": False, "error": "Standard repair target is not enrolled"}
     mode = "repair_native_preview" if native else "repair_shadow"
     request = {key: body[key] for key in ("host", "template", "restart_id") if key in body}
@@ -1960,6 +1962,7 @@ LLM_ROLES = [   # (slug, label, help) - the workflows request model "syndex-<slu
     ("default", "Default", "Anything that asks for a role not listed here, including plain currentmodel requests."),
     ("wazuh", "Security triage", "Wazuh Analyst: the first look at every alert group."),
     ("wazuh-investigator", "Security checks", "Wazuh Investigator: answers your follow-up questions and checks on a finding."),
+    ("wazuh-mitigation", "Mitigation research", "Wazuh mitigation researcher: finds a sourced mitigation for an unpatched CVE, once per CVE and package version across the fleet."),
     ("dispatcher", "Dispatcher", "Investigates an Inbox item you send it to and writes the fix plan."),
     ("overseer", "Overseer", "Hub errors and the CMDB patrol; writes change sets."),
     ("scout", "Scout", "Names and describes new devices after the nightly sweep."),
@@ -1987,13 +1990,15 @@ LLM_LIMIT_DEFAULTS = {"wiki": {"max_concurrent": 1, "low_priority": True, "queue
 # Priority (0 = first). A role waits while a higher-priority role has a call in flight, and briefly (LLM_LEASE_WAIT) while
 # one finished a call in the last LLM_LEASE seconds - the gap while its tools run - so an agent run keeps the model's prompt
 # cache warm instead of a background agent evicting it between steps. Legacy low_priority = 4.
-LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "judge": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1, "retry": 1,
+LLM_PRIORITY_DEFAULTS = {"assistant": 0, "matrix": 0, "judge": 0, "status": 1, "dispatcher": 1, "wazuh-investigator": 1,
+                         "wazuh-mitigation": 1, "retry": 1,
                          "wazuh": 2, "default": 2, "overseer": 3, "scout": 3, "wiki": 4}
 LLM_LEASE, LLM_LEASE_WAIT = 90, 30   # 120 s starved background roles behind a dispatcher backlog
 # Thinking (Settings > AI models, per role): "first" = think on the planning call only (no tool results yet) and answer
 # tool steps directly; "off"; "on". Local reasoning models spend 5-15k hidden tokens per tool step otherwise. Applied only
 # to models marked thinking_switch (they accept chat_template_kwargs.enable_thinking).
-LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "overseer": "first", "default": "first",
+LLM_THINKING_DEFAULTS = {"dispatcher": "first", "wazuh": "first", "wazuh-investigator": "first", "wazuh-mitigation": "first",
+                         "overseer": "first", "default": "first",
                          "assistant": "first", "matrix": "off", "status": "off", "judge": "on", "scout": "off", "wiki": "off", "retry": "on"}
 # Effort (per role): how hard the model thinks when it does, sent as chat_template_kwargs.reasoning_effort (Qwen3.8-style
 # templates: low / medium / xhigh). "" = the model's own default (xhigh on our endpoints), so no role overrides it unless
@@ -3572,6 +3577,88 @@ def wazuh_fetch(url):
         return 0, None
 
 
+_BLOCK_TAGS = frozenset(("address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
+                        "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "ol", "p", "pre",
+                        "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"))
+_DROP_TAGS = ("script", "style", "noscript")
+
+
+class _HtmlTextParser(HTMLParser):
+    """Collects the visible text of a page: script/style content is dropped, block tags become newlines."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.chunks = []
+        self.dropped = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _DROP_TAGS:
+            self.dropped += 1
+        elif tag in _BLOCK_TAGS:
+            self.chunks.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in _DROP_TAGS:
+            self.dropped = max(0, self.dropped - 1)
+        elif tag in _BLOCK_TAGS:
+            self.chunks.append("\n")
+
+    def handle_data(self, data):
+        if not self.dropped:
+            self.chunks.append(data)
+
+
+def html_to_text(markup):
+    """Strip HTML to plain text with stdlib html.parser (script/style dropped)."""
+    parser = _HtmlTextParser()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:            # malformed markup: keep whatever was collected so far
+        pass
+    text = re.sub(r"[^\S\n]+", " ", "".join(parser.chunks))
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"\n[ \t]+", "\n", text)).strip()
+
+
+def wazuh_fetch_text(url, allow):
+    """(status, text) for one HTTPS GET of the native Wazuh analyst's page reader: no redirects, 12 s timeout,
+    at most 1.5 MB read, HTML stripped to text. Only hosts for which allow(host) is true are fetched; every
+    other host is refused before any request is made (the caller supplies the allowlist)."""
+    url = str(url)
+    if not url.startswith("https://"):
+        return 0, None
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        if not host or not allow(host):
+            return 0, None
+    except Exception:
+        return 0, None
+    req = urllib.request.Request(url, headers={"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+                                                "User-Agent": "Syndex/1.0"})
+    try:
+        with urllib.request.build_opener(NtfyNoRedirect).open(req, timeout=12) as r:
+            data = r.read(1_500_000)
+            status, ctype = r.status, (r.headers.get("Content-Type") or "")
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+    m = re.search(r"charset=[\"']?([\w.-]+)", ctype, re.I)
+    charset = m.group(1) if m else "utf-8"
+    try:
+        text = data.decode(charset, errors="replace")
+    except (LookupError, TypeError):
+        text = data.decode("utf-8", errors="replace")
+    if "html" in ctype.lower() or re.search(r"<!doctype html|<html\b", text[:1024], re.I):
+        text = html_to_text(text)
+    return status, text
+
+
+# Fetch transports of the native Wazuh analyst: wazuh_fetch for JSON APIs, wazuh_fetch_text for pages.
+WAZUH_FETCH_TRANSPORTS = (wazuh_fetch, wazuh_fetch_text)
+
+
 def wazuh_analysis_tick():
     """Native Wazuh analysis (wazuh.runtime = native): work the queue, then wait for intake to queue more."""
     from wazuh_native import MODEL_SECONDS, run_wazuh_analysis
@@ -3603,6 +3690,29 @@ def wazuh_check_tick():
         pass
     _wazuh_check_wake.wait(60)
     _wazuh_check_wake.clear()
+
+
+def wazuh_mitigation_tick():
+    """Native CVE mitigation research: work the once-per-(CVE, package version) queue (wazuh_mitigation_research
+    in sql/wazuh_agent.sql, claimed via native_wazuh_mitigation_claim), then wait for the next queue entry."""
+    from wazuh_native import MODEL_SECONDS, run_mitigation_research
+
+    def read(name, value):
+        return howto(value) if name == "howto" else lab_view(name, value)
+
+    while True:
+        disabled = set(agent_settings_value(load_agent_settings(), "wazuh")["disabled_tools"])
+        done = run_mitigation_research(
+            lab_act, configured_agent_completion("wazuh", MODEL_SECONDS, role="wazuh-mitigation", serial=True),
+            lambda host, command, run_id: ssh_check(host, command, "wazuh", run_id), wazuh_fetch, read,
+            owner=SITE_OWNER, lab=site("wazuh.lab_summary", ""), search_url=site("wazuh.search_url", ""),
+            propose=lambda run_id, fields: repair_shadow_request(fields, native=True, wazuh_run=run_id),
+            networks=site("site.networks", []), protected_hosts=site("ssh.protected_hosts", []),
+            package_cache=_wazuh_package_cache, host_reads=not disabled.intersection({"ssh_check", "package_evidence"}))
+        if "claimed" in done:   # nothing queued
+            break
+    _wazuh_native_wake.wait(done.get("retry_in", 60))
+    _wazuh_native_wake.clear()
 
 
 def assist_native_reply(job, messages, text):
@@ -5794,4 +5904,6 @@ if __name__ == "__main__":
                              daemon=True, name="native-wazuh").start()
             threading.Thread(target=run_agent_loop, args=("wazuh-check", wazuh_check_tick, 1),
                              daemon=True, name="native-wazuh-check").start()
+            threading.Thread(target=run_agent_loop, args=("wazuh-mitigation", wazuh_mitigation_tick, 1),
+                             daemon=True, name="native-wazuh-mitigation").start()
     httpd.serve_forever()

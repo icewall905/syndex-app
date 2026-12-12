@@ -52,3 +52,8 @@ the same slot; the gateway path also waits behind higher-priority roles.
 ```
 
 Fixture keys: `nodes` (`$('Name').first().json`), `json` (`$json`), `input` (`$input.first().json`).
+
+Native agents (hub/*.py, no n8n workflow) use `"prompt": {"native": "wazuh_native.SYSTEM_PROMPT", ...}` instead: the
+system prompt is read live from the module (optionally with `"call": "build_prompt"` / `"build_check_prompt"` so the user
+prompt is built by the real `build_prompt(r, owner, lab)` on `"args"`), and a bare `"user"` is a template whose
+`{{var}}` placeholders come from `"vars"`.

@@ -10,7 +10,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'hub'))
-from repair_templates import build_repair_preview, template_plan
+from repair_templates import build_repair_preview, repair_target_allowed, template_plan, template_undo
+import mitigation_catalog
+import ssh_guard
 
 HOST = '192.0.2.23'
 PROTECTED = '192.0.2.60'
@@ -74,6 +76,355 @@ def compose_preview():
     return build_repair_preview(dict(host=HOST, template=template), tuple(map(str, NETWORKS)), {PROTECTED})
 
 
+# ------------------------------------------------------------------ WP3: CVE mitigation templates
+
+CVE_TEMPLATES = [
+    'cve_module_block:sctp',
+    'cve_sysctl:kernel.unprivileged_bpf_disabled=1',
+    'cve_sysctl:user.max_user_namespaces=0',
+    'cve_pkg_remove:libjson-xs-perl',
+    'cve_unit_mask:example-daemon.service',
+    'cve_sshd_option:LoginGraceTime=0',
+    'cve_sshd_option:AcceptEnv=-',
+    'cve_setuid_strip:/usr/bin/pkexec',
+]
+CVE_REJECTED = [
+    'cve_module_block:../x',
+    'cve_module_block:sctp/../x',
+    'cve_module_block:sctp x',
+    'cve_sysctl:../../etc=1',
+    'cve_sysctl:kernel.dmesg_restrict=1',
+    'cve_sysctl:user.max_user_namespaces=1',
+    'cve_sysctl:user.max_user_namespaces=',
+    'cve_pkg_remove:../x',
+    'cve_setuid_strip:/etc/passwd',
+    'cve_setuid_strip:/usr/bin/pkexec/../pkexec',
+    'cve_sshd_option:PermitRootLogin=yes',
+    'cve_sshd_option:AcceptEnv=LANG',
+    'cve_unit_mask:ssh.service',
+    'cve_unit_mask:postgres.service',
+    'cve_unit_mask:example.timer',
+    'cve_pkg_remove:redis-server',
+    'cve_foo:x',
+]
+# golden plan / verify / undo script text per template (guards included; plan ends in PLAN_CVE_MITIGATED)
+CVE_GOLDEN = {
+    'cve_module_block:sctp': (r'''grep -qE "/(sctp|sctp)[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null && { echo PLAN_STALE; exit 1; }
+line=$(grep -E "^sctp " /proc/modules | head -n 1)
+if [ -n "$line" ]; then set -- $line; [ "$3" = "0" ] || { echo PLAN_STALE; exit 1; }; [ -z "$4" ] || [ "$4" = "-" ] || { echo PLAN_STALE; exit 1; }; sudo -n rmmod sctp || { echo PLAN_STALE; exit 1; }; fi
+printf "install sctp /bin/false\n" | sudo -n tee /etc/modprobe.d/syndex-cve-sctp.conf >/dev/null || { echo PLAN_STALE; exit 1; }
+modprobe -n -v sctp 2>/dev/null | grep -q /bin/false || { echo PLAN_STALE; exit 1; }
+grep -q "^sctp " /proc/modules && { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              'modprobe -n -v sctp 2>/dev/null | grep -q /bin/false && ! grep -q "^sctp " /proc/modules && echo CVE_MITIGATED',
+                              r'''sudo -n rm -f /etc/modprobe.d/syndex-cve-sctp.conf || exit 1
+sudo -n modprobe sctp 2>/dev/null || true
+echo PLAN_UNDONE'''),
+    'cve_sysctl:kernel.unprivileged_bpf_disabled=1': (r'''cur=$(sysctl -n kernel.unprivileged_bpf_disabled 2>/dev/null)
+[ "$cur" != "1" ] || { echo PLAN_STALE; exit 1; }
+
+grep -q "^kernel[.]unprivileged_bpf_disabled[[:space:]]*=" /etc/sysctl.d/90-syndex-cve.conf 2>/dev/null && { echo PLAN_STALE; exit 1; }
+printf "kernel.unprivileged_bpf_disabled = 1\n" | sudo -n tee -a /etc/sysctl.d/90-syndex-cve.conf >/dev/null || { echo PLAN_STALE; exit 1; }
+sudo -n sysctl -w kernel.unprivileged_bpf_disabled=1 || { echo PLAN_STALE; exit 1; }
+[ "$(sysctl -n kernel.unprivileged_bpf_disabled)" = "1" ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              '[ "$(sysctl -n kernel.unprivileged_bpf_disabled)" = "1" ] && echo CVE_MITIGATED',
+                              r'''sudo -n sed -i "\|^[[:space:]]*kernel[.]unprivileged_bpf_disabled[[:space:]]*=|d" /etc/sysctl.d/90-syndex-cve.conf || exit 1
+[ -s /etc/sysctl.d/90-syndex-cve.conf ] || sudo -n rm -f /etc/sysctl.d/90-syndex-cve.conf
+sudo -n sysctl --system >/dev/null 2>&1 || true
+echo PLAN_UNDONE'''),
+    'cve_sysctl:user.max_user_namespaces=0': (r'''cur=$(sysctl -n user.max_user_namespaces 2>/dev/null)
+[ "$cur" != "0" ] || { echo PLAN_STALE; exit 1; }
+if command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || command -v lxc >/dev/null 2>&1 || command -v lxc-start >/dev/null 2>&1 || pgrep -x dockerd >/dev/null 2>&1 || pgrep -x containerd >/dev/null 2>&1 || pgrep -x podman >/dev/null 2>&1 || pgrep -x lxc-monitord >/dev/null 2>&1; then { echo PLAN_STALE; exit 1; }; fi
+grep -q "^user[.]max_user_namespaces[[:space:]]*=" /etc/sysctl.d/90-syndex-cve.conf 2>/dev/null && { echo PLAN_STALE; exit 1; }
+printf "user.max_user_namespaces = 0\n" | sudo -n tee -a /etc/sysctl.d/90-syndex-cve.conf >/dev/null || { echo PLAN_STALE; exit 1; }
+sudo -n sysctl -w user.max_user_namespaces=0 || { echo PLAN_STALE; exit 1; }
+[ "$(sysctl -n user.max_user_namespaces)" = "0" ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              '[ "$(sysctl -n user.max_user_namespaces)" = "0" ] && echo CVE_MITIGATED',
+                              r'''sudo -n sed -i "\|^[[:space:]]*user[.]max_user_namespaces[[:space:]]*=|d" /etc/sysctl.d/90-syndex-cve.conf || exit 1
+[ -s /etc/sysctl.d/90-syndex-cve.conf ] || sudo -n rm -f /etc/sysctl.d/90-syndex-cve.conf
+sudo -n sysctl --system >/dev/null 2>&1 || true
+echo PLAN_UNDONE'''),
+    'cve_pkg_remove:libjson-xs-perl': (r'''n=$(apt-get -s remove libjson-xs-perl 2>/dev/null | grep -c "^Remv ")
+[ -n "$n" ] && [ "$n" -le 1 ] || { echo PLAN_STALE; exit 1; }
+mapped=$(for f in $(dpkg -L libjson-xs-perl 2>/dev/null | grep -E "^/(usr/)?(s?bin|lib)/" | head -n 40); do grep -qs "$f" /proc/[0-9]*/maps 2>/dev/null && echo "$f"; done)
+[ -z "$mapped" ] || { echo PLAN_STALE; exit 1; }
+ver=$(dpkg-query -W -f='${Version}' libjson-xs-perl 2>/dev/null)
+sudo -n apt-get -y remove libjson-xs-perl || { echo PLAN_STALE; exit 1; }
+printf "%s=%s\n" libjson-xs-perl "$ver" | sudo -n tee -a /var/log/syndex-cve-mitigations.log >/dev/null
+[ "$(dpkg-query -W -f='${db:Status-Status}' libjson-xs-perl 2>/dev/null)" != "installed" ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              r'''[ "$(dpkg-query -W -f='${db:Status-Status}' libjson-xs-perl 2>/dev/null)" != "installed" ] && echo CVE_MITIGATED''',
+                              r'''v=$(grep -E "^libjson-xs-perl=" /var/log/syndex-cve-mitigations.log 2>/dev/null | tail -n 1 | cut -d= -f2-)
+[ -n "$v" ] || v=$(apt-cache policy libjson-xs-perl | sed -n "s/^ *Candidate: //p")
+sudo -n apt-get -y install "libjson-xs-perl=$v" || exit 1
+[ "$(dpkg-query -W -f='${db:Status-Status}' libjson-xs-perl 2>/dev/null)" = "installed" ] || exit 1
+echo PLAN_UNDONE'''),
+    'cve_unit_mask:example-daemon.service': (r'''systemctl is-enabled example-daemon.service 2>/dev/null | grep -qx masked && { echo PLAN_STALE; exit 1; }
+sudo -n systemctl disable --now example-daemon.service || { echo PLAN_STALE; exit 1; }
+sudo -n systemctl mask example-daemon.service || { echo PLAN_STALE; exit 1; }
+[ "$(systemctl is-active example-daemon.service)" = "inactive" ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              '[ "$(systemctl is-active example-daemon.service)" = "inactive" ] && echo CVE_MITIGATED',
+                              r'''sudo -n systemctl unmask example-daemon.service || exit 1
+sudo -n systemctl enable example-daemon.service 2>/dev/null || true
+echo PLAN_UNDONE'''),
+    'cve_sshd_option:LoginGraceTime=0': (r'''printf "LoginGraceTime 0\n" | sudo -n tee /etc/ssh/sshd_config.d/90-syndex-cve.conf >/dev/null || { echo PLAN_STALE; exit 1; }
+sudo -n sshd -t || { echo PLAN_STALE; exit 1; }
+sudo -n systemctl reload ssh || { echo PLAN_STALE; exit 1; }
+sudo -n sshd -T 2>/dev/null | grep -i "^LoginGraceTime " | grep -qw "0" || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              'sshd -T 2>/dev/null | grep -i "^LoginGraceTime " | grep -qw "0" && echo CVE_MITIGATED',
+                              r'''sudo -n rm -f /etc/ssh/sshd_config.d/90-syndex-cve.conf || exit 1
+sudo -n sshd -t || exit 1
+sudo -n systemctl reload ssh || exit 1
+echo PLAN_UNDONE'''),
+    'cve_sshd_option:AcceptEnv=-': (r'''found=0; for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do [ -f "$f" ] || continue; grep -q "^[[:space:]]*AcceptEnv" "$f" 2>/dev/null && { sudo -n sed -i -E "s/^([[:space:]]*)AcceptEnv/# syndex-cve: \1AcceptEnv/" "$f" || { echo PLAN_STALE; exit 1; }; found=1; }; done
+[ "$found" = 1 ] || { echo PLAN_STALE; exit 1; }
+sudo -n sshd -t || { echo PLAN_STALE; exit 1; }
+sudo -n systemctl reload ssh || { echo PLAN_STALE; exit 1; }
+[ -z "$(sudo -n sshd -T 2>/dev/null | grep -i "^acceptenv ")" ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              '[ -z "$(sshd -T 2>/dev/null | grep -i "^acceptenv ")" ] && echo CVE_MITIGATED',
+                              r'''for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do [ -f "$f" ] || continue; sudo -n sed -i -E "s/^# syndex-cve: ([[:space:]]*)AcceptEnv/\1AcceptEnv/" "$f" 2>/dev/null; done
+sudo -n sshd -t || exit 1
+sudo -n systemctl reload ssh || exit 1
+echo PLAN_UNDONE'''),
+    'cve_setuid_strip:/usr/bin/pkexec': (r'''[ -u /usr/bin/pkexec ] || { echo PLAN_STALE; exit 1; }
+sudo -n chmod u-s /usr/bin/pkexec || { echo PLAN_STALE; exit 1; }
+[ ! -u /usr/bin/pkexec ] || { echo PLAN_STALE; exit 1; }
+echo PLAN_CVE_MITIGATED''',
+                              '[ ! -u /usr/bin/pkexec ] && stat -c "%a %n" /usr/bin/pkexec && echo CVE_MITIGATED',
+                              r'''sudo -n chmod u+s /usr/bin/pkexec || exit 1
+[ -u /usr/bin/pkexec ] || exit 1
+echo PLAN_UNDONE'''),
+}
+SUDO_MOCK = '#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n'
+TEE_MOCK = '''#!/bin/sh
+append=0; out=""
+for a in "$@"; do
+  [ "$a" = "-a" ] && { append=1; continue; }
+  out="$a"
+done
+case "$out" in /*) out="$PWD/mockroot$out" ;; esac
+mkdir -p "$(dirname "$out")"
+if [ "$append" = 1 ]; then cat >>"$out"; else cat >"$out"; fi
+'''
+GREP_MOCK = '''#!/bin/sh
+last=""
+for a in "$@"; do last="$a"; done
+if [ "$last" = "/proc/modules" ]; then exit 1; fi
+if [ -x /usr/bin/grep ]; then exec /usr/bin/grep "$@"; fi
+exec /bin/grep "$@"
+'''
+UNAME_MOCK = '#!/bin/sh\nif [ "$1" = "-r" ]; then echo 0.0.0-mock; else exec /usr/bin/uname "$@"; fi\n'
+MODPROBE_MOCK = '''#!/bin/sh
+if [ "$1" = "-n" ]; then
+  if [ -f ./modprobe-blocked ]; then echo "install $3 /bin/false"; else echo "insmod /lib/modules/0.0.0-mock/kernel/$3.ko"; fi
+  exit 0
+fi
+exec /sbin/modprobe "$@" 2>/dev/null || true
+'''
+SYSCTL_MOCK = '''#!/bin/sh
+if [ "$1" = "-n" ]; then
+  grep -E "^$2=" ./sysctl-state 2>/dev/null | tail -n 1 | cut -d= -f2-
+elif [ "$1" = "-w" ]; then
+  kv="$2"; k="${kv%%=*}"; v="${kv#*=}"
+  sed -i "/^$k=/d" ./sysctl-state 2>/dev/null
+  echo "$k=$v" >> ./sysctl-state
+fi
+exit 0
+'''
+PGREP_MOCK = '#!/bin/sh\nif [ "$1" = "-x" ] && [ -f ./pgrep-running ] && grep -qx "$2" ./pgrep-running; then echo 4242; exit 0; fi\nexit 1\n'
+APT_GET_MOCK = r'''#!/bin/sh
+if [ "$1" = "-s" ]; then cat ./apt-remv 2>/dev/null; exit 0; fi
+if [ "$1" = "-y" ] && [ "$2" = "remove" ]; then sed -i "s/ installed$/ not-installed/" ./dpkg-status; exit 0; fi
+if [ "$1" = "-y" ] && [ "$2" = "install" ]; then sed -i "s/ not-installed$/ installed/" ./dpkg-status; exit 0; fi
+exit 0
+'''
+DPKG_MOCK = '#!/bin/sh\nif [ "$1" = "-L" ]; then cat ./dpkg-files 2>/dev/null; fi\nexit 0\n'
+DPKG_QUERY_MOCK = '''#!/bin/sh
+fmt="$2"; pkg="$3"
+case "$fmt" in
+  *Version*) awk -v p="$pkg" '$1==p {print $2}' ./dpkg-status ;;
+  *Status-Status*) awk -v p="$pkg" '$1==p {print $3}' ./dpkg-status ;;
+esac
+exit 0
+'''
+
+
+def run_with_mocks(command, mocks, files):
+    """Run a plan script with mock commands first in PATH; absolute writes land in ./mockroot."""
+    directory = tempfile.mkdtemp()
+    mock = Path(directory)
+    for name, text in mocks.items():
+        (mock / name).write_text(text)
+        (mock / name).chmod(0o700)
+    for name, content in files.items():
+        (mock / name).write_text(content)
+    env = os.environ | {'PATH': f'{mock}:{os.environ["PATH"]}'}
+    result = subprocess.run(['sh'], input=command, capture_output=True, text=True, cwd=mock, env=env)
+    return result, mock
+
+
+def cve_plan_of(template):
+    plan = template_plan(template, host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
+                         covers=['CVE-2024-1086'], issue='CVE fixture')
+    assert plan is not None, template
+    return plan
+
+
+def check_cve_stale_paths():
+    """Run plan scripts against mocked commands: happy paths end in PLAN_CVE_MITIGATED, stale guards in PLAN_STALE."""
+    sysctl_mocks = {'sudo': SUDO_MOCK, 'tee': TEE_MOCK, 'sysctl': SYSCTL_MOCK}
+    result, mock = run_with_mocks(cve_plan_of('cve_sysctl:kernel.unprivileged_bpf_disabled=1')['command'], sysctl_mocks,
+                                  {'sysctl-state': 'kernel.unprivileged_bpf_disabled=0\n'})
+    assert (result.returncode, result.stdout.strip()) == (0, 'PLAN_CVE_MITIGATED'), result
+    assert (mock / 'sysctl-state').read_text().strip() == 'kernel.unprivileged_bpf_disabled=1'
+    assert 'kernel.unprivileged_bpf_disabled = 1' in (mock / 'mockroot/etc/sysctl.d/90-syndex-cve.conf').read_text()
+    result, _ = run_with_mocks(cve_plan_of('cve_sysctl:kernel.unprivileged_bpf_disabled=1')['command'], sysctl_mocks,
+                               {'sysctl-state': 'kernel.unprivileged_bpf_disabled=1\n'})
+    assert (result.returncode, result.stdout.strip()) == (1, 'PLAN_STALE'), result
+    result, _ = run_with_mocks(cve_plan_of('cve_sysctl:user.max_user_namespaces=0')['command'],
+                               {**sysctl_mocks, 'pgrep': PGREP_MOCK},
+                               {'sysctl-state': 'user.max_user_namespaces=15000\n', 'pgrep-running': 'dockerd\n'})
+    assert (result.returncode, result.stdout.strip()) == (1, 'PLAN_STALE'), result
+    pkg_mocks = {'sudo': SUDO_MOCK, 'tee': TEE_MOCK, 'apt-get': APT_GET_MOCK, 'dpkg': DPKG_MOCK,
+                 'dpkg-query': DPKG_QUERY_MOCK}
+    pkg_files = {'dpkg-status': 'libjson-xs-perl 1:4.030-2 installed\n',
+                 'dpkg-files': '/usr/bin/example-tool\n/usr/lib/x86_64-linux-gnu/libjson-xs-perl.so\n'}
+    result, _ = run_with_mocks(cve_plan_of('cve_pkg_remove:libjson-xs-perl')['command'], pkg_mocks,
+                               {**pkg_files, 'apt-remv': 'Remv libjson-xs-perl [1:4.030-2]\nRemv libjson-xs-perl-dev [1:4.030-2]\n'})
+    assert (result.returncode, result.stdout.strip()) == (1, 'PLAN_STALE'), result
+    result, mock = run_with_mocks(cve_plan_of('cve_pkg_remove:libjson-xs-perl')['command'], pkg_mocks,
+                                  {**pkg_files, 'apt-remv': 'Remv libjson-xs-perl [1:4.030-2]\n'})
+    assert (result.returncode, result.stdout.strip()) == (0, 'PLAN_CVE_MITIGATED'), result
+    assert 'libjson-xs-perl 1:4.030-2 not-installed' in (mock / 'dpkg-status').read_text()
+    assert 'libjson-xs-perl=1:4.030-2' in (mock / 'mockroot/var/log/syndex-cve-mitigations.log').read_text()
+    module_mocks = {'sudo': SUDO_MOCK, 'tee': TEE_MOCK, 'uname': UNAME_MOCK, 'modprobe': MODPROBE_MOCK,
+                    'grep': GREP_MOCK}
+    result, mock = run_with_mocks(cve_plan_of('cve_module_block:sctp')['command'], module_mocks,
+                                  {'modprobe-blocked': '1\n'})
+    assert (result.returncode, result.stdout.strip()) == (0, 'PLAN_CVE_MITIGATED'), result
+    assert 'install sctp /bin/false' in (mock / 'mockroot/etc/modprobe.d/syndex-cve-sctp.conf').read_text()
+    result, _ = run_with_mocks(cve_plan_of('cve_module_block:sctp')['command'], module_mocks, {})
+    assert (result.returncode, result.stdout.strip()) == (1, 'PLAN_STALE'), result
+
+
+def check_catalog():
+    """mitigation_catalog: path->module mapping, one guard-clean probe, five-part entries, module grouping."""
+    nets = [str(n) for n in NETWORKS]
+    assert mitigation_catalog.path_candidates('net/sctp/sctp.c') == ['sctp']
+    assert mitigation_catalog.path_candidates('fs/cifs/cifs.c') == ['cifs']
+    assert mitigation_catalog.path_candidates('fs/smb/client/cifs.c') == ['cifs']
+    assert mitigation_catalog.path_candidates('drivers/net/wireless/intel/iwlwifi/iwlwifi.c') == ['iwlwifi']
+    assert mitigation_catalog.path_candidates('net/netfilter/nft_compat.c') == ['nft_compat']
+    assert mitigation_catalog.path_candidates('net/sched/cls_route.c') == ['cls_route']
+    assert mitigation_catalog.kernel_in_container('6.8.12-11-pve')
+    assert not mitigation_catalog.kernel_in_container('6.8.0-55-generic')
+    assert mitigation_catalog.kernel_in_container({'kernel': '6.8.12-11-pve'})
+    probe = mitigation_catalog.kernel_modules(['net/sctp/sctp.c', 'net/sched/cls_route.c'], HOST)
+    assert probe['host'] == HOST and probe['candidates'] == ['sctp', 'cls_route']
+    assert probe['command'].count('modinfo -n') == 1 and 'modules.builtin' in probe['command']
+    assert 'lsmod' in probe['command']
+    verdict = ssh_guard.decide(HOST, probe['command'], {'allow': [], 'calls': 0, 'max_calls': 1}, ['192.0.2.'],
+                               ('example.net',))
+    assert verdict['allowed'] == 'yes', verdict.get('reason')
+    parsed = mitigation_catalog.parse_kernel_probe(
+        'sctp: /lib/modules/6.8.0/kernel/net/sctp/sctp.ko\ncls_route: none\n--builtin--\n'
+        'kernel/net/sctp/sctp.ko\n--lsmod--\nModule                  Size  Used by\nsctp                  40960  1\n')
+    assert parsed == {'loadable': {'sctp': '/lib/modules/6.8.0/kernel/net/sctp/sctp.ko'}, 'builtin': ['sctp'],
+                      'loaded': ['sctp']}
+    intel = {'cve': 'CVE-2024-1086', 'kernel_paths': ['net/netfilter/nf_tables.c', 'kernel/bpf/verifier.c'],
+             'workarounds': [{'text': 'block nf_tables or disable unprivileged userns; see example-daemon.service'}]}
+    facts = {'package': 'linux-image-6.8.0-55-generic', 'installed': '6.8.0-55.57', 'source': 'linux',
+             'kernel': '6.8.0-55-generic'}
+    entries = mitigation_catalog.candidates(intel, facts, HOST, cve='CVE-2024-1086', networks=nets,
+                                            protected_hosts={PROTECTED})
+    templates = [e['template'] for e in entries]
+    for expected in ('cve_module_block:nf_tables', 'cve_sysctl:kernel.unprivileged_bpf_disabled=1',
+                     'cve_sysctl:user.max_user_namespaces=0', 'cve_unit_mask:example-daemon.service'):
+        assert expected in templates, (expected, templates)
+    for entry in entries:
+        assert set(entry) == {'template', 'kind', 'name', 'covers', 'match', 'probe', 'plan', 'verify', 'undo'}
+        assert entry['covers'] == ['CVE-2024-1086']
+        assert entry['plan'].endswith('echo PLAN_CVE_MITIGATED') and 'PLAN_STALE' in entry['plan']
+        assert entry['undo'].endswith('echo PLAN_UNDONE') and entry['probe'] and entry['verify']
+        for command in (entry['probe'], entry['verify']):
+            verdict = ssh_guard.decide(HOST, command, {'allow': [], 'calls': 0, 'max_calls': 1}, ['192.0.2.'],
+                                       ('example.net',))
+            assert verdict['allowed'] == 'yes', (entry['template'], command, verdict.get('reason'))
+    container = mitigation_catalog.candidates(intel, dict(facts, kernel='6.8.12-11-pve'), HOST, cve='CVE-2024-1086',
+                                              networks=nets, protected_hosts={PROTECTED})
+    assert not any(e['kind'] == 'cve_module_block' for e in container)
+    pkg_facts = {'package': 'libjson-xs-perl', 'installed': '1:4.030-2', 'source': 'libjson-xs-perl',
+                 'kernel': '6.8.0-55-generic'}
+    assert [e['template'] for e in mitigation_catalog.candidates(
+        {'cve': 'CVE-2026-129113'}, pkg_facts, HOST, networks=nets)] == ['cve_pkg_remove:libjson-xs-perl']
+    polkit = {'package': 'policykit-1', 'installed': '124-2', 'source': 'policykit-1', 'kernel': '6.8.0-55-generic'}
+    assert 'cve_setuid_strip:/usr/bin/pkexec' in [e['template'] for e in mitigation_catalog.candidates(
+        {'cve': 'CVE-2021-4034'}, polkit, HOST, networks=nets)]
+    sshd = {'package': 'openssh-server', 'installed': '1:9.6p1', 'source': 'openssh', 'kernel': '6.8.0-55-generic'}
+    assert 'cve_sshd_option:LoginGraceTime=0' in [e['template'] for e in mitigation_catalog.candidates(
+        {'cve': 'CVE-2024-6387'}, sshd, HOST, networks=nets)]
+    libc = {'package': 'libc6', 'installed': '2.39-0ubuntu8', 'source': 'glibc', 'kernel': '6.8.0-55-generic'}
+    assert 'cve_sshd_option:AcceptEnv=-' in [e['template'] for e in mitigation_catalog.candidates(
+        {'cve': 'CVE-2025-99999', 'workarounds': [{'text': 'remove AcceptEnv LANG from sshd_config'}]},
+        libc, HOST, networks=nets)]
+    proposals = mitigation_catalog.module_proposals(
+        {'CVE-2024-1086': ['net/sctp/sctp.c'], 'CVE-2022-2588': ['net/sctp/dccp.c', 'net/sched/cls_route.c']},
+        HOST, networks=nets, protected_hosts={PROTECTED})
+    grouped = {p['name']: p['covers'] for p in proposals}
+    assert grouped['sctp'] == ['CVE-2024-1086', 'CVE-2022-2588'], grouped
+    assert grouped['cls_route'] == ['CVE-2022-2588'], grouped
+    filtered = mitigation_catalog.module_proposals(
+        {'CVE-2024-1086': ['net/sctp/sctp.c'], 'CVE-2022-2588': ['net/sched/cls_route.c']}, HOST, networks=nets,
+        protected_hosts={PROTECTED},
+        probe_output='sctp: /lib/modules/6.8.0/kernel/net/sctp/sctp.ko\ncls_route: none\n--builtin--\n--lsmod--\n')
+    assert [(p['name'], p['covers']) for p in filtered] == [('sctp', ['CVE-2024-1086'])]
+
+
+def check_cve_templates():
+    """Name validation, PROTECTED, golden scripts, covers, undo, enrollment, catalog, executed STALE paths."""
+    for template in CVE_REJECTED:
+        assert template_plan(template, host=HOST, networks=NETWORKS, protected_hosts={PROTECTED}) is None, template
+    for template in CVE_TEMPLATES:
+        plan = cve_plan_of(template)
+        assert plan['template'] == template and plan['covers'] == ['CVE-2024-1086']
+        command, verify, undo = CVE_GOLDEN[template]
+        assert plan['command'] == command, template
+        assert plan['verify'] == verify, template
+        assert plan['undo'] == undo, template
+        assert plan['command'].endswith('echo PLAN_CVE_MITIGATED') and 'PLAN_STALE' in plan['command']
+        subprocess.run(['sh', '-n'], input=plan['command'], text=True, check=True)
+        subprocess.run(['sh', '-n'], input=plan['undo'], text=True, check=True)
+        assert template_undo(template, host=HOST, networks=NETWORKS,
+                             protected_hosts={PROTECTED})['command'] == plan['undo']
+    assert template_plan('cve_module_block:sctp', host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
+                         covers=['nope']) is None
+    assert template_plan('cve_module_block:sctp', host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
+                         covers='CVE-2024-1086') is None
+    assert template_plan('cve_module_block:sctp', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+    assert template_plan('cve_module_block:sctp', host='203.0.113.23', networks=NETWORKS,
+                         protected_hosts={PROTECTED}) is None
+    # enrollment: exact native_repair_targets pairs keep working; cve_mitigation_hosts enrolls KINDS
+    assert repair_target_allowed({HOST: ['unit_start:x.service']}, HOST, 'unit_start:x.service')
+    assert not repair_target_allowed({}, HOST, 'unit_start:y.service', {HOST: ['unit_start']})
+    assert repair_target_allowed({}, HOST, 'cve_module_block:sctp', {HOST: ['cve_module_block']})
+    assert repair_target_allowed({}, HOST, 'cve_sysctl:user.max_user_namespaces=0', {HOST: ['cve_sysctl']})
+    assert not repair_target_allowed({}, HOST, 'cve_module_block:sctp', {HOST: ['cve_sysctl']})
+    assert not repair_target_allowed({}, HOST, 'cve_module_block:sctp', {})
+    assert not repair_target_allowed({}, HOST, 'cve_module_block:sctp')
+    assert repair_target_allowed({HOST: ['cve_module_block:sctp']}, HOST, 'cve_module_block:sctp')
+    preview = build_repair_preview({'host': HOST, 'template': 'cve_module_block:sctp', 'covers': ['CVE-2024-1086']},
+                                   tuple(map(str, NETWORKS)), {PROTECTED})
+    assert preview['covers'] == ['CVE-2024-1086'] and preview['undo'].endswith('echo PLAN_UNDONE')
+    assert 'preview_sha256' in preview
+    check_catalog()
+    check_cve_stale_paths()
+
+
 def check_compose_recovery():
     preview = compose_preview()
     assert preview
@@ -132,6 +483,7 @@ else:
 
 
 def check():
+    check_cve_templates()
     check_compose_recovery()
     subprocess.run(['node', '-e', WEB_APPROVAL], cwd=ROOT, check=True)
     rows = [dict(template=template, host=host, restart_id=target_id, service='Example workload',
@@ -391,4 +743,5 @@ if __name__ == '__main__':
         print((ROOT / "tools/recurring_repair_selftest.sql").read_text(), end='')
     else:
         print(f'{len(CASES)} JavaScript parity cases passed; {len(checked)} standard plans passed sh -n. '
-              'Compose recovery cases and the web approval card passed.')
+              f'{len(CVE_TEMPLATES)} CVE mitigation templates passed validation, golden scripts, guard-clean probes, '
+              'enrollment and executed STALE/happy paths. Compose recovery cases and the web approval card passed.')
