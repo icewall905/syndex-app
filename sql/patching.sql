@@ -114,7 +114,7 @@ INSERT INTO lab_settings VALUES ('patch_max_plans', '5') ON CONFLICT DO NOTHING;
 
 -- Hosts the patch agent never changes: Proxmox nodes, the site's core hosts in lab_patch_protected_host (Postgres,
 -- Traefik, storage, router, jumphost, n8n, Wazuh ...: site data, seeded from site/sql/), syndex.toml ssh.protected_hosts
--- (the same list automatic repair never touches) plus lab_settings patch_protected.
+-- (the same list automatic repair never touches), lab_settings patch_protected and personal devices.
 CREATE TABLE IF NOT EXISTS lab_patch_protected_host (host text PRIMARY KEY, why text NOT NULL);
 CREATE OR REPLACE FUNCTION lab_patch_protected() RETURNS TABLE (host text, why text) LANGUAGE sql STABLE AS $$
   SELECT p.host, p.why FROM lab_patch_protected_host p
@@ -124,7 +124,12 @@ CREATE OR REPLACE FUNCTION lab_patch_protected() RETURNS TABLE (host text, why t
   UNION SELECT h, 'ssh.protected_hosts' FROM unnest(lab_site_list('ssh.protected_hosts')) h
    WHERE h NOT IN (SELECT host FROM lab_patch_protected_host)
   UNION SELECT trim(x), 'lab_settings patch_protected'
-   FROM unnest(string_to_array((SELECT value FROM lab_settings WHERE key = 'patch_protected'), ',')) x WHERE trim(x) <> '';
+   FROM unnest(string_to_array((SELECT value FROM lab_settings WHERE key = 'patch_protected'), ',')) x WHERE trim(x) <> ''
+  -- personal devices (setting wazuh.personal_devices) are updated by their owner
+  UNION SELECT split_part(e.entity, ':', 2), 'personal device' FROM lab_cmdb_entity e
+   WHERE e.entity LIKE 'server:%' AND lab_personal_device(e.details->>'name', split_part(e.entity, ':', 2))
+  UNION SELECT x, 'personal device' FROM jsonb_array_elements_text(coalesce(lab_setting_json('wazuh.personal_devices'), '[]')) x
+   WHERE x ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$';
 $$;
 
 

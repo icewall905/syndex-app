@@ -465,7 +465,13 @@ BEGIN
    LIMIT 1;
   v_kpkg := v_pkg ~ '^linux-(image|headers|modules)(-|$)';
 
-  IF v_kpkg AND (v_lxc OR (v_kernel ~ '-pve$' AND v_pkg !~ 'pve')) THEN
+  IF lab_personal_device(g.agent, p->'agent'->>'ip') THEN
+    v_policy := 'personal_device'; v_status := 'known';
+    v_summary := format('%s on %s %s: personal device (setting wazuh.personal_devices), updated by its owner. Syndex does not investigate, SSH into or patch it.',
+                        v_cve, v_pkg, v_ver);
+  END IF;
+
+  IF v_policy IS NULL AND v_kpkg AND (v_lxc OR (v_kernel ~ '-pve$' AND v_pkg !~ 'pve')) THEN
     v_policy := 'kernel_in_container'; v_status := 'false_positive';
     v_summary := format('%s %s is not applicable to %s in this container: it uses the host kernel%s and never boots this package. Track kernel CVEs on the host.',
                         v_pkg, v_ver, v_cve, coalesce(' (' || v_kernel || ')', ''));
@@ -505,7 +511,7 @@ BEGIN
 
   IF v_policy IS NULL THEN RETURN NULL; END IF;
   UPDATE wazuh_alert_group SET status = v_status, verdict = CASE WHEN v_status = 'known' THEN 'needs_action' ELSE 'false_positive' END,
-         severity = CASE WHEN v_status = 'known' THEN coalesce(o.severity, 'medium') ELSE 'low' END,
+         severity = CASE WHEN v_policy = 'personal_device' THEN 'low' WHEN v_status = 'known' THEN coalesce(o.severity, 'medium') ELSE 'low' END,
          confidence = v_conf, summary = v_summary, root_cause = v_summary,
          analysis = jsonb_build_object('policy', v_policy, 'summary', v_summary, 'package', v_pkg, 'version', v_ver,
                       'running_kernel', v_kernel, 'covered_by', CASE WHEN v_policy = 'covered_by' THEN o.id END,
@@ -654,7 +660,8 @@ BEGIN
       WHEN g.analyzed_at < now() - make_interval(hours => wazuh_setting('reanalyze_after_hours')::int)
            AND g.status IN ('benign','false_positive') THEN true
       ELSE false END;
-    IF v_eligible AND NOT coalesce(v_package_changed, false) THEN v_short := wazuh_vuln_shortcut(g.id, p); END IF;
+    IF v_eligible AND (NOT coalesce(v_package_changed, false) OR lab_personal_device(g.agent, p->'agent'->>'ip')) THEN
+      v_short := wazuh_vuln_shortcut(g.id, p); END IF;
     IF NOT v_eligible THEN
       v_disp := 'deduped'; v_reason := 'group ' || g.id || ' already ' || g.status;
     ELSIF v_short IS NOT NULL THEN
@@ -780,12 +787,30 @@ BEGIN
               ELSE q.payload END;
 END $$;
 
+-- Open CVE findings on personal devices (setting wazuh.personal_devices) become known without an investigation,
+-- also those that were open before the device was listed. Runs from the claim; at most p_limit per call.
+CREATE OR REPLACE FUNCTION wazuh_personal_sweep(p_limit int DEFAULT 200) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE g wazuh_alert_group; n int := 0;
+BEGIN
+  IF coalesce(jsonb_array_length(lab_setting_json('wazuh.personal_devices')), 0) = 0 THEN RETURN 0; END IF;
+  FOR g IN SELECT * FROM wazuh_alert_group
+            WHERE rule_id IN ('23503', '23504', '23505', '23506', '23507')
+              AND status IN ('new', 'needs_action', 'error', 'suppressed')
+              AND mitigation_applied_at IS NULL AND recheck_requested_at IS NULL
+              AND lab_personal_device(agent, NULL)
+            ORDER BY id LIMIT p_limit LOOP
+    IF wazuh_vuln_shortcut(g.id, wazuh_latest_group_alert(g.id)) IS NOT NULL THEN n := n + 1; END IF;
+  END LOOP;
+  RETURN n;
+END $$;
+
 -- Native analysis worker (hub/wazuh_native.py). Expired claims are fenced by execution ID.
 CREATE OR REPLACE FUNCTION wazuh_native_claim(p_batch boolean) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE q wazuh_native_analysis; t timestamptz := clock_timestamp(); e bigint; p jsonb; g wazuh_alert_group; rr jsonb;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
+  PERFORM wazuh_personal_sweep();
   -- Record repair outcome: a native repair request that reached its end closes the group's guarded plan
   FOR g IN SELECT f.* FROM wazuh_alert_group f
     WHERE f.analysis->>'guarded_plan_ready' = 'true'

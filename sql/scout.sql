@@ -65,7 +65,8 @@ INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, so
   ('wazuh.max_analyses_per_hour', '12', 'wazuh', 'Analyses per hour', 'Most alert groups the Wazuh agent investigates in one hour.', 'int', '{"key":"max_analyses_per_hour","min":0,"max":60}', 40, 'wazuh'),
   ('wazuh.reanalyze_after_hours', '24', 'wazuh', 'Re-check after (hours)', 'An alert group that keeps firing is investigated again after this long.', 'int', '{"key":"reanalyze_after_hours","min":1,"max":720}', 50, 'wazuh'),
   ('wazuh.max_tool_calls', '40', 'wazuh', 'Command budget (investigation)', 'Read-only SSH commands one investigation may run. Shared by every agent that uses ssh_check: Wazuh, Dispatcher, Overseer, Scout and the Assistant.', 'int', '{"key":"max_tool_calls","min":1,"max":150}', 60, 'wazuh'),
-  ('wazuh.max_fix_tool_calls', '60', 'wazuh', 'Command budget (approved fix)', 'Commands an approved fix run may use.', 'int', '{"key":"max_fix_tool_calls","min":1,"max":150}', 70, 'wazuh')
+  ('wazuh.max_fix_tool_calls', '60', 'wazuh', 'Command budget (approved fix)', 'Commands an approved fix run may use.', 'int', '{"key":"max_fix_tool_calls","min":1,"max":150}', 70, 'wazuh'),
+  ('wazuh.personal_devices', '[]', 'wazuh', 'Personal devices', 'Workstations, laptops and gaming PCs you update yourself: Wazuh agent name, address or CMDB name, one per line. Their CVE findings are recorded as known without an investigation or SSH, and the patch agent never touches them. Other alerts on them are still investigated.', 'list', '{"max":100}', 80, NULL)
 ON CONFLICT (key) DO UPDATE SET section = EXCLUDED.section, label = EXCLUDED.label, help = EXCLUDED.help, kind = EXCLUDED.kind,
   opts = EXCLUDED.opts, sort = EXCLUDED.sort, store = EXCLUDED.store;
 -- an install seeded before its site settings were loaded starts watching site.networks once they are
@@ -99,6 +100,17 @@ BEGIN
   RETURN CASE WHEN starts <= ends THEN local_time >= starts AND local_time < ends
               ELSE local_time >= starts OR local_time < ends END;
 END $$;
+
+-- A personal device (setting wazuh.personal_devices): an entry matches the Wazuh agent name or address, the CMDB name of
+-- server:<name|address>, or is an address whose CMDB name is the agent name.
+CREATE OR REPLACE FUNCTION lab_personal_device(p_name text, p_ip text DEFAULT NULL) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text(coalesce(lab_setting_json('wazuh.personal_devices'), '[]')) x
+     WHERE lower(x) IN (lower(coalesce(p_name, '')), lower(coalesce(p_ip, '')))
+        OR lower(x) IN (SELECT lower(e.details->>'name') FROM lab_cmdb_entity e
+                         WHERE e.entity IN ('server:' || coalesce(p_name, ''), 'server:' || coalesce(p_ip, '')))
+        OR EXISTS (SELECT 1 FROM lab_cmdb_entity e WHERE e.entity = 'server:' || x AND lower(e.details->>'name') = lower(coalesce(p_name, ''))))
+$$;
 
 -- null when v is valid for the setting, else the reason
 CREATE OR REPLACE FUNCTION lab_setting_invalid(s lab_syndex_setting, v jsonb) RETURNS text LANGUAGE plpgsql STABLE AS $$
