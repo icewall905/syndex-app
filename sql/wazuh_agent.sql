@@ -434,7 +434,10 @@ END $$;
 -- 3 same_cve_version: the same CVE in the same package version was judged a false positive (LLM verdict,
 --   confidence >= 0.8, patch_available not false) on another host in the last 30 days. Kernel packages
 --   qualify only when this host is running that kernel ABI.
-CREATE OR REPLACE FUNCTION wazuh_vuln_shortcut(p_group bigint, p jsonb) RETURNS jsonb
+-- p_static_only: after a package version change only the version-independent policies apply
+-- (personal device, kernel in a container); covered_by / same_cve_version need a fresh analysis of the new version.
+DROP FUNCTION IF EXISTS wazuh_vuln_shortcut(bigint, jsonb);
+CREATE OR REPLACE FUNCTION wazuh_vuln_shortcut(p_group bigint, p jsonb, p_static_only boolean DEFAULT false) RETURNS jsonb
 LANGUAGE plpgsql AS $$
 DECLARE
   g wazuh_alert_group;
@@ -477,7 +480,7 @@ BEGIN
                         v_pkg, v_ver, v_cve, coalesce(' (' || v_kernel || ')', ''));
   END IF;
 
-  IF v_policy IS NULL THEN
+  IF v_policy IS NULL AND NOT p_static_only THEN
     -- like for like: Wazuh's own severity of the open finding's CVE must be at least this CVE's
     SELECT og.* INTO o FROM wazuh_alert_group og
       JOIN LATERAL (SELECT e.raw#>>'{data,vulnerability,package,version}' ver, lower(e.raw#>>'{data,vulnerability,severity}') sev
@@ -494,7 +497,7 @@ BEGIN
     END IF;
   END IF;
 
-  IF v_policy IS NULL AND (NOT v_kpkg OR (v_kernel IS NOT NULL AND position(v_kernel IN v_pkg) > 0)) THEN
+  IF v_policy IS NULL AND NOT p_static_only AND (NOT v_kpkg OR (v_kernel IS NOT NULL AND position(v_kernel IN v_pkg) > 0)) THEN
     SELECT og.* INTO o FROM wazuh_alert_group og
      WHERE og.id <> g.id AND og.agent <> g.agent AND og.status = 'false_positive' AND og.verdict = 'false_positive'
        AND (og.fingerprint LIKE '%|' || v_cve OR og.description LIKE v_cve || ' affects %')
@@ -660,8 +663,7 @@ BEGIN
       WHEN g.analyzed_at < now() - make_interval(hours => wazuh_setting('reanalyze_after_hours')::int)
            AND g.status IN ('benign','false_positive') THEN true
       ELSE false END;
-    IF v_eligible AND (NOT coalesce(v_package_changed, false) OR lab_personal_device(g.agent, p->'agent'->>'ip')) THEN
-      v_short := wazuh_vuln_shortcut(g.id, p); END IF;
+    IF v_eligible THEN v_short := wazuh_vuln_shortcut(g.id, p, coalesce(v_package_changed, false)); END IF;
     IF NOT v_eligible THEN
       v_disp := 'deduped'; v_reason := 'group ' || g.id || ' already ' || g.status;
     ELSIF v_short IS NOT NULL THEN

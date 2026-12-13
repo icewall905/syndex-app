@@ -1008,6 +1008,33 @@ def batch_cve_evidence(cve, facts, fetch):
     return {"advisory": advisory, "record": record}
 
 
+def batch_findings(answer, expected):
+    """The findings object of a batch answer. An answer cut off at the output limit keeps every finding that came
+    back whole: only the rest stay partial and return in a smaller batch, instead of the whole batch failing."""
+    text = THINK.sub("", answer or "").strip().removeprefix("```json").removesuffix("```").strip()
+    try:
+        decoded = json.loads(text)
+        return decoded["findings"] if isinstance(decoded, dict) and isinstance(decoded.get("findings"), dict) else {}
+    except ValueError:
+        start = text.find('"findings"')
+        if start < 0:
+            raise
+    found, decoder = {}, json.JSONDecoder()
+    for match in re.finditer(r'"(\d+)"\s*:\s*\{', text[start:]):
+        ident = match.group(1)
+        if ident not in expected or ident in found:
+            continue
+        try:
+            item, _ = decoder.raw_decode(text, start + match.end() - 1)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            found[ident] = item
+    if not found:
+        raise ValueError("batch answer was cut off before its first finding")
+    return found
+
+
 def investigate_batch(payloads, complete, fetch, read, search_url, owner, lab, step, ssh, record,
                       cache, deadline, ssh_remaining, host_reads, intel_for=None, networks=(), protected_hosts=()):
     """One batch model step over many CVE findings of one host + package version, then deterministic catalog
@@ -1075,9 +1102,7 @@ def investigate_batch(payloads, complete, fetch, read, search_url, owner, lab, s
             complete, step, batch_ssh, fetch, read, search_url, deadline=deadline, state=state,
             tools=[tool for tool in TOOLS if tool["function"]["name"] == "web_search"
                    or (host_reads and tool["function"]["name"] == "ssh_check")], ssh_remaining=ssh_remaining)
-        decoded = json.loads(THINK.sub("", answer).strip().removeprefix("```json").removesuffix("```").strip())
-        if isinstance(decoded, dict) and isinstance(decoded.get("findings"), dict):
-            model_findings = decoded["findings"]
+        model_findings = batch_findings(answer, review)
     except RunStopped:
         raise
     except Exception as exc:

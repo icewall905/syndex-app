@@ -244,6 +244,22 @@ assert results["8"]["verdict"] == "needs_action" and results["8"]["patch_availab
 assert results["8"]["local_exposure"] == "limited" and "triage" not in results["8"] and "proposed_fix" not in results["8"]
 assert results["9"]["triage"] == "partial" and results["9"]["patch_available"] is None
 
+# An answer cut off at the output limit keeps the findings that came back whole; only the rest stay partial.
+reads.clear()
+lab = Lab(payload={**batch[0], "batch": batch})
+whole = json.dumps({"findings": {"8": {"summary": "The package remains affected.", "local_exposure": "limited",
+                                       "evidence": ["Fixture evidence"], "patch_available": True}}})
+complete = model({"content": whole[:-2] + ', "9": {"summary": "The answer stops in the mid'})
+w.run_wazuh_analysis(lab.action, complete, fixture_ssh, batch_fetch, read, owner="Robin")
+results = lab.finish["results"]
+assert results["8"]["verdict"] == "needs_action" and results["8"]["local_exposure"] == "limited", results["8"]
+assert results["9"]["triage"] == "partial" and "JSONDecodeError" not in json.dumps(results["9"])
+try:
+    w.batch_findings('{"findings": {"8": {"summary": "cut', {"8": {}})
+    raise AssertionError("an answer with no whole finding must still fail")
+except ValueError:
+    pass
+
 lab = Lab(payload={**batch[0], "batch": batch})
 batch[0]["previous_package_evidence"] = last_verified
 w.run_wazuh_analysis(lab.action, model(), lambda *_: "ssh: connect to host: Connection timed out",
