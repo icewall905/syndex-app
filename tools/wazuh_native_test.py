@@ -272,6 +272,25 @@ assert w.distro_advisory(lambda _: (200, ubuntu_osv), "CVE-2026-1234", other_fac
 advisory = w.distro_advisory(lambda _: (200, ubuntu_osv), "CVE-2026-1234", facts)
 assert advisory["source_package"] == "linux" and advisory["no_published_fix"] is True and advisory["fixed"] is None
 
+# Ubuntu universe packages appear only in OSV's Pro ecosystem; that record is used, marked as the Pro channel.
+pro_osv = {"id": "UBUNTU-CVE-2026-1234", "affected": [{
+    "package": {"name": "linux", "ecosystem": "Ubuntu:Pro:26.04:LTS"},
+    "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0.0-49.49"}]}]}]}
+advisory = w.distro_advisory(lambda _: (200, pro_osv), "CVE-2026-1234", facts)
+assert advisory["channel"] == "ubuntu-pro" and advisory["fixed"] == "7.0.0-49.49", advisory
+
+# Debian's signed kernel maps to linux through Built-Using; the fixed-version compare uses that linux version.
+debian_kernel = {"name": "linux-image-6.12.1+deb13-amd64", "version": "6.12.1-1", "type": "deb"}
+debian_rows = ("installed|6.12.1-1|linux-signed-amd64|6.12.1+1|linux (= 6.12.1-1)\n"
+               " Candidate: 6.12.1-1\n *** 6.12.1-1 500\n"
+               "  500 http://security.debian.org/debian-security trixie-security/main amd64 Packages\n")
+debian_facts = w.package_snapshot("192.0.2.20", debian_kernel,
+                                  lambda _host, cmd: fixture_stamp if "os-release" in cmd else debian_rows, trace, {})
+assert debian_facts["built_using_source"] == "linux" and debian_facts["built_using_version"] == "6.12.1-1", debian_facts
+meta = w.package_snapshot("192.0.2.20", {**debian_kernel, "name": "linux-image-amd64"},
+                          lambda _host, cmd: fixture_stamp if "os-release" in cmd else debian_rows, trace, {})
+assert "built_using_source" not in meta
+
 # A duplicate model request reuses the bounded evidence in context, with the original output available in Replay.
 lab = Lab(payload=plain)
 same = tool_call("ssh_check", host="192.0.2.20", command="uptime")

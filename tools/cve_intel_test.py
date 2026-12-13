@@ -270,6 +270,11 @@ assert not allow_fn("evil.example.net") and not allow_fn("github.com.evil.exampl
 assert w.page_allowed("https://github.com/advisories/GHSA-aaaa", allow_fn)
 assert w.page_allowed("https://github.com/a/b/commit/deadbeef", allow_fn)
 assert not w.page_allowed("https://github.com/a/b", allow_fn)
+assert w.page_allowed("https://github.com/a/b/releases/tag/v1", allow_fn)
+assert w.page_allowed("https://raw.githubusercontent.com/a/b/main/x.json", allow_fn)
+assert w.page_allowed("https://api.github.com/advisories/GHSA-aaaa", allow_fn)
+assert not w.page_allowed("https://api.github.com/user", allow_fn)
+assert w.page_allowed("https://www.debian.org/security/2026/dsa-1", allow_fn) and "vendor.example.net" in allow_fn.hosts
 assert not w.page_allowed("http://example.org/x", allow_fn)
 assert not w.page_allowed("https://evil.example.net/x", allow_fn)
 
