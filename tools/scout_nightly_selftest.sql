@@ -210,4 +210,37 @@ BEGIN
     RAISE EXCEPTION 'Rollback did not resume legacy scheduling with shared history';
   END IF;
 END $$;
+-- A maintenance window that covers the nightly start time delays the run until the window ends.
+DO $$
+DECLARE
+  tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  claimed jsonb;
+  at_time text;
+BEGIN
+  INSERT INTO lab_settings (key, value) VALUES ('scout.runtime', 'native')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  UPDATE lab_scout_run SET status = 'done', finished_at = now() WHERE status = 'running';
+  DELETE FROM lab_scout_run WHERE NOT manual AND started_at > now() - interval '1 day';
+  UPDATE lab_syndex_setting SET value = 'true' WHERE key IN ('scout.enabled', 'maintenance.enabled');
+  UPDATE lab_syndex_setting SET value = '"UTC"' WHERE key = 'maintenance.timezone';
+  at_time := ((now() - interval '4 hours') AT TIME ZONE 'UTC')::time(0)::text;   -- past the 3-hour window
+  UPDATE lab_syndex_setting SET value = to_jsonb(at_time) WHERE key = 'scout.run_at';
+  UPDATE lab_syndex_setting SET value = to_jsonb(((now() - interval '5 hours') AT TIME ZONE 'UTC')::time(0)::text)
+   WHERE key = 'maintenance.start';
+  UPDATE lab_syndex_setting SET value = to_jsonb(((now() + interval '1 hour') AT TIME ZONE 'UTC')::time(0)::text)
+   WHERE key = 'maintenance.end';
+  IF lab_scout_native_start(tok, false)->>'why' IS DISTINCT FROM 'maintenance window' THEN
+    RAISE EXCEPTION 'Scout started inside the maintenance window';
+  END IF;
+  UPDATE lab_syndex_setting SET value = to_jsonb(((now() - interval '10 minutes') AT TIME ZONE 'UTC')::time(0)::text)
+   WHERE key = 'maintenance.end';
+  claimed := lab_scout_native_start(tok, false);
+  IF claimed->>'start' IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'Scout did not catch up after a maintenance window covering its start time: %', claimed;
+  END IF;
+  UPDATE lab_scout_run SET status = 'done', finished_at = now() WHERE status = 'running';
+  IF lab_scout_native_start(tok, false)->>'why' IS DISTINCT FROM 'already ran tonight' THEN
+    RAISE EXCEPTION 'Scout caught up twice in one night';
+  END IF;
+END $$;
 ROLLBACK;

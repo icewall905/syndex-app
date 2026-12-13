@@ -116,8 +116,10 @@ BEGIN
   ELSIF v = 'watchdog' THEN
     RETURN (
       WITH installed AS (
-        SELECT slug, last_sync, meta FROM lab_agent g WHERE enabled AND (workflow_id NOT LIKE 'pending:%'
-          OR EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug))
+        -- a native agent without a schedule has no collector: its runs, not last_sync, show it is alive
+        SELECT slug, last_sync, lab_agent_duty_meta(slug, meta) meta FROM lab_agent g WHERE enabled
+          AND (EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug)
+            OR workflow_id NOT LIKE 'pending:%' AND NOT lab_agent_runtime_native(slug))
       )
       SELECT jsonb_build_object(
         'ready', EXISTS (SELECT 1 FROM installed)
@@ -452,8 +454,9 @@ CREATE OR REPLACE FUNCTION lab_mcp_items() RETURNS TABLE (cls text, j jsonb, ord
     GROUP BY a.slug, a.error_node, lab_left(coalesce(a.error, a.status), 160)),
   stale AS (
     SELECT 'agent_problem' cls, jsonb_build_object('agent', slug, 'what', 'collector has not synced', 'why', 'last sync ' || coalesce(to_char(last_sync, 'YYYY-MM-DD HH24:MI'), 'never')) j, last_sync ord
-    FROM lab_agent WHERE enabled AND workflow_id NOT LIKE 'pending:%'
-      AND (last_sync IS NULL OR last_sync < now() - interval '15 minutes')),
+    FROM lab_agent g WHERE enabled AND (last_sync IS NULL OR last_sync < now() - interval '15 minutes')
+      AND (EXISTS (SELECT FROM lab_native_schedule n WHERE n.slug = g.slug)
+        OR workflow_id NOT LIKE 'pending:%' AND NOT lab_agent_runtime_native(slug))),
   -- containers restarting / unhealthy in the docker snapshot (only while the snapshot is under 48h old)
   ctr AS (
     SELECT 'act_now' cls, jsonb_build_object('host', c.host, 'what', 'container ' || c.container || ' ' || c.health,

@@ -30,7 +30,7 @@ INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, so
   ('maintenance.start', '"23:00"', 'maintenance', 'Starts at', 'Automatic runs pause at this time.', 'time', '{}', 20, NULL),
   ('maintenance.end', '"05:00"', 'maintenance', 'Ends at', 'Automatic runs can resume at this time.', 'time', '{}', 30, NULL),
   ('scout.enabled', 'true', 'scout', 'Nightly run', 'Run the Scout every night. "Run now" works even when this is off.', 'bool', '{}', 10, NULL),
-  ('scout.run_at', '"01:00"', 'scout', 'Start time', 'UTC. A run missed by up to 3 hours still starts.', 'time', '{}', 20, NULL),
+  ('scout.run_at', '"01:00"', 'scout', 'Start time', 'UTC. A run missed by up to 3 hours still starts; when the maintenance window covers this time, it starts once the window ends.', 'time', '{}', 20, NULL),
   ('scout.networks', coalesce(lab_site('site.networks'), '[]'), 'scout', 'Networks to watch', 'LAN ranges get a ping sweep from the jumphost; WireGuard overlay ranges are read from the router''s handshakes instead of scanned. Ranges must sit inside '
      || coalesce(nullif(array_to_string(lab_site_list('site.networks'), ' or '), ''), 'the site networks (syndex.toml site.networks)') || '.', 'cidrs', '{"max":8}', 30, NULL),
   ('scout.auto_add', 'true', 'scout', 'Add new devices', 'Put a device that answers for the first time into the CMDB right away, and tell you in the Inbox.', 'bool', '{}', 40, NULL),
@@ -325,6 +325,10 @@ BEGIN
     t := lab_setting('scout.run_at')::time;
     -- today's start time, or yesterday's when it is after midnight and the window crosses it
     tgt := CASE WHEN loc >= loc::date + t THEN loc::date + t ELSE loc::date - 1 + t END;
+    -- the 3-hour start window opens when a maintenance window covering the start time ends
+    tgt := coalesce((SELECT min(m) FROM generate_series(tgt, tgt + interval '20 hours', interval '5 minutes') m
+                     WHERE NOT lab_maintenance_active(m AT TIME ZONE 'UTC')), tgt);
+    IF loc < tgt THEN RETURN jsonb_build_object('start', false, 'why', 'maintenance window'); END IF;
     IF loc >= tgt + interval '3 hours' THEN RETURN jsonb_build_object('start', false, 'why', 'not time yet'); END IF;
     IF EXISTS (SELECT 1 FROM lab_scout_run WHERE NOT lab_scout_run.manual AND started_at >= tgt AT TIME ZONE 'UTC') THEN
       RETURN jsonb_build_object('start', false, 'why', 'already ran tonight'); END IF;
