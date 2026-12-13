@@ -78,7 +78,14 @@
   "docker compose -f /srv/example/compose.yml ps --format '{{.Name}}\\t{{.Status}}'",
   "docker exec cache redis-cli llen example:queue",
   "docker exec cache redis-cli xinfo groups example:stream",
-  "docker exec cache redis-cli info clients; redis-cli INFO memory"
+  "docker exec cache redis-cli info clients; redis-cli INFO memory",
+  "magick -version",
+  "magick -list policy | grep -A2 Coder",
+  "convert -list format | grep -i exr",
+  "pro status",
+  "pro status --format json",
+  "pro security-status",
+  "grep -c eMudhra /usr/lib/python3/dist-packages/pip/_vendor/certifi/cacert.pem"
  ],
  "block": [
   "rm -rf /tmp/x",
@@ -206,7 +213,13 @@
   "docker exec cache redis-cli flushall",
   "redis-cli xinfo stream example:stream",
   "redis-cli info replication",
-  "redis-cli llen 'example:queue' extra"
+  "redis-cli llen 'example:queue' extra",
+  "magick xc:red exr:/tmp/x.exr",
+  "magick identify /tmp/x",
+  "pro attach TOKEN",
+  "pro enable esm-apps",
+  "cat /usr/lib/x/cacert.pem.bak",
+  "cat /root/key.pem"
  ],
  "rules": [
   "systemd-analyze",

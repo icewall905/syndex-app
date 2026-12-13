@@ -38,7 +38,8 @@ CMDPOS = r"(?:^|[;&|(`]\s*|\bsudo\s+(?:-\S+\s+)*|\bnohup\s+|\btimeout\s+\S+\s+)"
 POWER = J(CMDPOS + r"(?:\S*/)?(?:reboot|shutdown|poweroff|halt|init\s+[06])(?![\w.-])|\bsystemctl\s+(?:[^\s;&|]+\s+)*(?:reboot|poweroff|halt|kexec)\b", I)
 DISK = J(CMDPOS + r"(?:\S*/)?(?:mkfs(?:\.\w+)?|wipefs)(?![\w-])|" + CMDPOS + r"(?:\S*/)?(?:fdisk|sfdisk|parted)\s+(?!-l\b)\S|\brm\s+-[a-z]*r[a-z]*\s+\/(\s|$)", I)
 SECRET = J(r"(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private|\bapi[-_]?keys?\b)", I)
-PUBLIC_CERT = J(r"\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])")
+PUBLIC_CERT = J(r"\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])"
+                r"|\/usr\/(lib|share|local\/lib)\/[\w.+\/-]*\/(cacert|ca-bundle|ca-certificates)\.(pem|crt)(?![\w\/.-])")   # packaged public CA bundles (certifi)
 
 SIMPLE = set("""ps top free df du uptime w who whoami last lastb lastlog id hostname uname dmesg ss netstat cat tail head
 grep egrep zgrep zcat wc sort uniq cut tr ls stat getent lsof vmstat iostat mpstat pidstat date timedatectl sha256sum
@@ -51,7 +52,7 @@ nslookup resolvectl lspci lsusb dmidecode mount keytool openssl apt-get needrest
 test [ [[ read cd set exit return break continue false : command type export shift wait sh bash printenv modinfo sysctl
 pip pip3 snap rfkill blkid gzip gunzip ldconfig rpcinfo virsh apt-mark nc lxc-info tune2fs dumpe2fs nm readelf objdump
 dpkg-parsechangelog sshd swapon bluetoothctl arch loginctl mokutil lsattr dkms modprobe iscsiadm exportfs nvidia-smi
-pfctl pm2 canonical-livepatch agent_control pg_isready . source java node nginx gs glances""".split())
+pfctl pm2 canonical-livepatch agent_control pg_isready . source java node nginx gs glances magick convert pro""".split())
 BARE = ("pwd", "nvme", "pvs", "lvs", "vgdisplay", "redis-cli")
 HINT = {
     "ssh": "to look at another host call ssh_check again with host=<that host>",
@@ -456,6 +457,10 @@ class _Check:
         if w0 in (".", "source") and not t(r"^\/(etc|usr\/lib)\/(os-release|lsb-release)$", rest): return ". / source: /etc/os-release or /etc/lsb-release only"
         if w0 in ("java", "node", "gs", "glances") and not t(r"^(-version|--version|-v|-V)$", rest): return f"{w0}: version only"
         if w0 == "nginx" and not t(r"^-(v|V|t|T)$", rest): return "nginx: -v, -V, -t or -T only"
+        if w0 in ("magick", "convert") and not t(r"^(-version|--version|-list\s+(policy|format|delegate|resource|configure|coder|module))$", rest):
+            return f"{w0}: -version or -list policy|format|delegate|resource|configure only"
+        if w0 == "pro" and not t(r"^(status(\s+--all)?(\s+--format\s+(json|yaml|tabular))?|security-status(\s+--format\s+(json|yaml|text))?|version|--version)$", rest):
+            return "pro: status, security-status or version only"
         if w0 == "dpkg-parsechangelog" and t(r"(^|\s)--?[a-z]*\s*>", rest): return "dpkg-parsechangelog: read only"
         if w0 == "resolvectl" and rest and not t(r"^(status|query|dns|domain|statistics)\b", rest): return "resolvectl: read subcommands only"
         return None
