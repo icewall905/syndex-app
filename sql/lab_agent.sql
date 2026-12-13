@@ -82,7 +82,7 @@ CREATE OR REPLACE FUNCTION lab_run_recovered(a lab_activity) RETURNS boolean LAN
   -- a native run that died with its worker (lease expired, hub restart) is recovered once a later run of the same
   -- work (same trigger) succeeded
   SELECT (a.status = 'crashed' AND a.runtime = 'native'
-          AND a.error IN ('Worker lease expired', 'Interrupted by hub restart; requeued')
+          AND (a.error = 'Worker lease expired' OR a.error LIKE '%; requeued')   -- the worker died; the work was queued again
           AND EXISTS (SELECT 1 FROM lab_activity b WHERE b.slug = a.slug AND b.trigger = a.trigger
                         AND b.started_at > a.started_at AND b.status IN ('success', 'partial')))
   OR a.error_node IS NOT NULL AND (

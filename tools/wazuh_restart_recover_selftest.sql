@@ -46,5 +46,23 @@ BEGIN
   IF (r->>'analysis')::int + (r->>'checks')::int + (r->>'research')::int + (r->>'other')::int <> 0 THEN
     RAISE EXCEPTION 'Restart recovery touched idle work: %', r;
   END IF;
+
+  -- A group left in error because its worker died keeps being retried (6 h apart, 3 times in 7 days).
+  UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
+    analyzed_at = now() - interval '5 days' WHERE id = g;
+  DELETE FROM wazuh_group_activity WHERE group_id = g AND kind = 'snooze_recheck';
+  IF NOT wazuh_retry_pending(g) THEN RAISE EXCEPTION 'An old worker-death error is not retried'; END IF;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, ts, data)
+    VALUES (g, 'snooze_recheck', 'agent', 'fixture', now() - interval '1 hour', '{"auto_retry":true}');
+  IF wazuh_retry_pending(g) THEN RAISE EXCEPTION 'Worker-death retry ignored the 6 h spacing'; END IF;
+  UPDATE wazuh_group_activity SET ts = now() - interval '7 hours' WHERE group_id = g AND kind = 'snooze_recheck';
+  IF NOT wazuh_retry_pending(g) THEN RAISE EXCEPTION 'Worker-death retry did not come back after 6 h'; END IF;
+  INSERT INTO wazuh_group_activity (group_id, kind, actor, text, ts, data)
+    SELECT g, 'snooze_recheck', 'agent', 'fixture', now() - make_interval(days => n), '{"auto_retry":true}'
+    FROM generate_series(1, 2) n;
+  IF wazuh_retry_pending(g) THEN RAISE EXCEPTION 'Worker-death retry exceeded 3 attempts in 7 days'; END IF;
+  UPDATE wazuh_alert_group SET summary = 'Some other failure' WHERE id = g;
+  DELETE FROM wazuh_group_activity WHERE group_id = g AND kind = 'snooze_recheck';
+  IF wazuh_retry_pending(g) THEN RAISE EXCEPTION 'An old non-worker error was retried'; END IF;
 END $$;
 ROLLBACK;

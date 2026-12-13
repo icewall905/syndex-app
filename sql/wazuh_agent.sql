@@ -271,12 +271,19 @@ CREATE OR REPLACE FUNCTION wazuh_analyses_last_hour() RETURNS bigint LANGUAGE sq
           WHERE kind = 'snooze_recheck' AND ts > now() - interval '1 hour');
 $$;
 
--- A failed analysis gets one automatic retry before it asks Robin (wazuh_claim_snoozed).
+-- A failed analysis gets one automatic retry before it asks Robin (wazuh_claim_snoozed). One whose worker died
+-- (lease expired twice, so the investigation never finished) is the hub's fault, not the finding's: it keeps
+-- being retried every 6 h, at most 3 times in 7 days, before it asks.
 CREATE OR REPLACE FUNCTION wazuh_retry_pending(p_gid bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT coalesce((SELECT g.status = 'error' AND g.snoozed_until IS NULL AND g.recheck_requested_at IS NULL
-      AND g.analyzed_at > now() - interval '2 days'
-      AND NOT EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.kind = 'snooze_recheck'
-                        AND a.data->>'auto_retry' = 'true' AND a.ts > now() - interval '2 days')
+      AND (g.analyzed_at > now() - interval '2 days'
+           AND NOT EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.kind = 'snooze_recheck'
+                             AND a.data->>'auto_retry' = 'true' AND a.ts > now() - interval '2 days')
+        OR g.summary = 'Investigation did not finish. Manual attention is needed.'
+           AND (SELECT count(*) FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.kind = 'snooze_recheck'
+                  AND a.data->>'auto_retry' = 'true' AND a.ts > now() - interval '7 days') < 3
+           AND NOT EXISTS (SELECT 1 FROM wazuh_group_activity a WHERE a.group_id = g.id AND a.kind = 'snooze_recheck'
+                             AND a.data->>'auto_retry' = 'true' AND a.ts > now() - interval '6 hours'))
     FROM wazuh_alert_group g WHERE g.id = p_gid), false) $$;
 
 -- What the Inbox shows for Wazuh: unresolved, not snoozed, not queued for a re-investigation,
