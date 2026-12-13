@@ -79,7 +79,13 @@ ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS runtime text NOT NULL DEFAULT 
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS native_trace jsonb;
 ALTER TABLE lab_activity ADD COLUMN IF NOT EXISTS native_graph jsonb;
 CREATE OR REPLACE FUNCTION lab_run_recovered(a lab_activity) RETURNS boolean LANGUAGE sql STABLE AS $$
-  SELECT a.error_node IS NOT NULL AND (
+  -- a native run that died with its worker (lease expired, hub restart) is recovered once a later run of the same
+  -- work (same trigger) succeeded
+  SELECT (a.status = 'crashed' AND a.runtime = 'native'
+          AND a.error IN ('Worker lease expired', 'Interrupted by hub restart; requeued')
+          AND EXISTS (SELECT 1 FROM lab_activity b WHERE b.slug = a.slug AND b.trigger = a.trigger
+                        AND b.started_at > a.started_at AND b.status IN ('success', 'partial')))
+  OR a.error_node IS NOT NULL AND (
     EXISTS (SELECT 1 FROM lab_activity b
       WHERE b.slug = a.slug AND b.started_at > coalesce(a.stopped_at, a.started_at) AND b.status = 'success'
         AND b.path @> jsonb_build_array(jsonb_build_object('n', a.error_node, 's', 'success')))
@@ -1350,6 +1356,8 @@ BEGIN
     RETURN wazuh_native_digest_action(act,a);
   ELSIF act = 'native_wazuh_check_claim' THEN
     RETURN wazuh_native_check_claim();
+  ELSIF act = 'native_wazuh_restart_recover' THEN
+    RETURN wazuh_native_restart_recover();
   ELSIF act = 'native_wazuh_mitigation_claim' THEN
     RETURN wazuh_mitigation_research_claim();
   ELSIF act = 'native_wazuh_kernel_sweep_claim' THEN

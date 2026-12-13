@@ -25,6 +25,7 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_dispatch_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_wazuh_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_wazuh_analysis_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_wazuh_followup_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/wazuh_restart_recover_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatch_grouping_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/run_stop_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/agent_waste_selftest.sql

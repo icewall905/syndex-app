@@ -44,6 +44,7 @@ CVE_ID = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}$")
 HTTPS = re.compile(r"^https://[a-z0-9.-]+\.[a-z]{2,}(?:[/?#][^\s<>]*)?$", re.I)
 VERDICTS = ("needs_action", "benign", "false_positive")
 MAX_SEARCHES, MAX_PAGES = 6, 8
+MAX_REPEAT_READS = 3       # repeated identical reads answered from the record; past this the tools are withdrawn
 DEFAULT_SSH_BUDGET = 40
 READ_PAGE_CHARS = 6000     # read_page returns the first 6000 chars of the page text plus a truncated flag
 NOTES_LIMIT = 3000         # the model's running notes list, carried into every compacted turn
@@ -671,7 +672,7 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
     the predicate read_page enforces itself before every request. Returns (answer text, error or None)."""
     conversation = [{"role": "system", "content": prompt["system"]}, {"role": "user", "content": prompt["user"]}]
     initial = conversation[:]
-    evidence, seen = [], set()
+    evidence, seen, repeats = [], {}, 0   # seen: (tool, args) -> the recorded result of that read
     compact = state is not None
     state = state if compact else {}
     state["evidence"] = evidence
@@ -716,6 +717,8 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
             elif name == "read_page" and (fetch_text is None or pages >= MAX_PAGES):
                 continue
             offered.append(tool)
+        if repeats > MAX_REPEAT_READS:   # the model keeps re-asking for what it already has: make it report
+            offered = []
         offered_names = {tool["function"]["name"] for tool in offered}
         if not offered:
             messages = [*messages, {"role": "user", "content":
@@ -766,8 +769,12 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                 output = f"Insufficient time for {name}. Continue with available evidence and document any gaps."
             elif name not in offered_names:
                 output = "Tool unavailable for this turn."
-            elif compact and key in seen:
-                output = "This exact read has already been attempted. Use its recorded result or finish the report."
+            elif compact and key in seen:   # compaction may have dropped it from the prompt: hand it back, no new call
+                repeats += 1
+                ok = repeats <= MAX_REPEAT_READS
+                output = ("Already read earlier in this run; no new call was made. Recorded result: " + seen[key]
+                          if repeats <= MAX_REPEAT_READS else
+                          "Repeated read refused. Finish the report now from the evidence gathered.")
             elif name in ("package_evidence", "alert_inventory"):
                 output = json.dumps(prompt.get(name) or {"status": "unavailable"}, ensure_ascii=False)
                 ok = True
@@ -857,8 +864,8 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                     output = "Invalid arguments."
             else:
                 output = "Unknown tool or invalid arguments."
-            seen.add(key)
             output = trace_text(output, READ_PAGE_CHARS if name == "read_page" else 4000)
+            seen.setdefault(key, trace_text(output, evidence_limit(name, args, prompt)))
             step({"n": label[0], "type": label[1], "t": at, "ms": round((time.monotonic() - started) * 1000),
                   "s": "success" if ok else "error", "tool": str(name or "unknown")[:60],
                   "input": inputs, "output": output})

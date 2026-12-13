@@ -5920,6 +5920,10 @@ if __name__ == "__main__":
             threading.Thread(target=run_agent_loop, args=("matrix", matrix_native_tick, 5),
                              daemon=True, name="native-matrix").start()
         if os.environ.get("SYNDEX_NATIVE_WAZUH") == "1":   # the SQL switch wazuh.runtime decides who analyses
+            try:   # this process owns every Wazuh claim: requeue what the previous one left running
+                print("Wazuh restart recovery:", lab_act({"action": "native_wazuh_restart_recover"}), flush=True)
+            except Exception as error:  # noqa: BLE001 - recovery must never stop the hub from starting
+                print("Wazuh restart recovery failed:", error, flush=True)
             threading.Thread(target=run_agent_loop, args=("wazuh", wazuh_analysis_tick, 1),
                              daemon=True, name="native-wazuh").start()
             threading.Thread(target=run_agent_loop, args=("wazuh-check", wazuh_check_tick, 1),

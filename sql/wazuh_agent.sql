@@ -2603,3 +2603,73 @@ BEGIN
                         AND nullif(e.raw#>>'{agent,ip}', '') IS NOT DISTINCT FROM v_ip)
          ORDER BY o.analyzed_at DESC LIMIT 3) s), '[]'::jsonb));
 END $$;
+
+-- Hub startup (hub/server.py, before the Wazuh workers start): the previous hub process is gone, so every run it held
+-- is dead. Requeue them now instead of waiting for their leases to expire. A restart does not spend the run's
+-- one automatic lease retry or a mitigation-research attempt. Analysis runs that already started a repair keep the
+-- lease-expiry outcome (error), as wazuh_native_claim does.
+CREATE OR REPLACE FUNCTION wazuh_native_restart_recover() RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE q wazuh_native_analysis; c wazuh_native_check; t timestamptz := clock_timestamp(); e bigint;
+        why constant text := 'Interrupted by hub restart; requeued';
+        n_analysis int := 0; n_check int := 0; n_research int := 0; n_other int := 0;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  FOR q IN SELECT * FROM wazuh_native_analysis WHERE claimed_at IS NOT NULL FOR UPDATE LOOP
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = why,
+      path = lab_native_terminal_path(path, 'crashed', t),
+      native_trace = lab_native_terminal_trace(native_trace, 'crashed', why)
+     WHERE slug = 'wazuh' AND exec_id = q.exec_id AND status = 'running';
+    DELETE FROM wazuh_native_analysis WHERE exec_id = q.exec_id;
+    PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_cancel', 'id', k.id))
+      FROM kuma_command k WHERE k.exec_id = q.exec_id AND k.class = 'repair_native' AND k.status = 'pending';
+    IF EXISTS (SELECT FROM kuma_command WHERE exec_id = q.exec_id AND class = 'repair_native' AND status <> 'canceled') THEN
+      UPDATE wazuh_alert_group SET status = 'error', summary = 'Investigation did not finish. Manual attention is needed.',
+        analyzed_at = now(), analyzed_level = max_level
+       WHERE status = 'analyzing' AND exec_id = q.exec_id::text;
+      CONTINUE;
+    END IF;
+    e := nextval('lab_native_run_seq');
+    UPDATE wazuh_alert_group SET exec_id = e::text, analysis_started_at = t
+     WHERE status = 'analyzing' AND exec_id = q.exec_id::text;
+    IF FOUND THEN
+      INSERT INTO wazuh_native_analysis (exec_id, group_id, payload, queued_at, recovery_attempt)
+      SELECT e, active.id, q.payload || jsonb_build_object('previous_run_id', q.exec_id::text), q.queued_at, q.recovery_attempt
+        FROM wazuh_alert_group active WHERE active.exec_id = e::text ORDER BY (active.id = q.group_id) DESC, active.id LIMIT 1;
+      INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
+      SELECT active.id, 'snooze_recheck', 'agent', 'Interrupted by a hub restart. Requeued.', e::text,
+             '{"auto_retry":true,"restart_recovery":true}'
+        FROM wazuh_alert_group active WHERE active.exec_id = e::text;
+      n_analysis := n_analysis + 1;
+    END IF;
+  END LOOP;
+  -- operator questions: back to the queue under a new run id (the old History row keeps its id)
+  FOR c IN SELECT * FROM wazuh_native_check WHERE claimed_at IS NOT NULL FOR UPDATE LOOP
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = why,
+      path = lab_native_terminal_path(path, 'crashed', t),
+      native_trace = lab_native_terminal_trace(native_trace, 'crashed', why)
+     WHERE slug = 'wazuh' AND exec_id = c.exec_id AND status = 'running';
+    DELETE FROM wazuh_native_check WHERE exec_id = c.exec_id;
+    INSERT INTO wazuh_native_check (exec_id, activity_id, payload, queued_at)
+    VALUES (nextval('lab_native_run_seq'), c.activity_id, c.payload, c.queued_at);
+    n_check := n_check + 1;
+  END LOOP;
+  -- mitigation research: the attempt the dead process took is given back
+  WITH r AS (
+    UPDATE wazuh_mitigation_research SET state = 'queued', claimed_at = NULL, exec_id = NULL,
+           attempts = CASE WHEN exec_id ~ '^[0-9]+$' THEN greatest(attempts - 1, 0) ELSE attempts END
+     WHERE state = 'running' RETURNING 1)
+  SELECT count(*) INTO n_research FROM r;
+  -- the kernel sweep and anything else still marked running: close it; the sweep runs again on its next tick
+  WITH x AS (
+    UPDATE lab_activity SET status = 'crashed', stopped_at = t, error = why,
+      path = lab_native_terminal_path(path, 'crashed', t),
+      native_trace = lab_native_terminal_trace(native_trace, 'crashed', why)
+     WHERE slug = 'wazuh' AND status = 'running' AND runtime = 'native' RETURNING trigger)
+  SELECT count(*) INTO n_other FROM x;
+  IF n_other > 0 THEN DELETE FROM wazuh_agent_settings WHERE key = 'kernel_sweep_at'
+    AND value::timestamptz > t - interval '6 hours'
+    AND NOT EXISTS (SELECT FROM lab_activity WHERE slug = 'wazuh' AND trigger = 'Wazuh kernel mitigation sweep'
+                     AND status = 'success' AND started_at >= value::timestamptz); END IF;
+  RETURN jsonb_build_object('ok', true, 'analysis', n_analysis, 'checks', n_check,
+                            'research', n_research, 'other', n_other);
+END $$;

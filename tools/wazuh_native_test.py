@@ -352,6 +352,24 @@ assert len(reads) == 45 and all(
     "ssh_check" not in {tool["function"]["name"] for tool in offered} for _, offered in complete.seen[1:]
 )
 
+# A repeated identical read (compaction dropped it from the prompt) is answered from the record without a new call;
+# past MAX_REPEAT_READS the tools are withdrawn so the model has to report.
+reads = []
+complete = model(
+    tool_call("howto", target="192.0.2.20"),
+    *(tool_call("howto", target="192.0.2.20") for _ in range(w.MAX_REPEAT_READS + 1)),
+    {"content": "Report from recorded evidence."},
+)
+answer, error = w.analyst(
+    {"system": "Use the tools.", "user": "Check the host.", "host": "192.0.2.20"}, complete,
+    lambda step: None, lambda host, command: "ok", None,
+    lambda name, value: reads.append(value) or {"recipe": "fixture howto"}, "", state={},
+)
+assert (answer, error) == ("Report from recorded evidence.", None) and reads == ["192.0.2.20"], reads
+assert complete.seen[-1][1] is None, "tools were still offered after the repeat limit"
+assert any("Recorded result: " in m["content"] and "fixture howto" in m["content"]
+           for m in complete.seen[2][0] if m["role"] == "user"), complete.seen[2][0][-2:]
+
 # A valid final report made with tools disabled by time is kept as a verdict.
 lab = Lab(payload=plain)
 clock = [0]
