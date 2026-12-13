@@ -7,10 +7,33 @@ CREATE TABLE IF NOT EXISTS cve_intel (
   cve text PRIMARY KEY,
   intel jsonb,
   fetched_at timestamptz NOT NULL DEFAULT now(),
-  intel_sha text,            -- sha256 of intel::text; a change means new mitigation intelligence arrived
+  intel_sha text,            -- cve_intel_digest(intel); a change means new mitigation intelligence arrived
   refresh_after timestamptz  -- 48 h while an open, unpatched, unmitigated group references the CVE, else 14 d
 );
 CREATE INDEX IF NOT EXISTS cve_intel_refresh_idx ON cve_intel (refresh_after) WHERE refresh_after IS NOT NULL;
+
+-- What research depends on, hashed: every key except the collection bookkeeping (sources: per-source fetch
+-- times and statuses) and the daily EPSS score, with arrays in a stable order and empty values left out. Hashing the whole intel made
+-- every 48 h refresh look like new intelligence and queued the same mitigation research again.
+CREATE OR REPLACE FUNCTION cve_intel_digest(p jsonb) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT encode(sha256(convert_to(coalesce((
+    SELECT jsonb_object_agg(k, CASE WHEN jsonb_typeof(v) = 'array'
+                                    THEN (SELECT coalesce(jsonb_agg(x ORDER BY x::text), '[]') FROM jsonb_array_elements(v) x)
+                                    ELSE v END)
+    FROM jsonb_each(p) e(k, v) WHERE k NOT IN ('sources', 'epss', 'epss_percentile')
+      AND v NOT IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb, '""'::jsonb))::text, 'null'), 'UTF8')), 'hex')
+$$;
+
+-- One-off: move stored hashes to the digest without re-queuing research (research rows first, matched on the
+-- old hash, then the intel rows). Idempotent: nothing changes once every hash is a digest.
+DO $$
+BEGIN
+  IF to_regclass('wazuh_mitigation_research') IS NOT NULL THEN
+    UPDATE wazuh_mitigation_research r SET intel_sha = cve_intel_digest(c.intel)
+      FROM cve_intel c WHERE r.cve = c.cve AND r.intel_sha = c.intel_sha AND c.intel_sha <> cve_intel_digest(c.intel);
+  END IF;
+  UPDATE cve_intel SET intel_sha = cve_intel_digest(intel) WHERE intel_sha IS DISTINCT FROM cve_intel_digest(intel);
+END $$;
 
 CREATE OR REPLACE FUNCTION cve_intel_get(p_cve text) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT intel FROM cve_intel WHERE cve = upper(p_cve)
@@ -28,7 +51,7 @@ BEGIN
   IF v_cve !~ '^CVE-[0-9]{4}-[0-9]{4,}$' THEN
     RETURN NULL;
   END IF;
-  v_sha := encode(sha256(convert_to(coalesce(p_intel::text, 'null'), 'UTF8')), 'hex');
+  v_sha := cve_intel_digest(p_intel);
   SELECT intel_sha INTO v_prev FROM cve_intel WHERE cve = v_cve;
   -- Refresh rule: 48 h while any open, unpatched, unmitigated wazuh group references the CVE, else 14 d.
   -- Run as dynamic SQL and guarded, so this file also works against a wazuh_agent.sql whose group table or

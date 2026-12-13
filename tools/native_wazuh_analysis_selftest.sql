@@ -815,6 +815,22 @@ BEGIN
   IF r->>'changed' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'Saving identical intel reported a change: %', r;
   END IF;
+  -- a refresh that only changes collection bookkeeping (source fetch times/statuses, EPSS, array order) is not new
+  -- intelligence: the done row stays done
+  UPDATE wazuh_mitigation_research SET state = 'done' WHERE cve = 'CVE-2026-6601' AND version = '1.0';
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_cve_intel_save', 'cve', 'CVE-2026-6601',
+    'intel', '{"epss":0.5,"sources":[{"name":"osv","status":"HTTP 404","fetched_at":"2026-12-14T00:00:00Z"}],"aliases":[],"workarounds":[{"text":"Block the sctp module.","source_url":"https://ubuntu.com/security/CVE-2026-6601.json","publisher":"Ubuntu"}]}'::jsonb));
+  IF (SELECT state FROM wazuh_mitigation_research WHERE cve = 'CVE-2026-6601' AND version = '1.0') <> 'done' THEN
+    RAISE EXCEPTION 'A refresh with only new fetch times / EPSS requeued research: %', r;
+  END IF;
+  IF cve_intel_digest('{"refs":[{"url":"a"},{"url":"b"}],"kev":false}') <> cve_intel_digest('{"kev":false,"refs":[{"url":"b"},{"url":"a"}]}') THEN
+    RAISE EXCEPTION 'Reordered references changed the intel digest';
+  END IF;
+  r := lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_cve_intel_save', 'cve', 'CVE-2026-6601',
+    'intel', '{"workarounds":[{"text":"Block the sctp module.","source_url":"https://ubuntu.com/security/CVE-2026-6601.json","publisher":"Ubuntu"},{"text":"Upgrade to 1.1.","source_url":"https://ubuntu.com/x","publisher":"Ubuntu"}]}'::jsonb));
+  IF (SELECT state FROM wazuh_mitigation_research WHERE cve = 'CVE-2026-6601' AND version = '1.0') <> 'queued' THEN
+    RAISE EXCEPTION 'A new workaround did not requeue research: %', r;
+  END IF;
   IF lab_action(lab_tok, jsonb_build_object('action', 'native_wazuh_cve_intel_save', 'cve', 'CVE-2026-6601',
        'intel', '[1,2]'::jsonb))->>'ok' IS DISTINCT FROM 'false' THEN
     RAISE EXCEPTION 'A non-object intel was saved';
