@@ -238,11 +238,19 @@ def build_prompt(r, owner, lab):
             "package": package if isinstance(package, dict) else {}}
 
 
+HOST_SSH_FAILURES = {
+    "offline": "SSH could not connect to the affected host.",
+    "authentication": "The affected host rejected the Syndex agent SSH credentials.",
+}
+
+
 def ssh_problem(output):
     if output.startswith("BLOCKED:"):
         return "denied"
     if re.search(r"^ssh: (?:connect to host|Could not connect)", output, re.I | re.M) and UNREACHABLE.search(output):
         return "offline"
+    if re.search(r"Permission denied \(publickey[^)]*\)", output, re.I):
+        return "authentication"
     if output.startswith(("SSH tool error", "Exit code ")) or "[exit code " in output:
         return "unavailable"
     return None
@@ -253,13 +261,20 @@ def package_snapshot(host, package, ssh, record, cache):
     name = package.get("name")
     if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name) or package.get("type") not in (None, "", "deb", "DEB"):
         return {}
+    failure_key = ("ssh_failure", host)
+    cached_failure = cache.get(failure_key)
+    if cached_failure and time.monotonic() - cached_failure[0] < PACKAGE_TTL:
+        return {"error": cached_failure[1]}
     stamp = record("package_evidence", "Check host", "ssh", lambda: ssh(host,
         "grep -E '^(ID|VERSION_ID|VERSION_CODENAME)=' /etc/os-release; uname -r; "
         "cat /proc/sys/kernel/random/boot_id; stat -c '%Y:%Z:%i:%s' /var/lib/dpkg/status /var/lib/apt/lists"),
         {"host": host, "package": name, "phase": "host_stamp"})
     issue = ssh_problem(stamp)
     if issue:
+        if issue in HOST_SSH_FAILURES:
+            cache[failure_key] = (time.monotonic(), issue)
         return {"error": issue}
+    cache.pop(failure_key, None)
     lines = stamp.strip().splitlines()
     release = dict(re.findall(r'^(ID|VERSION_ID|VERSION_CODENAME)=["\']?([a-z0-9.]+)["\']?$', stamp, re.M))
     if (release.get("ID") not in ("debian", "ubuntu") or not release.get("VERSION_ID")
@@ -768,8 +783,9 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
                 ok = issue is None and not output.startswith("TOOL BUDGET USED")
                 if compact and host == prompt["host"] and ok:
                     state["live_host_read"] = True
-                if compact and host == prompt["host"] and issue == "offline":
+                if compact and host == prompt["host"] and issue in HOST_SSH_FAILURES:
                     state["offline"] = True
+                    state["host_ssh_failure"] = issue
                 if any(reason in output for reason in ("TOOL BUDGET USED", "TIME LIMIT", "Stop calling ssh_check")):
                     ssh_unavailable = True
                 if ok and name == "service_state":
@@ -852,7 +868,7 @@ def analyst(prompt, complete, step, ssh, fetch, read, search_url, tools=TOOLS, m
             else:
                 conversation.append({"role": "tool", "tool_call_id": call.get("id"), "content": output})
             if state.get("offline"):
-                return "", "The affected host could not be reached."
+                return "", HOST_SSH_FAILURES.get(state.get("host_ssh_failure"), HOST_SSH_FAILURES["offline"])
 
 
 DOCKER_OOM = re.compile(r"\boom_memcg=\S*?docker-([a-f0-9]{64})\.scope\b")
@@ -921,7 +937,9 @@ def repair_stage(prompt, alert_log, result, ssh, propose):
 
 def partial_report(prompt, state, reason, facts, advisory):
     offline = bool(state.get("offline"))
-    next_check = ("Verify the affected host when it reconnects." if offline else
+    next_check = ("Restore the agent account’s SSH access, then recheck the finding."
+                  if offline and reason == HOST_SSH_FAILURES["authentication"] else
+                  "Verify the affected host when it reconnects." if offline else
                   "Review the recorded evidence and re-run the missing check.")
     return {"verdict": "needs_action", "triage": "awaiting_host" if offline else "partial",
             "severity": prompt["cve_severity"] or "medium", "confidence": 0,
@@ -972,10 +990,10 @@ def investigate_batch(payloads, complete, fetch, read, search_url, owner, lab, s
     prompts = [build_prompt(payload, owner, lab) for payload in payloads]
     first = prompts[0]
     facts = package_snapshot(first["host"], first["package"], ssh, record, cache) if host_reads else {}
-    if facts.get("error") == "offline":
+    if (ssh_failure := facts.get("error")) in HOST_SSH_FAILURES:
         results = {}
         for prompt, payload in zip(prompts, payloads):
-            result = partial_report(prompt, {"offline": True}, "The affected host could not be reached.", facts, {})
+            result = partial_report(prompt, {"offline": True}, HOST_SSH_FAILURES[ssh_failure], facts, {})
             if payload.get("previous_package_evidence"):
                 result["last_verified_package"] = payload["previous_package_evidence"]
             results[str(prompt["group_id"])] = result
@@ -1195,9 +1213,9 @@ def run_wazuh_analysis(action, complete, ssh, fetch, read, *, owner, lab="", sea
         if prompt["cve"] and host_reads and prompt["host"] and ssh_budget > 0 and prompt["alert_inventory"]:
             facts = package_snapshot(prompt["host"], prompt["package"], run_ssh, recorded,
                                      package_cache if package_cache is not None else {})
-            if facts.get("error") == "offline":
+            if (ssh_failure := facts.get("error")) in HOST_SSH_FAILURES:
                 state["offline"] = True
-                result = partial_report(prompt, state, "The affected host could not be reached.", facts, advisory)
+                result = partial_report(prompt, state, HOST_SSH_FAILURES[ssh_failure], facts, advisory)
                 previous = claim["payload"].get("previous_package_evidence")
                 if previous:
                     result["last_verified_package"] = previous

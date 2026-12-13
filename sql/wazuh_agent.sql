@@ -780,8 +780,15 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
   IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
   -- Record repair outcome: a native repair request that reached its end closes the group's guarded plan
-  FOR g IN SELECT * FROM wazuh_alert_group WHERE status = 'remediating' AND analysis->>'guarded_plan_ready' = 'true'
-             AND analysis->>'native_repair_request' ~ '^[1-9][0-9]{0,8}$' LOOP
+  FOR g IN SELECT f.* FROM wazuh_alert_group f
+    WHERE f.analysis->>'guarded_plan_ready' = 'true'
+      AND f.analysis->>'native_repair_request' ~ '^[1-9][0-9]{0,8}$'
+      AND (f.status = 'remediating' OR (f.status = 'needs_action' AND f.mitigation_applied_at IS NULL
+        AND f.analysis->>'cve_change' = 'mitigate' AND EXISTS (
+          SELECT FROM kuma_command c JOIN kuma_repair_native r ON r.command_id=c.id
+          WHERE c.id::text=f.analysis->>'native_repair_request' AND c.status='verified'
+            AND r.template=f.analysis#>>'{mitigation,template}'
+        ))) LOOP
     rr := kuma_repair_native_action(jsonb_build_object('action', 'native_repair_status', 'id', g.analysis->>'native_repair_request'));
     CONTINUE WHEN rr->>'ok' IS DISTINCT FROM 'true' AND rr->>'handled' IS DISTINCT FROM 'false';
     CONTINUE WHEN rr->>'status' IN ('pending', 'approved', 'running');
@@ -1303,8 +1310,14 @@ BEGIN
          resolved_at = CASE WHEN p_verified AND analysis->>'cve_change' IS DISTINCT FROM 'mitigate' THEN now() END,
          summary = lab_left(p_result || E'\n\n' || coalesce(summary, ''), 2000),
          analysis = analysis || jsonb_build_object('plan_decided', p_decided)
-   WHERE id = p_group AND exec_id = p_exec AND status = 'remediating'
-     AND analysis->>'guarded_plan_ready' = 'true';
+   WHERE id = p_group AND exec_id = p_exec
+     AND analysis->>'guarded_plan_ready' = 'true'
+     AND (status = 'remediating' OR (status = 'needs_action' AND p_verified
+       AND mitigation_applied_at IS NULL AND analysis->>'cve_change'='mitigate' AND EXISTS (
+         SELECT FROM kuma_command c JOIN kuma_repair_native r ON r.command_id=c.id
+         WHERE c.id::text=wazuh_alert_group.analysis->>'native_repair_request' AND c.status='verified'
+           AND r.template=wazuh_alert_group.analysis#>>'{mitigation,template}'
+       )));
   IF NOT FOUND THEN RETURN false; END IF;
 
   INSERT INTO wazuh_group_activity (group_id, kind, actor, text, exec_id, data)
@@ -1984,6 +1997,7 @@ BEGIN
   PERFORM wazuh_finish_guarded_plan(id, exec_id, false, 'Repair outcome unavailable. Verify the target before making changes.')
     FROM wazuh_alert_group
    WHERE status = 'remediating' AND analysis->>'guarded_plan_ready' = 'true'
+     AND coalesce(analysis->>'native_repair_request', '') !~ '^[1-9][0-9]{0,8}$'
      AND analyzed_at < now() - interval '60 minutes';
   UPDATE wazuh_group_activity SET status = 'failed', data = coalesce(data,'{}') || '{"answer":"check did not finish"}'
    WHERE kind = 'investigation' AND status = 'running' AND ts < now() - interval '30 minutes';

@@ -296,6 +296,21 @@ lab, fetched[:] = Lab(payload=plain), []
 w.run_wazuh_analysis(lab.action, model(*calls), ssh, fetch, read, owner="Robin")
 assert fetched == []
 
+# Authentication failure defers the batch without model/advisory work or repeated SSH.
+auth_calls = []
+host_cache = {}
+def auth_ssh(host, command, run_id):
+    auth_calls.append(host)
+    return "agent@192.0.2.20: Permission denied (publickey,password)."
+
+for _ in range(2):
+    lab = Lab(payload={**batch[0], "batch": batch})
+    w.run_wazuh_analysis(lab.action, model(), auth_ssh, batch_fetch, read, owner="Robin",
+                        package_cache=host_cache)
+    assert all(result["triage"] == "awaiting_host" and "SSH credentials" in result["summary"]
+               for result in lab.finish["results"].values())
+assert auth_calls == ["192.0.2.20"]
+
 # A slow read consumes the investigation window. Finish with its results and skip the rest of the batch.
 first = tool_call("ssh_check", host="192.0.2.20", command="uptime")
 second = tool_call("ssh_check", host="192.0.2.20", command="df -h")["tool_calls"][0]
