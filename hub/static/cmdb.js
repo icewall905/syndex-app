@@ -602,14 +602,16 @@ async function cmSendAgent(entity, instructions, verificationOnly = false) {
     verification_only: verificationOnly });
   toast((r.ticket ? r.ticket + ': ' : '') + (r.run === 'queued' ? `Queued as #${r.position || '?'} - waiting for an investigation slot` : 'Dispatcher sent - follow the run in Agents'));
 }
+/* mutes and ignores end by themselves (30 days unless chosen otherwise) and need a reason, so none is forgotten */
+const CM_MUTE_DAYS = '<option value="1">1 day</option><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option><option value="0">until I undo it</option>';
 /* ignore a health check: for services you only start now and then (lab_cmdb_health_ignore) */
 function cmIgnoreBox(d) {
   const i = d.health_ignore;
   if (i) return `<form class="cm-ign" id="cm-ign"><p><b>Ignored</b> ${i.until ? 'until ' + esc(clock(i.until)) : 'until you watch it again'}${i.reason ? ': ' + esc(i.reason) : ''}.
       It is still checked, but never counted or listed as down.</p><div class="cm-btns"><button class="btn sm" type="submit">Watch again</button></div></form>`;
   return `<form class="cm-ign" id="cm-ign"><p>Only start this now and then? Ignore it: checks keep running, but it is never counted or listed as down.</p>
-    <div class="row"><label class="cm-field">For<select class="cm-input" name="days"><option value="">until I watch it again</option><option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option></select></label>
-    <label class="cm-field">Reason<input class="cm-input" name="reason" maxlength="300" placeholder="only started a few times a year"></label></div>
+    <div class="row"><label class="cm-field">For<select class="cm-input" name="days">${CM_MUTE_DAYS}</select></label>
+    <label class="cm-field">Reason<input class="cm-input" name="reason" maxlength="300" required placeholder="only started a few times a year"></label></div>
     <div class="cm-btns"><button class="btn sm" type="submit">Ignore health</button></div></form>`;
 }
 /* typed checks from health/checks (sql/health.sql lab_health_view('health_ci')) */
@@ -623,6 +625,9 @@ function cmTypedChecks(hc) {
       <td>${cmState(c.status || 'unchecked', c.muted ? 'Muted' : CM_HEALTH_LABEL[c.status] || 'Pending')}${c.muted ? `<div class="cm-muted" style="font-size:12px">Real result: ${esc(CM_HEALTH_LABEL[c.real_status] || c.real_status || 'pending')} · muted ${esc(ago(c.muted.at))}${c.muted.by ? ' by ' + esc(c.muted.by) : ''}${c.muted.until ? ' until ' + esc(clock(c.muted.until)) : ''}${c.muted.reason ? ': ' + esc(c.muted.reason) : ''}</div>` : ''}${c.summary ? `<div style="font-size:13px">${esc(c.summary.charAt(0).toUpperCase() + c.summary.slice(1))}</div><div class="cm-mono cm-muted" style="font-size:11px">${esc(c.detail || '')}</div>` : `<div class="cm-mono" style="font-size:12px">${esc(c.detail || '')}</div>`}<div class="cm-muted" style="font-size:12px">${c.checked_at ? esc(ago(c.checked_at)) + (c.latency_ms != null ? ' · ' + c.latency_ms + ' ms' : '') : 'awaiting first run'} · every ${Math.round(c.interval / 60)} min, alerts after ${c.fails_to_alert}</div>
         <button class="btn sm ghost" type="button" data-hed="${esc(c.id)}">Edit</button>${c.edited ? `<button class="btn sm ghost" type="button" data-hrv="${esc(c.id)}" title="Drop the app edit and run the version in ${esc(c.file || 'its file')} again">Revert to file</button>` : ''}
         <button class="btn sm ghost" type="button" data-hmute="${esc(c.id)}" title="${c.muted ? 'Count this check again' : 'Keep running this check and showing its result, but never count it toward the item\'s status or open an incident'}">${c.muted ? 'Unmute' : 'Mute'}</button>
+        ${c.muted ? '' : `<form class="cm-mute" data-hmf="${esc(c.id)}" hidden><div class="row"><label class="cm-field">For<select class="cm-input" name="days">${CM_MUTE_DAYS}</select></label>
+          <label class="cm-field">Reason<input class="cm-input" name="reason" maxlength="300" required placeholder="why this result can be ignored"></label></div>
+          <div class="cm-btns"><button class="btn sm" type="submit">Mute</button><button class="btn sm ghost" type="button" data-hmc>Cancel</button></div></form>`}
         <button class="btn sm ghost" type="button" data-hrm="${esc(c.id)}" title="The service no longer exists: stop checking it. Later syncs leave it out until it is deleted from ${esc(c.file || 'its file')}.">Remove</button></td>
       <td class="hide-sm num">${c.uptime_24h ?? '—'}% / ${c.uptime_7d ?? '—'}%</td><td class="hide-sm"><span class="cm-hbar">${bar(c)}</span></td></tr>`).join('')}</tbody></table></section>
     ${inc.length ? `<section><h3>Incidents</h3><div class="cm-timeline">${inc.map(i => `<div><i style="--c:var(${i.resolved_at ? '--good' : '--critical'})"></i><div><div class="t">${esc(clock(i.opened_at))} · ${incLink(i.ticket)}${i.resolved_at ? ' · ' + esc(i.resolution || 'resolved') + ' ' + esc(ago(i.resolved_at)) : ' · open'}</div><div class="d">${esc(i.check_name)}: ${esc(i.last_detail)}</div></div></div>`).join('')}</div></section>` : ''}`;
@@ -816,12 +821,31 @@ function cmTabHealth(body, d, key) {
   body.querySelectorAll('[data-hmute]').forEach(b => b.onclick = async () => {
     const c = hchecks[b.dataset.hmute];
     if (!c) return;
+    if (!c.muted) {   // ask for how long and why first
+      const mf = [...body.querySelectorAll('[data-hmf]')].find(x => x.dataset.hmf === c.id);
+      if (mf) { mf.hidden = false; mf.elements.reason.focus(); }
+      return;
+    }
     b.disabled = true;
     try {
-      await cmAct(c.muted ? { action: 'health_unmute', id: c.id } : { action: 'health_mute', id: c.id, by: LAB.me?.user });
-      toast(c.muted ? `Unmuted ${c.name}; it counts again from its next result` : `Muted ${c.name}: it keeps running, but no longer counts or alerts`);
+      await cmAct({ action: 'health_unmute', id: c.id });
+      toast(`Unmuted ${c.name}; it counts again from its next result`);
       await cmInspReload();
     } catch (err) { toast(err.message, { err: true }); b.disabled = false; }
+  });
+  body.querySelectorAll('[data-hmf]').forEach(mf => {
+    mf.querySelector('[data-hmc]').onclick = () => { mf.hidden = true; };
+    mf.onsubmit = async e => {
+      e.preventDefault(); const sb = e.submitter, c = hchecks[mf.dataset.hmf];
+      if (!c) return;
+      sb.disabled = true;
+      try {
+        const days = mf.elements.days.value;
+        await cmAct({ action: 'health_mute', id: c.id, days, reason: mf.elements.reason.value.trim(), by: LAB.me?.user });
+        toast(`Muted ${c.name} ${days === '0' ? 'until you unmute it' : 'for ' + days + (days === '1' ? ' day' : ' days')}: it keeps running, but no longer counts or alerts`);
+        await cmInspReload();
+      } catch (err) { toast(err.message, { err: true }); sb.disabled = false; }
+    };
   });
   body.querySelectorAll('[data-hrv]').forEach(b => b.onclick = async () => {
     b.disabled = true;

@@ -771,15 +771,19 @@ BEGIN
       'snoozed_until', (SELECT snoozed_until FROM lab_health_incident WHERE id = (a->>'id')::bigint));
 
   ELSIF op IN ('health_mute', 'health_unmute') THEN
-    -- Mute one check (Health tab): it keeps running, but its CI, counts and Inbox ignore it. days blank = until unmuted.
+    -- Mute one check (Health tab): it keeps running, but its CI, counts and Inbox ignore it.
+    -- A mute needs a reason and ends by itself (days blank = 30), so none is forgotten; days 0 = until unmuted, on purpose.
     SELECT * INTO c FROM lab_health_check WHERE id = a->>'id';
     IF c.id IS NULL THEN RETURN jsonb_build_object('ok', false, 'error', 'Unknown check'); END IF;
-    IF op = 'health_mute' AND coalesce(a->>'days', '') !~ '^([1-9][0-9]{0,2})?$' THEN
-      RETURN jsonb_build_object('ok', false, 'error', 'days: blank or 1-999');
+    IF op = 'health_mute' AND coalesce(a->>'days', '') !~ '^(0|[1-9][0-9]{0,2})?$' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'days: 1-999, 0 for no end, blank for 30');
+    END IF;
+    IF op = 'health_mute' AND btrim(coalesce(a->>'reason', '')) = '' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Say why it is muted');
     END IF;
     IF op = 'health_mute' THEN
       INSERT INTO lab_health_mute(check_id, until, reason, muted_by)
-      VALUES (c.id, CASE WHEN coalesce(a->>'days', '') = '' THEN NULL ELSE now() + make_interval(days => (a->>'days')::int) END,
+      VALUES (c.id, CASE WHEN a->>'days' = '0' THEN NULL ELSE now() + make_interval(days => coalesce(nullif(a->>'days', ''), '30')::int) END,
               lab_left(coalesce(a->>'reason', ''), 300), lab_left(coalesce(nullif(a->>'by', ''), current_setting('lab.actor', true), ''), 60))
       ON CONFLICT (check_id) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason, muted_by = EXCLUDED.muted_by, at = now();
     ELSE

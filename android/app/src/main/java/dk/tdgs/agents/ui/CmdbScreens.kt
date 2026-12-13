@@ -1062,7 +1062,7 @@ private fun CiHealth(vm: AppVm, d: JSONObject, key: String, reload: () -> Unit) 
                     }
                 }
             }
-            if (ask) PromptDialog("Ignore health", "Until you watch it again.", "Reason (optional)", "Ignore") { note ->
+            if (ask) PromptDialog("Ignore health", "For 30 days, then it is watched again by itself.", "Reason (required)", "Ignore") { note ->
                 ask = false
                 if (note != null) vm.cm({ again(); "Ignored" }, "action" to "cmdb_health_ignore", "entity" to key, "reason" to note, "by" to "robin")
             }

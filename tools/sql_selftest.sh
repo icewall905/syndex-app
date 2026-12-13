@@ -19,6 +19,7 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/scout_nightly_selftest.sql
 python3 tools/repair_templates_test.py --sql | $PSQL -q -v ON_ERROR_STOP=1
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/cmdb_bulk_review_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_suspension_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/mute_expiry_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_monitoring_pause_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/dispatcher_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_dispatch_selftest.sql

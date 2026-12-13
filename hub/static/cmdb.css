@@ -268,7 +268,10 @@ body.cm-app main { width: 100%; max-width: none; min-height: 0; padding: 0; disp
 .cm-ign { display: grid; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); }
 .cm-ign p { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.45; }
 .cm-ign .row { display: grid; grid-template-columns: minmax(0, 200px) minmax(0, 1fr); gap: 10px; }
-@media (max-width: 560px) { .cm-ign .row { grid-template-columns: minmax(0, 1fr); } }
+.cm-mute { display: grid; gap: 8px; margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); }
+.cm-mute[hidden] { display: none; }
+.cm-mute .row { display: grid; grid-template-columns: minmax(0, 160px) minmax(0, 1fr); gap: 10px; }
+@media (max-width: 560px) { .cm-ign .row, .cm-mute .row { grid-template-columns: minmax(0, 1fr); } }
 
 /* typed health checks (health/checks, sql/health.sql) */
 .cm-state[data-s="degraded"], .cm-check[data-s="degraded"] { --c: var(--warning); }

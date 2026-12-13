@@ -228,9 +228,11 @@ BEGIN
        AND NOT EXISTS (SELECT FROM lab_health_check WHERE entity=k) THEN
       RETURN jsonb_build_object('error','This item has no health check');
     END IF;
-    IF coalesce(a->>'days','') !~ '^(|[0-9]{1,4})$' THEN RETURN jsonb_build_object('error','Days is a whole number, or empty for no end'); END IF;
+    -- An ignore needs a reason and ends by itself (blank = 30 days), so none is forgotten; 0 = until watched again, on purpose.
+    IF coalesce(a->>'days','') !~ '^(|[0-9]{1,4})$' THEN RETURN jsonb_build_object('error','Days is a whole number: 0 for no end, empty for 30'); END IF;
+    IF btrim(coalesce(a->>'reason','')) = '' THEN RETURN jsonb_build_object('error','Say why it is ignored'); END IF;
     INSERT INTO lab_cmdb_health_ignore(entity,until,reason,by)
-      VALUES(k, CASE WHEN coalesce(a->>'days','') IN ('','0') THEN NULL ELSE now() + make_interval(days => (a->>'days')::int) END,
+      VALUES(k, CASE WHEN a->>'days' = '0' THEN NULL ELSE now() + make_interval(days => coalesce(nullif(a->>'days',''),'30')::int) END,
              nullif(lab_left(a->>'reason',300),''), nullif(lab_left(a->>'by',60),''))
       ON CONFLICT(entity) DO UPDATE SET until=EXCLUDED.until, reason=EXCLUDED.reason, by=EXCLUDED.by, created_at=now();
     UPDATE lab_cmdb_health SET status='ignored', detail=lab_left('Last check: ' || status || ' (' || detail || ')',240)
