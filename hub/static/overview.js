@@ -266,7 +266,7 @@ function render() {
   if (agentCardsChanged) {
     $('#agents').innerHTML = A.map(a => {
       const m = a.meta || {}, h = a.headline || {};
-      const hs = Object.entries(h).slice(0, 4).map(([k, v]) => `<div class="stat ${/action|down now|failed/i.test(k) && v > 0 ? 'alert' : ''}" data-href="${statHref(a, k)}" title="Show these"><b>${num(v)}</b><span>${esc(k)}</span></div>`).join('');
+      const hs = Object.entries(h).slice(0, 4).map(([k, v]) => `<div class="stat ${/action|down now|failed|open failures/i.test(k) && v > 0 ? 'alert' : ''}" data-href="${statHref(a, k)}" title="Show these"><b>${num(v)}</b><span>${esc(k)}</span></div>`).join('');
       return `<a class="agent" href="${PAGE_FOR(a)}" style="--c:var(${a.color})">
         <div class="head"><span class="hexav">${ICONS[a.icon] || ICONS.bot}</span><div style="flex:1;min-width:0"><h3>${esc(a.name)}</h3><p class="role">${esc(synRole(a))}</p></div></div>
         <p class="desc">${esc(a.description || '')}</p>
@@ -338,7 +338,7 @@ function statHref(a, k) {
   if (a.kind === 'kuma') return /down/i.test(k) ? '/kuma.html#down' : /verified/i.test(k) ? '/kuma.html#f=verified' : /agent/i.test(k) ? '/kuma.html#f=agent' : /attention|open/i.test(k) ? '/kuma.html#attention' : '/kuma.html#f=all';
   if (a.kind === 'wazuh') return /alerts 24h/i.test(k) ? '/wazuh/#events' : /action|attention|open/i.test(k) ? '/wazuh/#f=needs_action' : /not an issue/i.test(k) ? '/wazuh/#f=false_positive' : /fix|resolved/i.test(k) ? '/wazuh/#f=resolved' : '/wazuh/#groups';
   const h = `/history.html#agent=${encodeURIComponent(a.slug)}&period=all`;
-  return h + (/fail|error/i.test(k) ? '&f=failed' : /ssh/i.test(k) ? '&f=ssh' : /tool/i.test(k) ? '&f=tools' : '');
+  return h + (/open fail/i.test(k) ? '&f=open' : /fail|error/i.test(k) ? '&f=failed' : /ssh/i.test(k) ? '&f=ssh' : /tool/i.test(k) ? '&f=tools' : '');
 }
 function renderFeed() {
   const q = $('#feedq').value.trim().toLowerCase();

@@ -1131,7 +1131,8 @@ BEGIN
                             WHERE alert_status IN (0, 1) ORDER BY monitor, received_at DESC) l WHERE NOT up)) FROM kuma_agent_run)
           ELSE (SELECT jsonb_build_object('Requests', count(*) FILTER (WHERE agent_ran OR status IN ('error', 'crashed')), 'Tool calls', coalesce(sum(tool_count), 0),
               'SSH commands', coalesce(sum((SELECT count(*) FROM jsonb_array_elements(tools) t WHERE t->>'tool' ILIKE '%ssh%')), 0),
-              'Failed', count(*) FILTER (WHERE status IN ('error', 'crashed'))) FROM lab_activity a WHERE a.slug = g.slug)
+              -- History's "open" filter: failures nobody has acknowledged (acknowledged ones stay in History as failed)
+              'Open failures', count(*) FILTER (WHERE status IN ('error', 'crashed') AND ack_at IS NULL)) FROM lab_activity a WHERE a.slug = g.slug)
           END
       ) ORDER BY g.sort) FROM lab_agent g WHERE g.enabled),
     'outcomes_7d', (SELECT coalesce(jsonb_object_agg(outcome, n), '{}') FROM (

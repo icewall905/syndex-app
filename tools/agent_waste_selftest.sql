@@ -64,4 +64,21 @@ BEGIN
   IF jsonb_array_length(r->'runs') <> 3 OR (r->'runs'->0->>'id')::bigint <> 900003 THEN RAISE EXCEPTION 'history next page: %', r->'runs'; END IF;
 END $$;
 
+-- An agent card's failure count matches History's "open" filter: acknowledged failures do not count.
+DO $$
+DECLARE tok text := 'selftest-token'; before int; after int; hist jsonb;
+BEGIN
+  SELECT (g->'headline'->>'Open failures')::int INTO before
+    FROM jsonb_array_elements(lab_overview(tok)->'agents') g WHERE g->>'slug' = 'status';
+  INSERT INTO lab_activity (slug, exec_id, started_at, status, runtime, ack_at) VALUES
+    ('status', 910001, now(), 'error', 'native', NULL),
+    ('status', 910002, now(), 'crashed', 'native', now());
+  SELECT (g->'headline'->>'Open failures')::int INTO after
+    FROM jsonb_array_elements(lab_overview(tok)->'agents') g WHERE g->>'slug' = 'status';
+  hist := lab_action(tok, '{"action":"history","slug":"status","period":"all","f":"open","q":"","limit":5}');
+  IF after IS NULL OR after - before IS DISTINCT FROM 1 OR (hist->>'total')::int IS DISTINCT FROM after THEN
+    RAISE EXCEPTION 'Agent card open failures % and History open filter % disagree', after, hist->>'total';
+  END IF;
+END $$;
+
 ROLLBACK;
