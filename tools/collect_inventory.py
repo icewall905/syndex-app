@@ -186,6 +186,8 @@ def patch_state(jump, host, **access):
     try:
         access.setdefault("timeout", 180)
         output = remote(jump, host, PATCH_COMMAND, **access)
+        if output is None and "user" not in access:   # root login refused: try the enrolled agent account
+            output = remote(jump, host, PATCH_COMMAND, **access, user="agent", sudo=True)
     except subprocess.TimeoutExpired:
         evidence["error"] = "timed out"
         return evidence
