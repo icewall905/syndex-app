@@ -1,5 +1,6 @@
 -- Patch batches: one approval per patch run, no deadline, refused for protected hosts, replaced by a newer batch,
--- listed for the agent once approved and closed once run. Run against the disposable schema loaded by tools/sql_selftest.sh.
+-- listed for the agent once approved and closed once run. Certificate rows: a finished run drops the hostnames of its
+-- Traefik it no longer saw, and leaves other Traefik instances alone. Run against the disposable schema loaded by tools/sql_selftest.sh.
 BEGIN;
 DO $$
 DECLARE r jsonb; first_id int; second_id int; tok text;
@@ -32,5 +33,15 @@ BEGIN
   IF NOT (r->>'ok')::boolean OR jsonb_array_length(lab_patch_view('patch_candidates', '')->'approved_batches') <> 0 THEN
     RAISE EXCEPTION 'a batch that ran is still offered to the agent';
   END IF;
+  -- certificate rows: a finished run prunes its own Traefik's unseen hostnames only
+  INSERT INTO lab_tls_cert (hostname, traefik, observed_at) VALUES
+    ('gone.example.net', '192.0.2.60', now() - interval '1 hour'), ('other.example.net', '192.0.2.61', now() - interval '1 hour');
+  r := lab_patch_action(jsonb_build_object('action', 'patch_tls', 'finish', true, 'traefik', '192.0.2.60',
+         'started', extract(epoch FROM now() - interval '1 minute')::bigint,
+         'certs', '[{"hostname":"kept.example.net","traefik":"192.0.2.60","not_after":"2000000000"}]'::jsonb));
+  IF r->>'ok' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'patch_tls failed: %', r; END IF;
+  IF EXISTS (SELECT 1 FROM lab_tls_cert WHERE hostname = 'gone.example.net') THEN RAISE EXCEPTION 'a hostname the finished run did not see was kept'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM lab_tls_cert WHERE hostname = 'kept.example.net') THEN RAISE EXCEPTION 'the probed hostname was not stored'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM lab_tls_cert WHERE hostname = 'other.example.net') THEN RAISE EXCEPTION 'another Traefik''s hostname was pruned'; END IF;
 END $$;
 ROLLBACK;

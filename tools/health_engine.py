@@ -618,7 +618,11 @@ def run_certs(c, feeds):
         return _res("error", "no certificate data for this Traefik yet (cmdb_worker.py certs)")
     scope = c.get("scope", "all")
     if scope != "all":
+        stale_s = c.get("stale_hours", 50) * 3600
+        current = any(now - (r.get("observed_at") or 0) <= stale_s for r in rows)
         rows = [r for r in rows if certificate_requires_trust(r["host"]) == (scope == "trusted")]
+        if not rows and current:   # the Traefik routes no hostname of this scope any more: nothing can expire
+            return _res("up", f"no hostnames in scope {scope}")
     if not rows:
         return _res("error", f"no certificate data for scope {scope}")
     fresh = [r for r in rows if now - (r.get("observed_at") or 0) <= c.get("stale_hours", 50) * 3600]

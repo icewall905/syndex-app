@@ -254,11 +254,14 @@ def certs(action, workers=16, *, dry_run=False):
         verify = health_engine.certificate_requires_trust(host)
         return {**cert_probe(host, traefik, verify=verify), "router": router}
 
+    started = int(time.time()) - 1
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(probe, sorted(hosts.items())))
     if not dry_run:
         for i in range(0, len(rows), 50):
-            action({"action": "patch_tls", "certs": rows[i:i + 50], "finish": i + 50 >= len(rows)})
+            last = i + 50 >= len(rows)
+            action({"action": "patch_tls", "certs": rows[i:i + 50], "finish": last,
+                    **({"started": started, "traefik": traefik} if last else {})})
     else:
         for row in rows:
             if row.get("error"):

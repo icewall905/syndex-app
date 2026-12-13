@@ -128,6 +128,10 @@ cert_check = {"kind": "certs", "host": proxy}
 expect("certificate warning with an expired internal alias", he.run({**cert_check, "scope": "trusted"}, feeds=cert_feed)["status"], "degraded")
 expect("expired internal alias", he.run({**cert_check, "scope": "expiry_only"}, feeds=cert_feed)["status"], "down")
 expect("all certificates by default", he.run(cert_check, feeds=cert_feed)["status"], "down")
+only_public = {"now": now, "certs": {proxy: cert_feed["certs"][proxy][:1]}}
+expect("no internal alias left", he.run({**cert_check, "scope": "expiry_only"}, feeds=only_public)["status"], "up")
+stale_public = {"now": now, "certs": {proxy: [{**cert_feed["certs"][proxy][0], "observed_at": now - 99 * 3600}]}}
+expect("no internal alias, stale data", he.run({**cert_check, "scope": "expiry_only"}, feeds=stale_public)["status"], "error")
 
 srv.shutdown()
 import subprocess  # noqa: E402

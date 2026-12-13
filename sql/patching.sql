@@ -222,6 +222,7 @@ BEGIN
 
   ELSIF op = 'patch_tls' THEN
     -- certificate probes (tools/cmdb_worker.py certs), up to 50 per call; finish=true drops hostnames not seen for 3 days
+    -- and, with started + traefik, that Traefik's hostnames the finished run did not see
     IF jsonb_typeof(a->'certs') IS DISTINCT FROM 'array' OR jsonb_array_length(a->'certs') > 50 THEN
       RETURN jsonb_build_object('error', 'certs: array of at most 50');
     END IF;
@@ -237,7 +238,14 @@ BEGIN
         not_after = EXCLUDED.not_after, issuer = EXCLUDED.issuer, subject = EXCLUDED.subject, verified = EXCLUDED.verified, error = EXCLUDED.error;
       n := n + 1;
     END LOOP;
-    IF (a->>'finish')::boolean THEN DELETE FROM lab_tls_cert WHERE observed_at < now() - interval '3 days'; END IF;
+    IF (a->>'finish')::boolean THEN
+      DELETE FROM lab_tls_cert WHERE observed_at < now() - interval '3 days';
+      -- a finished run probed every hostname its Traefik routes now: hostnames of that Traefik it did not see
+      -- left with their router, so drop them instead of alerting on them for 3 more days
+      IF (a->>'started') ~ '^[0-9]{9,11}$' AND lab_site_addr_ok(coalesce(a->>'traefik', '')) THEN
+        DELETE FROM lab_tls_cert WHERE traefik = a->>'traefik' AND observed_at < to_timestamp((a->>'started')::bigint);
+      END IF;
+    END IF;
     RETURN jsonb_build_object('ok', true, 'stored', n);
 
   ELSIF op = 'patch_run' THEN
