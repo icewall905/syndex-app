@@ -1093,6 +1093,8 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None):
                                       catalog=DISPATCH_TOOLS, max_calls=12, max_turns=10, serial_tools=True,
                                       model_step="Investigate", reads=reads, tool_output_limit=2200,
                                       prepare_turn=dispatch_turn)
+    except ValueError:   # no answer (reasoning used the output cap) or the turn budget ran out: format what was read
+        answer = ""
     except (OSError, http.client.HTTPException) as error:
         if not transient_failure(error):
             raise

@@ -649,6 +649,15 @@ with patch.object(server, "local_agent_completion", return_value={"choices": [{"
     report = investigate_dispatch({"source": "health", "evidence": intermittent}, model, None, lambda *_: None)
     assert report["recovery"] == "intermittent" and report["fix_status"] == "needs_human"
 
+# A turn whose reasoning used the whole output cap returns no answer: the run formats what it read instead of
+# failing with ValueError.
+truncated = iter([{"choices": [{"message": {"content": None, "reasoning_content": "Let me assemble the evidence..."},
+                                "finish_reason": "length"}]},
+                  {"choices": [{"message": {"content": '{"summary":"Listener down.","fix_status":"needs_human"}'}}]}])
+report = investigate_dispatch({"source": "health", "evidence": {**route_check, "current": {
+    **route_check["current"], "status": "down"}}}, lambda *_a, **_k: next(truncated), None, lambda *_: None)
+assert report["summary"] == "Listener down." and report["fix_status"] == "needs_human", report
+
 verification = {
     **route_check,
     "ci": "service:192.0.2.5:fixture",

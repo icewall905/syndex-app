@@ -5042,8 +5042,8 @@ class Handler(SimpleHTTPRequestHandler):
             attempt["endpoint_wait_ms"] = llm_elapsed_ms(t0)
             queue_ms += attempt["endpoint_wait_ms"]
             shaped, think = llm_shape(body, m, cfg, slug)
-            if turn == "read" and think:
-                shaped["chat_template_kwargs"]["reasoning_effort"] = "low"
+            if turn in ("read", "report") and think:   # the report restructures gathered evidence: deep reasoning
+                shaped["chat_template_kwargs"]["reasoning_effort"] = "low"   # only ate its output cap
             if turn == "report" and not shaped.get("stream") and not shaped.get("tools"):
                 from native_agents import DISPATCH_REPORT_FORMAT
 
@@ -5602,7 +5602,7 @@ def configured_agent_completion(slug, timeout, *, role=None, serial=False, deadl
                 if url.scheme in {"http", "https"} and url.hostname and not url.username:
                     avoid = url.netloc.lower()
             trace_id = dispatch_context.get("execution_id")
-            extra = (extra or {}) | {"max_tokens": 4096 if tools else 4608,
+            extra = (extra or {}) | {"max_tokens": 4096 if tools else 8192,
                                      "_dispatcher_turn": "read" if tools and any(
                                          message["role"] == "tool" for message in messages) else "report" if not tools else "plan"}
             if avoid:
