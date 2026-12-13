@@ -30,7 +30,10 @@ import ssh_guard  # noqa: E402
 
 CONF = os.environ.get("SYNDEX_SSH_GATE_CONF", "/etc/syndex-ssh-gate.json")
 MAX_IN, MAX_OUT = 262144, 2 * 1024 * 1024
-SSH = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+# Host keys are pinned on first use in their own file; a changed key is refused (see KEY_CHANGED below).
+KNOWN_HOSTS = os.path.expanduser("~/.ssh/known_hosts_syndex_gate")
+SSH = ["ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
+       "-o", "GlobalKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
        "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
        "-i", os.path.expanduser("~/.ssh/agent_key"), "-i", os.path.expanduser("~/.ssh/id_rsa")]
 
@@ -212,6 +215,11 @@ def main():
                "stderr": p.stderr[:MAX_OUT].decode("utf-8", "replace")}
     except subprocess.TimeoutExpired:
         out = {"code": 124, "stdout": "", "stderr": "ssh did not finish within 200 s"}
+    if out["code"] == 255 and "IDENTIFICATION HAS CHANGED" in out["stderr"]:
+        log(f"host key changed host={verdict['host']}")
+        out["stderr"] = (f"REFUSED: the SSH host key of {verdict['host']} changed since it was pinned. If the host was "
+                         f"reinstalled, verify its key, then on the jumphost run: ssh-keygen -R {verdict['host']} -f "
+                         f"{KNOWN_HOSTS}\n" + out["stderr"][-1500:])
     print(json.dumps(out))
     return 0
 
@@ -252,6 +260,7 @@ def selftest():
     assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": {}})[1]
     assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": None})[1]
     cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
+    assert "StrictHostKeyChecking=accept-new" in cmd and "UserKnownHostsFile=" + KNOWN_HOSTS in cmd and "StrictHostKeyChecking=no" not in cmd
     assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")
     assert remote("192.0.2.1", "uptime", set(conf["root_hosts"]))[-2] == "root@192.0.2.1"
     script = base64.b64decode(cmd[-1].split()[1]).decode()
