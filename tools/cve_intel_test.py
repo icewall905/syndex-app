@@ -174,8 +174,13 @@ assert mitigation_catalog.kernel_modules([], "192.0.2.20") is None
 parsed = mitigation_catalog.parse_kernel_probe(
     "cls_route: /lib/modules/6.1.0/kernel/net/sched/cls_route.ko\nsctp: none\n--builtin--\noverlay.ko\n--lsmod--\nModule Size\nsctp 123")
 assert parsed == {"loadable": {"cls_route": "/lib/modules/6.1.0/kernel/net/sched/cls_route.ko"},
-                  "builtin": ["overlay"], "loaded": ["sctp"]}, parsed
-assert mitigation_catalog.parse_kernel_probe(None) == {"loadable": {}, "builtin": [], "loaded": []}
+                  "builtin": ["overlay"], "loaded": ["sctp"], "blocked": []}, parsed
+assert mitigation_catalog.parse_kernel_probe(None) == {"loadable": {}, "builtin": [], "loaded": [], "blocked": []}
+blocked = mitigation_catalog.parse_kernel_probe(
+    "cls_route: /lib/modules/6.1.0/kernel/net/sched/cls_route.ko\n--builtin--\n--lsmod--\n--blocked--\n"
+    "install cls_route /bin/false\ninstall cls_route /bin/false\n")
+assert blocked["blocked"] == ["cls_route"] and blocked["loadable"], blocked
+assert "/etc/modprobe.d/" in probe["command"] and "--blocked--" in probe["command"]
 assert mitigation_catalog.kernel_in_container("6.8.0-41-pve") and not mitigation_catalog.kernel_in_container("6.8.0-41-generic")
 
 # modinfo can resolve a generic source stem to a different subsystem.

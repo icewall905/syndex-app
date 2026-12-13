@@ -258,6 +258,18 @@ BEGIN
     IF NOT kuma_repair_native_valid(c, r) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'Standard repair is outside policy');
     END IF;
+    -- one open plan per host and template: a sweep or agent re-proposing it would only add a second approval
+    PERFORM pg_advisory_xact_lock(hashtext('repair-native-submit:' || c.host || ':' || r.template));
+    SELECT o.id INTO cid FROM kuma_command o JOIN kuma_repair_native n ON n.command_id = o.id
+     WHERE o.class = 'repair_native' AND o.host = c.host AND n.template = r.template
+       AND o.status IN ('pending', 'approved', 'running')
+       AND (o.status <> 'pending' OR o.requested_at + make_interval(mins => coalesce(
+            (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15)) > now())
+     ORDER BY o.id DESC LIMIT 1;
+    IF FOUND THEN
+      RETURN jsonb_build_object('ok', false, 'duplicate', true, 'id', cid,
+        'error', format('Repair %s for this host and template is already waiting', cid));
+    END IF;
     gate := kuma_gate(jsonb_build_object('agent', 'repair-native', 'class', 'repair_native', 'manual_only', true,
       'host', c.host, 'command', c.command, 'service', r.template, 'reason', a->>'reason', 'exec', a->>'exec'));
     IF gate->>'status' <> 'pending' THEN

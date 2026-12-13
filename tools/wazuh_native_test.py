@@ -634,6 +634,17 @@ assert by_mod["cve_module_block:sctp"]["covers"] == ["CVE-2026-10001", "CVE-2026
 assert "i915" not in json.dumps(sweep_props), "a loaded (in use) module is never proposed"
 finish = [c for c in sweep_calls if c["action"] == "native_wazuh_finish"][-1]
 assert "2 module block(s) proposed" in finish["summary"] and finish["report"][0]["skipped"][0]["module"] == "i915"
+# a module an earlier block already covers (install ... /bin/false in modprobe.d) is not proposed again
+sweep_calls.clear()
+sweep_props.clear()
+w.run_kernel_mitigation_sweep(
+    sweep_action, lambda host, cmd, run_id: probe_out + "--blocked--\ninstall sctp /bin/false\n", lambda url: (404, None),
+    propose=lambda run_id, fields: (sweep_props.append(fields), {"ok": True, "id": "1"})[1],
+    networks=["192.0.2.0/24"], protected_hosts=(), fetch_text=lambda url, allow=None: (404, None), read_page_extra_hosts=[])
+assert [p["template"] for p in sweep_props] == ["cve_module_block:cls_route"], sweep_props
+finish = [c for c in sweep_calls if c["action"] == "native_wazuh_finish"][-1]
+assert {"module": "sctp", "reason": "already blocked", "covers": 2} in finish["report"][0]["skipped"], finish
+assert w.probe_matched(entry("cve_module_block", "sctp"), probe_out + "--blocked--\ninstall sctp /bin/false\n") is False
 assert w.run_kernel_mitigation_sweep(lambda b: {"ok": True, "claimed": False}, None, None,
                                      fetch_text=lambda *a: (0, None), read_page_extra_hosts=[]) == \
     {"ok": True, "claimed": False}

@@ -1479,7 +1479,8 @@ def probe_matched(entry, output):
     if kind == "cve_module_block":
         parsed = mitigation_catalog.parse_kernel_probe(out)
         name = entry.get("name")
-        return name in parsed["loadable"] and name not in parsed["builtin"] and name not in parsed["loaded"]
+        return (name in parsed["loadable"] and name not in parsed["builtin"] and name not in parsed["loaded"]
+                and name not in parsed["blocked"])
     if kind == "cve_sysctl":
         _, _, val = str(entry.get("name") or "").partition("=")
         lines = [line.strip() for line in out.splitlines() if line.strip()]
@@ -1783,7 +1784,7 @@ def run_kernel_mitigation_sweep(action, ssh, fetch, *, propose=None, networks=()
                     for name in mitigation_catalog.path_candidates(path):
                         if name not in names:
                             names.append(name)
-            parsed, failed = {"loadable": {}, "builtin": [], "loaded": []}, None
+            parsed, failed = {"loadable": {}, "builtin": [], "loaded": [], "blocked": []}, None
             for i in range(0, min(len(names), KERNEL_SWEEP_MAX_PROBES * 40), 40):   # one probe per 40 names
                 probe = mitigation_catalog.module_probe(names[i:i + 40], host)
                 if not probe:
@@ -1803,6 +1804,7 @@ def run_kernel_mitigation_sweep(action, ssh, fetch, *, propose=None, networks=()
                 parsed["loadable"].update(part["loadable"])
                 parsed["builtin"] += part["builtin"]
                 parsed["loaded"] += part["loaded"]
+                parsed["blocked"] += part["blocked"]
             if failed or not names:
                 if failed:
                     row["skipped"].append({"reason": failed})
@@ -1818,6 +1820,10 @@ def run_kernel_mitigation_sweep(action, ssh, fetch, *, propose=None, networks=()
                 if norm in {m.replace("-", "_") for m in parsed.get("builtin", [])} \
                         or str(parsed.get("loadable", {}).get(prop["name"], "")).startswith("(builtin"):
                     row["skipped"].append({"module": prop["name"], "reason": "built in (cannot be blocked)",
+                                           "covers": len(prop.get("covers") or [])})
+                    continue
+                if norm in {m.replace("-", "_") for m in parsed.get("blocked", [])}:
+                    row["skipped"].append({"module": prop["name"], "reason": "already blocked",
                                            "covers": len(prop.get("covers") or [])})
                     continue
                 if norm in {m.replace("-", "_") for m in parsed.get("loaded", [])}:

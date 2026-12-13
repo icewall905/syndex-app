@@ -335,7 +335,7 @@ def check_catalog():
         'sctp: /lib/modules/6.8.0/kernel/net/sctp/sctp.ko\ncls_route: none\n--builtin--\n'
         'kernel/net/sctp/sctp.ko\n--lsmod--\nModule                  Size  Used by\nsctp                  40960  1\n')
     assert parsed == {'loadable': {'sctp': '/lib/modules/6.8.0/kernel/net/sctp/sctp.ko'}, 'builtin': ['sctp'],
-                      'loaded': ['sctp']}
+                      'loaded': ['sctp'], 'blocked': []}
     intel = {'cve': 'CVE-2024-1086', 'kernel_paths': ['net/netfilter/nf_tables.c', 'kernel/bpf/verifier.c'],
              'workarounds': [{'text': 'block nf_tables or disable unprivileged userns; see example-daemon.service'}]}
     facts = {'package': 'linux-image-6.8.0-55-generic', 'installed': '6.8.0-55.57', 'source': 'linux',
@@ -608,6 +608,19 @@ BEGIN
     END IF;
     INSERT INTO lab_settings(key, value) VALUES ('site.ssh.native_repair_targets',
        jsonb_build_object(row->>'host', jsonb_build_array(row->>'template'))::text);
+    pending := lab_action(lab_tok, row);
+    cid := (pending->>'id')::int;
+    IF pending->>'status' IS DISTINCT FROM 'pending'
+       OR lab_action(lab_tok, row)->>'duplicate' IS DISTINCT FROM 'true'
+       OR (SELECT count(*) FROM kuma_command WHERE class = 'repair_native' AND status = 'pending'
+             AND host = row->>'host' AND service = row->>'template') <> 1 THEN
+      RAISE EXCEPTION 'A second open repair for the same host and template was queued';
+    END IF;
+    PERFORM lab_action(lab_tok, jsonb_build_object('action','native_repair_cancel','id',cid));
+    IF lab_action(lab_tok, row)->>'status' IS DISTINCT FROM 'pending' THEN
+      RAISE EXCEPTION 'A canceled repair blocked a new proposal';
+    END IF;
+    UPDATE kuma_command SET status = 'canceled' WHERE class = 'repair_native' AND status = 'pending';
     INSERT INTO lab_settings(key, value) VALUES ('assistant.runtime', 'native')
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
     assistant_request := row || jsonb_build_object('action','native_assistant_repair','run_id',

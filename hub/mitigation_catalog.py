@@ -110,16 +110,24 @@ def module_probe(candidates, host):
     command = (
         f'for m in {mods}; do printf "%s: " "$m"; modinfo -n "$m" 2>/dev/null || echo none; done; '
         f'echo --builtin--; grep -E "/({alt})[.]ko$" /lib/modules/$(uname -r)/modules.builtin 2>/dev/null; '
-        f'echo --lsmod--; lsmod | grep -E "^({alt}) "; true'   # no match is a normal answer, not a failed probe
-    )
+        f'echo --lsmod--; lsmod | grep -E "^({alt}) "; '
+        # blocked by an earlier cve_module_block (or by hand): loadable and unused, but nothing left to do
+        f'echo --blocked--; grep -hoE "^install ({alt}) /bin/(false|true)" /etc/modprobe.d/*.conf 2>/dev/null; true'
+    )   # no match is a normal answer, not a failed probe
     return {'host': host.strip(), 'command': command, 'candidates': candidates}
 
 
 def parse_kernel_probe(output):
-    """Interpret kernel_modules() probe output: {'loadable': {mod: path}, 'builtin': [...], 'loaded': [...]}."""
-    result = {'loadable': {}, 'builtin': [], 'loaded': []}
+    """Interpret kernel_modules() probe output:
+    {'loadable': {mod: path}, 'builtin': [...], 'loaded': [...], 'blocked': [...]}."""
+    result = {'loadable': {}, 'builtin': [], 'loaded': [], 'blocked': []}
     if not isinstance(output, str):
         return result
+    output, _, blocked = output.partition('\n--blocked--')
+    for line in blocked.splitlines():
+        words = line.split()
+        if len(words) == 3 and words[0] == 'install' and words[1] not in result['blocked']:
+            result['blocked'].append(words[1])
     parts = re.split(r'^--(builtin|lsmod)--$', output, flags=re.M)
     for line in (parts[0] if parts else '').splitlines():
         m = re.match(r'^([A-Za-z0-9_-]+): (\S.*)$', line.strip())
