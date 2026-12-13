@@ -55,13 +55,15 @@ data class Approval(
     val lateStatus: String? = null, val lateOutput: String? = null,
     val dryRun: Boolean = false, val nativeRepair: Boolean = false,
     val reviewExpired: Boolean = false, val linkedWazuhFindingId: String? = null,
+    /** One approval for a patch run's hosts (hub patch_batch): no deadline, runs in the next maintenance window. */
+    val patchBatch: Boolean = false,
 ) {
     val planSummary get() = reason?.takeIf { it.startsWith("Repair plan\n") }?.removePrefix("Repair plan\n")
 
     val wazuhFindingId get() = linkedWazuhFindingId ?: service?.let { WazuhGroup.find(it)?.groupValues?.get(1) }.takeIf { agent == "wazuh" }
 
     /** Repair plans that re-check their own preconditions have no deadline (same rule as the web page). */
-    val noDeadline get() = !dryRun && !nativeRepair && (saved || (planSummary != null && (agent == "wazuh" || "PLAN_STALE" in command)))
+    val noDeadline get() = patchBatch || !dryRun && !nativeRepair && (saved || (planSummary != null && (agent == "wazuh" || "PLAN_STALE" in command)))
 
     fun expiresAt(timeoutMin: Int) = if (noDeadline || reviewExpired) null else requestedAt?.let { it + timeoutMin * 60_000L }
     companion object {
@@ -74,6 +76,7 @@ data class Approval(
             o.optString("class") == "repair_shadow",
             o.optString("class") == "repair_native",
             o.optBoolean("review_expired"), o.str("wazuh_finding_id"),
+            o.optString("class") == "patch_batch",
         )
     }
 }

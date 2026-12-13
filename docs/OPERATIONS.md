@@ -74,7 +74,7 @@ and `siteconf.py` to `/usr/local/lib/agents-cmdb/` (backing up the old ones), th
 | `agents-cmdb-health.timer` | every minute | `cmdb_worker.py health`: typed checks from `site/health/checks` + legacy TCP |
 | `agents-cmdb-discover.timer` | every 5 min | `cmdb_worker.py discover --drain 5`: works the discovery queue |
 | `agents-cmdb-sweep.timer` | daily 04:20 | `cmdb_worker.py discover --sweep`: containers, units, ports, then patches and certs |
-| `agents-cmdb-patch.timer` | Sundays 02:00 | `patch_agent.py --apply` (see [Patching](#patching)) |
+| `agents-cmdb-patch.timer` | nightly 02:00 | `patch_agent.py --apply`: the full run weekly, approved patch batches the other nights (see [Patching](#patching)) |
 
 Before the first deploy, create on the worker host (`deploy.sh worker` refuses to run without the first one):
 
@@ -608,8 +608,9 @@ Run `tools/cmdb_worker.py certs --dry-run` to check the live HTTPS routes and se
 results. Routers that lack concrete hostnames are listed as coverage gaps.
 The patch collector relies on the hosts' own `apt-daily` refresh.
 
-`tools/patch_agent.py` (worker host, `agents-cmdb-patch.timer`, Sundays 02:00, inside the maintenance window) works
-per host, LXC guests first, then VMs:
+`tools/patch_agent.py` (worker host, `agents-cmdb-patch.timer`, nightly 02:00, inside the maintenance window) first runs
+any approved patch batch. The full run below happens when the last one is six days old or more; on the other nights the
+agent stops after the approved batches. The full run works per host, LXC guests first, then VMs:
 
 - protected hosts never change: `ssh.protected_hosts` (hypervisors, database, proxies, appliances, router, jumphost,
   n8n, Wazuh ...) via `lab_patch_protected()`, extended with `lab_settings` `patch_protected` (comma separated).
@@ -618,11 +619,16 @@ per host, LXC guests first, then VMs:
   `pct|qm snapshot syndex_patch_<date>`, `apt-get install --only-upgrade <those packages>`, re-run the checks (up to
   ~4 min). A check that was up and is now down → roll the snapshot back and start the guest. The newest snapshot is
   kept until the next successful run. Two failures stop automatic changes for the rest of the run.
-- kernel security updates, a pending reboot, security updates where no snapshot is possible, and non-security updates
-  waiting over `patch_other_after_days` (30) become one repair-plan approval per host (`kuma_gate`, agent `patch`, at
-  most `patch_max_plans` per run, not repeated within 6 days): `apt-get dist-upgrade` and, if needed, a reboot one
-  minute after `PLAN_OK`. The agent waits 15 minutes for an answer; after that the plan is a late plan in the Inbox
-  for 24 h.
+- a container (LXC) whose only open item is a pending restart: `pct reboot`, then re-run its health checks. A check that
+  was up and stays down marks the host failed (counts towards the two failures). Hosts in `lab_settings`
+  `patch_restart_ask` (comma separated, e.g. a backup server busy at night) go to the approval batch instead. The
+  Syndex hub and database hosts (`hub.ssh`, `db.ssh`) are protected.
+- kernel security updates, a pending reboot on a VM or bare metal, security updates where no snapshot is possible, and
+  non-security updates waiting over `patch_other_after_days` (30) go into one approval for the whole run: a
+  `patch_batch` in Approvals (agent `patch`, one line per host, two addresses of one guest once). It has no deadline;
+  a newer batch replaces an unanswered one. Once approved, the next night's run re-reads each host, skips a host with
+  nothing left or one that became protected, and runs `apt-get dist-upgrade` and, if needed, a reboot one minute after
+  `PLAN_OK`, as root through the jump host.
 - every host gets a `lab_patch_run` row (`lab_view('patch_runs')`, `patch_agent.py --report [RUN_ID]`). Applied
   packages queue a re-check of the host's open Wazuh CVE findings for those packages, so the Wazuh agent closes the
   ones now fixed.

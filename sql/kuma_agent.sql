@@ -305,9 +305,9 @@ BEGIN
     UPDATE kuma_command SET status = CASE act WHEN 'approve' THEN 'approved' ELSE 'denied' END, decided_at = now(),
       note = nullif(lab_left(a->>'note', 1000), '')
     WHERE id = (a->>'command_id')::int AND status = 'pending'
-      AND requested_at + make_interval(mins => coalesce(
+      AND (class = 'patch_batch' OR requested_at + make_interval(mins => coalesce(
         (SELECT value::int FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'), 15
-      )) > now();
+      )) > now());
     GET DIAGNOSTICS n = ROW_COUNT;
     IF n = 0 THEN
       -- No approval deadline for repair plans that re-check their own preconditions (PLAN_STALE): once the agent has

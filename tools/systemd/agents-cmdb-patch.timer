@@ -1,8 +1,8 @@
 [Unit]
-Description=Weekly Syndex patch agent, inside the maintenance window (01:00-05:00)
+Description=Nightly Syndex patch agent, inside the maintenance window (01:00-05:00): the full run weekly, approved patch batches every night
 
 [Timer]
-OnCalendar=Sun *-*-* 02:00
+OnCalendar=*-*-* 02:00
 Persistent=false
 
 [Install]

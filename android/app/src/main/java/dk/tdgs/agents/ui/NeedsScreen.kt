@@ -600,19 +600,19 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
                 a.noDeadline -> Tag("no deadline")
             }
         }
-        Text(if (a.dryRun) "Repair dry run for ${a.host}" else if (a.saved) "Saved plan for ${a.host}" else if (a.planSummary != null) "Repair plan for ${a.host}" else "Command for ${a.host}",
+        Text(if (a.patchBatch) "Patch batch: ${a.command.lines().count { it.isNotBlank() }} hosts" else if (a.dryRun) "Repair dry run for ${a.host}" else if (a.saved) "Saved plan for ${a.host}" else if (a.planSummary != null) "Repair plan for ${a.host}" else "Command for ${a.host}",
             style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
         if (a.service != null) Row(Modifier.padding(top = Space.xs)) { Tag(a.service) }
-        a.planSummary?.let { summary ->
+        (a.planSummary ?: a.reason?.takeIf { a.patchBatch })?.let { summary ->
             Text(summary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = Space.s))
         }
-        Terminal(prompt(a.host, a.command), Modifier.padding(top = Space.s))
+        Terminal(if (a.patchBatch) androidx.compose.ui.text.AnnotatedString(a.command) else prompt(a.host, a.command), Modifier.padding(top = Space.s))
         if (a.lateStatus == "failed" && !a.lateOutput.isNullOrBlank()) Terminal(androidx.compose.ui.text.AnnotatedString(a.lateOutput), Modifier.padding(top = Space.s), maxLines = 12)
         Text(when {
             a.reviewExpired -> "Revalidate the plan to reopen its approval window."
             a.lateStatus == "failed" -> "The late run did not pass its own verification. Requested ${ago(a.requestedAt)}."
             a.saved -> "The agent stopped waiting, but the plan checks its preconditions before making changes and stops if they changed. Requested ${ago(a.requestedAt)}."
-            a.planSummary != null -> "Requested ${ago(a.requestedAt)}"
+            a.planSummary != null || a.patchBatch -> "Requested ${ago(a.requestedAt)}"
             else -> "Flagged by the safety filter: ${a.reason ?: "dangerous pattern"} · requested ${ago(a.requestedAt)}"
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.s))
         Spacer(Modifier.height(Space.m))
@@ -623,6 +623,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
                 Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
                     a.dryRun -> "Confirm dry run"
                     a.nativeRepair -> "Approve native repair"
+                    a.patchBatch -> "Approve for the next window"
                     else -> "Approve & run"
                 })
             }

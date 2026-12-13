@@ -928,22 +928,24 @@ function approvalsHTML(pending, timeoutMin, late = []) {
   return `<div class="approvals">${controls}${late.map(latePlanHTML).join('')}${pending.map(c => {
     const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
     const cmdb = c.class === 'cmdb_change';
+    const batch = c.class === 'patch_batch';
     const shadow = c.class === 'repair_shadow';
     const nativeRepair = c.class === 'repair_native';
     const plan = c.reason?.startsWith('Repair plan\n');
     const saved = !shadow && !nativeRepair && plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
-    const actionLabel = shadow ? 'Confirm dry run' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
+    const actionLabel = batch ? 'Approve for the next maintenance window' : shadow ? 'Confirm dry run' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
       ? 'Fix and snooze' : 'Approve & run';
     const finding = c.wazuh_finding_id || (c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null);
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
     return `<div class="appr" data-id="${c.id}"${nativeRepair ? ' data-native-repair="true"' : ''}${shadow ? ' data-shadow="true"' : ''}>
-      <div class="row1">${badge(c.agent || 'kuma')}<b>${cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
+      <div class="row1">${badge(c.agent || 'kuma')}<b>${batch ? `Patch batch: ${(c.command || '').split('\n').filter(Boolean).length} hosts` : cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved || batch ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
-      <div class="term">${cmdb ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
-      <div class="why">${plan ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
+      ${batch ? `<div class="why plan-summary">${esc(c.reason || '')}</div>` : ''}
+      <div class="term">${cmdb || batch ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
+      <div class="why">${plan || batch ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
       ${c.review_expired ? '<div class="why">Revalidate the plan to reopen its approval window.</div>' : ''}
       <div class="btns">${c.review_expired ? '<button class="btn big" data-a="revalidate">Revalidate</button>' : `<button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button>`}
         <button class="btn big no" data-a="deny">${c.review_expired ? 'Dismiss expired repair' : '✕ Deny'}</button>${snoozeBtns(c)}

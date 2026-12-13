@@ -108,6 +108,9 @@ INSERT INTO lab_settings VALUES ('patch_mode', 'dry_run') ON CONFLICT DO NOTHING
 INSERT INTO lab_settings VALUES ('patch_protected', '') ON CONFLICT DO NOTHING;
 -- non-security updates become an approval request once they have waited this long (a reboot need always asks)
 INSERT INTO lab_settings VALUES ('patch_other_after_days', '30') ON CONFLICT DO NOTHING;
+-- hosts whose pending restart goes to the approval batch instead of an automatic container restart (comma separated),
+-- e.g. a backup server busy at night
+INSERT INTO lab_settings VALUES ('patch_restart_ask', '') ON CONFLICT DO NOTHING;
 -- at most this many approval requests per run
 INSERT INTO lab_settings VALUES ('patch_max_plans', '5') ON CONFLICT DO NOTHING;
 
@@ -123,6 +126,9 @@ CREATE OR REPLACE FUNCTION lab_patch_protected() RETURNS TABLE (host text, why t
    WHERE e.entity LIKE 'server:%' AND EXISTS (SELECT 1 FROM lab_cmdb_relation r WHERE r.parent = e.entity AND r.kind = 'hosted_on' AND r.state = 'current')
   UNION SELECT h, 'ssh.protected_hosts' FROM unnest(lab_site_list('ssh.protected_hosts')) h
    WHERE h NOT IN (SELECT host FROM lab_patch_protected_host)
+  -- Syndex itself: restarting its hub or database host would stop the patch run and every agent
+  UNION SELECT lab_site_text('hub.host'), 'Syndex hub' WHERE lab_site_text('hub.host') IS NOT NULL
+  UNION SELECT lab_site_text('db.host'), 'Syndex database' WHERE lab_site_text('db.host') IS NOT NULL
   UNION SELECT trim(x), 'lab_settings patch_protected'
    FROM unnest(string_to_array((SELECT value FROM lab_settings WHERE key = 'patch_protected'), ',')) x WHERE trim(x) <> ''
   -- personal devices (setting wazuh.personal_devices) are updated by their owner
@@ -282,6 +288,28 @@ BEGIN
                                       'class', 'repair_plan', 'reason', lab_left(a->>'reason', 1500)));
     RETURN jsonb_build_object('ok', true, 'id', (g->>'id')::int, 'status', g->>'status');
 
+  ELSIF op = 'patch_batch' THEN
+    -- One approval per patch run for every host the agent may not patch alone. It does not expire: Robin approves it when
+    -- awake and the agent runs it in the next maintenance window, re-checking each host first. A new batch replaces an
+    -- unanswered older one. command = one line per host: '<host>  <what>'.
+    IF length(coalesce(a->>'command', '')) NOT BETWEEN 10 AND 4000 THEN RETURN jsonb_build_object('error', 'bad batch'); END IF;
+    IF EXISTS (SELECT 1 FROM regexp_split_to_table(a->>'command', E'\n') l
+               WHERE l <> '' AND (NOT lab_site_addr_ok(split_part(l, ' ', 1))
+                                  OR split_part(l, ' ', 1) IN (SELECT host FROM lab_patch_protected()))) THEN
+      RETURN jsonb_build_object('error', 'batch names a protected or unknown host');
+    END IF;
+    INSERT INTO kuma_command (agent, service, host, command, class, reason, status)
+    VALUES ('patch', 'patching', NULL, a->>'command', 'patch_batch', lab_left(a->>'reason', 1500), 'pending') RETURNING id INTO i;
+    UPDATE kuma_command SET status = 'denied', decided_at = now(), note = 'replaced by patch batch #' || i
+     WHERE agent = 'patch' AND class = 'patch_batch' AND status = 'pending' AND id <> i;
+    RETURN jsonb_build_object('ok', true, 'id', i);
+
+  ELSIF op = 'patch_batch_done' THEN
+    UPDATE kuma_command SET late_status = 'done', late_at = now(), late_output = lab_left(a->>'output', 4000)
+     WHERE id = (a->>'id')::int AND agent = 'patch' AND class = 'patch_batch' AND status = 'approved' AND late_status IS NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN jsonb_build_object('ok', n = 1);
+
   ELSIF op = 'patch_view' THEN
     -- the lab workers read patch views through the action webhook (same as lab_view 'patch_*')
     RETURN lab_patch_view(a->>'view', coalesce(a->>'slug', ''));
@@ -329,6 +357,10 @@ BEGIN
       'maintenance_enabled', lab_setting('maintenance.enabled') = 'true',
       'other_after_days', coalesce((SELECT value::int FROM lab_settings WHERE key = 'patch_other_after_days'), 30),
       'max_plans', coalesce((SELECT value::int FROM lab_settings WHERE key = 'patch_max_plans'), 5),
+      -- approved patch batches not run yet, and when the last full apply run started (the timer is daily; a full run weekly)
+      'approved_batches', coalesce((SELECT jsonb_agg(jsonb_build_object('id', id, 'command', command) ORDER BY id) FROM kuma_command
+         WHERE agent = 'patch' AND class = 'patch_batch' AND status = 'approved' AND late_status IS NULL), '[]'),
+      'last_full_apply', (SELECT max(started_at) FROM lab_patch_run WHERE mode = 'apply' AND run_id LIKE 'apply-%'),
       -- Proxmox node name -> the address the agent reaches it on (corosync ring addresses are not reachable)
       'nodes', coalesce((SELECT jsonb_object_agg(node, host) FROM (SELECT DISTINCT ON (node) node, host FROM lab_cmdb_guest ORDER BY node, observed_at DESC) n), '{}'),
       'hosts', coalesce((SELECT jsonb_agg(jsonb_build_object('host', p.host, 'virt', p.virt, 'os', p.os, 'pkg_manager', p.pkg_manager,
@@ -336,6 +368,8 @@ BEGIN
           'observed_at', p.observed_at, 'security_n', p.security_n, 'other_n', p.other_n, 'other_since', p.other_since,
           'reboot', coalesce(p.reboot_required, false) OR coalesce(p.kernel_pending, false), 'reboot_since', p.reboot_since,
           'protected', (SELECT why FROM lab_patch_protected() x WHERE x.host = p.host LIMIT 1),
+          'restart_ask', p.host = ANY(SELECT trim(x) FROM unnest(string_to_array(
+             (SELECT value FROM lab_settings WHERE key = 'patch_restart_ask'), ',')) x),
           'guest', lab_patch_guest(p.host)) ORDER BY p.host)
         FROM lab_host_patch p WHERE p.observed_at > now() - interval '8 days' AND p.pkg_manager = 'apt'), '[]'));
   ELSIF v = 'patch_feeds' THEN

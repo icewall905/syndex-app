@@ -7,10 +7,16 @@ Per host the daily sweep has data for (lab_host_patch, sql/patching.sql):
                                                                               <those packages>, re-run the host's health
                                                                               checks, roll the snapshot back if a check that
                                                                               was up is now down
+  container (LXC) whose only open item is a restart                          -> restart it (pct reboot), re-run its health
+                                                                              checks; a check that was up and stays down
+                                                                              fails the host
   kernel security update, reboot needed, non-security updates waiting
-  longer than patch_other_after_days, security updates without a snapshot   -> one repair-plan approval per host (kuma_gate,
-                                                                              agent 'patch'): never automatic
-Every host gets a lab_patch_run row; applied packages queue a re-check of that host's Wazuh CVE findings.
+  longer than patch_other_after_days, security updates without a snapshot   -> one approval per run for all such hosts (a
+                                                                              'patch_batch' in Approvals, no deadline): never
+                                                                              automatic
+The timer runs nightly. The full run happens weekly; on the other nights only an approved batch runs, re-checking each
+host first (a host with nothing left is skipped). Every host gets a lab_patch_run row; applied packages queue a re-check
+of that host's Wazuh CVE findings.
 
     patch_agent.py                  dry run: read-only, records what it would do (the report)
     patch_agent.py --apply          apply, only when lab_settings patch_mode = 'apply' and the maintenance window is open
@@ -202,24 +208,6 @@ def plan_script(state, reboot):
     return "\n".join(lines)
 
 
-def plan_reason(h, state, why, guest):
-    sec = [p["name"] for p in state["security"]]
-    other = [p["name"] for p in state["other"]]
-    parts = [f"Patch agent: {h.get('name') or h['host']} ({h['host']}, {state.get('os')}, {state.get('virt') or 'bare metal'})."]
-    parts += [f"Why this needs you: {'; '.join(why)}."]
-    if sec:
-        parts.append(f"Security updates ({len(sec)}): {', '.join(sec[:12])}{', ...' if len(sec) > 12 else ''}.")
-    if other:
-        parts.append(f"Other updates ({len(other)}): {', '.join(other[:12])}{', ...' if len(other) > 12 else ''}.")
-    if state.get("kernel_pending"):
-        parts.append(f"Kernel {state['kernel_running']} is running, {state['kernel_installed']} is installed.")
-    parts.append("The script runs apt-get dist-upgrade (all pending updates)"
-                 + (" and reboots one minute after PLAN_OK." if "reboot" in " ".join(why) else "; it does not reboot."))
-    parts.append(f"No snapshot is taken by this plan; rollback is the last Proxmox backup of {guest or 'this host'}. "
-                 "Health checks re-run on their own after the reboot.")
-    return " ".join(parts)
-
-
 # ------------------------------------------------------------------ one host
 
 def handle(hub, cfg, run_id, mode, h, state, jump, counters):
@@ -287,7 +275,18 @@ def handle(hub, cfg, run_id, mode, h, state, jump, counters):
         hub.action({**rec, "status": "nothing", "final": True, "held": held, "detail": msg})
         return
 
-    # --- approval part
+    # --- a container that only needs a restart restarts by itself
+    if reboot and not ksec and not other_old and not snap_why and state.get("virt") == "lxc" and h.get("guest") \
+            and not h.get("restart_ask"):
+        try:
+            g = g or locate(jump, h["guest"])
+        except RuntimeError as error:
+            g, why = None, why + [f"guest lookup failed: {error}"]
+        if g and g["type"] == "lxc" and g["status"] == "running":
+            restart_container(hub, rec, mode, jump, h, g, held, counters, row)
+            return
+
+    # --- approval part: one batch per run (main() sends it)
     if why:
         script = plan_script(state, reboot or bool(ksec))
         base = {**rec, "held": held, "final": True, **({"id": row["id"], "packages": sec} if row else {})}
@@ -296,15 +295,43 @@ def handle(hub, cfg, run_id, mode, h, state, jump, counters):
         if mode == "dry_run":
             hub.action({**base, "status": "planned",
                         "detail": auto + "would ask Robin: " + "; ".join(why) + "\n--- plan script ---\n" + script})
-        elif counters["plans"] >= cfg["max_plans"]:
-            hub.action({**base, **({} if done else {"status": "skipped"}),
-                        "detail": auto + f"approval not requested: {cfg['max_plans']} plans already this run ({'; '.join(why)})"})
         else:
-            r = hub.action({"action": "patch_plan", "host": host, "command": script, "reason": plan_reason(h, state, why, h.get("guest"))})
-            counters["plans"] += 0 if r.get("existing") else 1
-            counters["plan_ids"].append((r.get("id"), host, script))
-            hub.action({**base, **({} if done else {"status": "plan_requested"}), "plan_id": r.get("id"),
-                        "detail": auto + f"asked Robin (plan #{r.get('id')}{', already open' if r.get('existing') else ''}): " + "; ".join(why)})
+            r = hub.action({**base, **({} if done else {"status": "plan_requested"}),
+                            "detail": auto + "in this run's approval batch: " + "; ".join(why)})
+            counters["batch"].append({"host": host, "guest": h.get("guest"), "row": r.get("id"), "keep": done,
+                                      "line": f"{host}  {h.get('name') or ''} ({state.get('virt') or 'bare metal'}): "
+                                              f"{'; '.join(why)}" + (" + reboot" if reboot or ksec else "")})
+
+
+def restart_container(hub, rec, mode, jump, h, g, held, counters, row):
+    host, gkey = h["host"], f"guest:{g['node_ip']}:{g['vmid']}"
+    base = {**rec, "guest": gkey, "held": held, "final": True, **({"id": row["id"]} if row else {})}
+    keep = row and mode == "apply"
+    if mode == "dry_run":
+        hub.action({**base, "status": "planned", "detail": f"would restart container {g['vmid']} on {g['node']} (restart pending), "
+                                                           "then re-check health"})
+        return
+    if counters["failures"] >= MAX_FAILURES:
+        hub.action({**base, **({} if keep else {"status": "skipped"}),
+                    "detail": f"restart not done: {counters['failures']} failures earlier in this run"})
+        return
+    checks = host_checks(hub, host)
+    before = run_checks(checks)
+    try:
+        node_cmd(jump, g, f"reboot {g['vmid']} --timeout 120", timeout=300)
+    except RuntimeError as error:
+        counters["failures"] += 1
+        hub.action({**base, "status": "failed", "detail": f"container restart failed: {error}"})
+        return
+    after, bad = settle(checks, before)
+    if bad:
+        counters["failures"] += 1
+        hub.action({**base, "status": "failed", "health": {"before": summary(before), "after": summary(after), "failed": bad},
+                    "detail": f"restarted container {g['vmid']} on {g['node']}; health checks still down: {', '.join(bad)}"})
+        return
+    hub.action({**base, **({} if keep else {"status": "applied"}), "health": {"before": summary(before), "after": summary(after)},
+                "detail": f"restarted container {g['vmid']} on {g['node']} (restart pending); {len(checks)} health checks fine"})
+    log(f"{host}: container restarted")
 
 
 def apply_security(hub, rec, jump, h, g, sec, held, counters, final):
@@ -373,29 +400,61 @@ def cleanup(jump, g, keep):
                 log(f"could not delete old snapshot {name}: {error}")
 
 
-def wait_for_plans(hub, jump, plan_ids, minutes=16):
-    """Robin can approve during the approval window; an approved plan runs here (as root, sudo shimmed).
-    Unanswered plans expire and stay in the Inbox for 24 h as late plans (the hub runs them)."""
-    pending = {pid: (host, script) for pid, host, script in plan_ids if pid}
-    deadline = time.time() + minutes * 60
-    while pending and time.time() < deadline:
-        time.sleep(30)
-        for pid in list(pending):
-            st = hub.action({"action": "patch_poll", "plan_id": pid}).get("status")
-            if st == "pending":
+def request_batch(hub, run_id, batch):
+    """One approval for every host of this run that needs Robin. Two addresses of the same guest count once."""
+    seen, lines, rows = set(), [], []
+    for item in batch:
+        if item["guest"] and item["guest"] in seen:
+            continue
+        seen.add(item["guest"])
+        lines.append(item["line"][:300])
+        rows.append(item)
+    reason = (f"Patch agent run {run_id}: {len(rows)} host(s) need you. On approval each runs apt-get dist-upgrade (all pending "
+              "updates) in the next maintenance window, then reboots if listed. Each host is re-checked first and skipped if "
+              "nothing is left. No snapshot: rollback is the last Proxmox backup. A newer batch replaces this one.")
+    r = hub.action({"action": "patch_batch", "command": "\n".join(lines), "reason": reason})
+    for item in rows:
+        if item["row"]:
+            hub.action({"action": "patch_run", "run_id": run_id, "mode": "apply", "host": item["host"], "id": item["row"],
+                        "final": True, "plan_id": r.get("id"), "status": "applied" if item["keep"] else "plan_requested",
+                        "detail": f"waiting for approval in patch batch #{r.get('id')}"})
+    log(f"patch batch #{r.get('id')}: {len(rows)} hosts" + (f" ({r.get('error')})" if r.get("error") else ""))
+    return r
+
+
+def run_batches(hub, cfg, run_id, jump):
+    """Approved patch batches: re-check each host, then run its plan script as root (sudo shimmed)."""
+    protected = {h["host"] for h in cfg["hosts"] if h.get("protected")}
+    for b in cfg.get("approved_batches") or []:
+        results = []
+        for line in b["command"].splitlines():
+            host = line.split(" ", 1)[0]
+            if not host:
                 continue
-            host, script = pending.pop(pid)
-            if st == "approved":
-                out = remote(jump, host, 'sudo() { [ "$1" = -n ] && shift; "$@"; }\n' + script, timeout=3600) or "ssh failed"
-                log(f"plan #{pid} on {host}: {'PLAN_OK' if 'PLAN_OK' in out else 'FAILED'}")
-                hub.action({"action": "patch_run", "run_id": RUN["id"], "mode": "apply", "host": host, "status":
-                            "plan_ok" if re.search(r"(^|\n)PLAN_OK(\n|$)", out) else "plan_failed", "plan_id": pid, "final": True,
-                            "detail": f"approved plan #{pid} ran:\n" + out[-2000:]})
-            else:
-                log(f"plan #{pid} on {host}: {st}")
-
-
-RUN = {}
+            rec = {"action": "patch_run", "run_id": run_id, "mode": "apply", "host": host, "plan_id": b["id"], "final": True}
+            if host in protected:
+                hub.action({**rec, "status": "skipped", "detail": f"batch #{b['id']}: host is protected now; not run"})
+                results.append(f"{host}: protected")
+                continue
+            state = patch_state(jump, host)
+            if not state["ok"] or state.get("error"):
+                hub.action({**rec, "status": "skipped", "detail": f"batch #{b['id']}: could not read the host: "
+                                                                  f"{state.get('error')}"})
+                results.append(f"{host}: unreadable")
+                continue
+            reboot = state["reboot_required"] or state["kernel_pending"] or any(KERNEL_PKG.match(p["name"]) for p in state["security"])
+            if not state["security"] and not state["other"] and not reboot:
+                hub.action({**rec, "status": "nothing", "detail": f"batch #{b['id']}: nothing left to do"})
+                results.append(f"{host}: nothing left")
+                continue
+            out = remote(jump, host, 'sudo() { [ "$1" = -n ] && shift; "$@"; }\n' + plan_script(state, reboot), timeout=3600) \
+                or "ssh failed"
+            ok = bool(re.search(r"(^|\n)PLAN_OK(\n|$)", out))
+            hub.action({**rec, "status": "plan_ok" if ok else "plan_failed",
+                        "detail": f"approved batch #{b['id']} ran:\n" + out[-2000:]})
+            results.append(f"{host}: {'ok' if ok else 'FAILED'}")
+            log(f"batch #{b['id']} on {host}: {'PLAN_OK' if ok else 'FAILED'}")
+        hub.action({"action": "patch_batch_done", "id": b["id"], "output": "\n".join(results)})
 
 
 def report(hub, run_id=""):
@@ -445,12 +504,20 @@ def main():
         log("outside the maintenance window: not applying" + ("" if cfg["maintenance_enabled"] else " (the window is disabled)"))
         return 0
     NODE_IPS.update(cfg.get("nodes") or {})
-    run_id = RUN["id"] = f"{'apply' if mode == 'apply' else 'dry'}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    last = cfg.get("last_full_apply")
+    full = mode == "dry_run" or bool(args.host) or not last or (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days >= 6
+    prefix = "dry" if mode == "dry_run" else "apply" if full else "batch"
+    run_id = f"{prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     hosts = [h for h in cfg["hosts"] if not args.host or h["host"] in args.host]
     # containers first (cheapest to roll back), then VMs, then the rest
     hosts.sort(key=lambda h: ({"lxc": 0, "kvm": 1, "qemu": 1}.get(h.get("virt") or "", 2), tuple(int(x) for x in h["host"].split("."))))
     log(f"{run_id}: {len(hosts)} hosts, mode {mode}")
-    counters = {"failures": 0, "plans": 0, "plan_ids": []}
+    counters = {"failures": 0, "batch": []}
+    if mode == "apply":
+        run_batches(hub, cfg, run_id, args.jump)
+        if not full:
+            log("full run done this week: approved batches only")
+            return 0
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as pool:   # fresh read-only state of every unprotected host
         fresh = dict(zip([h["host"] for h in hosts], pool.map(
@@ -463,8 +530,8 @@ def main():
             hub.action({"action": "patch_run", "run_id": run_id, "mode": mode, "host": h["host"], "status": "failed",
                         "final": True, "detail": f"agent error: {type(error).__name__}: {error}"[:2000]})
             counters["failures"] += 1
-    if mode == "apply" and counters["plan_ids"]:
-        wait_for_plans(hub, args.jump, counters["plan_ids"])
+    if mode == "apply" and counters["batch"]:
+        request_batch(hub, run_id, counters["batch"])
     report(hub, run_id)
     return 0
 

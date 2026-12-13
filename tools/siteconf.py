@@ -93,6 +93,7 @@ def sql_settings():
     vals = {k: get(k, None) for k in SQL_KEYS}
     bare = lambda k: get(k).rsplit("@", 1)[-1] if get(k, None) else None
     vals["db.host"], vals["worker"], vals["jumphost"] = bare("db.ssh"), bare("worker.ssh"), bare("jumphost.ssh")
+    vals["hub.host"] = bare("hub.ssh")
     vals["internal_traefik"] = next((t.get("address") for t in get("traefik.instances", []) or []
                                      if isinstance(t, dict) and t.get("role") == "internal"), None)
     q = lambda x: "'" + str(x).replace("'", "''") + "'"
