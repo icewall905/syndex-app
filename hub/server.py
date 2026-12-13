@@ -2759,7 +2759,8 @@ MCP_TOOLS = [
      _o(target=S | {"description": "CMDB key"}, field={"type": "string", "enum": ["code", "deploy", "compose_dir", "notes"]}, text=S)
      | {"required": ["target", "field", "text"]}, True),
     ("cmdb_note", "Update a CI's CMDB notes after you changed or learned something: name, description (what it is, what it runs, "
-     "where its config lives) and troubleshooting. Fields you leave out keep their value. Keys: server:/service:/guest: from cmdb_search. "
+     "where its config lives) and troubleshooting. Fields you leave out keep their value; a field you send replaces the stored "
+     "text, so to add a line send the current text (cmdb_ci) plus yours, within 1500 characters. Keys: server:/service:/guest: from cmdb_search. "
      "lifecycle=parked marks a CI switched off on purpose (agents leave it alone, its health incidents are snoozed); active undoes it.",
      _o(key=S, name=S, description=S | {"description": "max 1500 chars"}, troubleshooting=S | {"description": "max 1500 chars"},
         lifecycle=S | {"enum": ["active", "parked"]}, reason=S | {"description": "why it is parked"})
@@ -3140,6 +3141,10 @@ def mcp_call(name, a, me):
         return howto_note_write(a["target"], a["field"], a["text"], me)
     if name == "cmdb_note":
         d = {k: str(a[k]) for k in ("name", "description", "troubleshooting") if a.get(k) is not None}
+        long = [f"{k} ({len(v)})" for k, v in d.items() if len(v) > (120 if k == "name" else 1500)]
+        if long:   # sql/cmdb_operations.sql cmdb_edit cuts silently at 1500 (name 120): refuse instead of losing the tail
+            raise ValueError("too long: " + ", ".join(long) + "; the CMDB keeps at most 1500 characters per note "
+                             "(name 120). Shorten it and move detail to the CI's wiki page.")
         life = a.get("lifecycle")
         if not d and not life:
             raise ValueError("send name, description, troubleshooting and/or lifecycle")
