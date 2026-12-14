@@ -18,6 +18,9 @@ class FakeHub:
             return {"ok": True, "id": 900 + len(self.calls)}
         return {"ok": True, "id": len(self.calls)}
 
+    def view(self, name, slug=""):
+        return {"maintenance": True}
+
 
 def state(**kw):
     base = {"ok": True, "error": None, "os": "debian 13", "virt": "lxc", "security": [], "other": [], "reboot_required": False,
@@ -103,4 +106,58 @@ GUEST["config"] = {"rootfs": "local:505/vm-505-disk-0.raw"}
 GUEST["storages"] = {"local": "dir"}
 case("security, dir storage -> plan", {"security_n": 1}, state(security=sec), "dry_run", "planned", True)
 assert "shutdown -r" in pa.plan_script(state(), True) and "shutdown" not in pa.plan_script(state(), False)
+
+# Proxmox nodes: one node batch per run with the worker's node last; 'off' only records them
+pa.NODE_IPS.update({"pve-a": "192.0.2.10", "pve-b": "192.0.2.11", "pve-w": "192.0.2.12"})
+pa.worker_ip = lambda: "192.0.2.12"
+NODE = {"security_n": 1, "other_n": 0, "reboot": True, "guest": None, "protected": "Proxmox node"}
+hub, counters = FakeHub(), {"failures": 0, "batch": [], "nodes": []}
+for ip in ("192.0.2.12", "192.0.2.10"):
+    pa.handle(hub, CFG, "apply-selftest-2", "apply", {**NODE, "host": ip}, None, "jump", counters)
+assert len(counters["nodes"]) == 2 and {c["status"] for c in hub.calls} == {"plan_requested"}, hub.calls
+pa.node_request_batch(hub, "apply-selftest-2", counters["nodes"])
+sent = [c for c in hub.calls if c["action"] == "patch_batch"][-1]["command"].splitlines()
+assert [l.split()[:2] for l in sent] == [["192.0.2.10", "node-reboot"], ["192.0.2.12", "node-reboot"]], sent
+hub, counters = FakeHub(), {"failures": 0, "batch": [], "nodes": []}
+pa.handle(hub, {**CFG, "node_reboots": "off"}, "apply-selftest-3", "apply", {**NODE, "host": "192.0.2.10"}, None, "jump", counters)
+assert not counters["nodes"] and hub.calls[-1]["status"] == "skipped"
+
+
+# rolling: node a updates, reboots and comes back; node b loses a guest -> stop before the worker's node
+class Clock:
+    now = 0.0
+
+    def monotonic(self):
+        self.now += 30
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+pa.time = Clock()
+states = {ip: state(reboot_required=True) for ip in ("192.0.2.10", "192.0.2.11", "192.0.2.12")}
+pa.patch_state = lambda jump, host: states[host]
+seen = {}
+
+
+def guests(jump, host, name):
+    seen[host] = seen.get(host, 0) + 1
+    return {("lxc", 1), ("lxc", 2)} if host == "192.0.2.10" or seen[host] == 1 else {("lxc", 1)}
+
+
+pa.running_guests = guests
+ran = []
+pa.remote = lambda jump, host, cmd, timeout=0: ran.append((host, cmd)) or ("1.0 0.5" if cmd == "cat /proc/uptime" else "PLAN_OK")
+pa.settle = lambda checks, before, tries=5, wait=45: ({"web": {"status": "up"}}, [])
+hub = FakeHub()
+pa.run_batches(hub, {**CFG, "hosts": [], "approved_batches": [{"id": 78, "command":
+               "192.0.2.12 node-reboot pve-w: x\n192.0.2.10 node-reboot pve-a: x\n192.0.2.11 node-reboot pve-b: x"}]}, "batch-selftest-2", "jump")
+by_host = {c["host"]: (c["status"], c["detail"]) for c in hub.calls if c["action"] == "patch_run"}
+assert by_host["192.0.2.10"][0] == "plan_ok" and "2 guests back" in by_host["192.0.2.10"][1], by_host
+assert by_host["192.0.2.11"][0] == "failed" and "lxc 2" in by_host["192.0.2.11"][1], by_host
+assert "192.0.2.12" not in by_host and "192.0.2.12" not in {h for h, _ in ran}, (by_host, ran)
+done = [c for c in hub.calls if c["action"] == "patch_batch_done"]
+assert done and done[0]["id"] == 78 and "192.0.2.11: guests missing, stopped" in done[0]["output"], done
+print("ok   rolling node batch")
 sys.exit(1 if fails else 0)

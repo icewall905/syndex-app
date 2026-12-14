@@ -113,6 +113,9 @@ INSERT INTO lab_settings VALUES ('patch_other_after_days', '30') ON CONFLICT DO 
 INSERT INTO lab_settings VALUES ('patch_restart_ask', '') ON CONFLICT DO NOTHING;
 -- at most this many approval requests per run
 INSERT INTO lab_settings VALUES ('patch_max_plans', '5') ON CONFLICT DO NOTHING;
+-- Proxmox nodes with updates or a pending reboot: 'ask' = one approval per weekly run for a rolling update and reboot
+-- (one node at a time, each back and healthy before the next), 'off' = only record them
+INSERT INTO lab_settings VALUES ('patch_node_reboots', 'ask') ON CONFLICT DO NOTHING;
 
 
 -- Hosts the patch agent never changes: Proxmox nodes, the site's core hosts in lab_patch_protected_host (Postgres,
@@ -175,7 +178,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION lab_patch_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; r jsonb; n int := 0; old lab_host_patch; i int; g jsonb; pkgs text[]; rid bigint;
-        sec int; oth int; rb boolean; kp boolean;
+        sec int; oth int; rb boolean; kp boolean; nodes boolean;
 BEGIN
   PERFORM set_config('lab.actor', lab_left(coalesce(nullif(a->>'actor', ''), 'patch'), 60), true);
 
@@ -300,16 +303,23 @@ BEGIN
     -- One approval per patch run for every host the agent may not patch alone. It does not expire: Robin approves it when
     -- awake and the agent runs it in the next maintenance window, re-checking each host first. A new batch replaces an
     -- unanswered older one. command = one line per host: '<host>  <what>'.
+    -- A node batch (every line '<node> node-reboot ...') updates and reboots Proxmox nodes one at a time; it may only
+    -- name Proxmox nodes and replaces only an older node batch, so host and node batches wait side by side.
     IF length(coalesce(a->>'command', '')) NOT BETWEEN 10 AND 4000 THEN RETURN jsonb_build_object('error', 'bad batch'); END IF;
+    nodes := split_part(split_part(a->>'command', E'\n', 1), ' ', 2) = 'node-reboot';
     IF EXISTS (SELECT 1 FROM regexp_split_to_table(a->>'command', E'\n') l
                WHERE l <> '' AND (NOT lab_site_addr_ok(split_part(l, ' ', 1))
-                                  OR split_part(l, ' ', 1) IN (SELECT host FROM lab_patch_protected()))) THEN
-      RETURN jsonb_build_object('error', 'batch names a protected or unknown host');
+                                  OR (split_part(l, ' ', 2) = 'node-reboot') <> nodes
+                                  OR (NOT nodes AND split_part(l, ' ', 1) IN (SELECT host FROM lab_patch_protected()))
+                                  OR (nodes AND split_part(l, ' ', 1) NOT IN (SELECT host FROM lab_patch_protected() WHERE why = 'Proxmox node')))) THEN
+      RETURN jsonb_build_object('error', CASE WHEN nodes THEN 'node batch names a host that is not a Proxmox node'
+                                              ELSE 'batch names a protected or unknown host' END);
     END IF;
     INSERT INTO kuma_command (agent, service, host, command, class, reason, status)
     VALUES ('patch', 'patching', NULL, a->>'command', 'patch_batch', lab_left(a->>'reason', 1500), 'pending') RETURNING id INTO i;
     UPDATE kuma_command SET status = 'denied', decided_at = now(), note = 'replaced by patch batch #' || i
-     WHERE agent = 'patch' AND class = 'patch_batch' AND status = 'pending' AND id <> i;
+     WHERE agent = 'patch' AND class = 'patch_batch' AND status = 'pending' AND id <> i
+       AND (split_part(split_part(command, E'\n', 1), ' ', 2) = 'node-reboot') = nodes;
     RETURN jsonb_build_object('ok', true, 'id', i);
 
   ELSIF op = 'patch_batch_done' THEN
@@ -365,6 +375,7 @@ BEGIN
       'maintenance_enabled', lab_setting('maintenance.enabled') = 'true',
       'other_after_days', coalesce((SELECT value::int FROM lab_settings WHERE key = 'patch_other_after_days'), 30),
       'max_plans', coalesce((SELECT value::int FROM lab_settings WHERE key = 'patch_max_plans'), 5),
+      'node_reboots', coalesce((SELECT value FROM lab_settings WHERE key = 'patch_node_reboots'), 'ask'),
       -- approved patch batches not run yet, and when the last full apply run started (the timer is daily; a full run weekly)
       'approved_batches', coalesce((SELECT jsonb_agg(jsonb_build_object('id', id, 'command', command) ORDER BY id) FROM kuma_command
          WHERE agent = 'patch' AND class = 'patch_batch' AND status = 'approved' AND late_status IS NULL), '[]'),

@@ -10,6 +10,12 @@ Per host the daily sweep has data for (lab_host_patch, sql/patching.sql):
   container (LXC) whose only open item is a restart                          -> restart it (pct reboot), re-run its health
                                                                               checks; a check that was up and stays down
                                                                               fails the host
+  Proxmox node with updates or a pending reboot (patch_node_reboots = ask)  -> one node batch per run (approval, no deadline):
+                                                                              rolling, one node at a time: dist-upgrade,
+                                                                              reboot if needed, wait until the node, every
+                                                                              guest that was running and the node's checks are
+                                                                              back, then the next node; a failure stops it. The
+                                                                              worker's own node goes last.
   kernel security update, reboot needed, non-security updates waiting
   longer than patch_other_after_days, security updates without a snapshot   -> one approval per run for all such hosts (a
                                                                               'patch_batch' in Approvals, no deadline): never
@@ -214,7 +220,16 @@ def handle(hub, cfg, run_id, mode, h, state, jump, counters):
     host = h["host"]
     rec = {"action": "patch_run", "run_id": run_id, "mode": mode, "host": host, "guest": h.get("guest")}
     if h.get("protected"):
-        if h["security_n"] or h["reboot"] or h["other_n"]:
+        if (h["security_n"] or h["reboot"] or h["other_n"]) and host in NODE_IPS.values() \
+                and cfg.get("node_reboots", "ask") == "ask":
+            name = next(n for n, ip in NODE_IPS.items() if ip == host)
+            counters["nodes"].append({"host": host, "row": None, "line": f"{host} node-reboot {name}: {h['security_n']} security, "
+                                      f"{h['other_n']} other, reboot {'needed' if h['reboot'] else 'if the update asks'}"})
+            hub.action({**rec, "status": "plan_requested" if mode == "apply" else "planned", "final": True,
+                        "detail": f"Proxmox node: rolling update and reboot {'requested in the node batch' if mode == 'apply' else 'would be requested'}; "
+                        f"{h['security_n']} security, {h['other_n']} other, reboot {'needed' if h['reboot'] else 'not needed'}",
+                        "held": {"security": h["security_n"], "other": h["other_n"], "reboot": h["reboot"]}})
+        elif h["security_n"] or h["reboot"] or h["other_n"]:
             hub.action({**rec, "status": "skipped", "final": True, "detail": f"protected host ({h['protected']}): not patched by the agent; "
                         f"{h['security_n']} security, {h['other_n']} other, reboot {'needed' if h['reboot'] else 'not needed'}",
                         "held": {"security": h["security_n"], "other": h["other_n"], "reboot": h["reboot"]}})
@@ -422,10 +437,131 @@ def request_batch(hub, run_id, batch):
     return r
 
 
+def worker_ip():
+    """The address of the host this agent runs on (worker.ssh = user@host): its node reboots last."""
+    return (get("worker.ssh") or "").rsplit("@", 1)[-1]
+
+
+def node_request_batch(hub, run_id, nodes):
+    """One approval for a rolling update and reboot of the Proxmox nodes that need it. The worker's node goes last."""
+    me = worker_ip()
+    nodes = sorted(nodes, key=lambda n: n["host"] == me)
+    reason = (f"Patch agent run {run_id}: {len(nodes)} Proxmox node(s). On approval, in the next maintenance window, one node "
+              "at a time: apt-get dist-upgrade, reboot if needed, then wait until the node, every guest that was running and "
+              "the node's health checks are back before the next node. A node that does not come back stops the run. "
+              f"The worker's own node ({me}) goes last and is checked on the next run. A newer node batch replaces this one.")
+    r = hub.action({"action": "patch_batch", "command": "\n".join(n["line"][:300] for n in nodes), "reason": reason})
+    log(f"node batch #{r.get('id')}: {len(nodes)} nodes" + (f" ({r.get('error')})" if r.get("error") else ""))
+    return r
+
+
+def running_guests(jump, host, name):
+    """{(type, vmid)} running on a node, or None when it cannot be read."""
+    try:
+        return {(kind, g["vmid"]) for kind in ("lxc", "qemu") for g in _pvesh(jump, host, f"/nodes/{name}/{kind}", 60)
+                if g.get("status") == "running"}
+    except (RuntimeError, ValueError):
+        return None
+
+
+def wait_for(probe, timeout, every=20):
+    """Poll probe() until it returns a truthy value or timeout seconds pass; returns the last value."""
+    end, value = time.monotonic() + timeout, None
+    while time.monotonic() < end:
+        value = probe()
+        if value:
+            return value
+        time.sleep(every)
+    return value
+
+
+def run_node_batch(hub, b, run_id, jump):
+    """Rolling node update: one node at a time, each back and healthy before the next. Returns True when finished."""
+    me = worker_ip()
+    lines = [l for l in b["command"].splitlines() if l.strip()]
+    lines.sort(key=lambda l: l.split(" ", 1)[0] == me)
+    results, finished = [], True
+    for line in lines:
+        host = line.split(" ", 1)[0]
+        rec = {"action": "patch_run", "run_id": run_id, "mode": "apply", "host": host, "plan_id": b["id"], "final": True}
+        name = next((n for n, ip in NODE_IPS.items() if ip == host), None)
+        if not name:
+            hub.action({**rec, "status": "skipped", "detail": f"node batch #{b['id']}: not a known Proxmox node"})
+            results.append(f"{host}: unknown node")
+            continue
+        if not hub.view("patch_candidates").get("maintenance"):
+            results.append(f"{host}: maintenance window closed, waits for the next one")
+            finished = False
+            break
+        state = patch_state(jump, host)
+        if not state["ok"] or state.get("error"):
+            hub.action({**rec, "status": "skipped", "detail": f"node batch #{b['id']}: could not read the node: {state.get('error')}"})
+            results.append(f"{host}: unreadable, stopped")
+            break
+        reboot = state["reboot_required"] or state["kernel_pending"] or any(KERNEL_PKG.match(p["name"]) for p in state["security"])
+        if not state["security"] and not state["other"] and not reboot:
+            hub.action({**rec, "status": "nothing", "detail": f"node batch #{b['id']}: nothing left to do"})
+            results.append(f"{host}: nothing left")
+            continue
+        guests = running_guests(jump, host, name)
+        checks = host_checks(hub, host)
+        before = run_checks(checks)
+        if guests is None:
+            hub.action({**rec, "status": "skipped", "detail": f"node batch #{b['id']}: could not list the node's guests"})
+            results.append(f"{host}: guests unreadable, stopped")
+            break
+        if host == me and reboot:   # this process ends with the reboot: record first, the next run checks the result
+            hub.action({**rec, "status": "running", "final": False, "detail": f"node batch #{b['id']}: updating and rebooting "
+                        f"the worker's own node ({len(guests)} guests running); the next run checks the result"})
+            hub.action({"action": "patch_batch_done", "id": b["id"], "output": "\n".join(results + [f"{host}: rebooting (worker node)"])})
+        started = time.monotonic()
+        out = remote(jump, host, 'sudo() { [ "$1" = -n ] && shift; "$@"; }\n' + plan_script(state, reboot), timeout=3600) or "ssh failed"
+        if not re.search(r"(^|\n)PLAN_OK(\n|$)", out):
+            hub.action({**rec, "status": "plan_failed", "detail": f"node batch #{b['id']}: update failed, rolling stopped:\n" + out[-1800:]})
+            results.append(f"{host}: update FAILED, stopped")
+            break
+        detail = f"node batch #{b['id']}: updated"
+        if reboot:
+            time.sleep(90)   # shutdown -r +1
+            def booted():
+                up = remote(jump, host, "cat /proc/uptime", timeout=30)
+                try:
+                    return up and float(up.split()[0]) < time.monotonic() - started
+                except (ValueError, IndexError):
+                    return False
+            if not wait_for(booted, 1200):
+                hub.action({**rec, "status": "failed", "detail": f"{detail}; the node did not come back within 20 minutes, rolling stopped"})
+                results.append(f"{host}: did not come back, stopped")
+                break
+            back = wait_for(lambda: (lambda now: now is not None and guests <= now)(running_guests(jump, host, name)), 900)
+            missing = sorted(guests - (running_guests(jump, host, name) or set()))
+            if not back and missing:
+                hub.action({**rec, "status": "failed", "detail": f"{detail}, rebooted; guests not running after 15 minutes: "
+                            + ", ".join(f"{t} {v}" for t, v in missing) + "; rolling stopped"})
+                results.append(f"{host}: guests missing, stopped")
+                break
+            detail += f", rebooted, {len(guests)} guests back"
+        after, bad = settle(checks, before)
+        if bad:
+            hub.action({**rec, "status": "failed", "detail": f"{detail}; checks still down: {', '.join(bad)}; rolling stopped"})
+            results.append(f"{host}: checks down, stopped")
+            break
+        hub.action({**rec, "status": "plan_ok", "detail": detail + f"; {len(after)} checks fine"})
+        results.append(f"{host}: ok")
+        log(f"node batch #{b['id']} on {host}: ok")
+    if finished:
+        hub.action({"action": "patch_batch_done", "id": b["id"], "output": "\n".join(results)})
+    log(f"node batch #{b['id']}: " + "; ".join(results))
+    return finished
+
+
 def run_batches(hub, cfg, run_id, jump):
     """Approved patch batches: re-check each host, then run its plan script as root (sudo shimmed)."""
     protected = {h["host"] for h in cfg["hosts"] if h.get("protected")}
     for b in cfg.get("approved_batches") or []:
+        if b["command"].split("\n", 1)[0].split(" ")[1:2] == ["node-reboot"]:
+            run_node_batch(hub, b, run_id, jump)
+            continue
         results = []
         for line in b["command"].splitlines():
             host = line.split(" ", 1)[0]
@@ -512,7 +648,7 @@ def main():
     # containers first (cheapest to roll back), then VMs, then the rest
     hosts.sort(key=lambda h: ({"lxc": 0, "kvm": 1, "qemu": 1}.get(h.get("virt") or "", 2), tuple(int(x) for x in h["host"].split("."))))
     log(f"{run_id}: {len(hosts)} hosts, mode {mode}")
-    counters = {"failures": 0, "batch": []}
+    counters = {"failures": 0, "batch": [], "nodes": []}
     if mode == "apply":
         run_batches(hub, cfg, run_id, args.jump)
         if not full:
@@ -532,6 +668,8 @@ def main():
             counters["failures"] += 1
     if mode == "apply" and counters["batch"]:
         request_batch(hub, run_id, counters["batch"])
+    if mode == "apply" and counters["nodes"]:
+        node_request_batch(hub, run_id, counters["nodes"])
     report(hub, run_id)
     return 0
 

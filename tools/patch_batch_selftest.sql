@@ -33,6 +33,22 @@ BEGIN
   IF NOT (r->>'ok')::boolean OR jsonb_array_length(lab_patch_view('patch_candidates', '')->'approved_batches') <> 0 THEN
     RAISE EXCEPTION 'a batch that ran is still offered to the agent';
   END IF;
+  -- node batches: Proxmox nodes only, and they do not replace a pending host batch
+  INSERT INTO lab_cmdb_guest(host, node, vmid, kind, name, status) VALUES ('192.0.2.10', 'pve-a', 100, 'lxc', 'ct', 'running');
+  first_id := (lab_patch_action('{"action":"patch_batch","command":"192.0.2.53  vm1: reboot required","reason":"x"}')->>'id')::int;
+  r := lab_patch_action('{"action":"patch_batch","command":"192.0.2.53 node-reboot vm1: x","reason":"x"}');
+  IF r->>'error' IS NULL THEN RAISE EXCEPTION 'a node batch naming a guest was accepted: %', r; END IF;
+  r := lab_patch_action('{"action":"patch_batch","command":"192.0.2.10 node-reboot pve-a: x\n192.0.2.53  vm1: reboot","reason":"x"}');
+  IF r->>'error' IS NULL THEN RAISE EXCEPTION 'a mixed node and host batch was accepted: %', r; END IF;
+  r := lab_patch_action('{"action":"patch_batch","command":"192.0.2.10  pve-a: reboot","reason":"x"}');
+  IF r->>'error' IS NULL THEN RAISE EXCEPTION 'a host batch naming a node was accepted: %', r; END IF;
+  second_id := (lab_patch_action('{"action":"patch_batch","command":"192.0.2.10 node-reboot pve-a: 1 security","reason":"x"}')->>'id')::int;
+  IF second_id IS NULL OR (SELECT status FROM kuma_command WHERE id = first_id) <> 'pending'
+  THEN RAISE EXCEPTION 'the node batch replaced the host batch (or was refused)'; END IF;
+  r := lab_patch_action('{"action":"patch_batch","command":"192.0.2.10 node-reboot pve-a: 2 security","reason":"x"}');
+  IF r->>'id' IS NULL OR (SELECT status FROM kuma_command WHERE id = second_id) <> 'denied'
+  THEN RAISE EXCEPTION 'a newer node batch did not replace the older one'; END IF;
+  IF lab_patch_view('patch_candidates', '')->>'node_reboots' <> 'ask' THEN RAISE EXCEPTION 'node_reboots not offered'; END IF;
   -- certificate rows: a finished run prunes its own Traefik's unseen hostnames only
   INSERT INTO lab_tls_cert (hostname, traefik, observed_at) VALUES
     ('gone.example.net', '192.0.2.60', now() - interval '1 hour'), ('other.example.net', '192.0.2.61', now() - interval '1 hour');
