@@ -442,6 +442,17 @@ def check_cve_templates():
     assert not repair_target_allowed({}, HOST, 'cve_module_block:sctp', {})
     assert not repair_target_allowed({}, HOST, 'cve_module_block:sctp')
     assert repair_target_allowed({HOST: ['cve_module_block:sctp']}, HOST, 'cve_module_block:sctp')
+    # enrollment: "<kind>:*" covers every template of that workload kind on the host, and nothing else
+    wildcard = {HOST: ['container_start:*', 'unit_restart:*', 'container_restart:web']}
+    assert repair_target_allowed(wildcard, HOST, 'container_start:anything')
+    assert repair_target_allowed(wildcard, HOST, 'unit_restart:other.service')
+    assert repair_target_allowed(wildcard, HOST, 'container_restart:web')
+    assert not repair_target_allowed(wildcard, HOST, 'container_restart:other')
+    assert not repair_target_allowed(wildcard, HOST, 'unit_start:x.service')
+    assert not repair_target_allowed(wildcard, HOST, 'unit_start_inactive:x.service')
+    assert not repair_target_allowed(wildcard, HOST, 'cve_module_block:sctp')
+    assert not repair_target_allowed(wildcard, '198.51.100.23', 'container_start:anything')
+    assert not repair_target_allowed({HOST: 'container_start:*'}, HOST, 'container_start:web')   # a string is not a list
     preview = build_repair_preview({'host': HOST, 'template': 'cve_module_block:sctp', 'covers': ['CVE-2024-1086']},
                                    tuple(map(str, NETWORKS)), {PROTECTED})
     assert preview['covers'] == ['CVE-2024-1086'] and preview['undo'].endswith('echo PLAN_UNDONE')
@@ -791,6 +802,7 @@ if __name__ == '__main__':
         print("SET fixture.recurring_start = $plan$" + json.dumps(checked[0]) + "$plan$;")
         print("SET fixture.recurring_compose = $plan$" + json.dumps(compose_preview()) + "$plan$;")
         print((ROOT / "tools/recurring_repair_selftest.sql").read_text(), end='')
+        print((ROOT / "tools/native_autonomy_selftest.sql").read_text(), end='')
     else:
         print(f'{len(CASES)} JavaScript parity cases passed; {len(checked)} standard plans passed sh -n. '
               f'{len(CVE_TEMPLATES)} CVE mitigation templates passed validation, golden scripts, guard-clean probes, '

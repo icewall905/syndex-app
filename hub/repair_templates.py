@@ -13,6 +13,8 @@ UNIT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service')
 WAZUH_AGENT_RECOVERY = 'unit_recover:wazuh-agent.service'
 WAZUH_AGENT_CLEAR_LOCK = 'unit_clear_stale_wazuh_lock:wazuh-agent.service'
 CVE_KINDS = ('cve_module_block', 'cve_sysctl', 'cve_pkg_remove', 'cve_unit_mask', 'cve_sshd_option', 'cve_setuid_strip')
+# Workload kinds that may be enrolled for a whole host with "<kind>:*" (ssh.native_repair_targets)
+KIND_ENROLLMENT = frozenset({'container_start', 'container_restart', 'unit_start', 'unit_restart'})
 CVE_ID = re.compile(r'CVE-\d{4}-\d{4,7}', re.I)
 MODULE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
 PKG_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]{0,63}')
@@ -522,11 +524,16 @@ def template_undo(template, *, host, networks, protected_hosts):
 
 def repair_target_allowed(targets, host, template, cve_hosts=None):
     """Exact host -> [template] enrollment (ssh.native_repair_targets), plus kind enrollment for CVE
-    mitigations: ssh.cve_mitigation_hosts = { "<ip>" = ["cve_module_block", ...] } allows any
-    "cve_module_block:*" template on that host."""
+    mitigations: ssh.cve_mitigation_hosts = { "<ip>": ["cve_module_block", ...] } allows any
+    "cve_module_block:*" template on that host. A workload entry "<kind>:*" (container_start,
+    container_restart, unit_start, unit_restart) enrolls every template of that kind on the host."""
     allowed = targets.get(host) if isinstance(targets, dict) else None
     if isinstance(allowed, list) and template in allowed:
         return True
+    if isinstance(allowed, list) and isinstance(template, str):
+        kind = template.partition(':')[0]
+        if kind in KIND_ENROLLMENT and f'{kind}:*' in allowed:
+            return True
     if isinstance(template, str) and isinstance(cve_hosts, dict):
         kind = template.split(':', 1)[0]
         if kind in CVE_KINDS:

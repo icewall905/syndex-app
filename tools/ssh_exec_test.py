@@ -544,7 +544,7 @@ for code, calls in ((503, 2), (403, 1)):
 
 # Native Dispatcher produces a bounded report and cannot claim stale recovery.
 from datetime import datetime, timedelta, timezone
-from native_agents import investigate_dispatch
+from native_agents import DISPATCH_MAX_TURNS, investigate_dispatch
 
 for observed_at, expected_status in (
     (datetime.now(timezone.utc) - timedelta(seconds=30), "not_needed"),
@@ -563,7 +563,7 @@ for observed_at, expected_status in (
             model, lambda *args: {}, lambda *args: None)
         assert result["fix_status"] == expected_status
         initial = model.call_args_list[0].args[0]
-        assert "Call one tool at a time." in initial[0]["content"] and initial[-1]["content"] == "9 calls remain."
+        assert "Call one tool at a time." in initial[0]["content"] and initial[-1]["content"] == f"{DISPATCH_MAX_TURNS - 1} calls remain."
         replay_context = json.loads(initial[1]["content"])
         assert replay_context["context"]["other_checks_of_this_ci"] == [
             {"id": "sibling", "status": "down", "detail": "Connection refused"}
@@ -807,6 +807,230 @@ for host in ("192.0.2.5", "198.51.100.5"):
             ssh.assert_not_called()
         assert action.call_args.args[0]["report"]["repair_draft"] == diagnostic_draft
 print("Dispatcher uses the shared SSH guard for in-scope shell diagnostics and retains a blocked diagnostic draft.")
+
+# A handback says what the operator should do: no bare "human", no gate refusal, and never nothing.
+from native_agents import (DISPATCH_HANDOFF_PROMPT, actionable_handoff, assistant_readonly, dispatch_enrollment_hint,
+                           dispatch_handoff, dispatch_monitoring, dispatch_next_check, dispatch_report)
+
+for placeholder in ("human", "Human.", "N/A", "none", "Manual review", "Review the available evidence before taking action.",
+                    "Select a standard repair template and a permitted target", "Standard repair target is not enrolled",
+                    "too short"):
+    assert not actionable_handoff(placeholder), placeholder
+assert actionable_handoff("Roll back the sample-web deploy on 192.0.2.5, then watch the listener for five minutes.")
+down_check = {**route_check, "ci": "service:192.0.2.5:fixture", "check_id": "service:192.0.2.5:fixture#http",
+              "current": {**route_check["current"], "status": "down"}}
+handback = {"summary": "The service is down.", "fix_status": "needs_human",
+            "needs_action": ["human", "Review the available evidence before taking action.", "Roll back the sample-web deploy."],
+            "recommendations": ["none", "Check the proxy logs after the rollback."]}
+dispatch_handoff(handback, down_check)
+assert handback["needs_action"] == ["Roll back the sample-web deploy."]
+handback = {"summary": "The service is down.", "needs_action": ["human"], "recommendations": ["none"]}
+dispatch_handoff(handback, down_check)
+assert handback["needs_action"] == [dispatch_next_check(down_check)]
+handback = {"summary": "The service is down.", "needs_action": ["human"], "recommendations": [], "repair_draft": draft}
+dispatch_handoff(handback, {})
+assert handback["needs_action"] == ["Review the proposed change, preconditions, verification and rollback in the repair draft."]
+
+hint = dispatch_enrollment_hint({"host": "192.0.2.5", "template": "container_restart:sample-web"})
+assert (hint.startswith("192.0.2.5 is not enrolled for this repair, so it needs you.")
+        and '"container_restart:sample-web"' in hint and '"container_restart:*"' in hint
+        and hint.endswith("restart the container sample-web by hand.")), hint
+assert dispatch_enrollment_hint({"host": "192.0.2.5", "template": "cve_sysctl:kernel.io_uring_disabled=2"}) is None
+print("Dispatcher handbacks carry one thing to do, name the enrollment to add, and never show a bare placeholder.")
+
+# A report that hands the incident back without one usable line gets a single second opinion on the second-try
+# model role. The second report is used only when it says what to do.
+unusable = {"choices": [{"message": {"content": json.dumps({
+    "summary": "The service is down.", "fix_status": "needs_human", "needs_action": ["human"], "recommendations": ["none"]})}}]}
+usable = {"choices": [{"message": {"content": json.dumps({
+    "summary": "The service is down.", "fix_status": "needs_human",
+    "needs_action": ["Start sample.service on 192.0.2.5 and confirm the listener answers."], "recommendations": []})}}]}
+context = {"source": "health", "evidence": down_check}
+with patch.object(server, "local_agent_completion", return_value=unusable) as first, \
+        patch.object(server, "local_agent_completion", return_value=usable) as second:
+    report = investigate_dispatch(context, first, None, lambda *_: None, reformat=second)
+    first.assert_called_once()
+    second.assert_called_once()
+    assert report["needs_action"] == ["Start sample.service on 192.0.2.5 and confirm the listener answers."]
+    retry = second.call_args.args[0]
+    assert retry[0]["content"] == DISPATCH_HANDOFF_PROMPT and second.call_args.args[1] is None
+    assert "human" in json.loads(retry[-1]["content"])["previous_answer"]
+with patch.object(server, "local_agent_completion", return_value=unusable) as first, \
+        patch.object(server, "local_agent_completion", return_value=unusable) as second:
+    report = investigate_dispatch(context, first, None, lambda *_: None, reformat=second)
+    assert report["needs_action"] == ["human"] and first.call_count == second.call_count == 1
+with patch.object(server, "local_agent_completion", return_value={"choices": [{"message": {"content": json.dumps({
+        **response, "repair_draft": draft, "needs_action": ["human"], "recommendations": []})}}]}) as model:
+    report = investigate_dispatch(context, model, None, lambda *_: None)
+    assert model.call_count == 1 and report["repair_draft"] == draft   # the draft is the handback
+with patch.object(server, "local_agent_completion", return_value=unusable) as first, \
+        patch.object(server, "local_agent_completion", side_effect=OSError("gateway down")) as second:
+    report = investigate_dispatch(context, first, None, lambda *_: None, reformat=second)
+    assert report["summary"] == "The service is down." and report["fix_status"] == "needs_human"
+print("Dispatcher asks the second-try model once for a usable handback and keeps its own report otherwise.")
+
+# Monitoring proposals and the expected-recovery flag only travel with a handback, never with a repair proposal.
+proposal = {"check_id": down_check["check_id"], "action": "path", "value": "/healthz", "host": "",
+            "reason": "The service answers its health probe on /healthz since the upgrade."}
+kept = dispatch_monitoring([
+    proposal,
+    {**proposal, "action": "park", "value": "", "reason": "The workload was switched off on purpose."},
+    {**proposal, "check_id": "server:192.0.2.5#inventory", "action": "except", "value": "demo.service",
+     "host": "192.0.2.5", "reason": "The unit demonstrates a failure."},
+    {**proposal, "reason": " "},                                                       # no evidence
+    {**proposal, "action": "drop_keyword", "value": "ready"},                           # takes no value
+    {**proposal, "check_id": "server:192.0.2.5#inventory", "action": "except", "value": ""},   # no name
+    {**proposal, "host": "192.0.2.9"},                                                 # a host on a path change
+    {**proposal, "action": "reboot"},                                                  # unknown action
+    {**proposal, "value": "x" * 500}, "nonsense", None,
+])
+assert [fix["action"] for fix in kept] == ["path", "park", "except"], kept
+assert all(set(fix) == {"check_id", "action", "value", "host", "reason"} for fix in kept)
+assert dispatch_monitoring("none") == [] and len(dispatch_monitoring([proposal] * 5)) == 3
+
+handback_context = {"source": "health", "title": "Fixture investigation", "evidence": down_check}
+
+
+def handback_action(body):
+    dispatch_actions.append(body["action"])
+    return {"native_dispatch_claim": {"kind": "dispatch", "exec_id": scout_id},
+            "native_dispatch_context": {"ok": True, "evidence": handback_context},
+            "native_dispatch_check": {"ok": True}, "native_dispatch_step": {"ok": True},
+            "native_dispatch_finish": body.get("report") or {"ok": True}}[body["action"]]
+
+
+watching = {"summary": "The proxy reloaded; the check should answer again.", "fix_status": "needs_human",
+            "expect_recovery": True, "needs_action": ["Read the proxy error log if the check is still down in 20 minutes."],
+            "monitoring_fixes": [proposal]}
+with patch.object(server, "local_agent_completion", return_value={"choices": [{"message": {"content": json.dumps(watching)}}]}) as model:
+    report = run_dispatcher_investigation(handback_action, model, lambda *_: {}, lambda *_: {"ok": True})
+    assert report["expect_recovery"] is True and report["monitoring_fixes"] == kept[:1]
+    assert "native_dispatch_finish" in dispatch_actions
+with patch.object(server, "local_agent_completion", return_value={"choices": [{"message": {"content": json.dumps({
+        **watching, "fix_status": "needs_fix", "proposed_fix": {"host": "192.0.2.5", "template": "unit_start:sample.service", "restart_id": ""},
+        "needs_action": ["Start sample.service on 192.0.2.5."]})}}]}) as model, \
+        patch.object(server, "repair_shadow_request", return_value={"ok": True, "id": 31}) as propose:
+    assert run_dispatcher_investigation(handback_action, model, lambda *_: {}, propose) == {"ok": True, "id": 31}
+    sent = propose.call_args.args[1]
+    assert "expect_recovery" not in sent and "monitoring_fixes" not in sent and "proposed_fix" not in sent
+assert dispatch_report(json.dumps({**watching, "fix_status": "not_needed"}))["expect_recovery"] is False
+print("Dispatcher carries monitoring proposals and the expected-recovery flag with a handback only.")
+
+# The gate's refusal is replaced by what to do about the enrollment.
+with patch.object(server, "local_agent_completion", return_value={"choices": [{"message": {"content": json.dumps({
+    **response, "proposed_fix": {"host": "192.0.2.5", "template": "container_restart:sample-web", "restart_id": ""},
+    "needs_action": ["Restart the sample-web container on 192.0.2.5."]})}}]}) as model:
+    report = run_dispatcher_investigation(
+        handback_action, model, lambda *_: {},
+        lambda *_: {"ok": False, "error": "Standard repair target is not enrolled for this template"})
+    assert report["fix_status"] == "needs_human" and report["needs_action"][0] == hint
+    assert report["needs_action"][1] == "Restart the sample-web container on 192.0.2.5."
+    assert any("Repair proposal could not be queued. Standard repair target is not enrolled" in check for check in report["checks"])
+print("Dispatcher tells the operator which enrollment a refused repair needs.")
+
+# Tools are offered while the run has time for them; a named tool may show a longer result.
+loop_catalog = {"peek": ("lab", None, "A read.")}
+loop_replies = iter([{"choices": [{"message": {"tool_calls": [{"id": "c1", "function": {"name": "peek", "arguments": "{}"}}]}}]},
+                     {"choices": [{"message": {"content": "Done."}}]}])
+loop_seen = []
+loop_clock = iter([True, False])
+
+
+def loop_model(messages, offered):
+    loop_seen.append((offered is not None, messages))
+    return next(loop_replies)
+
+
+answer, _steps = assistant_readonly([{"role": "user", "content": "Look"}], loop_model,
+                                    lambda target, args: {"result": "x" * 9000}, lambda *_a, **_k: None,
+                                    prompt="P", catalog=loop_catalog, max_calls=2, max_turns=3, serial_tools=True,
+                                    tool_output_limits={"peek": 7000}, has_time=lambda: next(loop_clock))
+assert answer == "Done." and [seen[0] for seen in loop_seen] == [True, False]
+assert loop_seen[0][1][-1]["content"] == "2 calls remain."
+assert loop_seen[1][1][-1]["content"].startswith("Time is short: answer from the available evidence.")
+shown = [message for message in loop_seen[1][1] if message["role"] == "tool"][0]["content"]
+assert len(shown) == 7000 + len("\n[truncated]") and shown.endswith("\n[truncated]")
+loop_seen.clear()
+loop_replies = iter([{"choices": [{"message": {"content": "Done."}}]}])
+assert assistant_readonly([{"role": "user", "content": "Look"}], loop_model, lambda target, args: {}, lambda *_a, **_k: None,
+                          prompt="P", catalog=loop_catalog, serial_tools=True, has_time=lambda: False) == ("Done.", [])
+assert loop_seen[0][0] is False and loop_seen[0][1][-1]["content"].startswith("Time is short:")
+print("Dispatcher offers tools while the run has time for them and asks for the report when it does not.")
+
+# The container listing puts the containers that need a look first and stays compact.
+ps_output = "\n".join([
+    "api Up 2 hours", "db Up 3 days (healthy)", "worker Restarting (1) 20 seconds ago", "web Up 5 minutes (unhealthy)",
+    "old Exited (137) 2 days ago", "cache Up 1 hour (healthy)", "batch Created", "mail Up 6 hours",
+    *[f"service{i} Up 2 days" for i in range(40)]])
+listing = server.container_listing(ps_output)
+lines = listing["result"].splitlines()
+assert lines[0] == "44 running, 1 unhealthy, 1 restarting, 2 stopped. Unhealthy, restarting and stopped containers are listed first.", lines[0]
+assert lines[1:5] == ["batch Created", "old Exited (137) 2 days ago", "web Up 5 minutes (unhealthy)",
+                      "worker Restarting (1) 20 seconds ago"], lines[1:5]
+assert len(listing["result"]) < len(ps_output) + 200 and "api Up 2 hours" in lines
+with patch.object(server, "ssh_check", return_value=ps_output) as ssh, \
+        patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}):
+    assert server.native_host_diagnostics("dispatcher", scout_id, {"host": "192.0.2.5", "check": "running_containers"}) == listing
+    assert ssh.call_args.args[1] == "docker ps -a --format '{{.Names}} {{.Status}}'"
+with patch.object(server, "ssh_check", return_value="BLOCKED: refused"), \
+        patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}):
+    assert server.native_host_diagnostics("dispatcher", scout_id, {"host": "192.0.2.5", "check": "running_containers"}) == {
+        "error": "BLOCKED: refused"}
+print("Dispatcher reads a compact container listing with the containers that need a look first.")
+
+# The settle worker: it closes what a previous hub process left open, then gives CVE mitigations that ended without
+# an answer their read-only checks. A check that could not run says nothing; only the marker means "in place".
+from ipaddress import ip_network
+from repair_templates import template_plan
+
+settle_templates = ["cve_module_block:cifs", "cve_sysctl:kernel.io_uring_disabled=2", "cve_unit_mask:foo.service",
+                    "cve_pkg_remove:cifs-utils", "cve_sshd_option:LoginGraceTime=0", "cve_setuid_strip:/usr/bin/pkexec"]
+settle_outputs = iter(["modprobe: FATAL ...\nCVE_MITIGATED", "Exit code 1, no output.",
+                       "[exit code 124 - TIMED OUT after 170 s]", "BLOCKED: refused by the guard",
+                       "ssh: connect to host 192.0.2.5 port 22 [exit code 255 - ssh could not connect/authenticate]",
+                       None])                                                   # a plan that cannot be built makes no SSH call
+settle_expected = ["mitigated", "absent", "unknown", "unknown", "unknown", "unknown"]
+settle_rows = [{"ok": True, "id": 40 + n, "host": "192.0.2.5", "template": template} for n, template in enumerate(settle_templates)]
+settle_rows[5]["host"] = "198.51.100.5"                                         # outside site.networks: no plan
+settle_calls, settle_results = [], []
+
+
+def settle_action(body):
+    if body["action"] == "native_repair_verify_claim":
+        return settle_rows.pop(0) if settle_rows else {"ok": True}
+    if body["action"] == "native_repair_verify":
+        settle_results.append((body["id"], body["result"]))
+    return {"ok": True}
+
+
+def settle_ssh(host, command, agent, exec_id):
+    settle_calls.append((host, command, agent, exec_id))
+    return next(settle_outputs)
+
+
+with patch.object(server, "lab_act", side_effect=settle_action) as settle_store, \
+        patch.object(server, "ssh_gate_target", return_value=True), \
+        patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), \
+        patch.object(server, "ssh_check", side_effect=settle_ssh) as settle_ssh_check:
+    server.native_repair_settle_tick()
+    assert settle_results == [(40, "mitigated"), (41, "absent"), (42, "unknown")], settle_results
+    assert [call.args[0]["action"] for call in settle_store.call_args_list] == [
+        "native_repair_settle"] + ["native_repair_verify_claim", "native_repair_verify"] * 3   # three checks per tick
+    server.native_repair_settle_tick()
+    server.native_repair_settle_tick()
+    assert [r[0] for r in settle_results] == [40, 41, 42, 43, 44, 45] and [r[1] for r in settle_results] == settle_expected, settle_results
+    assert settle_calls[0][2:] == ("repair-native", "repair-settle-40")
+    for (host, command, _agent, _exec), template in zip(settle_calls, settle_templates[:5], strict=True):
+        plan = template_plan(template, host="192.0.2.5", networks=(ip_network("192.0.2.0/24"),), protected_hosts=[], covers=[])
+        assert command == plan["verify"] and host == "192.0.2.5", template
+    assert len(settle_calls) == 5                                   # the row without a plan made no SSH call
+with patch.object(server, "lab_act", side_effect=settle_action) as settle_store, \
+        patch.object(server, "ssh_gate_target", return_value=False), patch.object(server, "SITE", {"site": {"networks": []}}), \
+        patch.object(server, "ssh_check") as settle_ssh_check:
+    server.native_repair_settle_tick()
+    assert [call.args[0]["action"] for call in settle_store.call_args_list] == ["native_repair_settle"]
+    settle_ssh_check.assert_not_called()                            # without the gate nothing is checked, rows are kept
+print("Settle worker closes orphaned repairs and checks ended CVE mitigations read-only, saying nothing when a check could not run.")
 
 # The gateway negotiates structured output and drops it for providers that reject it.
 from unittest.mock import Mock

@@ -1104,3 +1104,61 @@ BEGIN
   IF r->>'ok' IS DISTINCT FROM 'false' THEN RAISE EXCEPTION 'Dismissal of missing plan reported success: %',r; END IF;
 END $$;
 ROLLBACK;
+
+-- A CVE mitigation whose run ended without an answer. The finding goes back to the operator; when the hub's
+-- read-only check (native_repair_verify) then reports the change in place, the same finding closes as mitigated.
+BEGIN;
+DO $$
+DECLARE
+  lab_tok text := (SELECT value FROM lab_settings WHERE key = 'webhook_token');
+  tok text := wazuh_setting('webhook_token');
+  base jsonb := '{"agent":{"id":"084","name":"fixture-unanswered","ip":"192.0.2.33"},"rule":{"id":"23505","level":13,"groups":[]},"data":{"vulnerability":{"severity":"High","package":{"name":"linux-image-generic","version":"6.1.1","type":"deb"}}}}';
+  cid int; gid bigint; r jsonb;
+BEGIN
+  INSERT INTO lab_settings (key,value) VALUES
+    ('wazuh.runtime','native'),
+    ('site.site.networks','["192.0.2.0/24"]'),
+    ('site.ssh.native_repair_targets','{}'),
+    ('site.ssh.cve_mitigation_hosts','{"192.0.2.33": ["cve_module_block"]}')
+  ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+  INSERT INTO kuma_command (host,agent,service,command,class,status,decided_at,claimed_at,note)
+  VALUES ('192.0.2.33','repair-native','cve_module_block:sctp','fixture','repair_native','running',
+          now()-interval '6 minutes',now()-interval '6 minutes','Native repair')
+  RETURNING id INTO cid;
+  INSERT INTO kuma_repair_native (command_id,template,restart_id,fingerprint,claim_hash,approved_by)
+  VALUES (cid,'cve_module_block:sctp','fixture',repeat('0',64),repeat('ab',32),'test');
+  PERFORM wazuh_native_ingest(jsonb_set(base, '{data,vulnerability,cve}', '"CVE-2026-8801"'), tok);
+  SELECT id INTO STRICT gid FROM wazuh_alert_group WHERE fingerprint = 'fixture-unanswered|23505||CVE-2026-8801';
+  UPDATE wazuh_alert_group SET status = 'remediating', exec_id = 'fixture-run',
+    analysis = jsonb_build_object('native_repair_request',cid::text,'guarded_plan_ready','true','plan_decided',false,
+      'cve_change','mitigate','mitigation',jsonb_build_object('template','cve_module_block:sctp','covers',jsonb_build_array(gid)),
+      'patch_available',false,'summary','Keep this evidence')
+  WHERE id=gid;
+
+  -- the hub restarted during the repair: the settle sweep closes the orphan and the Wazuh claim loop hands the finding back
+  PERFORM lab_action(lab_tok,'{"action":"native_repair_settle"}');
+  PERFORM wazuh_native_claim(false);
+  IF (SELECT status FROM kuma_command WHERE id=cid) IS DISTINCT FROM 'indeterminate'
+     OR NOT EXISTS (SELECT FROM wazuh_alert_group WHERE id=gid AND status = 'needs_action' AND mitigation_applied_at IS NULL
+        AND analysis->>'plan_decided' = 'true' AND summary LIKE 'Repair ended as indeterminate%')
+     OR NOT EXISTS (SELECT FROM wazuh_group_activity WHERE group_id=gid AND actor='agent'
+                    AND text LIKE 'Repair ended as indeterminate%') THEN
+    RAISE EXCEPTION 'A repair that ended without an answer did not go back to the operator';
+  END IF;
+
+  -- the hub's read-only check finds the module blocked: the repair counts as verified and the finding as mitigated
+  UPDATE kuma_repair_native SET finished_at = now() - interval '3 minutes' WHERE command_id=cid;
+  r := lab_action(lab_tok,'{"action":"native_repair_verify_claim"}');
+  IF r->>'id' IS DISTINCT FROM cid::text THEN RAISE EXCEPTION 'The mitigation was not claimed for its read-only check: %',r; END IF;
+  r := lab_action(lab_tok,jsonb_build_object('action','native_repair_verify','id',cid,'result','mitigated'));
+  IF r->>'status' IS DISTINCT FROM 'verified' THEN RAISE EXCEPTION 'The mitigation found in place was not verified: %',r; END IF;
+  PERFORM wazuh_native_claim(false);
+  IF NOT EXISTS (SELECT FROM wazuh_alert_group WHERE id=gid AND mitigation_applied_at IS NOT NULL
+        AND analysis->>'plan_decided' = 'true' AND summary LIKE 'Mitigation verified on the affected host.%'
+        AND snoozed_until > now() + interval '6 days' AND mitigation->>'template' = 'cve_module_block:sctp')
+     OR NOT EXISTS (SELECT FROM wazuh_group_activity WHERE group_id=gid AND actor='agent'
+                    AND text = 'Mitigation verified on the affected host.') THEN
+    RAISE EXCEPTION 'A mitigation found in place by the read-only check did not close the finding as mitigated';
+  END IF;
+END $$;
+ROLLBACK;

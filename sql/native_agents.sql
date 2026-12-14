@@ -55,12 +55,14 @@ CREATE OR REPLACE FUNCTION lab_native_graph(s text) RETURNS jsonb LANGUAGE sql I
     "nodes":[{"name":"Collect evidence","type":"postgres","x":0,"y":0},
              {"name":"Investigate","type":"lmChatOpenAi","x":240,"y":0},
              {"name":"Await repair review","type":"postgres","x":480,"y":0},
+             {"name":"Run automatic repair","type":"ssh","x":480,"y":120},
              {"name":"Investigate retry","type":"lmChatOpenAi","x":720,"y":0},
              {"name":"Read Syndex data","type":"postgres","x":240,"y":-120},
              {"name":"Check host","type":"ssh","x":240,"y":120},
              {"name":"Verify checks","type":"postgres","x":240,"y":240}],
     "edges":[["Collect evidence","Verify checks","main"],
              ["Collect evidence","Investigate","main"],["Investigate","Await repair review","main"],
+             ["Investigate","Run automatic repair","main"],
              ["Investigate","Read Syndex data","main"],["Investigate","Check host","main"],
              ["Await repair review","Investigate retry","main"],["Investigate retry","Await repair review","main"]]
   }'::jsonb WHEN s = 'matrix' THEN '{

@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS lab_recurring_attempt (
 );
 CREATE INDEX IF NOT EXISTS lab_recurring_attempt_started ON lab_recurring_attempt(started_at);
 
+-- Read-only checks a CVE repair received after it ended without an answer (kuma_native_repair_settle,
+-- native_repair_verify_claim): at most three, the first two minutes after the run ended.
+ALTER TABLE kuma_repair_native ADD COLUMN IF NOT EXISTS settle_checks int NOT NULL DEFAULT 0;
+
 CREATE OR REPLACE FUNCTION lab_recurring_rule(check_key text, spec_hash text)
 RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT CASE WHEN saved.check_id IS NOT NULL THEN
@@ -55,6 +59,47 @@ LANGUAGE sql IMMUTABLE AS $$
     ELSE false END, false);
 $$;
 
+-- Which repairs may run on a host. ssh.native_repair_targets lists exact templates per host; an entry "<kind>:*"
+-- (container_start, container_restart, unit_start, unit_restart) enrolls every template of that kind on that host.
+-- CVE mitigations are enrolled by kind through ssh.cve_mitigation_hosts.
+CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
+             WHEN jsonb_typeof(lab_site('ssh.native_repair_targets') -> p_host) = 'array'
+             THEN lab_site('ssh.native_repair_targets') -> p_host ELSE '[]'::jsonb END) e(entry)
+           WHERE e.entry = p_template
+             OR (e.entry = split_part(p_template, ':', 1) || ':*'
+                 AND split_part(p_template, ':', 1) IN ('container_start', 'container_restart', 'unit_start', 'unit_restart')))
+     OR (p_template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
+         AND position('*' in p_template) = 0
+         AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
+             WHEN jsonb_typeof(coalesce(lab_site('ssh.cve_mitigation_hosts'), '{}'::jsonb) -> p_host) = 'array'
+             THEN lab_site('ssh.cve_mitigation_hosts') -> p_host ELSE '[]'::jsonb END) k(kind)
+           WHERE k.kind = split_part(p_template, ':', 1)));
+$$;
+
+-- Settings > Repair approvals on the native path. An enrolled standard start or restart on an unprotected host
+-- runs without asking when its switch is on: Automatic service restarts (container_restart, unit_restart), Start
+-- exited Docker containers (container_start) and Start failed systemd services (unit_start for a failed unit;
+-- starting an inactive unit always waits). Returns the policy name, or NULL when the repair waits for the operator.
+-- Limits are applied where the repair is submitted (kuma_repair_native_action), not here: the claim re-reads this
+-- to notice a switch or an enrollment the operator removed in between.
+CREATE OR REPLACE FUNCTION kuma_native_auto_policy(p_host text, p_template text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE kind text := split_part(p_template, ':', 1); setting text; switched_on boolean;
+BEGIN
+  IF p_host IS NULL OR p_template IS NULL
+     OR p_host = ANY (lab_site_list('ssh.protected_hosts'))
+     OR NOT lab_repair_enrolled(p_host, p_template)
+     OR lab_cmdb_is_parked('server:' || p_host)
+     OR (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode') IS DISTINCT FROM 'ask' THEN RETURN NULL; END IF;
+  setting := CASE WHEN kind IN ('container_restart', 'unit_restart') THEN 'auto_restart'
+                  WHEN kind = 'container_start' THEN 'auto_container_start'
+                  WHEN kind = 'unit_start' THEN 'auto_unit_start' END;
+  IF setting IS NULL THEN RETURN NULL; END IF;
+  SELECT value = 'true' INTO switched_on FROM kuma_agent_settings WHERE key = setting;
+  IF NOT switched_on THEN RETURN NULL; END IF;
+  RETURN kind;
+END $$;
+
 CREATE OR REPLACE FUNCTION kuma_repair_native_valid(c kuma_command, r kuma_repair_native) RETURNS boolean
 LANGUAGE sql STABLE AS $$
   SELECT coalesce(c.service = r.template
@@ -81,11 +126,7 @@ LANGUAGE sql STABLE AS $$
         AND c.command LIKE '%' || E'\necho PLAN_CVE_MITIGATED'
         -- protected hosts allowed here: CVE templates still need the enrollment check below
         AND lab_site_addr_ok(c.host)))
-    AND (jsonb_typeof(lab_site('ssh.native_repair_targets')->c.host) = 'array'
-         AND (lab_site('ssh.native_repair_targets')->c.host) ? r.template
-      OR r.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
-         AND jsonb_typeof(coalesce(lab_site('ssh.cve_mitigation_hosts'), '{}'::jsonb)->c.host) = 'array'
-         AND (coalesce(lab_site('ssh.cve_mitigation_hosts'), '{}'::jsonb)->c.host) ? split_part(r.template, ':', 1)),
+    AND lab_repair_enrolled(c.host, r.template),
     false);
 $$;
 
@@ -186,7 +227,7 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
     AND lab_dispatch_runtime() = 'native'
     AND lab_health_host(h.entity) = 'server:' || (rule->>'host')
     AND lab_site_addr_ok(rule->>'host') AND NOT (rule->>'host' = ANY(lab_site_list('ssh.protected_hosts')))
-    AND coalesce((lab_site('ssh.native_repair_targets')->(rule->>'host')) ? (rule->>'template'), false)
+    AND lab_repair_enrolled(rule->>'host', rule->>'template')
     AND rule->>'template' ~ '^(container_start|container_restart|unit_start|compose_recover):'
   ORDER BY (h.spec->'critical' = 'true'::jsonb) DESC NULLS LAST, i.id LIMIT 1;
 $$;
@@ -259,7 +300,7 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION kuma_repair_native_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE op text := a->>'action'; cid int; gate jsonb; c kuma_command; r kuma_repair_native;
+DECLARE op text := a->>'action'; cid int; gate jsonb; c kuma_command; r kuma_repair_native; auto text;
   is_expired boolean; outcome text; approval_mode text; attempt lab_recurring_attempt; candidate jsonb;
   rejection_note text; changed int;
 BEGIN
@@ -281,6 +322,28 @@ BEGIN
       RETURN jsonb_build_object('ok', false, 'duplicate', true, 'id', cid,
         'error', format('Repair %s for this host and template is already waiting', cid));
     END IF;
+    -- Automatic repair policy (Settings > Repair approvals). The hub sends a claim hash only for a repair the Dispatcher
+    -- or the Wazuh agent proposed, so Assistant and Matrix proposals always wait. One automatic attempt per agent run,
+    -- one per host and template every 6 hours and six automatic repairs per hour, like every other automatic path.
+    -- A limit that stops it changes nothing: the repair then waits for the operator like any other proposal.
+    auto := CASE WHEN a->>'auto_claim_hash' ~ '^[0-9a-f]{64}$' THEN kuma_native_auto_policy(c.host, r.template) END;
+    IF auto IS NOT NULL THEN
+      PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
+      PERFORM pg_advisory_xact_lock(hashtext('lab-native-repair'), hashtext(c.host));
+      IF NOT EXISTS (SELECT 1 FROM kuma_command x WHERE x.note LIKE 'auto:%' AND (
+                       (x.host = c.host AND x.service = r.template AND x.requested_at > now() - interval '6 hours')
+                       OR x.exec_id IS NOT DISTINCT FROM CASE WHEN a->>'exec' ~ '^[0-9]{1,18}$' THEN (a->>'exec')::bigint END))
+         AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6 THEN
+        INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)
+        VALUES (CASE WHEN a->>'exec' ~ '^[0-9]{1,18}$' THEN (a->>'exec')::bigint END, 'repair-native', r.template, c.host,
+                c.command, 'repair_native', a->>'reason', 'approved', now(), 'auto: ' || auto || ' (standard template)')
+        RETURNING id INTO cid;
+        INSERT INTO kuma_repair_native (command_id, template, restart_id, fingerprint, claim_hash, approved_by)
+        VALUES (cid, r.template, coalesce(a->>'restart_id', ''), r.fingerprint, a->>'auto_claim_hash', 'Automatic repair policy');
+        RETURN jsonb_build_object('ok', true, 'id', cid, 'native_repair', true, 'auto', auto, 'status', 'approved',
+          'host', c.host, 'template', r.template, 'restart_id', coalesce(a->>'restart_id', ''), 'preview_sha256', r.fingerprint);
+      END IF;
+    END IF;
     gate := kuma_gate(jsonb_build_object('agent', 'repair-native', 'class', 'repair_native', 'manual_only', true,
       'host', c.host, 'command', c.command, 'service', r.template, 'reason', a->>'reason', 'exec', a->>'exec'));
     IF gate->>'status' <> 'pending' THEN
@@ -289,6 +352,28 @@ BEGIN
     INSERT INTO kuma_repair_native (command_id, template, restart_id, fingerprint)
       VALUES ((gate->>'id')::int, r.template, coalesce(a->>'restart_id', ''), r.fingerprint);
     RETURN gate || jsonb_build_object('ok', true, 'native_repair', true);
+  END IF;
+
+  -- Read-only check of a CVE mitigation that ended without an answer (hub/server.py native_repair_settle_tick).
+  -- The check is booked when it is claimed, so a second hub process leaves the row alone until the next one is due.
+  -- "mitigated": the template's verify command reports the change in place, so the repair counts as verified and
+  -- wazuh_native_claim closes the covered findings as mitigated. "absent" and "unknown" (the host could not be
+  -- reached) leave it with the operator; the note says how many checks were made.
+  IF op = 'native_repair_verify_claim' THEN
+    SELECT x.id, x.host, x.template INTO cid, c.host, r.template FROM (
+      SELECT k.id, k.host, n.template
+      FROM kuma_command k JOIN kuma_repair_native n ON n.command_id = k.id
+      WHERE k.class = 'repair_native' AND k.status = 'indeterminate' AND n.claim_hash IS NULL
+        AND n.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
+        AND kuma_cve_name_ok(n.template) AND lab_repair_enrolled(k.host, n.template)
+        AND n.settle_checks < 3
+        AND n.finished_at + interval '2 minutes' + make_interval(mins => 10 * n.settle_checks) <= clock_timestamp()
+        AND lab_site_addr_ok(k.host)
+      ORDER BY k.id LIMIT 1
+      FOR UPDATE OF n SKIP LOCKED) x;
+    IF NOT FOUND THEN RETURN jsonb_build_object('ok', true); END IF;
+    UPDATE kuma_repair_native SET settle_checks = settle_checks + 1 WHERE command_id = cid;
+    RETURN jsonb_build_object('ok', true, 'id', cid, 'host', c.host, 'template', r.template);
   END IF;
 
   IF coalesce(a->>'id', '') !~ '^[1-9][0-9]{0,8}$' THEN
@@ -366,7 +451,10 @@ BEGIN
       AND (n.status = 'running' OR (n.status = 'approved' AND n.decided_at > now() - interval '90 seconds'))) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'A native repair is already in progress on this host');
     END IF;
-    UPDATE kuma_command SET status = 'approved', decided_at = now(), note = 'Manual native repair approval' WHERE id = cid;
+    UPDATE kuma_command SET status = 'approved', decided_at = now(), note = CASE
+        WHEN c.note LIKE 'auto: % (permission removed before execution)' THEN
+          'auto: ' || split_part(c.note, ' ', 2) || ' approved by operator'
+        ELSE 'Manual native repair approval' END WHERE id = cid;
     UPDATE kuma_repair_native SET claim_hash = a->>'claim_hash', approved_by = lab_left(a->>'by', 120) WHERE command_id = cid;
     RETURN jsonb_build_object('ok', true, 'id', cid, 'native_repair', true, 'status', 'approved',
       'host', c.host, 'template', r.template, 'restart_id', r.restart_id, 'preview_sha256', r.fingerprint);
@@ -418,6 +506,31 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'status', 'indeterminate');
   END IF;
 
+  -- The result of a claimed check (native_repair_verify_claim).
+  IF op = 'native_repair_verify' THEN
+    IF coalesce(a->>'id', '') !~ '^[1-9][0-9]{0,8}$' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Invalid repair ID');
+    END IF;
+    SELECT * INTO c FROM kuma_command WHERE id = (a->>'id')::int AND class = 'repair_native' FOR UPDATE;
+    SELECT * INTO r FROM kuma_repair_native WHERE command_id = c.id;
+    IF NOT FOUND OR c.status <> 'indeterminate' OR r.settle_checks < 1 OR r.claim_hash IS NOT NULL
+       OR r.template !~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
+       OR coalesce(a->>'result', '') NOT IN ('mitigated', 'absent', 'unknown') THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'The repair result was already settled');
+    END IF;
+    UPDATE kuma_command SET
+      status = CASE WHEN a->>'result' = 'mitigated' THEN 'verified' ELSE status END,
+      note = CASE
+        WHEN a->>'result' = 'mitigated' THEN
+          'Native repair verified by a read-only check after the run ended without an answer'
+        WHEN r.settle_checks >= 3 THEN
+          'Native repair indeterminate: ' || r.settle_checks || ' read-only checks did not find the change in place'
+        ELSE lab_left(c.note || ' (a read-only check did not find the change in place yet; checking again)', 1000) END
+    WHERE id = c.id;
+    RETURN jsonb_build_object('ok', true, 'id', c.id, 'status', CASE WHEN a->>'result' = 'mitigated' THEN 'verified' ELSE 'indeterminate' END,
+      'checks', r.settle_checks);
+  END IF;
+
   IF r.claim_hash IS NULL OR r.claim_hash IS DISTINCT FROM a->>'claim_hash' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'Invalid native repair claim');
   END IF;
@@ -427,6 +540,18 @@ BEGIN
        OR approval_mode IS DISTINCT FROM 'ask' OR c.host IS DISTINCT FROM a->>'host'
        OR r.fingerprint IS DISTINCT FROM a->>'preview_sha256' OR NOT kuma_repair_native_valid(c, r) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'Native repair claim is not current');
+    END IF;
+    -- An automatic policy withdrawn before the gate claimed SSH goes back to the operator (kuma_poll does the same for
+    -- approved plans): the switch is off, the enrollment or the protection changed, or the host was parked.
+    IF c.note LIKE 'auto: % (standard template)' THEN
+      auto := split_part(c.note, ' ', 2);
+      IF auto IS DISTINCT FROM kuma_native_auto_policy(c.host, r.template) THEN
+        -- the note keeps its "auto:" marker: this attempt still counts against the automatic repair limits
+        UPDATE kuma_command SET status = 'pending', decided_at = NULL,
+          note = 'auto: ' || auto || ' (permission removed before execution)' WHERE id = cid;
+        UPDATE kuma_repair_native SET claim_hash = NULL, approved_by = NULL WHERE command_id = cid;
+        RETURN jsonb_build_object('ok', false, 'error', 'Automatic repair permission removed before execution');
+      END IF;
     END IF;
     SELECT * INTO attempt FROM lab_recurring_attempt WHERE command_id = cid;
     IF FOUND THEN
@@ -449,10 +574,44 @@ BEGIN
       OR NOT (c.status = 'running' OR (c.status = 'approved' AND outcome = 'failed')) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'Native repair outcome is no longer writable');
     END IF;
-    UPDATE kuma_command SET status = outcome, note = CASE WHEN note LIKE 'auto:%' THEN 'auto: recurring repair ' ELSE 'Native repair ' END || outcome WHERE id = cid;
+    UPDATE kuma_command SET status = outcome, note = coalesce(nullif(a->>'note', ''), CASE
+        -- an automatic repair keeps its "auto:" marker: the rate limits and Handled automatically read it
+        WHEN note LIKE 'auto: % (standard template)' THEN
+          replace(note, ' (standard template)', ' ' || outcome || ' (standard template)')
+        ELSE CASE WHEN note LIKE 'auto:%' THEN note || ' ' ELSE 'Native repair ' END || outcome END)
+    WHERE id = cid;
     UPDATE kuma_repair_native SET claim_hash = NULL, finished_at = now() WHERE command_id = cid;
     UPDATE lab_recurring_attempt SET status = outcome, finished_at = now() WHERE command_id = cid;
     RETURN jsonb_build_object('ok', true, 'status', outcome);
   END IF;
   RETURN jsonb_build_object('ok', false, 'error', 'Unsupported native repair action');
+END $$;
+
+-- Repairs the hub no longer reports on. The hub thread that executes a repair ends with its gate process (235 s),
+-- so a run still "running" five minutes after the gate claimed SSH has no one left to record its result: the hub
+-- restarted or lost the database during it. Left alone the row blocks every later native repair on the host
+-- (native_repair_authorize, native_repair_submit) and the finding waits for a person. It is closed as indeterminate
+-- here; a CVE mitigation then gets its read-only checks (native_repair_verify_claim). An approval the hub never
+-- started is closed as failed. Called by the hub (lab_action native_repair_settle) on every tick.
+CREATE OR REPLACE FUNCTION kuma_native_repair_settle() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE c kuma_command; r kuma_repair_native; outcome text; settled int := 0;
+BEGIN
+  FOR c IN SELECT * FROM kuma_command
+    WHERE class = 'repair_native'
+      AND ((status = 'running' AND claimed_at <= clock_timestamp() - interval '5 minutes')
+        OR (status = 'approved' AND claimed_at IS NULL AND decided_at <= clock_timestamp() - interval '5 minutes'))
+    ORDER BY id LIMIT 10 LOOP
+    SELECT * INTO r FROM kuma_repair_native WHERE command_id = c.id;
+    IF NOT FOUND THEN CONTINUE; END IF;
+    outcome := CASE WHEN c.status = 'running' THEN 'indeterminate' ELSE 'failed' END;
+    -- an automatic repair keeps its "auto:" marker: the rate limits and Handled automatically read it
+    PERFORM kuma_repair_native_action(jsonb_build_object('action', 'native_repair_finish', 'id', c.id,
+      'status', outcome, 'claim_hash', r.claim_hash, 'note',
+      CASE WHEN c.note LIKE 'auto:%' THEN c.note || ' never completed (the hub restarted during it)'
+           WHEN outcome = 'indeterminate' THEN
+             'Native repair indeterminate: no result was recorded (the hub restarted or lost the database during the repair)'
+           ELSE 'Native repair failed: it never started (the hub restarted after the approval)' END));
+    settled := settled + 1;
+  END LOOP;
+  RETURN settled;
 END $$;

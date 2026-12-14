@@ -191,7 +191,10 @@ To cancel a pending request, send `native_repair_shadow_cancel` with its returne
 
 Standard native repair execution has a separate, disabled-by-default path. Apply `sql/kuma_agent.sql`,
 `sql/repair_native.sql` and `sql/lab_agent.sql` before enabling `SYNDEX_REPAIR_EXEC=1` on a test hub.
-Set `ssh.native_repair_targets` to an explicit host-to-template map. The jumphost also needs
+Set `ssh.native_repair_targets` to an explicit host-to-template map. An entry `container_start:*`, `container_restart:*`,
+`unit_start:*` or `unit_restart:*` enrolls every template of that kind on the host. The hub and the jumphost gate read
+the same table (`repair_target_allowed` in `hub/repair_templates.py`), so refresh the gate with `tools/deploy.sh gate`
+after adding such an entry. The jumphost also needs
 `ssh.native_repair_claim_url` at the hub's direct private `/internal/repair-claim` address, and
 `ssh.native_repair_known_hosts` with independently verified host keys. The hub accepts a claim only from
 the configured jumphost IP. Enroll workloads reachable through the agent account.
@@ -199,9 +202,8 @@ the configured jumphost IP. Enroll workloads reachable through the agent account
 An admin submits `native_repair_submit` through `/api/lab/action` with a `host`, a `template` and a
 `restart_id` for restart templates. A manual approval issues a one-time claim that expires after 90 seconds.
 The gate compares the rebuilt template and claims it before opening pinned SSH. Use `native_repair_status`
-or `native_repair_cancel` with the request ID. Cancellation is available before claim. If a claimed repair
-loses its result, inspect the workload. After five minutes, `native_repair_close` records the observation
-and clears the outstanding claim. A new attempt needs a new approval.
+or `native_repair_cancel` with the request ID. Cancellation is available before claim. A claimed repair that
+loses its result ends as `indeterminate`; see [repairs that ended without an answer](#repairs-that-ended-without-an-answer).
 
 Legacy saved repair plans require a fresh investigation. Both guards run the archived shared cases
 (`archive/n8n/guard_vectors.json`: `tools/ssh_guard_test.py`, `node archive/n8n/wazuh_guard_test.js`);
@@ -672,6 +674,9 @@ the n8n runtime have their own rules. See the [migration record](N8N_EXIT_PLAN.m
 Native approvals use the configured review window. An expired request that still qualifies can be revalidated
 in Approvals. In the web Inbox and Approvals, decisions clear the affected card immediately. Cached snapshots
 cannot immediately bring it back, and a failed request restores it. Undo is available for supported decisions.
+**Approve All** runs the listed native repairs in order, **Reject All** rejects them, and when repairs wait on
+more than one host the same two buttons appear per host. A CVE sweep queues one block per module, so this is how
+several proposals for one host are decided at once.
 
 ### Native Dispatcher investigations
 
@@ -693,10 +698,36 @@ read-only safety judge still apply. The trace records whether the read ran or wa
 can become a diagnostic draft for review. Review eligible refused reads in **Rejected commands** before
 allowing a read-only rule for a future investigation.
 
-Each investigation has four minutes, including time reserved for a partial report. An independent watchdog
-fences expired runs and preserves their Replay evidence. The first transient failure can requeue the investigation once.
+Each investigation has four minutes, including time reserved for the partial report, at most 14 model turns and
+16 reads. Tools are offered while at least 70 seconds remain for the last read and the report; then the model is
+asked to answer from what it has. Host diagnostics include a compact container listing (name and status, unhealthy,
+restarting and stopped containers first). An independent watchdog fences expired runs and preserves their Replay
+evidence. The first transient failure can requeue the investigation once.
 The new attempt refreshes exact checks and can reuse recent recorded reads. Repeated SSH authentication failures
 are cached for five minutes. Typed checks and Reporting Client snapshots can still provide evidence.
+
+When a report hands an incident back without one line that says what to do, the Dispatcher asks the model once
+more for the handback, on the **Second try** model role (`retry` in Settings → AI models; the default chain when
+none is assigned). The second report is used only when it names something to do. Lines such as "human" and the
+repair gate's own refusals never appear as **Needs you**. When the gate refuses a repair because the target is not
+enrolled, the handback names the `ssh.native_repair_targets` entry to add and what to do by hand until then.
+
+**Waiting for a recovery.** A report can set `expect_recovery` when the failure should clear on its own (a service
+that is still starting, a restart in progress). For an automatic health investigation of a non-critical, not yet
+escalated incident whose check is still down, the Inbox then shows "Dispatcher expects this to recover on its own"
+instead of a handback. The Dispatcher looks again after `dispatcher_recheck_minutes` (a `lab_settings` row, 20 by
+default; `0` turns the wait off). A check that recovered ends the run as not needed. One still down at the re-check,
+or after 90 minutes without a fresh sample, publishes the handback and marks the incident escalated, so an
+acknowledgement no longer covers it.
+Critical checks, escalated incidents, manual requests and reports with a repair draft are never held.
+
+**Monitoring proposals.** A report can propose a correction to the monitoring instead of, or next to, its handback:
+move a check to a new container or HTTP path, drop a keyword that the page no longer contains, park a workload that
+was switched off on purpose, or put an expected failure on the inventory check's `except` list. Each proposal
+carries its evidence and appears as a button on the Inbox item. The database derives the proposal again when it is
+applied (`dispatch_monitoring_apply`) and refuses it when the check changed or a newer investigation of the same
+incident finished. A container or path move edits the check like an edit in the app. Parking parks the CI. An
+exception adds `{host, name, reason}` to the inventory check.
 
 History and Replay distinguish partial reports from completed decisions. The timing panel shows queueing,
 evidence collection, approval, model queue and inference, tool time, and the previous attempt when present.
@@ -707,7 +738,20 @@ to the earlier repair-candidate trial. Native verification uses read-only eviden
 
 ### Automatic repair
 
-Native executable proposals use manual approval unless a matching [recurring fix](#recurring-fixes-for-health-incidents) is enabled. The standard plan and exact-command switches below apply to their compatible gate paths. Native read-only SSH can separately use the [safety judge](#safety-judge).
+**Native repairs.** A standard start or restart that the Dispatcher or the Wazuh agent proposes for an enrolled,
+unprotected host runs at once when its switch is on: **Automatic service restarts** covers `container_restart` and
+`unit_restart`, **Start exited Docker containers** covers `container_start` and **Start failed systemd services**
+covers `unit_start` (an inactive unit, stopped cleanly, always waits). Enrollment is exact (`ssh.native_repair_targets`)
+or by kind (`container_restart:*`). Parked hosts, protected hosts and proposals from the Assistant or Matrix always
+wait. The repair goes through the same gate: the gate claims it with a one-time capability and re-reads the switch,
+the enrollment and the park status right before it opens SSH; if any of them changed, the repair returns to the
+operator. One automatic attempt per host and template every 6 hours, one per agent run, six per hour overall (the
+limits `kuma_native_auto_policy` and `kuma_repair_native_action` share with every other automatic path). A limit that
+stops a repair changes nothing: it then waits like any other proposal. The switches are off by default. A failed
+automatic repair hands the next plan to the operator. Recurring fixes below are the other automatic native path.
+
+**Gate paths of the retired agents.** The standard plan and exact-command switches below apply to their compatible
+gate paths. Native read-only SSH can separately use the [safety judge](#safety-judge).
 
 The **Repair approvals** settings control whether `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
 `sql/kuma_agent.sql` rebuilds the text and compares; the names date from the retired Kuma agent, the gate serves
@@ -782,6 +826,24 @@ multiple matches for investigation. Use an application-level check that exercise
 Before loading the site rule, pin the target's independently verified SSH host key as described under the native
 repair executor. Install the updated gate and apply `sql/repair_native.sql` and `sql/lab_agent.sql` before updating
 the hub. As for other repairs, the hub and gate must use the same enrolled templates.
+
+### Repairs that ended without an answer
+
+A repair whose run gives no result ends as `indeterminate`: the SSH session dropped (an sshd change does that),
+the gate timed out, or the hub restarted or lost the database while the repair ran. The hub's `repair-settle` worker
+closes such rows and blocks nothing afterwards:
+
+- A run still marked `running` five minutes after the gate claimed SSH has no one left to report on it (no gate
+  process outlives its hub thread). It is closed as `indeterminate`; an approval the hub never started is closed as
+  `failed`. Until then the row would keep every later native repair of that host waiting.
+- A CVE mitigation that ended `indeterminate` gets up to three read-only checks, two minutes after the run ended and
+  then every ten minutes: the template's own `verify` command, the same one the repair runs after the change,
+  through the read-only guard. When the host reports the change in place (`CVE_MITIGATED`), the repair counts as
+  verified and the Wazuh finding closes as mitigated like any verified mitigation, with its weekly patch recheck.
+  When three checks do not find it, the repair stays with the operator and its note says so.
+
+Nothing in this path changes a host. A workload repair that ended `indeterminate` gets no read-only check: its
+outcome is the health check's to show. `native_repair_close` still records an operator's observation.
 
 ### Safety judge
 

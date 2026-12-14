@@ -825,16 +825,28 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
           o.ticket, o.title,
           lab_left(coalesce(nullif(o.rep->>'root_cause', ''), substring(c.reason FROM E'\nIssue: ([^\n]+)'), o.title), 600) AS wrong,
           lab_left(coalesce(substring(c.reason FROM E'\nChange: ([^\n]+)'), split_part(c.command, E'\n', 1)), 400) AS did,
-          CASE WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL THEN 'unknown' ELSE 'running' END
+          -- a native repair: by its own status, unless the Dispatcher run that proposed it is still going or has
+          -- since judged the recovery; then by that run's final report
+          CASE WHEN c.class = 'repair_native' THEN
+                 CASE WHEN c.status IN ('approved', 'running') OR (o.rep->>'fix_status' IS NOT NULL AND o.st IN ('queued', 'running'))
+                        THEN 'running'
+                      WHEN c.status = 'verified' THEN
+                        CASE WHEN coalesce(o.rep->>'fix_status', 'fixed') IN ('fixed', 'not_needed') THEN 'ok' ELSE 'warn' END
+                      WHEN c.status = 'stale' THEN 'warn'
+                      WHEN c.status = 'pending' THEN 'unknown'
+                      ELSE 'bad' END
+               WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL THEN 'unknown' ELSE 'running' END
                WHEN o.rep->>'fix_status' = 'fixed' OR o.rep->>'repair_verification' = 'passed'
                  OR o.st IN ('fixed', 'not_needed') THEN 'ok'
                WHEN o.rep->>'fix_status' = 'not_needed' THEN 'ok'
                WHEN o.rep->>'repair_verification' = 'not_run' OR o.st = 'partially_fixed' THEN 'warn'
                ELSE 'bad' END AS result_state,
-          lab_left(CASE WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL
+          lab_left(CASE WHEN c.class = 'repair_native' AND (o.rep IS NULL OR coalesce(o.rep->>'fix_status', '') = '') THEN c.note
+                        WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL
                                                      THEN 'No outcome recorded. Open the run to see what it printed.'
                                                      ELSE 'The run is still going.' END
-                        ELSE coalesce(nullif(replace(split_part(o.rep->>'summary', '. ', 1), 'the approved plan', 'the plan'), '') || '.', o.st) END
+                        ELSE coalesce(nullif(rtrim(replace(split_part(o.rep->>'summary', '. ', 1), 'the approved plan', 'the plan'),
+                                                   '.'), '') || '.', o.st) END
                    || CASE WHEN o.closed THEN ' ' || o.ticket || ' is closed.' ELSE '' END, 400) AS result
         FROM kuma_command c
         LEFT JOIN LATERAL (
@@ -843,6 +855,12 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
                  d.report AS rep, d.source_slug = 'health' AND EXISTS (SELECT 1 FROM lab_health_incident h
                    WHERE h.id::text = d.ref AND h.resolved_at IS NOT NULL) AS closed
             FROM lab_dispatch d WHERE d.exec_id = c.exec_id AND c.class = 'repair_plan'
+          UNION ALL
+          -- a native repair: the Dispatcher run that proposed it, or the recurring repair attempt that ran it
+          SELECT CASE d.source_slug WHEN 'health' THEN 'INC-H-' WHEN 'wazuh' THEN 'INC-W-' WHEN 'kuma' THEN 'INC-K-'
+                   WHEN 'overseer' THEN 'INC-O-' END || d.ref, 'INC-D-' || d.id, d.title, d.status, d.report, false
+            FROM lab_dispatch d WHERE c.class = 'repair_native' AND (d.exec_id = c.exec_id OR d.id IN (
+              SELECT a.dispatch_id FROM lab_recurring_attempt a WHERE a.command_id = c.id))
           UNION ALL
           SELECT 'INC-O-' || ov.id, NULL, ov.title, ov.status, ov.report, false
             FROM lab_overseer ov WHERE ov.exec_id = c.exec_id AND c.class = 'repair_plan'

@@ -17,7 +17,8 @@ PREPARE = {"Build prompt": "Gathering the alert details", "Build check prompt": 
            "Stage reply": "Preparing the reply", "Collect inventory evidence": "Collecting inventory from the network"}
 STORE = {"Store verdict": "Saving the verdict", "Store report": "Saving the report", "Record verdict": "Saving the review",
          "Publish wording": "Publishing the status wording", "Store check": "Saving the answer",
-         "Await repair review": "Waiting for the repair decision"}
+         "Await repair review": "Waiting for the repair decision",
+         "Run automatic repair": "Running the repair under the automatic repair policy"}
 WAKE = {"wazuh": "Wazuh raised a security alert", "kuma": "Uptime Kuma reported a monitor change",
         "dispatcher": "An investigation was dispatched", "overseer": "The Overseer picked up a case",
         "wiki": "The wiki review started", "assistant": "A question arrived", "matrix": "A chat message arrived",

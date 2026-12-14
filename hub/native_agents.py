@@ -646,8 +646,15 @@ could not be verified. Do not invent actions, approvals, or results."""
 
 def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_PROMPT,
                        catalog=ASSISTANT_READ_TOOLS, max_calls=4, max_turns=4, serial_tools=False, limits=None,
-                       model_step="Answer question", reads=None, tool_output_limit=12_000, prepare_turn=None):
+                       model_step="Answer question", reads=None, tool_output_limit=12_000, prepare_turn=None,
+                       tool_output_limits=None, has_time=None):
+    """One read-only tool loop. tool_output_limits raises what the model sees of named tools' results; has_time()
+    says whether another tool call still fits before the report has to be written."""
     limits = limits or {}
+
+    def limit_for(name):
+        return (tool_output_limits or {}).get(name, tool_output_limit)
+
     tools = []
     for name, (_, arg, description) in catalog.items():
         parameters = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -666,12 +673,14 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
         model_at = round(time.time() * 1000)
         # Also checks the durable run state before starting another operation.
         step({"n": model_step, "type": "lmChatOpenAi", "t": model_at, "s": "running"})
-        offered = tools if turn < max_turns - 1 and len(steps) < max_calls else None
+        out_of_time = has_time is not None and not has_time()
+        offered = tools if turn < max_turns - 1 and len(steps) < max_calls and not out_of_time else None
         turn_messages = conversation
         if serial_tools or not offered:
             remaining = min(max_calls - len(steps), max_turns - turn - 1)
             budget = (f"{remaining} calls remain."
-                      if offered else "Answer from the available evidence. List anything you could not verify.")
+                      if offered else "Time is short: answer from the available evidence. List anything you could not verify."
+                      if out_of_time else "Answer from the available evidence. List anything you could not verify.")
             turn_messages = [*conversation, {"role": "user", "content": budget}]
         try:
             completion = complete(prepare_turn(turn_messages) if prepare_turn else turn_messages, offered)
@@ -743,7 +752,7 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
                     arguments = parsed
                     data = view(target, value)
                     ok = not isinstance(data, dict) or "error" not in data
-                    output = trace_text(json.dumps(data, ensure_ascii=False), max(4000, tool_output_limit))
+                    output = trace_text(json.dumps(data, ensure_ascii=False), max(4000, limit_for(name)))
                 except (OSError, ValueError, TypeError):
                     output = "Could not read the requested Syndex data."
             else:
@@ -756,7 +765,7 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
                           "ms": round((time.monotonic() - started) * 1000), "ok": ok,
                           "input": arguments, "output": output})
             conversation.append({"role": "tool", "tool_call_id": call["id"],
-                                 "content": trace_text(output, tool_output_limit) if prepare_turn else output})
+                                 "content": trace_text(output, limit_for(name)) if prepare_turn else output})
         for call in calls[allowed:]:
             conversation.append({"role": "tool", "tool_call_id": call["id"], "content":
                 "Skipped because this request exceeded the call budget. Use the available results."})
@@ -836,6 +845,9 @@ decide the next action. Use needs_human when the fix falls outside the available
 Put the action the operator should take in needs_action, without asking them to select a template.
 If exactly one enrolled standard workload start or restart would
 help, propose its IPv4 host, template and observed restart_id (empty for start).
+Do not propose a start when the evidence shows the workload was stopped or removed on
+purpose: compose down, a redeploy or model switch in progress, a decommissioned stack.
+Report needs_human, say what you saw, and propose parking the item in monitoring_fixes.
 For a confirmed failed wazuh-agent.service on a reachable host, propose
 unit_recover:wazuh-agent.service with an empty restart_id when a restart is justified.
 First run the wazuh_agent_startup host diagnostic. If it shows a startup timeout, a failed unit
@@ -843,8 +855,9 @@ with MainPID=0 and ControlPID=0, and a lock directory containing only . and .., 
 unit_clear_stale_wazuh_lock:wazuh-agent.service instead. An empty lock directory left behind by
 wazuh-control prevents it from acquiring a new lock even though there is no recorded owner.
 If a restart recently timed out, do not propose the same restart again.
-Use needs_fix to send this repair for approval, including on protected hosts. The repair gate
-checks exact enrollment and requires operator approval.
+Use needs_fix to send this repair for review, including on protected hosts. The repair gate
+checks exact enrollment. On an unprotected enrolled host the repair can run at once under the
+operator's automatic repair policy; otherwise it waits for the operator.
 When evidence supports a change outside the templates, or a proposed template may be unavailable,
 include a repair_draft for operator review. Include the exact affected host or check in target, what
 will change, the preconditions that would make it safe, independent verification, and rollback.
@@ -854,8 +867,18 @@ and set rollback to "No changes.".
 Provide a short shell draft only if the exact host configuration and safe command sequence have
 been verified. Otherwise leave script empty. A draft cannot execute. If policy or intent is unclear,
 ask for the narrow decision and give a conditional plan; do not assume remote access should be enabled.
+Set expect_recovery true when the evidence shows this failure should clear on its own within
+about half an hour: a deliberate restart or redeploy, a model still loading, a dependency that is
+already back. Say what you saw. Syndex then looks again before it reports the incident to the operator.
+monitoring_fixes proposes corrections to monitoring. Each has the exact check_id, a short evidence
+sentence and an action with a value: "container" or "path" when the check names a container or URL
+path that changed; "drop_keyword" when the page text it asserts no longer applies; "park" when the
+workload was switched off on purpose for good; "except" with the host and the unit or container name
+when a failure is intended and belongs on the expected-failure list. Leave value and host empty where
+they do not apply. Propose only what the evidence supports; each one waits for the operator.
 Return JSON with summary, root_cause, checks, recommendations, needs_action, fix_status
-(not_needed, needs_fix, needs_human or failed), proposed_fix or null, and repair_draft or null.
+(not_needed, needs_fix, needs_human or failed), proposed_fix or null, repair_draft or null,
+expect_recovery (true or false) and monitoring_fixes (an array, empty when none).
 Use not_needed only when current evidence shows recovery. For a retry, use the previous repair
 outcome as evidence. Propose a materially different standard template on the same host only if
 the updated evidence supports it. Otherwise report what needs human review."""
@@ -865,6 +888,11 @@ DISPATCH_INVESTIGATION_PROMPT = (
     "explain the limitation instead of repeating that lookup."
 )
 DISPATCH_FORMAT_PROMPT = DISPATCH_PROMPT + "\nFormat the investigation as the required report JSON."
+DISPATCH_HANDOFF_PROMPT = DISPATCH_PROMPT + (
+    "\nThe previous answer handed the incident back without saying what the operator should do. Write the "
+    "investigation again as the required report JSON. In needs_action, give the concrete steps for the operator: "
+    "what to change or check, on which host or component, and how to verify it. When evidence is missing, name "
+    "the exact observation that would decide the next step.")
 INVENTORY_READ_TOOLS = {name: ASSISTANT_READ_TOOLS[name] for name in
                         ("cmdb_search", "cmdb_item", "wiki_search", "wiki_page")}
 DISPATCH_TOOLS = {
@@ -873,7 +901,8 @@ DISPATCH_TOOLS = {
         "host_diagnostics", ("host", "check"),
         "Read uptime, disk_usage, disk_inodes, memory, mounts, kernel_warnings, resource_pressure, interfaces, routes, "
         "failed_units, recent_service_errors, wazuh_agent_startup (unit, targeted boot journal and "
-        "startup lock directory), running_containers or tcp_listeners on a known host IPv4.",
+        "startup lock directory), running_containers (the name and status of every container, with unhealthy, "
+        "restarting and stopped ones first) or tcp_listeners on a known host IPv4.",
     ),
     "workload_diagnostics": (
         "workload_diagnostics", ("host", "check", "target"),
@@ -898,7 +927,15 @@ DISPATCH_TOOLS = {
 
 DISPATCH_DRAFT_FIELDS = {"target": 200, "change": 900, "preconditions": 600,
                          "verification": 600, "rollback": 600, "script": 3000}
-
+# A monitoring proposal: what to change about a check, or park / except, with the evidence for it.
+DISPATCH_MONITORING_ACTIONS = ("container", "path", "drop_keyword", "park", "except")
+DISPATCH_MONITORING_FIELDS = {"check_id": 200, "action": 20, "value": 200, "host": 253, "reason": 400}
+DISPATCH_MONITORING_FORMAT = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"check_id": {"type": "string"},
+                   "action": {"type": "string", "enum": list(DISPATCH_MONITORING_ACTIONS)},
+                   "value": {"type": "string"}, "host": {"type": "string"}, "reason": {"type": "string"}},
+    "required": list(DISPATCH_MONITORING_FIELDS)}
 
 DISPATCH_REPORT_PROPERTIES = {
     "summary": {"type": "string"},
@@ -906,6 +943,8 @@ DISPATCH_REPORT_PROPERTIES = {
     **{field: {"type": "array", "items": {"type": "string"}}
        for field in ("checks", "recommendations", "needs_action")},
     "fix_status": {"type": "string", "enum": ["not_needed", "needs_fix", "needs_human", "failed"]},
+    "expect_recovery": {"type": "boolean"},
+    "monitoring_fixes": {"type": "array", "items": DISPATCH_MONITORING_FORMAT},
     "repair_draft": {"anyOf": [{"type": "null"}, {
         "type": "object", "additionalProperties": False,
         "properties": {**{field: {"type": "string"} for field in DISPATCH_DRAFT_FIELDS},
@@ -925,6 +964,24 @@ DISPATCH_REPORT_FORMAT = {"type": "json_schema", "json_schema": {
 }}
 
 
+def dispatch_monitoring(value):
+    """The well-formed monitoring proposals of a report. The database checks each against its health check again."""
+    out = []
+    for item in value[:3] if isinstance(value, list) else []:
+        if not (isinstance(item, dict) and item.get("action") in DISPATCH_MONITORING_ACTIONS
+                and all(isinstance(item.get(field), str) and len(item[field]) <= limit
+                        for field, limit in DISPATCH_MONITORING_FIELDS.items())):
+            continue
+        applies = item["action"] in ("container", "path", "except")
+        if (not item["check_id"].strip() or not item["reason"].strip()
+                or (item["host"] and item["action"] != "except")
+                or (item["action"] == "except" and not (item["host"].strip() and item["value"].strip()))
+                or (not applies and item["value"])):
+            continue
+        out.append({field: trace_text(item[field].strip(), limit) for field, limit in DISPATCH_MONITORING_FIELDS.items()})
+    return out
+
+
 def dispatch_report(answer):
     answer = re.sub(r"<think>[\s\S]*?</think>", "", answer, flags=re.I)
     start, end = answer.find("{"), answer.rfind("}")
@@ -940,6 +997,11 @@ def dispatch_report(answer):
     for name in ("checks", "recommendations", "needs_action"):
         entries = result.get(name)
         report[name] = [trace_text(item, 600) for item in entries[:12] if isinstance(item, str)] if isinstance(entries, list) else []
+    # Only a report that hands the incident back can ask Syndex to wait for a recovery it expects.
+    report["expect_recovery"] = status == "needs_human" and result.get("expect_recovery") is True
+    fixes = dispatch_monitoring(result.get("monitoring_fixes"))
+    if fixes:
+        report["monitoring_fixes"] = fixes
     draft = result.get("repair_draft")
     if status in ("needs_fix", "needs_human") and isinstance(draft, dict):
         fields = {key: trace_text(draft.get(key), limit).strip()
@@ -976,9 +1038,17 @@ def dispatch_check_evidence(checks):
 
 # Bound serialized UTF-8 bytes conservatively across providers with different tokenizers.
 DISPATCH_CONTEXT_BYTES = 12_000
-DISPATCH_CONVERSATION_BYTES = 22_000
+DISPATCH_CONVERSATION_BYTES = 28_000
 DISPATCH_RUN_SECONDS = 240
 DISPATCH_REPORT_RESERVE = 25
+# The loop stops offering tools when less than DISPATCH_TOOL_RESERVE seconds remain, whatever turns are left, so
+# the model always has time for the last read and the report: a run that used to be cut off at nine reads now
+# continues while the deadline allows and never ends in a partial report for lack of reserved time.
+DISPATCH_MAX_TURNS, DISPATCH_MAX_CALLS = 14, 16
+DISPATCH_TOOL_RESERVE = 70
+# Characters of one tool result the model sees (every tool keeps at least 4,000): host diagnostics carries the
+# container listing, whose deciding line was the one cut off.
+DISPATCH_TOOL_OUTPUT = {"host_diagnostics": 6000, "workload_diagnostics": 4000}
 DISPATCH_VERIFY_ONLY = re.compile(
     r"(?:(?:This is a )?verification[- ]only(?: dispatch)?[.]?(?:\s+Do not propose or perform a repair[.])?"
     r"|check only, change nothing[.]?)",
@@ -1130,6 +1200,48 @@ def dispatch_next_check(evidence):
     return f"For {target}, {detail} before choosing a repair."
 
 
+# A handback has to say what the operator should do. None of these do: a bare word, a known placeholder, or the
+# repair gate's own refusal text. Reports that only carry them are why the Inbox said "Needs you: human".
+HANDOFF_PLACEHOLDERS = frozenset(("human", "review the available evidence before taking action", "n/a", "none",
+                                  "no action", "nothing", "manual review"))
+HANDOFF_GATE_REFUSALS = ("select a standard repair template", "standard repair target is not enrolled",
+                         "standard repair is outside policy", "no standard repair could be queued",
+                         "repair proposals are unavailable", "approval service unavailable")
+
+
+def actionable_handoff(item):
+    """True when a report line tells the operator something to do or decide."""
+    text = " ".join(str(item).split())
+    low = text.lower().rstrip(".")
+    return len(text) >= 12 and " " in text and low not in HANDOFF_PLACEHOLDERS and not low.startswith(HANDOFF_GATE_REFUSALS)
+
+
+def dispatch_enrollment_hint(proposed):
+    """What to do when the repair gate refused a proposal because its target is not enrolled."""
+    template = trace_text(proposed.get("template"), 200) or ""
+    kind, _, name = template.partition(":")
+    host = trace_text(proposed.get("host"), 60) or "the host"
+    change = {"container_start": f"start the container {name}", "container_restart": f"restart the container {name}",
+              "unit_start": f"start the service {name}", "unit_restart": f"restart the service {name}",
+              "compose_recover": f"start the crashed containers of the {name} stack"}.get(kind)
+    if not change:
+        return None
+    return (f"{host} is not enrolled for this repair, so it needs you. To let Syndex run it next time, add "
+            f"\"{template}\" to ssh.native_repair_targets in site/syndex.toml (\"{kind}:*\" enrolls every "
+            f"{kind.replace('_', ' ')} on that host). Until then, {change} by hand.")
+
+
+def dispatch_handoff(report, evidence):
+    """needs_action of a handback: only lines that say what to do, and never none."""
+    report["needs_action"] = [item for item in report["needs_action"] if actionable_handoff(item)]
+    if not report["needs_action"]:
+        report["needs_action"] = [item for item in report["recommendations"] if actionable_handoff(item)]
+    if not report["needs_action"]:
+        report["needs_action"] = [
+            "Review the proposed change, preconditions, verification and rollback in the repair draft."
+            if report.get("repair_draft") else dispatch_next_check(evidence)]
+
+
 def dispatch_partial(reason, evidence, reads):
     current = evidence.get("current") or {}
     checks = []
@@ -1144,18 +1256,37 @@ def dispatch_partial(reason, evidence, reads):
             "fix_status": "needs_human", "partial": True, "partial_reason": reason}
 
 
-def investigate_dispatch(context, complete, view, step, *, deadline=None):
+def dispatch_reformat(reformat, step, messages, answer, reads, prompt=DISPATCH_FORMAT_PROMPT):
+    """One tool-free second attempt at the report, on the second-try model role; None when it is unusable."""
+    try:
+        step()
+        retry_messages = [{"role": "system", "content": prompt}, *messages,
+                          {"role": "user", "content": json.dumps({
+                              "previous_answer": answer[:1600],
+                              "recorded_reads": [trace_text(r["output"], 400) for r in reads[-5:]],
+                          }, ensure_ascii=False)}]
+        return dispatch_report(response_text(reformat(retry_messages, None)))
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, KeyError, IndexError) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+        return None
+
+
+def investigate_dispatch(context, complete, view, step, *, deadline=None, reformat=None):
     if fast := dispatch_fast_report(context):
         return fast
     compact = dispatch_context(context)
     messages = [{"role": "user", "content": json.dumps(compact, ensure_ascii=False)}]
     reads = []
     evidence = compact.get("evidence") or {}
+    reformat = reformat or complete
     try:
         answer, _ = assistant_readonly(messages, complete, view, step, prompt=DISPATCH_INVESTIGATION_PROMPT,
-                                      catalog=DISPATCH_TOOLS, max_calls=12, max_turns=10, serial_tools=True,
-                                      limits={"command": 3000},
+                                      catalog=DISPATCH_TOOLS, max_calls=DISPATCH_MAX_CALLS, max_turns=DISPATCH_MAX_TURNS,
+                                      serial_tools=True, limits={"command": 3000},
                                       model_step="Investigate", reads=reads, tool_output_limit=2200,
+                                      tool_output_limits=DISPATCH_TOOL_OUTPUT,
+                                      has_time=lambda: deadline is None or time.monotonic() < deadline - DISPATCH_TOOL_RESERVE,
                                       prepare_turn=dispatch_turn)
     except ValueError:   # no answer (reasoning used the output cap) or the turn budget ran out: format what was read
         answer = ""
@@ -1198,18 +1329,19 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None):
     try:
         report = dispatch_report(answer)
     except (ValueError, AttributeError, TypeError):
-        try:
-            step()
-            retry_messages = [{"role": "system", "content": DISPATCH_FORMAT_PROMPT}, *messages,
-                              {"role": "user", "content": json.dumps({
-                                  "previous_answer": answer[:1600],
-                                  "recorded_reads": [trace_text(r["output"], 400) for r in reads[-5:]],
-                              }, ensure_ascii=False)}]
-            report = dispatch_report(response_text(complete(retry_messages, None)))
-        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as error:
-            if isinstance(error, urllib.error.HTTPError):
-                error.close()
+        report = dispatch_reformat(reformat, step, messages, answer, reads)
+        if report is None:
             return dispatch_partial("report formatting failed", evidence, reads)
+    else:
+        # A handback without one line the operator can act on gets a single second opinion. Without it, the
+        # fallback model's "needs_action: [\"human\"]" is what the Inbox shows as "Needs you". A repair draft
+        # is the handoff itself and needs no retry.
+        if (report["fix_status"] == "needs_human" and not report.get("repair_draft")
+                and not any(actionable_handoff(item) for item in report["needs_action"] + report["recommendations"])):
+            second = dispatch_reformat(reformat, step, messages, answer, reads, DISPATCH_HANDOFF_PROMPT)
+            if second and second["fix_status"] == "needs_human" and any(
+                    actionable_handoff(item) for item in second["needs_action"] + second["recommendations"]):
+                report = second
     if evidence:
         recovery = dispatch_recovery(evidence)
         if evidence.get("current", {}).get("status") == "up":
@@ -1237,7 +1369,8 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None):
     return report
 
 
-def run_dispatcher_investigation(action, complete, view, propose, *, retry=None, enrich=None, deadline=None):
+def run_dispatcher_investigation(action, complete, view, propose, *, retry=None, enrich=None, deadline=None,
+                                 reformat=None):
     if retry is None:
         claim = action({"action": "native_dispatch_claim"})
         if claim.get("kind") != "dispatch":
@@ -1283,15 +1416,18 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
             key = args.get(fields) if isinstance(fields, str) else args
             if key:
                 cached[target, json.dumps(key, sort_keys=True)] = {"checkpoint": record.get("output")}
-        report = investigate_dispatch(context, steering.wrap(complete), read, check, deadline=deadline)
+        report = investigate_dispatch(context, steering.wrap(complete), read, check, deadline=deadline,
+                                      reformat=steering.wrap(reformat) if reformat else None)
         if DISPATCH_VERIFY_ONLY.fullmatch((context.get("instructions") or "").strip()):
-            report.pop("repair_draft", None)
+            for key in ("repair_draft", "monitoring_fixes", "expect_recovery"):
+                report.pop(key, None)
             if report["fix_status"] == "needs_fix":
                 report["fix_status"] = "needs_human"
                 report["needs_action"].append("Verification found an issue requiring review.")
         proposed = report.pop("proposed_fix", None)
         if report["fix_status"] == "needs_fix":
-            approval_report = {key: value for key, value in report.items() if key != "repair_draft"}
+            approval_report = {key: value for key, value in report.items()
+                               if key not in ("repair_draft", "expect_recovery", "monitoring_fixes")}
             try:
                 queued = propose(run, approval_report, proposed) if proposed else {}
             except (OSError, http.client.HTTPException, ValueError) as error:
@@ -1304,14 +1440,17 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
             if reason := trace_text(queued.get("error"), 400):
                 report["checks"].append(f"Repair proposal could not be queued. {reason}")
                 report["needs_action"] = [item for item in report["needs_action"] if item != reason]
+                # The gate's refusal is not an instruction. Say what to do about the enrollment instead.
+                if "not enrolled" in reason.lower() and proposed:
+                    if hint := dispatch_enrollment_hint(proposed):
+                        report["needs_action"].insert(0, hint)
         if report["fix_status"] == "failed":
             report.update(fix_status="needs_human", partial=True, partial_reason="investigation incomplete")
-            report.pop("repair_draft", None)
-        if report["fix_status"] == "needs_human" and not report["needs_action"]:
-            report["needs_action"] = report["recommendations"] or [
-                "Review the proposed change, preconditions, verification and rollback in the repair draft."
-                if report.get("repair_draft") else dispatch_next_check(context.get("evidence") or {})
-            ]
+        if report["fix_status"] == "needs_human":
+            dispatch_handoff(report, context.get("evidence") or {})
+        else:
+            for key in ("expect_recovery", "monitoring_fixes"):
+                report.pop(key, None)
         return action({**run, "action": "native_dispatch_finish", "report": report})
     except Exception as error:
         return action({**run, "action": "native_dispatch_finish",

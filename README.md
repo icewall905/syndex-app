@@ -85,7 +85,9 @@ runs health checks and discovery. Agent SSH goes through the jumphost's forced-c
   intervals and records uptime history and `INC-H` incidents. Eligible incidents can dispatch automatically.
 - **Patching**: pending security updates, reboot flags, kernel drift, TLS expiry; a weekly patch agent that snapshots,
   upgrades, re-checks and rolls back.
-- **Automatic repair** for standard templates, with an opt-in to repeat verified Dispatcher fixes before investigating a matching health incident.
+- **Automatic repair** for standard templates on enrolled hosts: starts and restarts under three switches, or an
+  opt-in to repeat verified Dispatcher fixes before investigating a matching health incident. A Dispatcher report
+  can wait for a recovery it expects, and propose a monitoring correction as a one-click approval.
 - **Incident grouping** correlates failures around a Proxmox node reboot, stopped guest, or lab-wide outage so the
   Inbox can show the shared event while preserving individual checks.
 - **Wazuh CVE triage** with shortcuts that need no LLM run, CVE research, mitigation plans and patch rechecks.

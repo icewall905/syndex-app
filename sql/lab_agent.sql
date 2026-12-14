@@ -265,6 +265,42 @@ BEGIN
   WHERE d.id = x.did;
 END $$;
 
+-- A report the Dispatcher expects to clear on its own is held (fix_status 'watching', native_dispatch_finish).
+-- Look again: recovered -> the run ends as not_needed without bothering the operator; still failing at the time
+-- the Dispatcher named, or after 90 minutes without a verdict -> the handback is published and the incident is
+-- marked escalated (an acknowledgement no longer covers it; the Dispatcher gives it priority).
+-- Returns how many held reports were looked at.
+CREATE OR REPLACE FUNCTION lab_dispatch_recheck() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; i lab_health_incident; held jsonb; probe jsonb; n int := 0;
+BEGIN
+  FOR d IN SELECT * FROM lab_dispatch WHERE status = 'done' AND report->>'fix_status' = 'watching' AND report ? 'held' LOOP
+    held := d.report->'held';
+    SELECT * INTO i FROM lab_health_incident WHERE d.source_slug = 'health' AND id::text = d.ref;
+    probe := CASE WHEN i.id IS NOT NULL AND i.resolved_at IS NULL
+                  THEN lab_dispatch_probe(d.id, d.exec_id, (held->>'since')::timestamptz) END;
+    IF i.id IS NOT NULL AND (i.resolved_at IS NOT NULL OR probe->>'status' = 'up') THEN
+      UPDATE lab_dispatch SET finished_at = now(), report = (report - 'held') || jsonb_build_object(
+          'fix_status', 'not_needed', 'recovery', 'recovered', 'recovered_at', now(), 'needs_action', '[]'::jsonb,
+          'recheck', 'The check recovered on its own before anyone needed to act.')
+        WHERE id = d.id;
+      UPDATE lab_health_incident SET ack_at = now(), ack_note = 'verified by dispatcher #' || d.id
+       WHERE id = i.id AND ack_at IS NULL;
+      UPDATE lab_activity SET output = d.report->>'summary' WHERE slug = 'dispatcher' AND exec_id = d.exec_id;
+    ELSIF now() >= (held->>'at')::timestamptz OR d.finished_at <= now() - interval '90 minutes' THEN
+      UPDATE lab_dispatch SET finished_at = now(), report = (report - 'held') || jsonb_build_object(
+          'fix_status', 'needs_human', 'needs_action', coalesce(held->'needs_action', '[]'::jsonb),
+          'recheck', 'Still failing when the Dispatcher looked again at '
+                     || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC.')
+        WHERE id = d.id;
+      UPDATE lab_health_incident SET escalated_at = now(), updated_at = now()
+       WHERE id = i.id AND resolved_at IS NULL AND escalated_at IS NULL;
+      UPDATE lab_activity SET output = d.report->>'summary' WHERE slug = 'dispatcher' AND exec_id = d.exec_id;
+    END IF;
+    n := n + 1;
+  END LOOP;
+  RETURN n;
+END $$;
+
 -- Put an interrupted native investigation back in the queue once, keeping its old Replay.
 CREATE OR REPLACE FUNCTION lab_dispatch_requeue(eid bigint, at_time timestamptz, reason text,
     idle_before timestamptz DEFAULT NULL) RETURNS boolean LANGUAGE plpgsql AS $$
@@ -311,6 +347,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION lab_fix_sweep() RETURNS void LANGUAGE sql AS $$
   SELECT lab_fix_skip_recovered();
+  SELECT lab_dispatch_recheck();
   SELECT lab_dispatch_requeue(d.exec_id, now(), 'Native investigation stopped making progress for 8 minutes',
     now() - interval '8 minutes')
   FROM lab_dispatch d JOIN lab_activity a ON a.slug = 'dispatcher' AND a.exec_id = d.exec_id
@@ -983,6 +1020,9 @@ CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LA
   SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
     'needs_action', CASE WHEN jsonb_typeof(d.report->'needs_action') = 'array' THEN d.report->'needs_action' END,
     'repair_draft', d.report->'repair_draft',
+    'recheck_at', CASE WHEN d.report ? 'held' THEN d.report->'held'->>'at' END,
+    -- monitoring proposals of a finished investigation: each waits for the operator (dispatch_monitoring_apply)
+    'monitoring', CASE WHEN d.status = 'done' THEN lab_dispatch_monitoring_options(d) END,
     'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
     'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
     'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
@@ -1460,8 +1500,11 @@ BEGIN
     END IF;
     RETURN kuma_repair_shadow_decide(e::int, 'cancel', 'Dry run canceled by operator');
   ELSIF act IN ('native_repair_submit', 'native_repair_authorize', 'native_repair_claim',
-                'native_repair_finish', 'native_repair_status', 'native_repair_cancel', 'native_repair_close') THEN
+                'native_repair_finish', 'native_repair_status', 'native_repair_cancel', 'native_repair_close',
+                'native_repair_verify_claim', 'native_repair_verify') THEN
     RETURN kuma_repair_native_action(a);
+  ELSIF act = 'native_repair_settle' THEN   -- close repairs the hub no longer reports on (sql/repair_native.sql)
+    RETURN jsonb_build_object('ok', true, 'settled', kuma_native_repair_settle());
   ELSIF act IN ('native_recurring_authorize', 'native_recurring_skip') THEN
     RETURN lab_recurring_action(a);
   ELSIF act = 'recurring_repair_set' THEN
@@ -1494,7 +1537,7 @@ BEGIN
   ELSIF act = 'dispatch' THEN
     RETURN lab_dispatch_create(s, a->>'ref', a->>'instructions');
   ELSIF act = 'dispatch_monitoring_apply' THEN
-    RETURN lab_dispatch_apply_monitoring(e::int, a->>'check_id', a->>'expected_change');
+    RETURN lab_dispatch_apply_monitoring(e::int, a->>'check_id', a->>'expected_change', a->>'by');
   ELSIF act = 'ack' THEN
     UPDATE lab_activity SET ack_at = now() WHERE slug = s AND exec_id = e AND ack_at IS NULL; GET DIAGNOSTICS n = ROW_COUNT;
   ELSIF act = 'unack' THEN
@@ -1769,12 +1812,17 @@ BEGIN
     'previous_repair', recurring);
 END $$;
 
--- A report can propose a new container name or HTTP path for the same workload.
--- Applying it is an explicit operator action, with the original spec checked again.
+-- A report can propose a monitoring correction. On a workload repair (repair_storm) that is a new container name
+-- or HTTP path for a check of the repair target. On an ordinary health dispatch the Dispatcher names the incident's
+-- own check and one of: container / path / drop_keyword (the check no longer describes the workload), park (the
+-- workload was switched off on purpose for good) or except (the failure is intended and belongs on the check's
+-- expected-failure list). Each is checked against the current check here and again when it is applied.
 CREATE OR REPLACE FUNCTION lab_dispatch_monitoring_options(d lab_dispatch) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
-  SELECT coalesce(jsonb_agg(x ORDER BY x->>'check_id'), '[]') FROM (
-    SELECT DISTINCT ON (h.id) jsonb_build_object('check_id', h.id, 'hash', h.hash,
+  SELECT coalesce(jsonb_agg(x ORDER BY x->>'check_id', x->>'action'), '[]') FROM (
+    (SELECT DISTINCT ON (h.id) jsonb_build_object('check_id', h.id, 'hash', h.hash,
+      'action', CASE WHEN h.kind = 'http' AND h.spec ? 'keyword' AND f->'drop_keyword' = 'true'::jsonb THEN 'drop_keyword'
+                     WHEN h.kind = 'container' THEN 'container' ELSE 'path' END,
       'from', CASE h.kind WHEN 'container' THEN h.spec->>'container' ELSE h.spec->>'url' END,
       'to', CASE h.kind WHEN 'container' THEN f->>'container' ELSE
         substring(h.spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || (f->>'path') END,
@@ -1785,36 +1833,95 @@ LANGUAGE sql STABLE AS $$
     JOIN jsonb_array_elements(d.context->'remaining_checks') w ON w->>'check_id' = f->>'check_id'
     JOIN lab_health_check h ON h.id = w->>'check_id' AND h.hash = w->>'hash' AND h.enabled
     JOIN lab_storm_repair_checks((d.context->>'repair_storm')::bigint) c ON c.check_id = h.id
-    WHERE d.status = 'done' AND h.entity = d.context->>'repair_target' AND coalesce(f->>'evidence', '') <> ''
-      AND ((h.kind = 'container' AND f->>'container' ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+    WHERE d.status = 'done' AND d.context ? 'repair_storm' AND h.entity = d.context->>'repair_target'
+      AND coalesce(f->>'evidence', '') <> ''
+      AND ((h.kind = 'container' AND f->>'container' ~ '^[A-Za-z0-9][a-zA-Z0-9_.-]{0,127}$'
             AND f->>'container' IS DISTINCT FROM h.spec->>'container')
         OR (h.kind = 'http' AND coalesce(h.spec->>'method', 'GET') = 'GET'
             AND h.spec->>'url' ~ '^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/%-]*)?$'
             AND f->>'path' ~ '^/([A-Za-z0-9_.~-]+(/|$))*$' AND length(f->>'path') <= 180
             AND substring(h.spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || (f->>'path') <> h.spec->>'url'))
-    ORDER BY h.id, f::text
+    ORDER BY h.id, f::text)
+    UNION ALL
+    (SELECT DISTINCT ON (check_id, action) CASE action
+      WHEN 'park' THEN jsonb_build_object('check_id', check_id, 'hash', hash, 'action', 'park', 'entity', incident_entity,
+                                          'from', incident_entity, 'to', 'park:' || incident_entity,
+                                          'drop_keyword', false, 'evidence', evidence)
+      WHEN 'except' THEN jsonb_build_object('check_id', check_id, 'hash', hash, 'action', 'except', 'host', item_host,
+                                            'name', new_value, 'from', '', 'to', 'except:' || item_host || ':' || new_value,
+                                            'drop_keyword', false, 'evidence', evidence)
+      ELSE jsonb_build_object('check_id', check_id, 'hash', hash, 'action', action,
+        'from', CASE kind WHEN 'container' THEN spec->>'container' ELSE spec->>'url' END,
+        'to', CASE WHEN kind = 'container' THEN new_value
+                   WHEN new_value = '' THEN spec->>'url'
+                   ELSE substring(spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || new_value END,
+        'drop_keyword', action = 'drop_keyword', 'evidence', evidence) END AS x
+    FROM (
+      SELECT h.id AS check_id, h.hash, h.kind, h.spec, i.entity AS incident_entity,
+             f->>'action' AS action, coalesce(f->>'value', '') AS new_value, coalesce(f->>'host', '') AS item_host,
+             lab_left(f->>'reason', 280) AS evidence
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.report->'monitoring_fixes') = 'array'
+                                     THEN d.report->'monitoring_fixes' ELSE '[]'::jsonb END) f
+      JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
+      JOIN lab_health_check h ON h.id = i.check_id AND h.enabled
+    ) s
+    WHERE d.status = 'done' AND NOT (d.context ? 'repair_storm') AND coalesce(evidence, '') <> ''
+      AND ((action = 'container' AND kind = 'container' AND new_value ~ '^[A-Za-z0-9][a-zA-Z0-9_.-]{0,127}$'
+            AND new_value IS DISTINCT FROM spec->>'container')
+        OR (action = 'path' AND kind = 'http' AND coalesce(spec->>'method', 'GET') = 'GET'
+            AND spec->>'url' ~ '^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/%-]*)?$'
+            AND new_value ~ '^/([A-Za-z0-9_.~-]+(/|$))*$' AND length(new_value) <= 180
+            AND substring(spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || new_value <> spec->>'url')
+        OR (action = 'drop_keyword' AND kind = 'http' AND spec ? 'keyword' AND coalesce(spec->>'method', 'GET') = 'GET')
+        OR (action = 'park' AND incident_entity LIKE 'service:%' AND NOT lab_cmdb_is_parked(incident_entity)
+            AND EXISTS (SELECT 1 FROM lab_cmdb_entity ent WHERE ent.entity = incident_entity))
+        OR (action = 'except' AND kind = 'inventory'
+            AND item_host ~ '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$' AND new_value ~ '^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,127}$'
+            AND NOT lab_inventory_excepted(item_host, new_value)))
+    ORDER BY check_id, action, evidence)
   ) q;
 $$;
 
-CREATE OR REPLACE FUNCTION lab_dispatch_apply_monitoring(did int, check_key text, expected_change text) RETURNS jsonb
-LANGUAGE plpgsql AS $$
+-- Applying a monitoring proposal is an explicit operator action. The proposal is derived again, so a check that
+-- changed since, a different expected change, or a newer finished investigation of the same incident makes it stale.
+CREATE OR REPLACE FUNCTION lab_dispatch_apply_monitoring(did int, check_key text, expected_change text, p_by text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE d lab_dispatch; c lab_health_check; p jsonb; spec jsonb;
 BEGIN
   SELECT * INTO d FROM lab_dispatch WHERE id = did;
-  SELECT * INTO c FROM lab_health_check WHERE id = check_key FOR UPDATE;
-  SELECT x INTO p FROM jsonb_array_elements(lab_dispatch_monitoring_options(d)) x WHERE x->>'check_id' = check_key;
-  IF p IS NULL OR c.hash <> p->>'hash' OR (p->>'to') IS DISTINCT FROM expected_change OR EXISTS (
-    SELECT 1 FROM lab_dispatch newer WHERE newer.id > d.id
-      AND newer.context->>'repair_storm' = d.context->>'repair_storm'
-      AND newer.context->>'repair_target' = d.context->>'repair_target'
-  ) THEN RETURN jsonb_build_object('ok', false, 'error', 'This monitoring proposal is stale. Refresh and investigate again.'); END IF;
-  spec := c.spec || CASE c.kind WHEN 'container' THEN jsonb_build_object('container', p->>'to')
-    ELSE jsonb_build_object('url', p->>'to') END;
-  IF p->'drop_keyword' = 'true'::jsonb THEN
-    spec := (spec - 'keyword') || jsonb_build_object('expect_status', jsonb_build_array(200));
+  SELECT x INTO p FROM jsonb_array_elements(lab_dispatch_monitoring_options(d)) x
+   WHERE (x->>'action' = 'park' AND expected_change = 'park:' || (x->>'entity'))
+      OR (x->>'action' <> 'park' AND x->>'check_id' = check_key);
+  IF p IS NULL OR (p->>'action' <> 'park' AND p->>'to' IS DISTINCT FROM expected_change) OR EXISTS (
+    SELECT 1 FROM lab_dispatch newer WHERE newer.id > d.id AND (
+        (d.context ? 'repair_storm' AND newer.context->>'repair_storm' = d.context->>'repair_storm'
+                                       AND newer.context->>'repair_target' = d.context->>'repair_target')
+     OR (NOT (d.context ? 'repair_storm') AND newer.source_slug = d.source_slug AND newer.ref = d.ref
+                                       AND newer.status = 'done')))
+  THEN RETURN jsonb_build_object('ok', false, 'error', 'This monitoring proposal is stale. Refresh and investigate again.'); END IF;
+  IF p->>'action' = 'park' THEN
+    RETURN lab_cmdb_operation(jsonb_build_object('action', 'cmdb_park', 'entity', p->>'entity',
+      'by', p_by, 'reason', p->>'evidence'));
   END IF;
-  RETURN lab_health_action(jsonb_build_object('action', 'health_edit', 'id', c.id, 'spec', spec));
+  SELECT * INTO c FROM lab_health_check WHERE id = check_key FOR UPDATE;
+  IF NOT FOUND OR c.hash <> p->>'hash' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'This monitoring proposal is stale. Refresh and investigate again.');
+  END IF;
+  IF p->>'action' = 'except' THEN   -- {host, name, reason}: unit names are stored without their .service suffix
+    spec := c.spec || jsonb_build_object('except', coalesce(c.spec->'except', '[]'::jsonb) || jsonb_build_array(
+      jsonb_build_object('host', p->>'host', 'name', regexp_replace(p->>'name', '\.service$', ''), 'reason', p->>'evidence')));
+  ELSE
+    spec := c.spec || CASE c.kind WHEN 'container' THEN jsonb_build_object('container', p->>'to')
+      ELSE jsonb_build_object('url', p->>'to') END;
+    IF p->'drop_keyword' = 'true'::jsonb THEN
+      spec := (spec - 'keyword') || jsonb_build_object('expect_status', jsonb_build_array(200));
+    END IF;
+  END IF;
+  RETURN lab_health_action(jsonb_build_object('action', 'health_edit', 'id', c.id, 'spec', spec,
+    'actor', coalesce(p_by, 'monitoring proposal')));   -- who edited the check
 END $$;
+-- The three-argument form this replaced: left in place it makes three-argument calls ambiguous after an upgrade.
+DROP FUNCTION IF EXISTS lab_dispatch_apply_monitoring(int, text, text);
 
 -- Publish the first decision before waiting for a repair approval. Repeated publication keeps the original timing.
 CREATE OR REPLACE FUNCTION lab_dispatch_publish(did int, exec bigint, decision jsonb) RETURNS boolean LANGUAGE sql AS $$
@@ -1856,7 +1963,8 @@ LANGUAGE sql STABLE AS $$
   FROM lab_dispatch d LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
   LEFT JOIN lab_health_check c ON c.id = coalesce(d.context->>'route_check_id', i.check_id) AND c.enabled
   LEFT JOIN lab_health_state s ON s.check_id = c.id
-  WHERE d.id = dispatch_id AND d.exec_id = execution_id AND d.status = 'running'
+  WHERE d.id = dispatch_id AND d.exec_id = execution_id
+    AND (d.status = 'running' OR (d.status = 'done' AND d.report->>'fix_status' = 'watching'))
     AND (i.id IS NOT NULL OR d.context ? 'route_check_id')
     AND (d.context ? 'repair_storm' OR (
       lab_dispatch_route_recovery(c.entity, s.detail, c.spec)
@@ -1895,7 +2003,7 @@ $$;
 CREATE OR REPLACE FUNCTION lab_dispatch_native_action(act text, e bigint, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE d lab_dispatch; t timestamptz := clock_timestamp(); result jsonb; terminal text; summary_text text;
         proposal_id int; proposal_fingerprint text; repair_status text; repair_end timestamptz;
-        probe jsonb; final_report jsonb; retry_waiting boolean; first_host text; first_template text;
+        probe jsonb; final_report jsonb; retry_waiting boolean; first_host text; first_template text; recheck int;
 BEGIN
   SELECT * INTO d FROM lab_dispatch WHERE exec_id = e AND status = 'running'
     AND coalesce(started_at, created_at) > t - interval '90 minutes'
@@ -1903,6 +2011,12 @@ BEGIN
     FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'Native Dispatcher run is no longer active'); END IF;
   retry_waiting := coalesce(d.report ? 'retry_started_at' AND NOT d.report ? 'retry_repair_request', false);
+  -- A second attempt after a failed repair, or a workload the operator parked, is the operator's decision: whatever
+  -- the hub offered for the automatic repair policy is dropped here, so the proposal waits for review.
+  IF retry_waiting OR (act = 'native_dispatch_propose' AND d.source_slug = 'health' AND EXISTS (
+      SELECT 1 FROM lab_health_incident h WHERE h.id::text = d.ref AND lab_cmdb_is_parked(h.entity))) THEN
+    a := a - 'auto_claim_hash';
+  END IF;
   IF act = 'native_dispatch_check' THEN
     RETURN '{"ok":true}'::jsonb;
   ELSIF act = 'native_dispatch_step' THEN   -- Replay: model turns and read-only tool calls of the investigation
@@ -1970,12 +2084,14 @@ BEGIN
       IF retry_waiting THEN
         UPDATE lab_dispatch SET report = d.report || final_report ||
           jsonb_build_object('first_repair_request', proposal_id, 'retry_repair_request', result->'id') WHERE id = d.id;
-      ELSE
-        PERFORM lab_dispatch_publish(d.id, e, final_report);
-      END IF;
-      UPDATE lab_activity SET path = lab_native_terminal_path(path, 'success', t) ||
-        jsonb_build_array(jsonb_build_object('n', 'Await repair review', 'type', 'postgres',
-          't', round(extract(epoch FROM t) * 1000), 's', 'running'))
+        ELSE
+          PERFORM lab_dispatch_publish(d.id, e, final_report);
+        END IF;
+        UPDATE lab_activity SET path = lab_native_terminal_path(path, 'success', t) ||
+          jsonb_build_array(jsonb_build_object('n', CASE WHEN result->>'auto' IS NULL THEN 'Await repair review'
+                                                         ELSE 'Run automatic repair' END,
+            'type', CASE WHEN result->>'auto' IS NULL THEN 'postgres' ELSE 'ssh' END,
+            't', round(extract(epoch FROM t) * 1000), 's', 'running'))
         WHERE slug = 'dispatcher' AND exec_id = e;
     END IF;
     RETURN result;
@@ -2051,6 +2167,35 @@ BEGIN
     terminal := CASE WHEN a ? 'error' THEN 'error' ELSE 'success' END;
     summary_text := lab_left(coalesce(a->>'error', a->'report'->>'summary'), 2000);
     final_report := CASE WHEN terminal = 'error' THEN jsonb_build_object('summary', summary_text) ELSE a->'report' END;
+    -- The Dispatcher expects this failure to clear on its own (expect_recovery). Hold its handback and look again
+    -- before the operator hears about it (lab_dispatch_recheck): automatic health dispatches only, nothing critical
+    -- or escalated, no draft to review, and the check is still down right now.
+    IF terminal = 'success' AND jsonb_typeof(final_report) = 'object'
+       AND final_report->>'fix_status' = 'needs_human' AND final_report->>'expect_recovery' = 'true'
+       AND NOT (final_report ? 'repair_draft') AND NOT (final_report ? 'repair_request')
+       AND coalesce(final_report->>'partial', 'false') <> 'true'
+       AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
+       AND EXISTS (SELECT 1 FROM lab_health_incident h JOIN lab_health_check c ON c.id = h.check_id AND c.enabled
+                      JOIN lab_health_state s ON s.check_id = c.id
+                    WHERE h.id::text = d.ref AND h.resolved_at IS NULL AND h.suppressed_by IS NULL
+                      AND h.escalated_at IS NULL AND h.kind <> 'storm' AND s.status = 'down'
+                      AND coalesce(c.spec->'critical', 'false'::jsonb) <> 'true'::jsonb) THEN
+      recheck := coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'dispatcher_recheck_minutes'), '')::int, 20);
+    END IF;
+    IF recheck IS NOT NULL AND recheck > 0 THEN
+      UPDATE lab_dispatch SET status = 'done', finished_at = t, decision_at = coalesce(decision_at, t),
+        report = (final_report - 'needs_action' - 'expect_recovery') || jsonb_build_object('fix_status', 'watching',
+          'held', jsonb_build_object('fix_status', 'needs_human',
+            'needs_action', coalesce(final_report->'needs_action', '[]'::jsonb),
+            'since', t, 'at', t + make_interval(mins => recheck)))
+        WHERE id = d.id;
+      UPDATE lab_activity SET status = 'success', stopped_at = t,
+        output = 'The Dispatcher expects this check to recover on its own and looks again at '
+                 || to_char((t + make_interval(mins => recheck)) AT TIME ZONE 'UTC', 'HH24:MI') || ' UTC.',
+        path = lab_native_terminal_path(path, 'success', t)
+        WHERE slug = 'dispatcher' AND exec_id = e;
+      RETURN jsonb_build_object('ok', true, 'status', 'success', 'watching', true);
+    END IF;
     IF terminal = 'error' AND a->'retryable' = 'true'::jsonb AND d.evidence_ready_at IS NOT NULL THEN
       terminal := 'success';
       summary_text := summary_text || '. Review the available evidence in Replay.';

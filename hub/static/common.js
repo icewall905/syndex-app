@@ -971,10 +971,17 @@ function latePlanHTML(c) {
 function approvalsHTML(pending, timeoutMin, late = []) {
   if (!pending.length && !late.length) return `<div class="noappr">Nothing waiting for approval.</div>`;
   const native = pending.filter(c => c.class === 'repair_native');
+  // one repair per host and template: a CVE sweep queues several per host, so the bulk buttons also work per host
+  const live = native.filter(c => !c.review_expired);
+  const hosts = [...new Set(live.map(c => c.host || '').filter(Boolean))];
+  const bulk = (action, host, label) => `<button class="btn" data-bulk-repair="${action}"${host ? ` data-host="${esc(host)}"` : ''}>${label}</button>`;
   const controls = native.length ? `<div class="btns">
-    ${native.some(c => c.review_expired) ? '<button class="btn" data-bulk-repair="revalidate">Revalidate all</button>' : ''}
-    ${native.some(c => !c.review_expired) ? '<button class="btn" data-bulk-repair="approve">Approve All</button>' : ''}
-  </div>` : '';
+    ${native.some(c => c.review_expired) ? bulk('revalidate', '', 'Revalidate all') : ''}
+    ${live.length ? bulk('approve', '', 'Approve All') : ''}
+    ${native.length ? bulk('deny', '', 'Reject All') : ''}
+  </div>${hosts.length > 1 ? `<div class="why">Approve or reject every listed repair of one host: ${
+    hosts.map(h => `${bulk('approve', h, `Approve all on ${esc(h)} (${live.filter(c => c.host === h).length})`)} ${
+      bulk('deny', h, `Reject all on ${esc(h)} (${native.filter(c => c.host === h).length})`)}`).join(' · ')}</div>` : ''}` : '';
   return `<div class="approvals">${controls}${late.map(latePlanHTML).join('')}${pending.map(c => {
     const exp = new Date(new Date(c.requested_at).getTime() + (Number(timeoutMin) || 15) * 60000).toISOString();
     const cmdb = c.class === 'cmdb_change';
@@ -989,7 +996,7 @@ function approvalsHTML(pending, timeoutMin, late = []) {
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
-    return `<div class="appr" data-id="${c.id}"${nativeRepair ? ' data-native-repair="true"' : ''}${shadow ? ' data-shadow="true"' : ''}>
+    return `<div class="appr" data-id="${c.id}" data-host="${esc(c.host || '')}"${nativeRepair ? ' data-native-repair="true"' : ''}${shadow ? ' data-shadow="true"' : ''}>
       <div class="row1">${badge(c.agent || 'kuma')}<b>${batch ? `Patch batch: ${(c.command || '').split('\n').filter(Boolean).length} hosts` : cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved || batch ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
@@ -1007,26 +1014,31 @@ let bulkRepairBusy = false;
 function wireBulkRepairs(root, after) {
   root.querySelectorAll('[data-bulk-repair]').forEach(button => button.onclick = async () => {
     if (bulkRepairBusy) return;
-    const action = button.dataset.bulkRepair;
+    const action = button.dataset.bulkRepair, host = button.dataset.host;
     const cards = [...root.querySelectorAll('[data-native-repair]')].filter(card => {
       const control = card.querySelector(`[data-a="${action}"]`);
       const deadline = card.querySelector('[data-count]')?.dataset.count;
-      return control && !control.disabled && (action !== 'approve' || Date.parse(deadline) > Date.now());
+      return control && !control.disabled && (!host || card.dataset.host === host)
+        && (action !== 'approve' || Date.parse(deadline) > Date.now());
     });
     if (!cards.length) return;
     bulkRepairBusy = true;
     try {
       if (action === 'approve' && await ask('Approve all current native repairs?',
         `Run ${cards.length} listed repairs in order? Each can change its target host.`, '', 'Approve All', false, '', true) === null) return;
+      if (action === 'deny' && await ask('Reject all current native repairs?',
+        `Reject ${cards.length} listed repairs? The agents hand each problem back with another plan or for review.`, '', 'Reject All', false, '', true) === null) return;
       let accepted = 0;
       const failed = [];
       for (const card of cards) {
         const id = card.dataset.id;
-        const finish = action === 'approve' ? beginQueueClear('approvals', [id]) : null;
+        const finish = action !== 'revalidate' ? beginQueueClear('approvals', [id]) : null;
         let decided = false;
         try {
           const result = await act({action: 'kuma_' + action, command_id: id});
-          if (!result.ok) throw new Error(result.error || 'Request refused');
+          if (!result.ok || (action === 'deny' && result.status !== 'canceled' && result.changed === 0)) {
+            throw new Error(result.error || 'The hub did not confirm the decision');
+          }
           decided = true;
           finish?.(true);
           accepted++;
@@ -1039,7 +1051,7 @@ function wireBulkRepairs(root, after) {
           }
         } catch { if (!decided) finish?.(false); failed.push(id); }
       }
-      toast(`${accepted} ${action === 'approve' ? 'approved' : 'revalidated'}${failed.length ? ' · Check requests #' + failed.join(', #') : ''}`);
+      toast(`${accepted} ${{approve: 'approved', revalidate: 'revalidated', deny: 'rejected'}[action]}${failed.length ? ' · Check requests #' + failed.join(', #') : ''}`);
     } finally { bulkRepairBusy = false; if (after) after(); }
   });
 }
@@ -1493,8 +1505,19 @@ function dispatchDraftHTML(draft) {
 }
 function dispatchLine(x) {
   const d = x.dispatch; if (!d) return '';
-  const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done: d.fix_status === 'fixed' ? '✅ Dispatcher fixed it' : '🧭 Dispatcher reported', failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${dispatchDraftHTML(d.repair_draft)}</div>`;
+  const done = { fixed: '✅ Dispatcher fixed it',
+    watching: `⏳ Dispatcher expects this to recover on its own${d.recheck_at ? ' and looks again at ' + clock(d.recheck_at) + ' UTC' : ''}` }[d.fix_status] || '🧭 Dispatcher reported';
+  const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done, failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
+  const monitoring = (d.monitoring || []).map((p, k) => `<button type="button" class="btn" data-monitoring-dispatch="${esc(d.id)}" data-monitoring-check="${esc(p.check_id)}" data-monitoring-action="${esc(p.action)}" data-monitoring-key="${k}">${esc(MONITORING_LABEL[p.action] || 'Review monitoring change')}</button>`).join(' ');
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${dispatchDraftHTML(d.repair_draft)}</div>`;
+}
+// A monitoring proposal the Dispatcher attached to a finished investigation: what the button says and what applying it means.
+const MONITORING_LABEL = { container: 'Review check update', path: 'Review check update', drop_keyword: 'Review check update',
+  park: 'Review: park this workload', except: 'Review: expected failure' };
+function monitoringChange(p) {
+  if (p.action === 'park') return `Park ${p.entity}: Syndex stops investigating it and silences its open incidents. Undo it from the item's inspector.`;
+  if (p.action === 'except') return `List ${p.name} on ${p.host} as an expected failure, so the failed-units check stops counting it.`;
+  return `${p.check_id}: ${p.from} → ${p.to}${p.drop_keyword ? ' · replace the old text assertion with HTTP 200' : ''}`;
 }
 function inboxHTML(items) {
   if (!items.length) return '<div class="empty">Nothing needs you. 🎉</div>';
@@ -1546,6 +1569,20 @@ function wireInbox(root, items) {
     b.disabled = true;
     const applied = await doAct({ action: 'dispatch_monitoring_apply', id: repair.id,
       check_id: proposal.check_id, expected_change: proposal.to }, 'Check updated. Waiting for the next probe.');
+    if (!applied) b.disabled = false;
+  });
+  // A monitoring proposal on an ordinary investigation: fix the check, park the workload, or expect the failure.
+  root.querySelectorAll('[data-monitoring-dispatch]').forEach(b => b.onclick = async () => {
+    const item = items[+b.closest('.ibx').dataset.i];
+    const proposal = (item.dispatch?.monitoring || [])[+b.dataset.monitoringKey];
+    if (!proposal || proposal.action !== b.dataset.monitoringAction) return;
+    const title = { park: 'Park this workload?', except: 'Mark this as an expected failure?' }[proposal.action] || 'Update this health check?';
+    if (await ask(title, [monitoringChange(proposal), proposal.evidence].filter(Boolean).join('\n'), '', 'Apply', false, '', true) === null) return;
+    b.disabled = true;
+    const applied = await doAct({ action: 'dispatch_monitoring_apply', id: item.dispatch.id,
+      check_id: proposal.check_id, expected_change: proposal.to },
+      { park: 'Parked. Its incidents are silenced until you restore it.', except: 'Listed as an expected failure.' }[proposal.action]
+        || 'Check updated. Waiting for the next probe.');
     if (!applied) b.disabled = false;
   });
   root.querySelectorAll('.ibx').forEach(card => card.querySelectorAll(':scope > .btns button').forEach(b => b.onclick = async () => {

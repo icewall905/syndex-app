@@ -1142,7 +1142,18 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         payload.update(action="native_wazuh_propose", slug="wazuh", id=wazuh_run)
     if matrix_run is not None:
         payload.update(matrix_run, action="native_matrix_propose")
-    return lab_act(payload)
+    # Automatic repair policy (Settings > Repair approvals): a standard repair the Dispatcher or the Wazuh agent
+    # proposes can run without waiting. The database keeps the hash of this single-use claim; when it approves the
+    # repair on its own, the hub executes it here the same way it executes an operator approval.
+    capability = None
+    if dispatch is not None or wazuh_run is not None:
+        capability = secrets.token_urlsafe(32)
+        payload["auto_claim_hash"] = hashlib.sha256(capability.encode()).hexdigest()
+    result = lab_act(payload)
+    if capability and isinstance(result, dict) and result.get("auto"):
+        threading.Thread(target=run_native_repair, args=(result, capability, payload["auto_claim_hash"]),
+                         daemon=True, name="auto-native-repair").start()
+    return result
 
 
 def run_native_repair(plan, capability, claim_hash):
@@ -1225,6 +1236,39 @@ def run_recurring_repair(job, capability, claim_hash):
                 print(f"Recurring repair for dispatch {job['dispatch_id']} could not release its reservation",
                       file=sys.stderr, flush=True)
         invalidate("/api/lab/action", "recurring_repair")
+
+
+def native_repair_settle_tick():
+    """Close repairs a previous hub process left open, then give CVE mitigations that ended without an answer
+    (dropped SSH session, timeout, hub restart) their read-only checks. The verify command is the one the repair
+    itself runs after the change and passes the read-only guard like any agent check: when the host reports the
+    change in place, the repair counts as verified and wazuh_native_claim closes the covered findings as
+    mitigated. Nothing here changes a host."""
+    from ipaddress import ip_network
+    from repair_templates import template_plan
+
+    lab_act({"action": "native_repair_settle"})
+    if not ssh_gate_target():
+        return
+    networks = tuple(map(ip_network, site("site.networks", [])))
+    for _ in range(3):
+        row = lab_act({"action": "native_repair_verify_claim"})
+        if not isinstance(row, dict) or not row.get("ok") or row.get("id") is None:
+            return
+        result = "unknown"
+        try:
+            plan = template_plan(row.get("template"), host=row.get("host"), networks=networks,
+                                 protected_hosts=site("ssh.protected_hosts", []), covers=[])
+            if plan and plan.get("verify"):
+                output = ssh_check(plan["host"], plan["verify"], "repair-native", "repair-settle-" + str(row["id"]))
+                # a check that could not reach the host or timed out says nothing: it is neither in place nor absent
+                ran = (not output.startswith(("BLOCKED:", "SSH tool error"))
+                       and not re.search(r"\[exit code (255|124)\b", output))
+                result = ("mitigated" if ran and "CVE_MITIGATED" in {line.strip() for line in output.splitlines()}
+                          else "absent" if ran else "unknown")
+        except (OSError, ValueError):
+            pass
+        lab_act({"action": "native_repair_verify", "id": row["id"], "result": result})
 
 
 def ssh_investigation(req, retry_connect=False):
@@ -3482,7 +3526,7 @@ def native_host_diagnostics(agent, exec_id, request):
             "journalctl -b -u wazuh-agent.service -n 12 --no-pager; "
             "ls -la -- /var/ossec/var/start-script-lock/ || true"
         ),
-        "running_containers": "docker ps",
+        "running_containers": "docker ps -a --format '{{.Names}} {{.Status}}'",
         "tcp_listeners": "ss -ltn",
     }
     check = request["check"]
@@ -3503,7 +3547,35 @@ def native_host_diagnostics(agent, exec_id, request):
         return {"error": "The DNS diagnostic timed out. No resolver outcome was obtained."}
     if result.startswith(("BLOCKED:", "SSH tool error", "Exit code ")) or re.search(r"\[exit code \d+", result):
         return {"error": result}
+    if check == "running_containers":
+        return container_listing(result)
     return {"result": result}
+
+
+def container_listing(output):
+    """docker ps as the Dispatcher needs it: name and status only, the containers that need a look first.
+
+    The default table (image, command, created, ports) overran the per-tool limit on a busy Docker host, so the
+    model never saw the one unhealthy container at the bottom of the list."""
+    rows, counts = [], {"up": 0, "unhealthy": 0, "restarting": 0, "exited": 0}
+    for line in output.splitlines():
+        name, _, status = line.strip().partition(" ")
+        if not name or not status:
+            continue
+        low = status.lower()
+        if low.startswith("restarting"):
+            counts["restarting"] += 1
+        elif low.startswith(("exited", "dead", "created")):
+            counts["exited"] += 1
+        elif "unhealthy" in low:
+            counts["unhealthy"] += 1
+        else:
+            counts["up"] += 1
+        rows.append((low.startswith("up") and "unhealthy" not in low, name.lower(), f"{name} {status}"))
+    rows.sort()
+    head = (f"{counts['up']} running, {counts['unhealthy']} unhealthy, {counts['restarting']} restarting, "
+            f"{counts['exited']} stopped. Unhealthy, restarting and stopped containers are listed first.")
+    return {"result": "\n".join([head, *(row[2] for row in rows)])}
 
 
 def matrix_native_intake(raw, content_type):
@@ -3677,10 +3749,14 @@ def dispatcher_investigation_tick():
                              daemon=True, name="recurring-repair").start()
         return job
 
+    # A second attempt at an unusable report goes to the second-try model role (Settings > AI models), as the
+    # LLM_ROLES help describes; without a model assigned to that role it uses the default chain.
+    second_try = configured_agent_completion("dispatcher", 90, role="retry", serial=True, deadline=deadline,
+                                             dispatch_context=model_context)
     return run_dispatcher_investigation(
         action, configured_agent_completion("dispatcher", 90, serial=True, deadline=deadline,
                                              dispatch_context=model_context),
-        read, propose, retry=retry, enrich=enrich, deadline=deadline)
+        read, propose, retry=retry, enrich=enrich, deadline=deadline, reformat=second_try)
 
 
 def wazuh_fetch(url):
@@ -5590,7 +5666,7 @@ _agent_settings_lock = threading.Lock()
 def agent_settings_catalog():
     from native_agents import (
         ASSISTANT_APPROVAL_PROMPT, ASSISTANT_APPROVAL_TOOLS, ASSISTANT_READ_PROMPT,
-        ASSISTANT_WIKI_PROMPT, DISPATCH_FORMAT_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_TOOLS,
+        ASSISTANT_WIKI_PROMPT, DISPATCH_FORMAT_PROMPT, DISPATCH_HANDOFF_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_TOOLS,
         INVENTORY_READ_TOOLS, OVERSEER_PROMPT, STATUS_PROMPT, WIKI_SHADOW_PROMPT,
     )
     from matrix_native import MATRIX_PROMPT, MATRIX_READ_TOOLS, MATRIX_SEARCH_TOOL, MATRIX_WRITE_TOOLS
@@ -5612,7 +5688,8 @@ def agent_settings_catalog():
             {"Read-only chat": ASSISTANT_READ_PROMPT, "Approval mode": ASSISTANT_APPROVAL_PROMPT,
              "Wiki edit proposal": ASSISTANT_WIKI_PROMPT}, descriptions(ASSISTANT_APPROVAL_TOOLS)),
         "dispatcher": agent("Dispatcher", "Inbox dispatches and health incidents",
-            {"Investigation": DISPATCH_INVESTIGATION_PROMPT, "Report formatting retry": DISPATCH_FORMAT_PROMPT},
+            {"Investigation": DISPATCH_INVESTIGATION_PROMPT, "Report formatting retry": DISPATCH_FORMAT_PROMPT,
+             "Handoff retry": DISPATCH_HANDOFF_PROMPT},
             descriptions(DISPATCH_TOOLS), section="kuma",
             steps=["Loads the current check evidence and evaluates repair proposals through the repair policy."]),
         "matrix": agent("Matrix chat", "Messages in the configured Matrix room",
@@ -6062,6 +6139,8 @@ if __name__ == "__main__":
                          daemon=True, name="native-scout").start()
         threading.Thread(target=run_agent_loop, args=("node-watch", node_watch_tick, 120),
                          daemon=True, name="native-node-watch").start()
+        threading.Thread(target=run_agent_loop, args=("repair-settle", native_repair_settle_tick, 30),
+                         daemon=True, name="native-repair-settle").start()
         if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and REPAIR_EXEC:
             threading.Thread(target=run_agent_loop, args=("Dispatcher watchdog",
                 lambda: ssh_gate_target() and lab_act({"action": "native_dispatch_watchdog"}), 5),
