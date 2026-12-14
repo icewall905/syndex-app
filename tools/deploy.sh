@@ -66,7 +66,7 @@ generate_rules() {
 preview_file() {
     local source="$1" destination="$2" remote_hash local_hash command
     printf -v command 'if test -f %q; then sha256sum -- %q; else echo missing; fi' "$DIR/$destination" "$DIR/$destination"
-    remote_hash=$(ssh "${preview_ssh[@]}" $HUB "$command")
+    remote_hash=$(ssh -n "${preview_ssh[@]}" $HUB "$command")   # -n: ssh must not read the file list the caller loops over
     remote_hash=${remote_hash%% *}
     local_hash=$(sha256sum -- "$source")
     local_hash=${local_hash%% *}
