@@ -29,7 +29,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         routes = {"/ok": (200, "all good"), "/json": (200, json.dumps({"status": "ok", "db": {"up": True}, "list": [1, 2]})),
                   "/maint": (200, "in maintenance"), "/500": (500, "boom"), "/401": (401, '{"error":"unauthorized"}'),
-                  "/host": (200, self.headers.get("Host", "")), "/auth": (200, self.headers.get("Authorization", ""))}
+                  "/host": (200, self.headers.get("Host", "")), "/auth": (200, self.headers.get("Authorization", "")),
+                  "/api/metrics/health/a": (503, '{"ok":false,"monitor_error":true,"error":"metrics store has recent samples from only 1 of 9 probes"}'),
+                  "/api/metrics/health/b": (503, '{"ok":false,"error":"no recent usable resource sample"}'),
+                  "/other/monitor": (503, '{"monitor_error":true}')}
         if self.path == "/redir":
             self.send_response(302); self.send_header("Location", "/ok"); self.end_headers(); return
         code, body = routes.get(self.path, (404, "nope"))
@@ -77,6 +80,9 @@ expect("http json exists false", r(url=base + "/json", json={"path": "nope", "ex
 expect("http redirect followed", r(url=base + "/redir", keyword="good"), "up")
 expect("http redirect not followed", r(url=base + "/redir", follow_redirects=False, expect_status=[302]), "up")
 expect("http host header", r(url=base + "/host", host_header="matrix.example.org", keyword="matrix.example.org"), "up")
+expect("metrics store down is a monitoring error", r(url=base + "/api/metrics/health/a", expect_status=[200]), "error")
+expect("one silent probe is down", r(url=base + "/api/metrics/health/b", expect_status=[200]), "down")
+expect("monitor_error honoured only for the metrics API", r(url=base + "/other/monitor", expect_status=[200]), "down")
 expect("http secret", he.run({"kind": "http", "url": base + "/auth", "headers": {"Authorization": "Bearer ${T}"}, "keyword": "Bearer s3"}, secrets={"T": "s3"})["status"], "up")
 expect("http secret missing", he.run({"kind": "http", "url": base + "/auth", "headers": {"Authorization": "Bearer ${T}"}})["status"], "error")
 expect("http slow", r(url=base + "/ok", max_ms=1) in ("up", "degraded"), True)

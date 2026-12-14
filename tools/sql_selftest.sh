@@ -13,6 +13,7 @@ done
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_recovery_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_grouping_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/health_storm_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/health_node_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/scout_mac_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/scout_watch_worker_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/scout_nightly_selftest.sql

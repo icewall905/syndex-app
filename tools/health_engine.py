@@ -315,6 +315,13 @@ def run_http(c, secrets):
         reason = getattr(e, "reason", e)
         return _res("down", f"no HTTP answer: {reason}", started)
     ms = int((time.monotonic() - started) * 1000)
+    if code == 503 and urlsplit(c["url"]).path.startswith("/api/metrics/"):
+        try:   # the Syndex metrics store itself is not answering for most probes: a monitoring error, not an outage
+            doc = json.loads(body.decode("utf-8", "replace"))
+            if isinstance(doc, dict) and doc.get("monitor_error") is True:
+                return _res("error", f"monitoring: {str(doc.get('error') or 'metrics store unavailable')[:160]}", started, code=code)
+        except ValueError:
+            pass
     expect = c.get("expect_status", ["200-399"])
     if not _status_ok(code, expect):
         return _res("down", f"HTTP {code}, expected {', '.join(map(str, expect))}", started, code=code)

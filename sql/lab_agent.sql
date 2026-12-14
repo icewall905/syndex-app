@@ -1345,6 +1345,8 @@ BEGIN
     RETURN lab_fix_next_owned('native', a->>'recurring_claim_hash');
   ELSIF act = 'native_dispatch_watchdog' THEN
     RETURN jsonb_build_object('expired', lab_dispatch_watchdog());
+  ELSIF act = 'native_node_observe' THEN   -- Proxmox node boots and stopped guests from the resource probes (sql/health.sql)
+    RETURN lab_health_node_observe(a);
   ELSIF act = 'native_wazuh_ingest' THEN
     RETURN wazuh_native_ingest(a->'alert', a->>'token');
   ELSIF act IN ('native_matrix_ingest','native_matrix_claim','native_matrix_stage','native_matrix_propose',
@@ -1539,10 +1541,18 @@ BEGIN
                             FROM lab_health_incident WHERE suppressed_by = hi.id AND resolved_at IS NULL));
     IF hi.kind = 'storm' THEN   -- correlated host incident: many checks on one host failed together
       ctx := ctx || jsonb_build_object(
-        'correlated', 'These checks all failed on ' || hi.entity || ' within a short window. Treat them as ONE problem: '
+        'correlated', CASE hi.check_name
+          WHEN 'node event' THEN 'These checks failed on guests of the Proxmox node ' || hi.entity || ' because it rebooted '
+            || 'around that time or because their guest is stopped (see latest_result). Treat them as ONE event: confirm the node '
+            || 'is up and which guests are running (pct/qm status, uptime), and report only what did not come back. '
+            || 'A stopped guest may be stopped on purpose: do not start it, report it for the owner. Do not repair services one by one.'
+          WHEN 'lab-wide' THEN 'These failures opened on many hosts at once. Treat them as ONE problem: find the shared cause '
+            || '(a Proxmox node reboot, DNS, the router, the jumphost, the Syndex hub or its metrics store, the network) before '
+            || 'looking at any single host, and report which groups are still failing.'
+          ELSE 'These checks all failed on ' || hi.entity || ' within a short window. Treat them as ONE problem: '
           || 'find the single common cause on that host (Docker daemon or its logs, a shared mount or compose root, '
           || 'an update/auto-update tool, GPU driver/runtime, disk, a reboot) before looking at any one service, '
-          || 'and propose one plan that fixes the cause if it is still active. Account for all still-failing checks in this run, group them by verified cause, and report any independent work separately.',
+          || 'and propose one plan that fixes the cause if it is still active. Account for all still-failing checks in this run, group them by verified cause, and report any independent work separately.' END,
         'signature', lab_health_storm_signature(hi.id));
     END IF;
     IF hi.kind = 'inventory' THEN   -- fleet-wide sweep: the CI is only where the sweep runs, the problems are elsewhere

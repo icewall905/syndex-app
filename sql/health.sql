@@ -281,7 +281,12 @@ BEGIN
   END IF;
   IF NOT paused AND NOT ign AND c.kind <> 'certs' AND failing AND s.fails >= c.fails_to_alert AND open_i.suppressed_by IS NULL
      AND (open_i.id IS NULL OR c.entity LIKE 'group:route:%' OR c.entity LIKE 'service:%') THEN
+    -- a reboot of the Proxmox node (or a stopped guest) explains everything on its guests: one node event carries it
+    IF c.kind NOT IN ('inventory', 'backup') AND c.entity NOT LIKE 'group:backup:%' THEN
+      parent_id := lab_health_node_carrier(c.entity, coalesce(open_i.opened_at, now()));
+    END IF;
     -- dependency-aware: an open incident on what this CI runs on (or another check of the same CI) carries it
+    IF parent_id IS NULL THEN
     SELECT i.id INTO parent_id FROM lab_health_incident i
     WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL AND i.kind <> 'certs'
       AND i.id IS DISTINCT FROM open_i.id
@@ -309,6 +314,7 @@ BEGIN
         AND c.entity = lab_health_route_service(i.entity, route.spec->>'host_header')
       ORDER BY i.id LIMIT 1;
     END IF;
+    END IF;
   END IF;
   IF open_i.id IS NOT NULL THEN
     IF ign OR s.status = 'asleep' OR (s.status IN ('up', 'degraded') AND NOT failing AND s.oks >= 2) THEN
@@ -321,6 +327,7 @@ BEGIN
         -- Keep the group flat when this incident was already carrying routes.
         UPDATE lab_health_incident SET suppressed_by = parent_id, updated_at = now()
         WHERE resolved_at IS NULL AND (id = open_i.id OR suppressed_by = open_i.id);
+        PERFORM lab_health_storm_close(parent_id);   -- no-op unless the carrier is a group
       END IF;
       IF NOT paused AND c.spec->'critical' = 'true'::jsonb AND s.status = 'down'
         AND s.fails >= c.fails_to_alert AND s.since <= now() - interval '45 minutes' THEN
@@ -354,8 +361,11 @@ BEGIN
   -- Many unrelated-looking failures on one host in a short window are one problem (lab_health_correlate).
   IF parent_id IS NULL AND lab_health_storm_member(c.entity, c.name, c.kind) THEN
     PERFORM lab_health_correlate(lab_health_host(c.entity));
-    SELECT suppressed_by INTO parent_id FROM lab_health_incident WHERE id = new_id;
   END IF;
+  -- Failures on many hosts at once are one lab-wide problem (lab_health_labwide).
+  PERFORM lab_health_labwide();
+  SELECT suppressed_by INTO parent_id FROM lab_health_incident WHERE id = new_id;
+  IF parent_id IS NOT NULL THEN PERFORM lab_health_storm_close(parent_id); END IF;   -- refresh a carrying group's headline
   IF parent_id IS NULL AND s.status = 'down' AND c.name <> 'resource-thresholds' THEN
     PERFORM lab_health_auto_dispatch(new_id);
   END IF;
@@ -414,12 +424,15 @@ CREATE OR REPLACE FUNCTION lab_health_storm_signature(storm bigint) RETURNS json
         WHEN i.last_detail ~* 'unreachable|timed out|timeout' THEN 'unreachable or timing out'
         WHEN i.last_detail ~* 'is not running|failed unit|inactive' THEN 'systemd units not running'
         ELSE 'other failures' END AS class
-    FROM lab_health_incident i WHERE i.suppressed_by = storm AND i.resolved_at IS NULL),
+    FROM lab_health_incident i WHERE i.resolved_at IS NULL AND i.kind <> 'storm'
+      AND (i.suppressed_by = storm OR i.suppressed_by IN (   -- a lab-wide incident carries host storms and node events
+        SELECT n.id FROM lab_health_incident n WHERE n.suppressed_by = storm AND n.kind = 'storm' AND n.resolved_at IS NULL))),
   c AS (SELECT class, count(*) AS n, jsonb_agg(DISTINCT coalesce(lab_cmdb_node(entity)->>'name', split_part(entity, ':', 3), entity)) AS cis
         FROM m GROUP BY class)
   SELECT jsonb_build_object(
     'failing', (SELECT count(*) FROM m),
     'cis', (SELECT count(DISTINCT entity) FROM m),
+    'hosts', (SELECT count(DISTINCT coalesce(lab_health_host(entity), entity)) FROM m),
     'first_opened', (SELECT min(opened_at) FROM m), 'last_opened', (SELECT max(opened_at) FROM m),
     'spread_min', (SELECT round(extract(epoch FROM max(opened_at) - min(opened_at)) / 60) FROM m),
     'kinds', (SELECT coalesce(jsonb_object_agg(kind, n), '{}') FROM (SELECT kind, count(*) AS n FROM m GROUP BY kind) k),
@@ -427,13 +440,22 @@ CREATE OR REPLACE FUNCTION lab_health_storm_signature(storm bigint) RETURNS json
     'text', (SELECT string_agg(n || ' ' || class, ', ' ORDER BY n DESC, class) FROM c));
 $$;
 
-CREATE OR REPLACE FUNCTION lab_health_storm_refresh(storm bigint) RETURNS void LANGUAGE sql AS $$
-  UPDATE lab_health_incident i SET updated_at = now(), fails = (sig->>'failing')::int,
-    last_detail = coalesce(lab_cmdb_node(i.entity)->>'name', split_part(i.entity, ':', 2)) || ': ' || (sig->>'failing')
-      || ' checks on ' || (sig->>'cis') || ' items failed within ' || (sig->>'spread_min') || ' min | ' || coalesce(sig->>'text', '')
-  FROM (SELECT lab_health_storm_signature(storm) AS sig) x
-  WHERE i.id = storm AND i.kind = 'storm' AND (sig->>'failing')::int > 0;
-$$;
+CREATE OR REPLACE FUNCTION lab_health_storm_refresh(storm bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE i lab_health_incident; sig jsonb; head text;
+BEGIN
+  SELECT * INTO i FROM lab_health_incident WHERE id = storm AND kind = 'storm';
+  IF NOT FOUND THEN RETURN; END IF;
+  sig := lab_health_storm_signature(storm);
+  IF coalesce((sig->>'failing')::int, 0) = 0 THEN RETURN; END IF;
+  head := CASE i.check_name
+    WHEN 'node event' THEN lab_health_node_why(storm)
+    WHEN 'lab-wide' THEN 'Lab-wide failure on ' || (sig->>'hosts') || ' hosts'
+    ELSE coalesce(lab_cmdb_node(i.entity)->>'name', split_part(i.entity, ':', 2)) END;
+  UPDATE lab_health_incident SET updated_at = now(), fails = (sig->>'failing')::int,
+    last_detail = head || ': ' || (sig->>'failing') || ' checks on ' || (sig->>'cis') || ' items failed within '
+      || (sig->>'spread_min') || ' min | ' || coalesce(sig->>'text', '')
+  WHERE id = storm;
+END $$;
 
 -- Returns the open storm incident for the host (creating it when the threshold is reached), or NULL.
 CREATE OR REPLACE FUNCTION lab_health_correlate(host text) RETURNS bigint LANGUAGE plpgsql AS $$
@@ -472,14 +494,180 @@ END $$;
 
 -- A storm closes once nothing it carries is open; otherwise its summary follows the remaining children.
 CREATE OR REPLACE FUNCTION lab_health_storm_close(storm bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE up bigint;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM lab_health_incident WHERE id = storm AND kind = 'storm' AND resolved_at IS NULL) THEN RETURN; END IF;
+  SELECT suppressed_by INTO up FROM lab_health_incident WHERE id = storm AND kind = 'storm' AND resolved_at IS NULL;
+  IF NOT FOUND THEN RETURN; END IF;
   IF EXISTS (SELECT 1 FROM lab_health_incident WHERE suppressed_by = storm AND resolved_at IS NULL) THEN
     PERFORM lab_health_storm_refresh(storm);
   ELSE
     UPDATE lab_health_incident SET resolved_at = now(), updated_at = now(), resolution = 'all checks recovered'
     WHERE id = storm;
   END IF;
+  IF up IS NOT NULL THEN PERFORM lab_health_storm_close(up); END IF;   -- a lab-wide incident follows its groups
+END $$;
+
+-- ---------------------------------------------------------------- node events and lab-wide failures
+-- The hub reads every Proxmox node's uptime and its stopped guests from the resource probes (lab_health_node_observe,
+-- every 2 min). A failure on a guest of a node that rebooted within health_node_window_min (default 30) minutes of the
+-- failure, or on a guest the node reports stopped, is carried by one node event ('<node>#node', kind 'storm'): one Inbox
+-- item per node instead of one per check. It closes when its last child recovers. A reboot is not investigated on its
+-- own; stopped guests are (they may be stopped by accident).
+CREATE TABLE IF NOT EXISTS lab_health_node_state (
+  node        text PRIMARY KEY,                    -- server:<ip> of a Proxmox node
+  booted_at   timestamptz,
+  stopped     text[] NOT NULL DEFAULT '{}',        -- guest:<node ip>:<vmid> the node reports not running
+  observed_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The guest CI behind a server CI: server resolves_to guest, or server runs_on guest (both are in use).
+CREATE OR REPLACE FUNCTION lab_health_guest_of(host text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (SELECT min(g) FROM (
+    SELECT r.child AS g FROM lab_cmdb_relation r
+    WHERE r.parent = host AND r.kind = 'resolves_to' AND r.state = 'current' AND r.child LIKE 'guest:%'
+    UNION ALL
+    SELECT r.parent FROM lab_cmdb_relation r
+    WHERE r.child = host AND r.kind IN ('runs_on', 'hosted_on') AND r.state = 'current' AND r.parent LIKE 'guest:%') x);
+END $$;
+
+-- The Proxmox node (server:<ip> known to lab_health_node_state) a CI depends on: the node itself or the node of its guest.
+CREATE OR REPLACE FUNCTION lab_health_node(e text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE h text := lab_health_host(e); g text; n text;
+BEGIN
+  IF h IS NULL THEN RETURN NULL; END IF;
+  IF EXISTS (SELECT 1 FROM lab_health_node_state s WHERE s.node = h) THEN RETURN h; END IF;
+  g := lab_health_guest_of(h);
+  n := 'server:' || split_part(g, ':', 2);   -- guest:<node ip>:<vmid>
+  IF g IS NOT NULL AND EXISTS (SELECT 1 FROM lab_health_node_state s WHERE s.node = n) THEN RETURN n; END IF;
+  RETURN NULL;
+END $$;
+
+-- The open node event that explains a failure on e that started at `at` (created when needed), or NULL.
+CREATE OR REPLACE FUNCTION lab_health_node_carrier(e text, at timestamptz) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v_node text := lab_health_node(e); ns lab_health_node_state; g text; win interval; ev bigint;
+        rebooted boolean; stopped boolean;
+BEGIN
+  IF v_node IS NULL THEN RETURN NULL; END IF;
+  SELECT * INTO ns FROM lab_health_node_state WHERE node = v_node;
+  win := make_interval(mins => coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_node_window_min'), '')::int, 30));
+  rebooted := ns.booted_at IS NOT NULL AND at BETWEEN ns.booted_at - win AND ns.booted_at + win;
+  g := lab_health_guest_of(lab_health_host(e));
+  stopped := g IS NOT NULL AND ns.observed_at > now() - interval '10 minutes' AND g = ANY(ns.stopped);
+  IF NOT (rebooted OR stopped) THEN RETURN NULL; END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-health-node:' || v_node));
+  SELECT id INTO ev FROM lab_health_incident WHERE check_id = v_node || '#node' AND resolved_at IS NULL;
+  IF ev IS NULL THEN
+    INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail, fails, opened_at)
+    VALUES (v_node, v_node || '#node', 'node event', 'storm', 'node event', 'node event', 0, least(now(), at))
+    RETURNING id INTO ev;
+    IF stopped AND NOT rebooted THEN PERFORM lab_health_auto_dispatch(ev); END IF;
+  END IF;
+  RETURN ev;
+END $$;
+
+-- Headline of a node event: '<node> rebooted <time> UTC, guests stopped: a, b'.
+CREATE OR REPLACE FUNCTION lab_health_node_why(ev bigint) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE i lab_health_incident; ns lab_health_node_state; win interval; boot text; down text;
+BEGIN
+  SELECT * INTO i FROM lab_health_incident WHERE id = ev;
+  SELECT * INTO ns FROM lab_health_node_state WHERE node = i.entity;
+  win := make_interval(mins => coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_node_window_min'), '')::int, 30));
+  IF ns.booted_at IS NOT NULL AND ns.booted_at >= i.opened_at - win THEN
+    boot := 'rebooted ' || to_char(ns.booted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC';
+  END IF;
+  SELECT 'guests stopped: ' || string_agg(DISTINCT coalesce(lab_cmdb_node(x.g)->>'name', x.g), ', ') INTO down
+  FROM (SELECT lab_health_guest_of(lab_health_host(c.entity)) AS g FROM lab_health_incident c
+        WHERE c.suppressed_by = ev AND c.resolved_at IS NULL) x
+  WHERE x.g = ANY(ns.stopped);
+  RETURN coalesce(lab_cmdb_node(i.entity)->>'name', split_part(i.entity, ':', 2)) || ' '
+    || coalesce(nullif(concat_ws(', ', boot, down), ''), 'node event');
+END $$;
+
+-- Move open failures that a node event explains under it (flat), and close host / lab-wide groups this empties.
+CREATE OR REPLACE FUNCTION lab_health_node_adopt() RETURNS int LANGUAGE plpgsql AS $$
+DECLARE r record; ev bigint; n int := 0;
+BEGIN
+  FOR r IN SELECT i.id, i.entity, i.opened_at, i.suppressed_by FROM lab_health_incident i
+    LEFT JOIN lab_health_incident p ON p.id = i.suppressed_by
+    WHERE i.resolved_at IS NULL AND i.kind NOT IN ('storm', 'certs', 'inventory', 'backup')
+      AND i.entity NOT LIKE 'group:backup:%'
+      AND (i.suppressed_by IS NULL OR (p.kind = 'storm' AND p.check_name IN ('correlated', 'lab-wide')))
+    ORDER BY i.id
+  LOOP
+    ev := lab_health_node_carrier(r.entity, r.opened_at);
+    CONTINUE WHEN ev IS NULL OR ev = r.suppressed_by;
+    UPDATE lab_health_incident SET suppressed_by = ev, updated_at = now()
+    WHERE resolved_at IS NULL AND (id = r.id OR suppressed_by = r.id) AND kind <> 'storm';
+    n := n + 1;
+  END LOOP;
+  IF n > 0 THEN
+    UPDATE lab_health_incident s SET resolved_at = now(), updated_at = now(), resolution = 'grouped under a node event'
+    WHERE s.kind = 'storm' AND s.check_name IN ('correlated', 'lab-wide') AND s.resolved_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM lab_health_incident c WHERE c.suppressed_by = s.id AND c.resolved_at IS NULL);
+  END IF;
+  FOR ev IN SELECT id FROM lab_health_incident WHERE kind = 'storm' AND check_name = 'node event' AND resolved_at IS NULL LOOP
+    PERFORM lab_health_storm_close(ev);   -- refresh the headline, or close an event with nothing left
+  END LOOP;
+  RETURN n;
+END $$;
+
+-- Hub input: {"nodes": [{"node": "server:<ip>", "booted_at": <epoch>, "stopped": ["guest:<ip>:<vmid>", ...]}]}.
+-- A boot time that moves by less than 5 minutes is sampling jitter, not a new boot.
+CREATE OR REPLACE FUNCTION lab_health_node_observe(p jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r jsonb; n int := 0; boot timestamptz;
+BEGIN
+  FOR r IN SELECT * FROM jsonb_array_elements(coalesce(p->'nodes', '[]')) LOOP
+    CONTINUE WHEN coalesce(r->>'node', '') !~ '^server:[^:]+$';
+    boot := CASE WHEN jsonb_typeof(r->'booted_at') = 'number' THEN to_timestamp((r->>'booted_at')::float8) END;
+    INSERT INTO lab_health_node_state(node, booted_at, stopped, observed_at)
+    VALUES (r->>'node', boot,
+            coalesce((SELECT array_agg(x) FROM jsonb_array_elements_text(coalesce(r->'stopped', '[]')) x WHERE x LIKE 'guest:%'), '{}'),
+            now())
+    ON CONFLICT (node) DO UPDATE SET
+      booted_at = CASE WHEN lab_health_node_state.booted_at IS NULL OR EXCLUDED.booted_at IS NULL
+                         OR abs(extract(epoch FROM EXCLUDED.booted_at - lab_health_node_state.booted_at)) > 300
+                       THEN coalesce(EXCLUDED.booted_at, lab_health_node_state.booted_at) ELSE lab_health_node_state.booted_at END,
+      stopped = EXCLUDED.stopped, observed_at = now();
+    n := n + 1;
+  END LOOP;
+  RETURN jsonb_build_object('ok', true, 'nodes', n, 'adopted', lab_health_node_adopt());
+END $$;
+
+-- Visible failures on health_labwide_hosts (default 5) or more hosts within health_labwide_window_min (default 15)
+-- minutes are one lab-wide problem (DNS, the router, the jumphost, the hub): 'lab#storm' carries them, host storms and
+-- node events included, takes the one automatic investigation, and closes when its last group closes.
+CREATE OR REPLACE FUNCTION lab_health_labwide() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE lw bigint; created boolean := false; members bigint[]; hosts int;
+        min_hosts int := coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_labwide_hosts'), '')::int, 5);
+        win interval := make_interval(mins => coalesce(nullif((SELECT value FROM lab_settings WHERE key = 'health_labwide_window_min'), '')::int, 15));
+BEGIN
+  IF min_hosts < 2 THEN RETURN NULL; END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('lab-health-labwide'));
+  SELECT id INTO lw FROM lab_health_incident WHERE check_id = 'lab#storm' AND resolved_at IS NULL;
+  SELECT array_agg(i.id), count(DISTINCT coalesce(lab_health_host(i.entity), i.entity)) INTO members, hosts
+  FROM lab_health_incident i
+  WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL AND i.id IS DISTINCT FROM lw
+    AND i.kind NOT IN ('certs', 'inventory', 'backup') AND i.entity NOT LIKE 'group:backup:%'
+    AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())
+    AND i.opened_at > now() - win;
+  IF lw IS NULL THEN
+    IF coalesce(hosts, 0) < min_hosts THEN RETURN NULL; END IF;
+    INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail, fails, opened_at)
+    VALUES ('lab', 'lab#storm', 'lab-wide', 'storm', 'lab-wide failure', 'lab-wide failure', 0,
+            (SELECT min(opened_at) FROM lab_health_incident WHERE id = ANY(members)))
+    RETURNING id INTO lw;
+    created := true;
+  END IF;
+  IF members IS NOT NULL THEN
+    UPDATE lab_health_incident SET suppressed_by = lw, updated_at = now() WHERE id = ANY(members);
+  END IF;
+  PERFORM lab_health_storm_refresh(lw);
+  IF created THEN
+    UPDATE lab_health_incident SET first_detail = last_detail WHERE id = lw;
+    PERFORM lab_health_auto_dispatch(lw);
+  END IF;
+  RETURN lw;
 END $$;
 
 -- The queue owns re-dispatch. Fresh failing checks keep their incident even after acknowledgement.

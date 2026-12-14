@@ -2790,6 +2790,35 @@ def lab_act(body):
     return json.loads(lab_action_reply(json.dumps(body).encode()))
 
 
+def node_watch_tick():
+    """Proxmox node boot times and stopped guests from the resource probes, for node events (sql/health.sql)."""
+    agents = resource_agents()            # server:<ip> -> probe agent name
+    if not agents or not METRICS_PROMETHEUS:
+        return None
+    by_agent = {agent: key for key, agent in agents.items()}
+
+    def query(expression):
+        url = METRICS_PROMETHEUS + "/api/v1/query?" + urllib.parse.urlencode({"query": expression})
+        with urllib.request.urlopen(url, timeout=7) as reply:
+            data = json.loads(reply.read(4 * 1024 * 1024 + 1))
+        if data.get("status") != "success":
+            raise ValueError("metrics query failed")
+        return data["data"]["result"]
+
+    fresh = " and on(agent) (time() - syndex_probe_last_sample_timestamp_seconds < 300)"
+    nodes = {}
+    for row in query("(time() - syndex_probe_pve_node_uptime)" + fresh):
+        key = by_agent.get(row["metric"].get("agent"))
+        if key and key.startswith("server:"):
+            nodes[key] = {"node": key, "booted_at": round(float(row["value"][1])), "stopped": []}
+    for row in query("(syndex_probe_pve_guest_running == 0)" + fresh):
+        key = by_agent.get(row["metric"].get("agent"))
+        vmid = row["metric"].get("vmid", "")
+        if key in nodes and vmid.isdigit():
+            nodes[key]["stopped"].append(f"guest:{key.split(':', 1)[1]}:{vmid}")
+    return lab_act({"action": "native_node_observe", "nodes": list(nodes.values())}) if nodes else None
+
+
 def wazuh_act(body):
     return json.loads(wazuh_action_reply(json.dumps(body).encode()))
 
@@ -4186,8 +4215,25 @@ class Handler(SimpleHTTPRequestHandler):
                     "evidence": self.resource_alert_evidence(agent, active),
                     "muted": sorted({r["name"] for r in rows if r["mute"]})}).encode())
         except (OSError, ValueError, KeyError, TypeError):
-            return self.send_json(503, b'{"ok":false,"error":"metrics history unavailable"}')
+            return self.send_json(503, b'{"ok":false,"monitor_error":true,"error":"metrics history unavailable"}')
+        # When most probes are silent the metrics store is at fault (just restarted, receiver down), not this host:
+        # monitor_error makes the health engine report an error instead of an outage (tools/health_engine.py).
+        fresh, total = self.metrics_fleet_fresh()
+        if fresh * 2 < total:
+            return self.send_json(503, json.dumps({"ok": False, "monitor_error": True,
+                "error": f"metrics store has recent samples from only {fresh} of {total} probes"}).encode())
         return self.send_json(503, b'{"ok":false,"error":"no recent usable resource sample"}')
+
+    def metrics_fleet_fresh(self):
+        """(probes with a sample in the last 3 minutes, configured probes); (0, n) when the store cannot answer."""
+        total = len(resource_agents())
+        try:
+            result = json.loads(self.prometheus("/api/v1/query", {
+                "query": "count(time() - syndex_probe_last_sample_timestamp_seconds < 180)"}))
+            rows = result["data"]["result"]
+            return (int(float(rows[0]["value"][1])) if rows else 0), total
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return 0, total
 
     def resource_alert_evidence(self, agent, active):
         """Capture the effective policy and peak for the first firing series."""
@@ -5915,6 +5961,8 @@ if __name__ == "__main__":
             threading.Thread(target=run_agent_loop, args=(name, run), daemon=True, name=f"native-{name}").start()
         threading.Thread(target=run_agent_loop, args=("scout", run_scout_nightly, 60),
                          daemon=True, name="native-scout").start()
+        threading.Thread(target=run_agent_loop, args=("node-watch", node_watch_tick, 120),
+                         daemon=True, name="native-node-watch").start()
         if os.environ.get("SYNDEX_NATIVE_DISPATCHER") == "1" and REPAIR_EXEC:
             threading.Thread(target=run_agent_loop, args=("Dispatcher watchdog",
                 lambda: ssh_gate_target() and lab_act({"action": "native_dispatch_watchdog"}), 5),
