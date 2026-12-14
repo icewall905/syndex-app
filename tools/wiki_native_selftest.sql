@@ -57,6 +57,10 @@ BEGIN
       SELECT FROM lab_wiki_page WHERE slug IN ('wiki-native-a','wiki-native-b') AND review_status='checking') THEN
     RAISE EXCEPTION 'Cancellation must release leased pages and fence further writes';
   END IF;
+  IF NOT EXISTS (SELECT FROM lab_wiki_review_attempt
+    WHERE slug = s AND exec_id = (args->>'id')::bigint AND status = 'canceled') THEN
+    RAISE EXCEPTION 'Cancellation must be visible in the host activity history';
+  END IF;
   out := lab_action(token,jsonb_build_object('action','native_wiki_shadow_finish','id',shadow->'id',
     'verdict','proposed','report',jsonb_build_object('proposed_body',original)));
   IF out->>'state' IS DISTINCT FROM 'canceled'

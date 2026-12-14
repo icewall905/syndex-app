@@ -94,9 +94,11 @@ function thCaption(s) {
   const [ic, c] = thKind(s);
   const sub = s.kind === 'think' && s.thought ? `<q>${esc(s.thought.length > 260 ? s.thought.slice(0, 259) + '…' : s.thought)}</q>`
     : s.kind === 'command' && s.command ? `<code>${esc(s.command.split('\n')[0].slice(0, 140))}</code>` : `<span>${esc(s.why || '')}</span>`;
+  const evidence = TH.story.beats?.includes(s.i) && (s.output || (s.kind === 'answer' || s.kind === 'start' ? s.text : ''));
+  const excerpt = evidence ? `<p class="th-evidence">${esc(evidence.length > 360 ? evidence.slice(0, 359) + '…' : evidence)}</p>` : '';
   cap.style.setProperty('--c', `var(${c})`);
   cap.innerHTML = `<span class="cn">Step ${s.i + 1} of ${TH.steps.length}${s.state === 'running' ? ' · <b>in progress</b>' : ''}</span>
-    <span class="cs"><i>${ic}</i> ${esc(s.title)}</span>${sub}`;
+    <span class="cs"><i>${ic}</i> ${esc(s.title)}</span>${sub}${excerpt}`;
 }
 
 // ---------------------------------------------------------------- phases and stats
@@ -245,8 +247,16 @@ function thGo(i, animate) {
   if (i >= TH.steps.length - 1) { TH.playing = false; thCtlState(); return; }
   TH.timer = setTimeout(() => thGo(i + 1, true), thDelay(s));
 }
-function thPlay() { if (TH.i >= TH.steps.length - 1) { TH.i = -1; TH.revealed = -1; } TH.playing = true; thCtlState(); thGo(TH.i + 1, true); }
-function thPause() { TH.playing = false; clearTimeout(TH.timer); thCtlState(); }
+function thPlay() { thPause(); if (TH.i >= TH.steps.length - 1) { TH.i = -1; TH.revealed = -1; } TH.playing = true; thCtlState(); thGo(TH.i + 1, true); }
+function thPause() {
+  TH.playing = false;
+  clearTimeout(TH.timer);
+  clearInterval(TH.guideTimer);
+  TH.guideTimer = null;
+  const guidePlay = $('#thguide-play');
+  if (guidePlay) guidePlay.textContent = 'Play guided';
+  thCtlState();
+}
 function thCtlState() {
   const p = $('#thplay'); if (!p) return;
   p.textContent = TH.playing ? '❚❚' : '▶'; p.title = TH.playing ? 'Pause (space)' : 'Play (space)';
@@ -316,7 +326,7 @@ async function openTheater(slug, id, opt = {}) {
         <button class="btn primary" id="thplay" title="Play (space)">▶</button><button class="btn" id="thnext" title="Step forward (→)">▶▏</button><button class="btn" id="thend" title="Latest step (End)">⏭</button></div>
       <div class="thspeed" id="thspeed">${[0.5, 1, 2, 4, 8].map(s => `<button class="chip" data-s="${s}">${s}×</button>`).join('')}</div>
       <span id="threpair"></span><button class="chip" id="thpresent" title="Presenter mode: bigger text (P)">Presenter</button><button class="iconbtn" id="thclose" title="Close (Esc)">✕</button></div>
-    <div class="thphases" id="thphases"></div>
+    <div id="thguide" hidden></div><div class="thphases" id="thphases"></div>
     <div class="thmain"><div class="thstage"><div class="thsvgw" id="thstagebox"><div class="empty">Loading…</div></div><div class="thcap" id="thcap"></div></div>
       <div class="thside"><div class="thstats" id="thstats"></div><div class="thfeed" id="thfeed"></div>
         <form class="thsteer" id="thsteer" hidden>
@@ -342,8 +352,32 @@ async function openTheater(slug, id, opt = {}) {
     thApply(r);
     const run = r.run;
     if (!TH.live) wireRecurringRepair($('#threpair'), run);
+    const models = [...new Set((r.story.steps || []).filter(step => step.kind === 'think' && step.state === 'ok' && step.model).map(step => [step.model, step.parameters ? `${decimal(step.parameters / 1e9)}B parameters` : '', step['local'] ? 'local' : ''].filter(Boolean).join(' · ')))];
+    const provenance = models.length ? models.join(', ') : !TH.live && run.llm_calls === 0 ? 'Rules and checks only' : '';
     $('#thttl').innerHTML = `${badge(slug)}${TH.live ? `<span class="livebadge" id="thlive"><i></i>${r.live ? 'LIVE' : 'finished'}</span>` : ''}<span class="tr">${esc((run.trigger || 'run #' + id).split('\n')[0].slice(0, 110))}</span>
-      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}${runExecutionLink(run)}</span>${runTimingHTML(run)}${run.automatic_repair ? automaticRepairHTML(run.automatic_repair) : ''}`;
+      <span class="small mono">${clock(run.at)} · ${dur(run.secs)} real time · ${run.tokens_in ? num(run.tokens_in + run.tokens_out) + ' tokens · ' : ''}${runExecutionLink(run)}</span>${provenance ? `<span class="small">${esc(provenance)}</span>` : ''}${run.fallback ? '<span class="small">Fallback model used</span>' : ''}${runTimingHTML(run)}${run.automatic_repair ? automaticRepairHTML(run.automatic_repair) : ''}`;
+    const guide = $('#thguide');
+    if (!TH.live && TH.story.beats?.length) {
+      guide.hidden = false;
+      guide.setAttribute('aria-label', 'Guided steps');
+      guide.innerHTML = '<button class="btn" id="thguide-play">Play guided</button>' + TH.story.beats.map((index, number) =>
+        `<button class="btn" data-beat="${index}">${number + 1}. ${esc(TH.steps[index].title)}</button>`).join('');
+      $('#thguide-play').onclick = () => {
+        if (TH.guideTimer) return thPause();
+        thPause();
+        let beat = 0;
+        thGo(TH.story.beats[beat], false);
+        $('#thguide-play').textContent = 'Pause guided';
+        TH.guideTimer = setInterval(() => {
+          if (++beat >= TH.story.beats.length) return thPause();
+          thGo(TH.story.beats[beat], false);
+        }, 45000 / TH.story.beats.length);
+      };
+      guide.querySelectorAll('[data-beat]').forEach(button => button.onclick = () => {
+        thPause();
+        thGo(Number(button.dataset.beat), false);
+      });
+    }
     $('#thstagebox').innerHTML = thStageSVG();
     $('#thstart').onclick = () => { thPause(); thGo(0, false); };
     $('#thend').onclick = () => { thPause(); TH.revealed = TH.steps.length - 1; thGo(TH.steps.length - 1, false); };
@@ -388,7 +422,7 @@ function thLiveDone() {
 }
 function closeTheater() {
   clearTimeout(TH.poll); clearInterval(TH.tick); clearTimeout(TH.typer); TH.live = false;
-  clearTimeout(TH.timer); TH.playing = false;
+  thPause();
   const t = $('#theater'); if (t) t.remove();
   document.documentElement.classList.remove('thopen');
   if (/^#(replay|live)=/.test(location.hash)) history.replaceState(null, '', location.pathname + location.search + (TH.prevHash || ''));

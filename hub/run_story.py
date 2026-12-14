@@ -213,6 +213,11 @@ def build_story(run, graph=None, *, live=False, now_ms=None, hosts=None):
             step.update(kind="think", actor=actor("model", None, "Language model"))
             if m:
                 step.update(model=m.get("model"), tokens_in=_num(m.get("in")), tokens_out=_num(m.get("out")))
+                metadata = m.get("model_metadata") or {}
+                if metadata.get("local") is True:
+                    step["local"] = True
+                if type(metadata.get("parameters")) is int and metadata["parameters"] > 0:
+                    step["parameters"] = metadata["parameters"]
                 for field in ("wait_ms", "generation_ms"):
                     if field in m:
                         step[field] = _num(m[field])
@@ -323,10 +328,27 @@ def build_story(run, graph=None, *, live=False, now_ms=None, hosts=None):
         s["i"] = i
         if "why" not in s:
             s["why"] = _why(s, slug)
+    beats = []
+    if not live and status == "success" and steps and steps[-1]["kind"] == "answer":
+        evidence = [
+            step for step in steps
+            if step["kind"] in ("read", "command", "search")
+            and step.get("state") == "ok" and step.get("output") and not step.get("blocked")
+        ]
+        if evidence:
+            # A verbatim evidence excerpt in the report is stronger than call order.
+            normalized_answer = " ".join(answer.split()).casefold()
+            cited = []
+            for step in evidence:
+                excerpt = " ".join(step["output"].split()).casefold()
+                if 20 <= len(excerpt) <= 400 and excerpt in normalized_answer:
+                    cited.append(step)
+            selected = [steps[0], *(cited[:3] or [evidence[0], evidence[-1]]), steps[-1]]
+            beats = list(dict.fromkeys(step["i"] for step in selected))
     return {"v": 1, "slug": slug, "id": run.get("id"), "runtime": run.get("runtime"), "status": status,
             "live": bool(live), "now": now_ms, "t0": t0, "end": end,
             "actors": list(actors.values()), "phases": _phases(graph, seen, status != "running"), "steps": steps,
-            "expect_ms": _expect(steps), "stats": _stats(steps, t0, end, now_ms)}
+            "beats": beats, "expect_ms": _expect(steps), "stats": _stats(steps, t0, end, now_ms)}
 
 
 def _collapse(steps):

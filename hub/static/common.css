@@ -805,3 +805,5 @@ input.search { min-width: min(100%, 200px); }
   --good: #3e8a6a; --warning: #ea9d34; --serious: #d7827e; --critical: #b4637a; --neutral: #9893a5;
   --accent: #286983; --syn: #56949f; --ops: #191724; --ops-2: #1f1d2e; --ops-ink: #e0def4; --ops-dim: #908caa; --wire: #403d52;
 }
+
+#thguide:not([hidden]) { display: flex; flex-wrap: wrap; gap: .35rem; padding: .4rem; }

@@ -204,3 +204,8 @@
 .autoinc details { display: grid; gap: 8px; }
 .autoinc details summary { cursor: pointer; color: var(--ink-2); }
 .autoinc details[open] > :not(summary) { margin-top: 8px; }
+
+#showcase { margin: 0 0 1rem; }
+#showcase-cases, .showcase-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.showcase-dialog { width: min(36rem, calc(100vw - 2rem)); margin: auto; }
+.showcase-dialog [data-evidence] { min-height: 4.5em; }

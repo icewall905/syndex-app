@@ -103,6 +103,9 @@ BEGIN
      OR (SELECT body FROM lab_wiki_page WHERE slug = 'scout-wiki-fixture') IS DISTINCT FROM 'Existing operator page.' THEN
     RAISE EXCEPTION 'Scout did not queue the known host without changing existing documentation or auto-add policy';
   END IF;
+  IF lab_view(tok, 'wiki_ci', 'server:192.0.2.11') #>> '{0,scout_exec_id}' IS DISTINCT FROM eid::text THEN
+    RAISE EXCEPTION 'Wiki host inspector lost the Scout run ID';
+  END IF;
   replay := lab_view(tok, 'wiki_scout_inventory', 'server:192.0.2.11');
   IF replay #>> '{inventory,addr}' IS DISTINCT FROM '192.0.2.11'
      OR replay->>'suggest_reporting_setup' IS DISTINCT FROM 'false' THEN

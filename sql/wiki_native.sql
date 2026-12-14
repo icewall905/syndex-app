@@ -12,6 +12,18 @@ CREATE OR REPLACE FUNCTION lab_wiki_native_release(targets jsonb) RETURNS void L
   WHERE p.slug = x.slug AND p.review_status = 'checking' AND p.reviewed_at = x.claimed_at
 $$;
 
+CREATE OR REPLACE FUNCTION lab_wiki_record_unfinished(run lab_activity, state text, at_time timestamptz)
+RETURNS void LANGUAGE sql AS $$
+  INSERT INTO lab_wiki_review_attempt (slug, exec_id, at, status)
+  SELECT target->>'slug', run.exec_id, at_time, state
+  FROM jsonb_array_elements(coalesce(run.native_trace->'targets', '[]')) target
+  WHERE target->>'slug' IS NOT NULL AND NOT EXISTS (
+    SELECT FROM jsonb_array_elements(coalesce(run.native_trace->'results', '[]')) result
+    WHERE result->>'slug' = target->>'slug'
+  )
+  ON CONFLICT DO NOTHING
+$$;
+
 CREATE OR REPLACE FUNCTION lab_wiki_native_action(act text, a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE job lab_native_schedule; run lab_activity; page lab_wiki_page; report lab_wiki_shadow;
         e bigint; targets jsonb; picked jsonb; target jsonb; result jsonb; model jsonb; stamp bigint;
@@ -38,6 +50,7 @@ BEGIN
     IF job.run_id IS NOT NULL THEN
       run := lab_native_expire('wiki', job.run_id, t);
       IF run.exec_id IS NOT NULL THEN
+        PERFORM lab_wiki_record_unfinished(run, 'expired', t);
         PERFORM lab_wiki_native_release(run.native_trace->'targets');
         UPDATE lab_wiki_shadow SET state = 'canceled', finished_at = t
           WHERE native_run_id = run.exec_id AND state = 'reviewing';
@@ -129,6 +142,14 @@ BEGIN
       result := lab_wiki_review(report.slug, verdict, report.report->>'note', report.report->>'proposed_body', report.rev, e::text);
       observed := coalesce(result->>'status', 'error');
     END IF;
+    IF run.native_trace->>'manual' = 'true' OR run.native_trace->>'shadow' = 'true'
+       OR observed NOT IN ('ok', 'updated', 'flagged') THEN
+      INSERT INTO lab_wiki_review_attempt (slug, exec_id, at, status)
+      VALUES (report.slug, e, t,
+        CASE WHEN run.native_trace->>'manual' = 'true' OR run.native_trace->>'shadow' = 'true'
+          THEN 'preview' ELSE observed END)
+      ON CONFLICT DO NOTHING;
+    END IF;
     -- The writer clears an applied claim. Release only this page if the claim is still owned.
     PERFORM lab_wiki_native_release(jsonb_build_array(target));
     result := jsonb_build_object('slug',report.slug,'rev',report.rev,'report_id',report.id,'status',observed,'note',report.report->>'note');
@@ -161,6 +182,9 @@ BEGIN
   terminal := CASE WHEN act = 'native_cancel' THEN 'canceled'
     WHEN a ? 'error' OR n <> jsonb_array_length(run.native_trace->'targets')
       OR run.native_trace->'results' @> '[{"status":"error"}]' THEN 'error' ELSE 'success' END;
+  IF terminal <> 'success' THEN
+    PERFORM lab_wiki_record_unfinished(run, CASE WHEN terminal = 'canceled' THEN 'canceled' ELSE 'unfinished' END, t);
+  END IF;
   reason := CASE terminal WHEN 'canceled' THEN 'Canceled by an operator'
     WHEN 'error' THEN lab_left(coalesce(a->>'error','One or more Wiki reviews did not finish'),300) END;
   UPDATE lab_activity SET status = terminal, stopped_at = t,

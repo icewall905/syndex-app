@@ -38,6 +38,7 @@ BEGIN
         'node', step->>'n', 'model', step->>'model', 't', (step->>'t')::bigint, 'ms', (step->>'ms')::int,
         'in', (step->>'tokens_in')::int, 'out', (step->>'tokens_out')::int,
         'wait_ms', (step->>'wait_ms')::int, 'generation_ms', (step->>'generation_ms')::int,
+        'model_metadata', step->'model_metadata',
         'text', lab_left(step->>'text', 2000),
         'calls', CASE WHEN jsonb_typeof(step->'calls') = 'array' THEN step->'calls' END))) ELSE models END,
       model_ms = model_ms + CASE WHEN model THEN coalesce((step->>'ms')::int, 0) ELSE 0 END,

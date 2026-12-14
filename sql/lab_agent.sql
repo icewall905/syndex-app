@@ -1139,6 +1139,24 @@ BEGIN
       SELECT lab_run_outcome(a) AS outcome, count(*) AS n FROM lab_activity a
       WHERE a.started_at > now() - interval '7 days' GROUP BY 1
     ) counts),
+    'routine_status_hour', (SELECT count(*) FROM lab_activity
+      WHERE slug = 'status' AND status = 'success' AND NOT agent_ran
+        AND started_at > now() - interval '1 hour' AND trim(output) = 'No wording needed.'),
+    'recent_decisions', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'id', exec_id::text, 'slug', 'dispatcher', 'at', started_at, 'title', trigger,
+        'outcome', outcome, 'summary', lab_left(summary, 240)) ORDER BY started_at DESC), '[]')
+      FROM (
+        SELECT DISTINCT ON (outcome) exec_id, started_at, trigger, outcome, summary FROM (
+          SELECT a.exec_id, a.started_at, a.trigger, lab_run_outcome(a) AS outcome,
+            lab_dispatch_summary(d.report) AS summary
+          FROM (SELECT * FROM lab_activity WHERE slug = 'dispatcher' AND status = 'success'
+            AND started_at > now() - interval '7 days' ORDER BY started_at DESC LIMIT 100) a
+          JOIN lab_dispatch d ON d.exec_id = a.exec_id
+          WHERE a.tool_count > 0 AND lab_replay_ok('dispatcher', a.exec_id::text)
+        ) candidates
+        WHERE outcome IN ('verified', 'recovered', 'reported') AND nullif(trim(summary), '') IS NOT NULL
+        ORDER BY outcome, started_at DESC, exec_id DESC
+      ) selected),
     'attention', lab_attention(),
     'pending', kuma_pending_plans(),
     'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),

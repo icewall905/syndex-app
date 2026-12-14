@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&display=optional" media="print" onload="this.media='all'">
 <script defer src="/common.js"></script>
 <script defer src="/replay.js"></script>
+<script defer src="/showcase.js"></script>
 <script defer src="/syndicate.js"></script>
 <script defer blocking="render" src="/overview.js"></script>
 </head>
@@ -35,6 +36,12 @@
     </section>
     <section class="syn-activity" aria-labelledby="syn-activity-title">
       <header class="syn-section-heading"><h2 id="syn-activity-title">Live activity</h2><a href="/history.html">Run history</a></header>
+      <section id="showcase" aria-label="Watch a case">
+        <h3>Watch a case</h3>
+        <p>Follow the evidence from alert to decision.</p>
+        <div id="showcase-cases"></div>
+        <div id="showcase-recent"></div>
+      </section>
       <div id="syn-activity-runs"></div>
       <div id="syn-activity-recent" hidden></div>
     </section>

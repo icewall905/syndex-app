@@ -440,7 +440,7 @@ BEGIN
     res := lab_scout_take(rid, coalesce(nullif(h->>'src', ''), 'sweep'), h, n_new < 25);
     IF res IS NOT NULL AND (res->>'flagged')::boolean THEN n_new := n_new + 1; END IF;
   END LOOP;
-  PERFORM lab_wiki_queue_scout_hosts(obs);
+  PERFORM lab_wiki_queue_scout_hosts(obs, run.exec_id);
   -- a "new" case that was not auto-added closes itself once the device is in the CMDB
   UPDATE lab_scout_finding f SET status = 'done', decided_at = now(), decided_by = 'scout', note = 'now in the CMDB'
    WHERE f.status = 'open' AND f.kind = 'new' AND coalesce(f.detail->>'added', 'false') <> 'true'

@@ -687,7 +687,8 @@ def assistant_readonly(messages, complete, view, step, *, prompt=ASSISTANT_READ_
         usage = completion.get("usage") or {}
         step({"n": model_step, "type": "lmChatOpenAi", "t": model_at,
               "ms": round((time.monotonic() - started) * 1000), "s": "success",
-              "model": completion.get("_syndex_model"), **completion.get("_syndex_timing", {}), **model_turn(message),
+              "model": completion.get("_syndex_model"), "model_metadata": completion.get("_syndex_model_metadata", {}),
+              **completion.get("_syndex_timing", {}), **model_turn(message),
               **{name: value for name, value in (("tokens_in", usage.get("prompt_tokens")),
                   ("tokens_out", usage.get("completion_tokens"))) if type(value) is int and 0 <= value <= 1_000_000}})
         calls = message.get("tool_calls") or []

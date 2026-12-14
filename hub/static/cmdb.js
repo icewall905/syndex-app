@@ -475,11 +475,31 @@ function cmTabOverview(body, d, key) {
   cmWireGaps(body, cmInspReload);
   $('#cm-edit')?.addEventListener('click', () => cmEditForm($('#cm-notes'), key, det));
   cmData('wiki_ci', key).then(pages => {
-    const el = $('#cm-wiki-refs');
-    if (!el) return;
+    const el = body.querySelector('#cm-wiki-refs');
+    if (!el?.isConnected || CM.insp.key !== key) return;
     el.innerHTML = `<h3 style="display:flex;align-items:center">Wiki<span style="flex:1"></span><a class="btn sm ghost" href="#/wiki?new=1&link=${encodeURIComponent(key)}">${cmI('expand')} New page</a></h3>`
       + (pages.length ? `<div class="cm-rel-group">${pages.map(p => `<a class="cm-rel" href="#/wiki?p=${encodeURIComponent(p.slug)}" style="text-decoration:none;color:inherit"><div><b style="font-size:13px">${esc(p.title)}</b></div><div class="meta"><span class="cm-muted" style="font-size:12px">${esc(ago(p.updated_at))}</span></div></a>`).join('')}</div>`
         : `<p class="cm-muted" style="margin:0;font-size:13px">No wiki page links here yet. Link one with <code>[[ci:${esc(key)}]]</code>.</p>`);
+    const reviews = pages.flatMap(page => [
+      ...(page.scout_queued_at ? [{page, at: page.scout_queued_at, label: 'Scout queued a Wiki page',
+        run: page.scout_exec_id, agent: 'scout'}] : []),
+      ...(page.due_at && page.due_at !== page.scout_queued_at ?
+        [{page, at: page.due_at, label: 'Wiki review queued', detail: page.due_reason}] : []),
+      ...(page.reviews || []).map(review => ({
+        page, at: review.at,
+        label: {ok: 'Wiki reviewed', updated: 'Wiki updated', flagged: 'Wiki flagged',
+          stale: 'Wiki evidence changed during review', canceled: 'Wiki review canceled',
+          expired: 'Wiki review expired', preview: 'Wiki preview recorded',
+          locked: 'Wiki page locked', deferred: 'Wiki review deferred',
+          error: 'Wiki review failed', unfinished: 'Wiki review unfinished'}[review.status] || 'Wiki review recorded',
+        detail: review.note, run: review.id, agent: 'wiki', rev: review.rev,
+      })),
+    ]).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    if (reviews.length) el.insertAdjacentHTML('beforeend', `<h3>Agent activity</h3><ul>${reviews.map(event =>
+      `<li><strong>${esc(event.label)}</strong> · <a href="#/wiki?p=${encodeURIComponent(event.page.slug)}">${esc(event.page.title)}</a>
+      <time datetime="${esc(event.at)}">${esc(ago(event.at))}</time>
+      ${event.run ? ` · <a href="/history.html#replay=${event.agent}:${encodeURIComponent(event.run)}">Replay</a>` : ''}
+      ${event.rev ? ` · <a href="#/wiki?p=${encodeURIComponent(event.page.slug)}&rev=${encodeURIComponent(event.rev)}&compare=${encodeURIComponent(event.rev - 1)}">Revision ${esc(event.rev)} diff</a>` : ''}${event.detail ? `<p>${esc(event.detail)}</p>` : ''}</li>`).join('')}</ul>`);
     el.hidden = false;
   }).catch(() => {});
 }

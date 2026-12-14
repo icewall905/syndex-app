@@ -126,6 +126,13 @@ models = [
 primary = "qwen"
 fallback = "direct-example"
 
+# Optional operator-verified metadata. Both the endpoint and upstream model must match.
+# [llm.showcase_metadata.direct-example]
+# base_url = "http://192.0.2.9:8080/v1"
+# model = "currentmodel"
+# local = true
+# parameters = 7000000000
+
 [wazuh]                                  # read by the SQL functions (tools/deploy.sh settings loads them)
 manager = "192.0.2.41"                   # Wazuh manager address: firewall blocks of agent traffic to it (port 1514) get a clear label
 oom_repair_hosts = ["192.0.2.7"]         # agents (Proxmox nodes) whose container OOM kills may get a prepared memory repair

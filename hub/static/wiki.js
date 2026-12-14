@@ -185,6 +185,9 @@ CM.views.wiki = async (el, params) => {
     }
     let shown = d, old = null;
     if (p.rev && +p.rev !== d.rev) { old = await cmData('wiki_rev', `${d.slug}@${p.rev}`, true); shown = { ...d, ...old, body: old.body }; }
+    const compareRev = Number(p.compare);
+    const previous = Number.isSafeInteger(compareRev) && compareRev > 0 && compareRev < shown.rev
+      ? await cmData('wiki_rev', `${d.slug}@${compareRev}`, true).catch(() => null) : null;
     if (p.view === 'history') return history(d);
     setCrumb(d.title); document.title = d.title + ' · Wiki · Syndex';
     const ci = (d.links || []).filter(l => l.key), pages = (d.links || []).filter(l => l.slug);
@@ -211,6 +214,7 @@ CM.views.wiki = async (el, params) => {
       ${old ? `<div class="wk-callout info"><b class="wk-callout-t">Old revision</b><div>Revision ${num(old.rev)}${old.note ? ' — ' + esc(old.note) : ''}.
         <a href="${wkHref({ p: d.slug })}">Back to current</a>${wkCanEdit() ? ' · <button class="btn sm" id="wk-revert">Restore this revision</button>' : ''}
         <details class="wk-diff"><summary>What changed since</summary>${wkDiff(old.body, d.body)}</details></div></div>` : ''}
+      ${previous?.rev ? `<details class="wk-diff" open><summary>Changes from revision ${num(previous.rev)} to ${num(shown.rev)}</summary>${wkDiff(previous.body, shown.body)}</details>` : ''}
       ${!old && d.review_status === 'flagged' && d.review_note ? `<div class="wk-callout warning"><b class="wk-callout-t">Wiki agent</b><div>${esc(d.review_note)}</div></div>` : ''}
       <div class="wk-body" id="wk-body">${md(shown.body, { wiki: true }) || '<p class="cm-muted">This page is empty.</p>'}</div>
       ${(d.children || []).length ? `<section class="wk-sec"><h2>Child pages</h2><div class="wk-cards">${d.children.map(c => `<a href="${wkHref({ p: c.slug })}">

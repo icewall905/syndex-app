@@ -5253,6 +5253,14 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Syndex-Role", slug)
                 self.send_header("X-Syndex-Model", m["id"])
+                metadata = site("llm.showcase_metadata", {}).get(m["id"], {})
+                if (isinstance(metadata, dict) and metadata.get("model") == m["model"]
+                        and metadata.get("base_url") == m["base_url"]):
+                    if metadata.get("local") is True:
+                        self.send_header("X-Syndex-Model-Local", "1")
+                    parameters = metadata.get("parameters")
+                    if type(parameters) is int and 0 < parameters <= 10**15:
+                        self.send_header("X-Syndex-Model-Parameters", str(parameters))
                 self.send_header("X-Syndex-Request-Id", timing["request"])
                 if turn or slug in ("assistant", "wazuh", "wazuh-investigator"):
                     self.send_header("X-Syndex-Model-Wait-Ms", str(queue_ms))
@@ -5776,6 +5784,13 @@ def local_agent_completion(role, messages, timeout, tools=None, extra=None):
         result = json.load(reply)
         if isinstance(result, dict):
             result["_syndex_model"] = reply.headers.get("X-Syndex-Model", "")
+            metadata = {}
+            if reply.headers.get("X-Syndex-Model-Local") == "1":
+                metadata["local"] = True
+            parameters = reply.headers.get("X-Syndex-Model-Parameters", "")
+            if parameters.isdecimal():
+                metadata["parameters"] = int(parameters)
+            result["_syndex_model_metadata"] = metadata
             if "_dispatcher_turn" in (extra or {}) or role in ("assistant", "wazuh", "wazuh-investigator"):
                 timings = {}
                 for field, header in (("wait_ms", "X-Syndex-Model-Wait-Ms"),

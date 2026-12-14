@@ -50,6 +50,15 @@ kinds = [s["kind"] for s in story["steps"]]
 assert kinds == ["start", "prepare", "research", "think", "command", "think", "command", "think", "search", "think",
                  "store", "answer"], kinds
 s = story["steps"]
+cited_run = {**run, "output": '{"summary": "The check returned a concrete observation."}',
+             "tools": [*run["tools"][:2], {**run["tools"][2], "output": "a concrete observation"}]}
+assert build_story(cited_run, GRAPH)["beats"] == [0, 8, 11]
+metadata_run = {**run, "models": [{**run["models"][0], "model_metadata": {
+    "local": True, "parameters": 7_000_000_000}}, *run["models"][1:]]}
+model_step = build_story(metadata_run, GRAPH)["steps"][3]
+assert (model_step["local"], model_step["parameters"]) == (True, 7_000_000_000)
+assert story["beats"] == [0, 4, 8, 11], story["beats"]
+assert build_story(run, GRAPH, live=True, now_ms=T + 70000)["beats"] == []
 assert s[0]["title"] == "Wazuh raised a security alert" and "CVE-2026-0001" in s[0]["text"]
 assert s[2]["cached"] == "2026-12-04T10:00" and s[2]["query"] == "CVE-2026-0001" and s[2]["title"].startswith("Reused")
 assert s[3]["title"] == "Decided to check demo-host (192.0.2.20)" and s[3]["thought"] == "Check the installed build first."

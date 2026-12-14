@@ -25,6 +25,9 @@ CREATE INDEX IF NOT EXISTS lab_wiki_page_tsv ON lab_wiki_page USING gin (tsv);
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_at timestamptz;
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_reason text;
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS due_change_id bigint;
+-- Provenance for the first Scout handoff.
+ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS scout_exec_id bigint;
+ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS scout_queued_at timestamptz;
 -- page tree (Confluence-style): parent page slug, null = top level
 ALTER TABLE lab_wiki_page ADD COLUMN IF NOT EXISTS parent text;
 CREATE INDEX IF NOT EXISTS lab_wiki_page_parent ON lab_wiki_page (parent);
@@ -61,6 +64,17 @@ CREATE TABLE IF NOT EXISTS lab_wiki_review_log (
   exec_id bigint
 );
 CREATE INDEX IF NOT EXISTS lab_wiki_review_log_at ON lab_wiki_review_log (at DESC);
+CREATE INDEX IF NOT EXISTS lab_wiki_review_log_slug_latest ON lab_wiki_review_log (slug, id DESC);
+
+-- Native outcomes that did not publish a verdict or revision do not affect review cadence.
+CREATE TABLE IF NOT EXISTS lab_wiki_review_attempt (
+  slug text NOT NULL,
+  exec_id bigint NOT NULL,
+  at timestamptz NOT NULL DEFAULT now(),
+  status text NOT NULL,
+  PRIMARY KEY (slug, exec_id)
+);
+CREATE INDEX IF NOT EXISTS lab_wiki_review_attempt_latest ON lab_wiki_review_attempt (slug, at DESC);
 
 INSERT INTO lab_syndex_setting (key, value, section, label, help, kind, opts, sort, store) VALUES
   ('wiki.enabled', 'false', 'wiki', 'Review wiki pages', 'Let the wiki agent check pages against the CMDB and live state and correct what is wrong. Every change is a revision you can revert. Pick its model under AI models (role "Wiki") first.', 'bool', '{}', 10, NULL),
@@ -253,8 +267,26 @@ BEGIN
   ELSIF v = 'wiki_scout_inventory' THEN
     RETURN lab_wiki_scout_inventory(s);
   ELSIF v = 'wiki_ci' THEN   -- pages that link a CMDB item (CI inspector)
-    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('slug', x.slug, 'title', x.title, 'updated_at', x.updated_at) ORDER BY x.title)
-      FROM lab_wiki_link l JOIN lab_wiki_page x ON x.slug = l.from_slug AND x.deleted_at IS NULL WHERE l.target = 'ci:' || s), '[]');
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('slug', x.slug, 'title', x.title, 'updated_at', x.updated_at,
+      'due_at', x.due_at, 'due_reason', x.due_reason, 'reviewed_at', x.reviewed_at,
+      'review_status', x.review_status, 'review_note', x.review_note,
+      'scout_exec_id', x.scout_exec_id::text, 'scout_queued_at', x.scout_queued_at,
+      'reviews', coalesce(review.events, '[]')) ORDER BY x.title)
+      FROM lab_wiki_link l JOIN lab_wiki_page x ON x.slug = l.from_slug AND x.deleted_at IS NULL
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object('id', log.exec_id::text, 'at', log.at,
+          'status', log.status, 'note', log.note, 'rev', CASE WHEN log.status = 'updated' THEN log.rev END)
+          ORDER BY log.at DESC, log.id DESC) AS events
+        FROM (
+          SELECT * FROM (
+            SELECT id, exec_id, at, status, note, rev FROM lab_wiki_review_log WHERE slug = x.slug
+            UNION ALL
+            SELECT 0::bigint, exec_id, at, status, NULL::text, NULL::int
+            FROM lab_wiki_review_attempt WHERE slug = x.slug
+          ) events ORDER BY at DESC, id DESC LIMIT 20
+        ) log
+      ) review ON true
+      WHERE l.target = 'ci:' || s), '[]');
   END IF;
   RETURN jsonb_build_object('error', 'unknown wiki view');
 END $$;
@@ -371,7 +403,7 @@ ON CONFLICT (slug) DO NOTHING;
 
 
 -- ---------------------------------------------------------------- CMDB -> wiki
-CREATE OR REPLACE FUNCTION lab_wiki_queue_host_stub(k text, nm text, source text) RETURNS void
+CREATE OR REPLACE FUNCTION lab_wiki_queue_host_stub(k text, nm text, source text, scout_exec bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE sl text; result jsonb;
 BEGIN
@@ -393,15 +425,21 @@ BEGIN
     RETURN;  -- another writer took the title; a later run can use the CI slug
   END;
   IF result->>'ok' = 'true' THEN
-    UPDATE lab_wiki_page SET due_at = now(), due_reason = lab_left(source || ' ' || k, 300)
+    UPDATE lab_wiki_page SET due_at = now(), due_reason = lab_left(source || ' ' || k, 300),
+      scout_exec_id = scout_exec, scout_queued_at = CASE WHEN scout_exec IS NOT NULL THEN now() END
      WHERE slug = sl;
   END IF;
 END $$;
 
+CREATE OR REPLACE FUNCTION lab_wiki_queue_host_stub(k text, nm text, source text) RETURNS void
+LANGUAGE sql AS $$
+  SELECT lab_wiki_queue_host_stub(k, nm, source, NULL::bigint);
+$$;
+
 -- Only actual observations in this run qualify, including LAN aliases of a
 -- canonical WireGuard host. Auto-add and the existing ignore list still apply.
-CREATE OR REPLACE FUNCTION lab_wiki_queue_scout_hosts(obs jsonb) RETURNS void LANGUAGE sql AS $$
-  SELECT lab_wiki_queue_host_stub(h.entity, h.name, 'Scout observed undocumented host') FROM (
+CREATE OR REPLACE FUNCTION lab_wiki_queue_scout_hosts(obs jsonb, scout_exec bigint) RETURNS void LANGUAGE sql AS $$
+  SELECT lab_wiki_queue_host_stub(h.entity, h.name, 'Scout observed undocumented host', scout_exec) FROM (
     SELECT DISTINCT ON (coalesce(a.entity, k.entity)) coalesce(a.entity, k.entity) AS entity,
       coalesce(a.name, k.name) AS name
     FROM jsonb_to_recordset(obs->'hosts') o(addr text, mac text)
@@ -412,6 +450,10 @@ CREATE OR REPLACE FUNCTION lab_wiki_queue_scout_hosts(obs jsonb) RETURNS void LA
     ORDER BY coalesce(a.entity, k.entity), o.addr
   ) h
   WHERE NOT EXISTS (SELECT FROM lab_wiki_link WHERE target = 'ci:' || h.entity);
+$$;
+
+CREATE OR REPLACE FUNCTION lab_wiki_queue_scout_hosts(obs jsonb) RETURNS void LANGUAGE sql AS $$
+  SELECT lab_wiki_queue_scout_hosts(obs, NULL::bigint);
 $$;
 
 CREATE OR REPLACE FUNCTION lab_wiki_scout_inventory(k text) RETURNS jsonb LANGUAGE sql STABLE AS $$

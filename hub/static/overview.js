@@ -289,6 +289,15 @@ function render() {
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: { ...tip, backgroundColor: css('--ink'), callbacks: { label: c => c.raw + ' runs' } } }, scales: { x: { display: false }, y: { display: false, beginAtZero: true } } } });
   }) : [];
 
+  if (changed('showcase recent', [d.recent_decisions, d.routine_status_hour])) {
+    const target = $('#showcase-recent');
+    const decisions = d.recent_decisions || [];
+    target.innerHTML = (decisions.length ? '<h3>Recent decisions</h3>' + decisions.map(run =>
+      `<p><a href="/history.html#replay=${encodeURIComponent(run.slug)}:${encodeURIComponent(run.id)}">${esc(run.title || 'Dispatcher investigation')}</a>
+      <span class="small">Live lab · ${esc(ago(run.at))} · ${esc(RUN_OUTCOMES[run.outcome])}</span><br>${esc(run.summary)}</p>`).join('') : '')
+      + (d.routine_status_hour ? `<p class="small">Status checked ${num(d.routine_status_hour)} times in the last hour with no wording changes.</p>` : '');
+  }
+
   const acknowledged = d.acknowledged_health || [];
   const acknowledgedSection = $('#acknowledged-health');
   if (changed('acknowledged-health', acknowledged)) {
