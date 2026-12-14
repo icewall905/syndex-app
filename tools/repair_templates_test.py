@@ -405,9 +405,27 @@ def check_cve_templates():
                          covers=['nope']) is None
     assert template_plan('cve_module_block:sctp', host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
                          covers='CVE-2024-1086') is None
-    # protected hosts accept the fixed CVE templates (kind enrollment still gates them) but no other template
+    # Protected-host exceptions still require enrollment.
     assert template_plan('cve_module_block:sctp', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
     assert template_plan('container_start:web', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+    template = 'unit_recover:wazuh-agent.service'
+    recovery = template_plan(template, host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
+    assert '= failed ]' in recovery['command'].splitlines()[0]
+    assert recovery['command'].splitlines()[1] == 'sudo -n systemctl restart wazuh-agent.service || exit 1'
+    assert not repair_target_allowed({}, PROTECTED, template)
+    assert repair_target_allowed({PROTECTED: [template]}, PROTECTED, template)
+    assert template_plan('unit_recover:ssh.service', host=PROTECTED, networks=NETWORKS,
+                         protected_hosts={PROTECTED}) is None
+    subprocess.run(['sh', '-n'], input=recovery['command'], text=True, check=True)
+    template = 'unit_clear_stale_wazuh_lock:wazuh-agent.service'
+    recovery = template_plan(template, host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
+    guard, clear, start, _verify = recovery['command'].splitlines()
+    assert all(value in guard for value in ('= failed ]', '= timeout ]', '--property=MainPID', '--property=ControlPID'))
+    assert clear == 'sudo -n rmdir -- /var/ossec/var/start-script-lock || { echo PLAN_STALE; exit 1; }'
+    assert start == 'sudo -n systemctl start wazuh-agent.service || exit 1'
+    assert not repair_target_allowed({}, PROTECTED, template)
+    assert repair_target_allowed({PROTECTED: [template]}, PROTECTED, template)
+    subprocess.run(['sh', '-n'], input=recovery['command'], text=True, check=True)
     assert not repair_target_allowed({}, PROTECTED, 'cve_module_block:sctp', {})
     assert template_plan('cve_module_block:sctp', host='203.0.113.23', networks=NETWORKS,
                          protected_hosts={PROTECTED}) is None

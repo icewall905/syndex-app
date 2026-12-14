@@ -60,6 +60,17 @@ LANGUAGE sql STABLE AS $$
   SELECT coalesce(c.service = r.template
     AND r.fingerprint = encode(sha256(convert_to(c.host || E'\n' || r.template || E'\n' || c.command, 'UTF8')), 'hex')
     AND (coalesce(kuma_start_template(c.host, c.command), kuma_restart_template(c.host, c.command)) IS NOT NULL
+      OR (r.template = 'unit_recover:wazuh-agent.service' AND lab_site_addr_ok(c.host)
+        AND c.command = concat_ws(E'\n',
+          $cmd$[ "$(systemctl show --property=ActiveState --value wazuh-agent.service)" = failed ] && [ "$(systemctl show --property=Id --value wazuh-agent.service)" = "wazuh-agent.service" ] || { echo PLAN_STALE; exit 1; }$cmd$,
+          'sudo -n systemctl restart wazuh-agent.service || exit 1',
+          'sleep 5; systemctl is-active --quiet wazuh-agent.service && echo PLAN_OK || { systemctl status --no-pager -n 20 wazuh-agent.service; exit 1; }'))
+      OR (r.template = 'unit_clear_stale_wazuh_lock:wazuh-agent.service' AND lab_site_addr_ok(c.host)
+        AND c.command = concat_ws(E'\n',
+          $cmd$[ "$(systemctl show --property=ActiveState --value wazuh-agent.service)" = failed ] && [ "$(systemctl show --property=Id --value wazuh-agent.service)" = "wazuh-agent.service" ] && [ "$(systemctl show --property=Result --value wazuh-agent.service)" = timeout ] && [ "$(systemctl show --property=MainPID --value wazuh-agent.service)" = 0 ] && [ "$(systemctl show --property=ControlPID --value wazuh-agent.service)" = 0 ] || { echo PLAN_STALE; exit 1; }$cmd$,
+          'sudo -n rmdir -- /var/ossec/var/start-script-lock || { echo PLAN_STALE; exit 1; }',
+          'sudo -n systemctl start wazuh-agent.service || exit 1',
+          'sleep 5; systemctl is-active --quiet wazuh-agent.service && echo PLAN_OK || { systemctl status --no-pager -n 20 wazuh-agent.service; exit 1; }'))
       OR (r.template ~ '^compose_recover(:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}$'
         AND r.template !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
         AND lab_site_addr_ok(c.host) AND NOT (c.host = ANY(lab_site_list('ssh.protected_hosts'))))

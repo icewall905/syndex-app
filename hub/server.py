@@ -3415,6 +3415,60 @@ def assist_native_call(job, action, **data):
     return lab_act({"action": action, "slug": "assistant", "id": job["run_id"], **data})
 
 
+def native_diagnostic_command(check, target=None, container=None):
+    """Translate a typed evidence request to one bounded read through the SSH guard."""
+    if target is not None:
+        if check == "dependency_dns":
+            # Only a single literal DNS name. No options, search strings or shell syntax.
+            label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+            if not isinstance(target, str) or len(target) > 253 or not re.fullmatch(rf"{label}(?:\.{label})+\.?", target):
+                return None
+            lookup = f"timeout 8s getent ahosts {target}"
+            if container == "":
+                return lookup
+            if isinstance(container, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", container):
+                return f"timeout 12s sudo -n docker exec {container} {lookup}"
+            return None
+        if check in ("unit_state", "unit_journal"):
+            if not isinstance(target, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,119}\.[a-z]+", target):
+                return None
+            if check == "unit_state":
+                return ("systemctl show -p Id -p LoadState -p ActiveState -p SubState -p Result "
+                        "-p MainPID -p ControlPID -p NRestarts -p TimeoutStartUSec -p After -p Requires "
+                        f"-p Wants -- {target}")
+            return f"journalctl -b --unit={target} --lines=20 --no-pager -o short-iso"
+        if check in ("container_state", "container_logs", "container_networks", "docker_network"):
+            if not isinstance(target, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", target):
+                return None
+            if check == "container_state":
+                # Never dump the container configuration or its environment.
+                return ("sudo -n docker inspect --type container "
+                        "--format '{{.Name}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} "
+                        "{{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "
+                        f"-- {target}")
+            if check == "container_networks":
+                return ("sudo -n docker inspect --type container "
+                        "--format 'configured_network_mode={{.HostConfig.NetworkMode}} "
+                        "observed_network_attachments={{if .NetworkSettings.Networks}}"
+                        "{{range $name, $network := .NetworkSettings.Networks}}{{println $name $network.IPAddress}}{{end}}"
+                        "{{else}}none{{end}}' "
+                        f"-- {target}")
+            if check == "docker_network":
+                return f"sudo -n docker network inspect --format '{{{{.Name}}}} {{{{.Driver}}}} {{{{.Scope}}}}' -- {target}"
+            return f"sudo -n docker logs --tail 20 --timestamps -- {target}"
+        return None
+
+    return {
+        "memory": "free -m",
+        "disk_inodes": "df -ih",
+        "mounts": "findmnt -rn -o TARGET,FSTYPE",
+        "kernel_warnings": "journalctl -b -k -p warning -n 20 --no-pager",
+        "resource_pressure": "grep -H . /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io",
+        "interfaces": "ip -br address",
+        "routes": "ip route show",
+    }.get(check)
+
+
 def native_host_diagnostics(agent, exec_id, request):
     from ipaddress import IPv4Address, ip_network
 
@@ -3423,19 +3477,31 @@ def native_host_diagnostics(agent, exec_id, request):
         "disk_usage": "df -h",
         "failed_units": "systemctl list-units --type=service --state=failed --no-pager",
         "recent_service_errors": "journalctl -b -p warning -n 40 --no-pager",
+        "wazuh_agent_startup": (
+            "systemctl show -p ActiveState -p Result -p MainPID -p ControlPID -p TimeoutStartUSec wazuh-agent.service; "
+            "journalctl -b -u wazuh-agent.service -n 12 --no-pager; "
+            "ls -la -- /var/ossec/var/start-script-lock/ || true"
+        ),
         "running_containers": "docker ps",
         "tcp_listeners": "ss -ltn",
     }
-    command = commands.get(request["check"])
+    check = request["check"]
+    target = request.get("target")
+    command = commands.get(check) if target is None else None
+    command = command or native_diagnostic_command(check, target, request.get("container"))
     try:
         host = IPv4Address(request["host"])
         ranges = [ip_network(scope) for scope in site("site.networks", [])]
     except ValueError:
         return {"error": "Select an IPv4 host inside the configured site networks"}
     if command is None or not any(host in scope for scope in ranges):
-        return {"error": "Select a supported check and an IPv4 host inside the configured site networks"}
+        return {"error": "Select a supported check, a valid workload name if required, and an IPv4 host inside the configured site networks"}
     result = ssh_check(str(host), command, agent, exec_id)
-    if result.startswith(("BLOCKED:", "SSH tool error")) or re.search(r"\[exit code \d+", result):
+    if check == "dependency_dns" and result == "Exit code 2, no output.":
+        return {"result": "The resolver returned no address. This does not distinguish an absent record from a resolver failure."}
+    if check == "dependency_dns" and re.search(r"(?:\[exit code 124\b|^Exit code 124,)", result):
+        return {"error": "The DNS diagnostic timed out. No resolver outcome was obtained."}
+    if result.startswith(("BLOCKED:", "SSH tool error", "Exit code ")) or re.search(r"\[exit code \d+", result):
         return {"error": result}
     return {"result": result}
 
@@ -3542,11 +3608,29 @@ def dispatcher_investigation_tick():
     model_context = {}
 
     def read(run, view, args):
-        if view == "host_diagnostics":
+        if view in ("host_diagnostics", "workload_diagnostics", "dependency_dns", "ssh_check"):
             host = args["host"]
+            if view == "ssh_check":
+                from ipaddress import IPv4Address, ip_network
+
+                try:
+                    address = IPv4Address(host)
+                    in_scope = any(address in ip_network(scope) for scope in site("site.networks", []))
+                except ValueError:
+                    in_scope = False
+                if not in_scope:
+                    return {"error": "Select an IPv4 host inside the configured site networks"}
             if _dispatcher_ssh_unavailable.get(host, 0) > time.monotonic():
                 return {"error": "SSH authentication is unavailable for this host. Use recent typed checks or Reporting Client evidence."}
-            result = native_host_diagnostics("dispatcher", run["id"], args)
+            if view == "dependency_dns":
+                args = {"host": host, "check": view, "target": args["hostname"], "container": args["container"]}
+            if view == "ssh_check":
+                output = ssh_check(host, args["command"], "dispatcher", run["id"])
+                result = {"error" if output.startswith(("BLOCKED:", "SSH tool error")) else "result": output}
+                if re.search(r"\[exit code 255\b", output) and "permission denied (publickey" in output.lower():
+                    result = {"error": output}
+            else:
+                result = native_host_diagnostics("dispatcher", run["id"], args)
             if "permission denied (publickey" in result.get("error", "").lower():
                 _dispatcher_ssh_unavailable[host] = time.monotonic() + DISPATCHER_SSH_RETRY_SECONDS
             return result

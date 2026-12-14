@@ -10,6 +10,8 @@ TEMPLATE = re.compile(r'(container_start|unit_start|unit_start_inactive|containe
                       r'([^\s:]{1,127})')
 COMPOSE_RECOVERY = re.compile(r'compose_recover(?::[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}')
 UNIT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service')
+WAZUH_AGENT_RECOVERY = 'unit_recover:wazuh-agent.service'
+WAZUH_AGENT_CLEAR_LOCK = 'unit_clear_stale_wazuh_lock:wazuh-agent.service'
 CVE_KINDS = ('cve_module_block', 'cve_sysctl', 'cve_pkg_remove', 'cve_unit_mask', 'cve_sshd_option', 'cve_setuid_strip')
 CVE_ID = re.compile(r'CVE-\d{4}-\d{4,7}', re.I)
 MODULE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}')
@@ -428,11 +430,11 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
     host = host.strip()
     template = template.strip()
     match = TEMPLATE.fullmatch(template)
-    if not (match or COMPOSE_RECOVERY.fullmatch(template)):
+    wazuh_recovery = template in (WAZUH_AGENT_RECOVERY, WAZUH_AGENT_CLEAR_LOCK)
+    if not (match or wazuh_recovery or COMPOSE_RECOVERY.fullmatch(template)):
         return None
-    # protected hosts take no standard repair, except the fixed CVE mitigation templates: those still need the
-    # host's kind enrollment (ssh.cve_mitigation_hosts, checked by hub, gate and SQL) and operator approval
-    if host in protected_hosts and not (match and match.group(3)):
+    # These exceptions still require host enrollment and operator approval in the native repair flow.
+    if host in protected_hosts and not (wazuh_recovery or (match and match.group(3))):
         return None
     try:
         address = IPv4Address(host)
@@ -442,6 +444,31 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
                                        address not in (network.network_address, network.broadcast_address))
                for network in networks):
         return None
+    if wazuh_recovery:
+        command = [
+            '[ "$(systemctl show --property=ActiveState --value wazuh-agent.service)" = failed ]'
+            ' && [ "$(systemctl show --property=Id --value wazuh-agent.service)" = "wazuh-agent.service" ]' + STALE,
+            'sudo -n systemctl restart wazuh-agent.service || exit 1',
+            'sleep 5; systemctl is-active --quiet wazuh-agent.service && echo PLAN_OK || '
+            '{ systemctl status --no-pager -n 20 wazuh-agent.service; exit 1; }',
+        ]
+        if template == WAZUH_AGENT_CLEAR_LOCK:
+            command[0] = command[0].removesuffix(STALE) + (
+                ' && [ "$(systemctl show --property=Result --value wazuh-agent.service)" = timeout ]'
+                ' && [ "$(systemctl show --property=MainPID --value wazuh-agent.service)" = 0 ]'
+                ' && [ "$(systemctl show --property=ControlPID --value wazuh-agent.service)" = 0 ]' + STALE
+            )
+            command[1:2] = [
+                'sudo -n rmdir -- /var/ossec/var/start-script-lock' + STALE,
+                'sudo -n systemctl start wazuh-agent.service || exit 1',
+            ]
+            return {'host': host, 'service': service, 'template': template, 'command': '\n'.join(command),
+                    'force_approval': 'Remove the empty Wazuh startup lock and start the failed agent once. '
+                                      'Stops if the unit has a process or the lock cannot be removed. '
+                                      'Verify Wazuh manager check-in after startup.'}
+        return {'host': host, 'service': service, 'template': template, 'command': '\n'.join(command),
+                'force_approval': 'Restart the failed Wazuh agent once after approval. '
+                                  'The plan stops if the unit has recovered. Verify manager check-in after restart.'}
     if not match:
         plan = _compose_recovery_plan(template)
         if plan is None:

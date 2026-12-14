@@ -1424,9 +1424,12 @@ function wazuhEvidenceLabels(analysis) {
 }
 function dispatchDraftHTML(draft) {
   if (!draft?.change) return '';
-  const fields = [['Target', draft.target], ['Change', draft.change], ['Before changing', draft.preconditions],
-    ['Verify', draft.verification], ['Rollback', draft.rollback]];
-  return `<details class="small" open><summary><b>Repair draft ready for review</b></summary>
+  const diagnostic = draft.purpose === 'diagnostic';
+  const fields = [['Target', draft.target], [diagnostic ? 'Question' : 'Change', draft.change],
+    [diagnostic ? 'Before running' : 'Before changing', draft.preconditions],
+    [diagnostic ? 'Expected evidence' : 'Verify', draft.verification],
+    ...(diagnostic ? [] : [['Rollback', draft.rollback]])];
+  return `<details class="small" open><summary><b>${diagnostic ? 'Diagnostic script ready for review' : 'Repair draft ready for review'}</b></summary>
     <p>Operator review required. This draft cannot run from the Inbox.</p>
     ${fields.map(([label, value]) => `<div><b>${label}:</b> ${esc(value)}</div>`).join('')}
     ${draft.script ? `<pre class="term">${esc(draft.script)}</pre>` : ''}</details>`;

@@ -96,6 +96,10 @@ protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0
 # Explicit host and workload allowlist for manually approved native repairs. Empty by default.
 native_repair_targets = {}
 # native_repair_targets = { "192.0.2.23" = ["unit_start:sample-worker.service"] }
+# Add "unit_recover:wazuh-agent.service" to a host's list to allow an approval request
+# for restarting its failed Wazuh agent, including on a protected host.
+# "unit_clear_stale_wazuh_lock:wazuh-agent.service" allows approval for clearing
+# the empty startup lock and starting the timed-out agent on an enrolled host.
 # CVE mitigation template KINDS enrolled per host (hub/mitigation_catalog.py): an entry "cve_module_block"
 # allows any "cve_module_block:<module>" template on that host, and so on. Kernel templates (cve_module_block)
 # only make sense on hosts that boot their own kernel, not on LXC guests. Empty by default.

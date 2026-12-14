@@ -331,6 +331,55 @@ with patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), pat
     assert "error" in server.native_host_diagnostics("assistant", approval_job["run_id"], expected_check)
 print("Assistant approval diagnostics use fixed checks and the existing run-scoped SSH guard.")
 
+with patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), patch.object(
+    server, "ssh_check", return_value="workload evidence"
+) as check_host:
+    for check, target in (
+        ("unit_state", "sample@instance.service"),
+        ("unit_journal", "sample.service"),
+        ("container_state", "sample-worker"),
+        ("container_logs", "sample-worker"),
+        ("container_networks", "sample-worker"),
+        ("docker_network", "sample_default"),
+        ("mounts", None),
+        ("interfaces", None),
+        ("routes", None),
+        ("memory", None),
+        ("disk_inodes", None),
+        ("kernel_warnings", None),
+        ("resource_pressure", None),
+    ):
+        args = {"host": "192.0.2.5", "check": check, "target": target}
+        assert server.native_host_diagnostics("dispatcher", 1, args) == {"result": "workload evidence"}
+        command = check_host.call_args.args[1]
+        verdict = ssh_guard.decide(args["host"], command, {"allow": [], "calls": 0, "max_calls": 1},
+                                   ["192.0.2.0/24"], [])
+        assert (verdict["allowed"], verdict["mode"]) == ("yes", "read-only"), verdict
+    check_host.reset_mock()
+    for check, target in (("unit_journal", "--unit=other"), ("unit_state", "x.service; reboot"),
+                          ("container_logs", "--follow"), ("container_state", "x/../y"),
+                          ("unit_journal", None), ("memory", "unexpected")):
+        assert "error" in server.native_host_diagnostics(
+            "dispatcher", 1, {"host": "192.0.2.5", "check": check, "target": target})
+    check_host.assert_not_called()
+    request = {"host": "192.0.2.5", "check": "dependency_dns", "target": "auth.example.net"}
+    for container in ("", "sample-worker"):
+        assert server.native_host_diagnostics("dispatcher", 1, {**request, "container": container}) == {
+            "result": "workload evidence",
+        }
+        command = check_host.call_args.args[1]
+        verdict = ssh_guard.decide(request["host"], command, {"allow": [], "calls": 0, "max_calls": 1},
+                                   ["192.0.2.0/24"], [])
+        assert (verdict["allowed"], verdict["mode"]) == ("yes", "read-only"), verdict
+        assert ("docker exec sample-worker" in command) == bool(container)
+    check_host.return_value = "Exit code 2, no output."
+    assert "no address" in server.native_host_diagnostics("dispatcher", 1, {**request, "container": ""})["result"]
+    check_host.reset_mock()
+    for options in ({"target": "auth.example.net; id"}, {"target": "--help"}, {"container": "--privileged"}):
+        assert "error" in server.native_host_diagnostics("dispatcher", 1, {**request, "container": "", **options})
+    check_host.assert_not_called()
+print("Dispatcher targeted diagnostics pass the read-only guard and reject invalid workload selectors.")
+
 # The durable result, not the model's wording, supplies the chat's approval reference.
 for failed in (False, True):
     job = dict(approval_job, id="turn-fixture")
@@ -699,31 +748,65 @@ def dispatch_health_action(body):
             "native_dispatch_finish": {"ok": True}}[body["action"]]
 
 
-def read_uptime_once():
+def read_unit_once():
     return {"choices": [{"message": {"tool_calls": [{"id": "test-auth", "function": {
-        "name": "host_diagnostics", "arguments": '{"host":"192.0.2.5","check":"uptime"}',
+        "name": "workload_diagnostics",
+        "arguments": '{"host":"192.0.2.5","check":"unit_journal","target":"sample.service"}',
     }}]}}]}
 
 
-with patch.object(server, "lab_act", side_effect=dispatch_health_action), \
+with patch.object(server, "lab_act", side_effect=dispatch_health_action) as dispatch_action, \
         patch.object(server, "reporting_investigation_context", side_effect=lambda context: context), \
         patch.object(server, "_dispatcher_ssh_unavailable", {}), \
         patch.object(server, "native_host_diagnostics", return_value={
             "error": "Permission denied (publickey,password)",
         }) as diagnostic, \
         patch.object(server, "local_agent_completion", side_effect=[
-            read_uptime_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
-            read_uptime_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
+            read_unit_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
+            read_unit_once(), {"choices": [{"message": {"content": '{"summary":"Review","fix_status":"needs_human"}'}}]},
         ]) as model:
     assert server.dispatcher_investigation_tick()["ok"]
     assert server.dispatcher_investigation_tick()["ok"]
-    diagnostic.assert_called_once()
+    diagnostic.assert_called_once_with("dispatcher", scout_id, {
+        "host": "192.0.2.5", "check": "unit_journal", "target": "sample.service",
+    })
+    workload_steps = [call.args[0]["step"] for call in dispatch_action.call_args_list
+                      if call.args[0].get("step", {}).get("tool") == "workload_diagnostics"]
+    assert workload_steps and all(step["n"] == "Check host" for step in workload_steps)
     assert model.call_args_list[1].kwargs["extra"]["_dispatcher_turn"] == "read"
     assert model.call_args.kwargs["extra"]["_dispatcher_avoid"] == "example.net:8443"
     assert model.call_args.kwargs["extra"]["_dispatcher_trace"] == f"dispatch:{scout_id}"
     assert model.call_args.args[2] <= 90
 
 print("Dispatcher reuses authentication failures and passes deadline, model routing, and trace options to the gateway.")
+
+diagnostic_draft = {
+    "purpose": "diagnostic", "target": "192.0.2.5", "change": "Check startup ordering",
+    "preconditions": "Read the local boot timing only.", "verification": "The boot ordering is shown.",
+    "rollback": "No changes.", "script": "systemd-analyze critical-chain sample.service",
+}
+
+for host in ("192.0.2.5", "198.51.100.5"):
+    command = diagnostic_draft["script"]
+    tool_call = {"choices": [{"message": {"tool_calls": [{"id": "test-command", "function": {
+        "name": "ssh_check", "arguments": json.dumps({"host": host, "command": command}),
+    }}]}}]}
+    report_turn = {"choices": [{"message": {"content": json.dumps({
+        "summary": "Startup ordering needs review.", "fix_status": "needs_human", "repair_draft": diagnostic_draft,
+    })}}]}
+    with patch.object(server, "SITE", {"site": {"networks": ["192.0.2.0/24"]}}), \
+            patch.object(server, "lab_act", side_effect=dispatch_health_action) as action, \
+            patch.object(server, "reporting_investigation_context", side_effect=lambda context: context), \
+            patch.object(server, "_dispatcher_ssh_unavailable", {}), \
+            patch.object(server, "ssh_check", return_value="BLOCKED: command needs review") as ssh, \
+            patch.object(server, "local_agent_completion", side_effect=[tool_call, report_turn]):
+        assert server.dispatcher_investigation_tick()["ok"]
+        if host == "192.0.2.5":
+            ssh.assert_called_once_with(host, command, "dispatcher", scout_id)
+        else:
+            ssh.assert_not_called()
+        assert action.call_args.args[0]["report"]["repair_draft"] == diagnostic_draft
+print("Dispatcher uses the shared SSH guard for in-scope shell diagnostics and retains a blocked diagnostic draft.")
 
 # The gateway negotiates structured output and drops it for providers that reject it.
 from unittest.mock import Mock
