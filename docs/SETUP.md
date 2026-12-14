@@ -10,7 +10,7 @@ Run `cp -r site.example site` and configure `site/syndex.toml` for the hub, data
 networks. Keep `site/` out of the public repository. Verify that `python3 tools/siteconf.py path` points to your private
 config, run `python3 tools/preflight.py --mode split`, and install the repository hooks with `tools/install-hooks.sh`.
 
-## 3. Database and hub
+## 2. Database and hub
 
 Create the database named by `db.name` on the PostgreSQL host. Give the hub a dedicated runtime database role.
 It must be able to call Syndex's SQL entry points. For a restricted setup, give it schema usage and execute on
@@ -23,19 +23,27 @@ schedules where absent. On the hub host, set the printed lab and Wazuh tokens, d
 Set `SYNDEX_LAB_WORKER_IPS` if the direct worker or jumphost addresses differ from their configured defaults.
 Run `docker compose up -d --build` from the hub Compose directory and check `/healthz`.
 
-## 5. Configure the hub
+## 3. Configure the hub
 
 Sign in and set the model backends and roles under Settings → AI models. Configure ntfy if desired. Set the
 Scout ranges in Settings and configure `network.scout_overlay` in the site file, even if it is an empty list.
 Select the Assistant's read-only chat mode until its repair proposal path is configured.
 
-## 6. Connect optional event sources
+**Overview** shows what needs operator attention. **Waiting for approval** shows requests to run enrolled repairs.
+The **Inbox** shows incidents, evidence and actions such as **Send agent**. Replay records the checks and tools used
+in a run. See the [illustrated product overview](../README.md#see-it-in-use) for an example.
+
+Service, backup and resource checks can report incidents without an external uptime monitor. Configure the
+[Reporting Client](OPERATIONS.md#install-from-your-syndex-hub) when you need resource metrics and process or
+container evidence from a host.
+
+## 4. Connect optional event sources
 
 Configure the Wazuh manager to post to `/hooks/wazuh-alert` with `X-Wazuh-Token`. For Matrix, configure the bot,
 private room and outbound Hookshot URL. See [Inbound webhooks](OPERATIONS.md#inbound-webhooks) for requirements
 and preflight checks.
 
-## 7. SSH access for the agents
+## 5. SSH access for the agents
 
 On the jumphost, create the key the agents use, then give every host an `agent` login with NOPASSWD sudo:
 
@@ -55,10 +63,15 @@ The host list is `[ssh] agent_hosts`. Hosts listed in `[ssh] root_hosts` (applia
 Install the forced-command gate with `tools/deploy.sh gate`. Configure the hub connection in
 **Settings → Agent SSH** or set `SYNDEX_SSH_GATE` in the hub environment. Installations that do not need agent SSH
 can leave the gate unconfigured.
+
+Dispatcher uses the gate for targeted diagnostics and bounded read-only SSH commands. Repair approval is a
+separate path. Keep automatic repair settings off while commissioning the installation. To enable executable
+proposals, enroll the exact host and template in private configuration and verify the host key and the
+native repair gate. Unenrolled targets can still have an investigation and a review draft.
 Enable the Assistant repair proposal path only after enrolling targets and verifying the gate. See the
 [native SSH executor runbook](OPERATIONS.md#native-ssh-executor-read-only).
 
-## 8. The CMDB worker
+## 6. The CMDB worker
 
 On the worker host, create `/etc/agents-cmdb/worker.env` (root, mode 600):
 
@@ -90,7 +103,7 @@ tools/ro_probe.sh --apply <host> [<host> ...]
 The topology timer (`tools/systemd/agents-cmdb-topology.*`) runs on the jumphost. See
 [OPERATIONS.md](OPERATIONS.md), "CMDB worker".
 
-## 9. Health checks
+## 7. Health checks
 
 Write typed checks per host in `site/health/checks/<host-ip>.toml`. The format is in
 [health/README.md](../health/README.md), and examples are in `health/examples/`. Validate, try one, deploy:
@@ -107,7 +120,7 @@ python3 tools/health.py test server:192.0.2.7 --remote
 tools/deploy.sh health
 ```
 
-## 10. Phone apps (optional)
+## 8. Phone apps (optional)
 
 Fork the repo. In GitHub → Settings → Secrets and variables → Actions, set:
 

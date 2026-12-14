@@ -10,6 +10,10 @@ The health worker (`tools/cmdb_worker.py health` on the worker host, `worker.ssh
 see [docs/OPERATIONS.md](../docs/OPERATIONS.md#cmdb-worker)) runs them; results feed the CMDB health
 status, topology blast radius and, after repeated failures, an `INC-H-<n>` incident in the Inbox.
 
+When Proxmox node or guest evidence is available, Syndex can group related failures around a reboot or stopped
+guest. Failures across several hosts can also appear under a lab-wide incident. Open the group to see the individual
+checks and their results. See [the incident runbook](../docs/OPERATIONS.md#incident-register) for investigation.
+
 Files here are the source of truth. Nothing is live until `tools/deploy.sh health` (validate + sync) runs.
 Never put secrets in these files.
 

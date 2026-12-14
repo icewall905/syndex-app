@@ -623,6 +623,9 @@ agent stops after the approved batches. The full run works per host, LXC guests 
   was up and stays down marks the host failed (counts towards the two failures). Hosts in `lab_settings`
   `patch_restart_ask` (comma separated, e.g. a backup server busy at night) go to the approval batch instead. The
   Syndex hub and database hosts (`hub.ssh`, `db.ssh`) are protected.
+- Proxmox node updates and reboots use a separate approval batch when `patch_node_reboots = ask`. The worker
+  processes one node at a time and waits for the node, its previously running guests and its checks before moving on.
+  A failed verification stops the batch. The worker's own node goes last.
 - kernel security updates, a pending reboot on a VM or bare metal, security updates where no snapshot is possible, and
   non-security updates waiting over `patch_other_after_days` (30) go into one approval for the whole run: a
   `patch_batch` in Approvals (agent `patch`, one line per host, two addresses of one guest once). It has no deadline;
@@ -649,41 +652,26 @@ them.
 
 ## Repair approvals
 
-The Wazuh agent investigates incoming alerts, and the Dispatcher investigates health check incidents (auto-dispatched)
-and any other Inbox item, before requesting an executable repair. Both can start a Docker container confirmed stopped
-after an out-of-memory kill; the Dispatcher also uses the standard templates below for an exited container or a
-failed systemd unit. The plan shows the target,
-evidence, exact command, precondition, verification and what happens if verification fails. A plan approval can be
-claimed once. The command checks the same container again before starting it.
+Native Dispatcher and Wazuh investigations can request an executable repair when an enrolled template fits the
+evidence. The approval includes the target, exact command, preconditions and verification. The hub, database and
+jumphost revalidate the template and target. An approved command can be claimed once. If conditions change before
+execution, the command can stop with `PLAN_STALE`. Re-investigate before requesting a fresh plan.
 
-One ping per issue: when no fixed template matches, the agent writes its own plan (`proposed_fix`: host, one script
-that re-checks its preconditions → `PLAN_STALE`, makes the change, verifies → `PLAN_OK`). Investigation is read-only
-(`ssh_check` → `wazuh-ssh-guard`); the script runs only after the owner (`site.owner`) approves it in the
-shared queue. Repair plans (templates and agent-written) run as the `agent` login, not under `sudo sh`; each command
-that needs root uses `sudo -n` (root-login hosts without sudo get a pass-through shim). Disk-wiping scripts are
-dropped. If an approved plan ran and failed, the agent re-investigates once (`AI Retry` / `Wazuh Retry Analyst`, own
-read-only tool budget `<exec>:retry`) and may ask for one different plan. Once the owner has answered a plan, the
-outcome is shown in the app. A guarded repair plan stays available in the Inbox after the waiting
-workflow ends. On approval, the plan rechecks its preconditions before changing anything. If it
-stops because the situation changed, re-investigate to prepare a new plan for approval.
-One-off command approvals still use the configured timeout.
+The native templates in `hub/repair_templates.py` cover specific container and systemd recovery operations and
+supported Wazuh mitigations. The exact `ssh.native_repair_targets` enrollment and pinned repair SSH host keys
+are covered under [native SSH and repairs](#native-ssh-executor-read-only). When enabling approval-only recovery
+for a failed Wazuh agent, enroll `unit_recover:wazuh-agent.service` on the intended host. The narrower
+`unit_clear_stale_wazuh_lock:wazuh-agent.service` also requires a timed-out unit with no main or control process.
+It starts the unit only after the empty startup-lock directory is removed. Verify manager check-in separately.
 
-No deadline for self-checking plans: the agent waits `approval_timeout_minutes` (Settings, "Live wait"), then stops
-waiting, but a non-Wazuh repair plan containing `PLAN_STALE` stays in Approvals (`kuma_pending_plans`, `saved: true`, no
-countdown) until it is answered, superseded by a newer plan for the same host+service, or its health incident is
-resolved or snoozed. The Dispatcher's report then says the plan waits in Approvals (`plan_saved`), which neither
-notifies nor triggers a re-investigation. Approve on a saved plan runs it as `run_late`; Deny dismisses it. After a late
-run (`kuma_late_result` → `kuma_late_followup`): `PLAN_OK` acknowledges the health incident; `PLAN_STALE` or a failed
-verification while the incident is still open queues the Dispatcher again on the same item ("Auto: late plan
-follow-up", the plan's output attached) to find out why and propose a corrected plan, or report `not_needed` (no
-notification); an incident that resolved meanwhile ends it silently. Wazuh plans keep their own path (Inbox
-"Approve and run", `approve_saved_plan`).
-A Wazuh finding still open after its plan was answered (`analysis.plan_decided`: repair failed or declined)
-stays in the Inbox with close-out buttons, since the agent will not ask again.
+If no eligible template fits, Dispatcher can attach an operator review draft with the exact script, target,
+preconditions, expected result and rollback where applicable. Drafts are displayed on the incident. A draft does
+not create an executable approval or resume the investigation automatically. Legacy saved plans retained from
+the n8n runtime have their own rules. See the [migration record](N8N_EXIT_PLAN.md).
 
-The Dispatcher (Inbox → Dispatch agent) works the same way: read-only `ssh_check`, one `proposed_fix` → repair plan
-approval, one retry after a failed run. Its report carries `plan_decided`; the Android app skips the "dispatch
-finished" notification for it. Native repair templates live in `hub/repair_templates.py`.
+Native approvals use the configured review window. An expired request that still qualifies can be revalidated
+in Approvals. In the web Inbox and Approvals, decisions clear the affected card immediately. Cached snapshots
+cannot immediately bring it back, and a failed request restores it. Undo is available for supported decisions.
 
 ### Native Dispatcher investigations
 
@@ -695,6 +683,15 @@ can report recovery. Recent repeated outages remain visible as intermittent.
 The native worker accepts one investigation at a time. Manual instructions and escalated incidents get a bounded
 priority boost. Time spent waiting naturally brings earlier jobs forward. Pending approvals do not occupy the
 investigation slot. Native repair approval and execution keep their existing host lock and manual approval.
+
+Dispatcher chooses its own evidence based on the incident. It can inspect exact systemd units and Docker
+containers, compare configured Docker networks with actual attachments, and resolve a dependency hostname
+from both the host and a running workload. Host diagnostics include memory, storage, Linux pressure data,
+interfaces and routes. When those checks miss relevant evidence, Dispatcher can select a bounded command
+with `ssh_check`. The usual read-only parser, host scope, command budget, operator rules and configured
+read-only safety judge still apply. The trace records whether the read ran or was refused. A refused read
+can become a diagnostic draft for review. Review eligible refused reads in **Rejected commands** before
+allowing a read-only rule for a future investigation.
 
 Each investigation has four minutes, including time reserved for a partial report. An independent watchdog
 fences expired runs and preserves their Replay evidence. The first transient failure can requeue the investigation once.
@@ -709,6 +706,8 @@ The archived workflow's `dispatcher_health_fast_path` setting and `tools/dispatc
 to the earlier repair-candidate trial. Native verification uses read-only evidence and produces a report.
 
 ### Automatic repair
+
+Native executable proposals use manual approval unless a matching [recurring fix](#recurring-fixes-for-health-incidents) is enabled. The standard plan and exact-command switches below apply to their compatible gate paths. Native read-only SSH can separately use the [safety judge](#safety-judge).
 
 The **Repair approvals** settings control whether `kuma_gate` approves a repair plan by itself when the script is exactly a standard template (`kuma_auto_policy()` in
 `sql/kuma_agent.sql` rebuilds the text and compares; the names date from the retired Kuma agent, the gate serves
@@ -911,6 +910,11 @@ within `health_storm_window_min` (default 30) minutes, `lab_health_correlate` op
 while it is open. Its summary lists what the failures share (`lab_health_storm_signature`: failure classes, kinds, time
 spread). It takes the single automatic investigation, with an instruction to find the common cause on the host. It
 closes when its last child recovers; resolving it by hand resolves the children too.
+
+Resource probes also let Syndex group a reboot or stopped guests under a node event. The default reboot
+correlation window is 30 minutes (`health_node_window_min`). By default, visible failures across five or more
+hosts within 15 minutes can be grouped as a lab-wide incident (`health_labwide_hosts` and
+`health_labwide_window_min`). Member checks remain available for diagnosis.
 
 Use **Send one agent for group** on the Inbox card to investigate the parent and its current carried checks in one
 Dispatcher run. The report groups failing checks by shared cause and can propose one scoped repair plan. Existing

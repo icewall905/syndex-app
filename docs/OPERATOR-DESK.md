@@ -2,6 +2,10 @@
 
 Open **Operator desk** from the Index overview or General settings. It uses the inventory, health and incident records the account can already read. The desk does not change monitoring settings or incidents. Links open the corresponding Index view where the usual permissions and approval rules apply.
 
+![Operator desk Incident review tab with filters, triage queues and links to nearby incidents and blast radius](images/operator-desk.png)
+
+*Incident review in a fictional lab. Filter by severity or status, then open a ticket, nearby incidents, or the affected host's blast radius.*
+
 The incident tab reviews the latest 50 incidents, ordered by update time when loaded. Use the full register link for older tickets or server-side searches. Counts and exports on the desk apply to the loaded scope. CSV and JSON include all matching rows in that scope, including rows beyond the display limit. Exports omit probe targets, response details and incident summaries.
 
 The browser stores named view definitions. A copied view link includes its filters and requires access to the hub. Row selections stay in the open desk while switching tabs. Build and edit the handoff draft there, then copy it or download it as Markdown.

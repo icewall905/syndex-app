@@ -1,4 +1,11 @@
-# Syndex n8n exit plan
+# Syndex n8n migration record
+
+This page preserves the original inventory, cutover stages, and rollback notes from the December 2026 migration.
+Statements about pending or deployed work below describe their dated checkpoints. Current Compose and split
+installations seed native runtime ownership. Follow the [installation guide](SETUP.md) and
+[native worker and repair runbooks](OPERATIONS.md#native-workers-and-historical-workflows) for current operation.
+
+## Original plan
 
 Goal: Syndex (hub + PostgreSQL + host timers) runs every Syndex agent and workflow. n8n keeps no Syndex
 workflow, webhook or credential. This is a plan; each cutover below needs the operator's approval before it goes live.

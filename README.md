@@ -2,22 +2,39 @@
 
 *by TDGS Studios*
 
+![Illustration of connected servers and edge devices in a self-hosted lab](docs/images/syndex-lab.webp)
+
 **Syndex = syndicate + index.** A syndicate of AI agents keeps your infrastructure in order, and an index (the CMDB)
 gives you the complete overview: every host, guest, service, relationship, check and incident in one place.
 
 - **The syndicate**: agents that each own one job and run in the hub against your own LLM endpoint:
   Wazuh alert agent (security findings, CVEs), Dispatcher (investigates any Inbox item, including outages found by
   the health checks), Syndex Overseer (hub errors, CMDB patrol, self-repair), Syndex Scout (network
-  inventory), Syndex Status (public incident wording), Assistant and the Matrix chat agent. General host repair plans wait for owner approval. Automatic repair and patching have separate opt-in policies.
+  inventory), Wiki (documentation checks), Syndex Status (public incident wording), Assistant and the Matrix chat agent.
+  Enrolled repairs can go to Approvals. Automatic repair and patching have separate opt-in policies.
 - **The index**: a CMDB of servers, guests and services with typed relationships, topology and blast radius,
   typed health checks (Syndex's own service monitor, no external uptime tool needed), an incident register
   (`INC-H` health, `INC-W` Wazuh, `INC-O` Overseer, `INC-D` stand-alone dispatches), patch state, backups and change history.
 - **The hub**: one web dashboard and operations console (e.g. https://agents.example.net) that ties both together:
-  what needs you, what every agent did and why (Replay Theater), and the full inventory. An API and MCP server give
+  what needs you, the evidence and tool calls for each run (Replay Theater), and the inventory. An API and MCP server give
   shell agents the same view.
 
 This repo holds the hub (`hub/`, `sql/`, `tools/`), the health check spec (`health/`), the **Syndex**
 Android app (`android/`) and the **tdgs Status** app for the public status page (`status-android/`).
+
+## See it in use
+
+![Syndex Overview with an incident Inbox and a repair waiting for approval](docs/images/overview.png)
+
+*The Overview puts decisions first. Screenshots use a fictional installation and example addresses.*
+
+When a check fails, open its Inbox item and send Dispatcher. It can read the failing check, follow dependencies
+in the CMDB, inspect logs and service state, and run bounded SSH diagnostics through the shared read-only guard.
+Open Replay to see what the investigation found. An enrolled repair can appear under **Waiting for approval**.
+When evidence requires a blocked diagnostic, the incident can carry a script for operator review.
+
+Use the [Operator desk](docs/OPERATOR-DESK.md) to review coverage gaps, overdue probes, and recent incidents, or
+collect a filtered handoff for another operator.
 
 ## Architecture
 
@@ -64,11 +81,13 @@ runs health checks and discovery. Agent SSH goes through the jumphost's forced-c
 - **CMDB**: servers, guests, services and routes with typed relationships, topology, blast radius, gaps and history;
   kept current by discovery, the Scout and the Overseer's patrol.
 - **Service monitor**: typed health checks (`http`, `tcp`, `tls`, `dns`, `container`, `systemd`, `disk`, `backup`,
-  `artifact`, `inventory`, `patches`, `certs`) declared in TOML, run by the worker every 2 minutes, with uptime
-  history, `INC-H` incidents and automatic dispatch to the Dispatcher.
+  `artifact`, `inventory`, `patches`, `certs`) declared in TOML. The worker runs checks at their configured
+  intervals and records uptime history and `INC-H` incidents. Eligible incidents can dispatch automatically.
 - **Patching**: pending security updates, reboot flags, kernel drift, TLS expiry; a weekly patch agent that snapshots,
   upgrades, re-checks and rolls back.
 - **Automatic repair** for standard templates, with an opt-in to repeat verified Dispatcher fixes before investigating a matching health incident.
+- **Incident grouping** correlates failures around a Proxmox node reboot, stopped guest, or lab-wide outage so the
+  Inbox can show the shared event while preserving individual checks.
 - **Wazuh CVE triage** with shortcuts that need no LLM run, CVE research, mitigation plans and patch rechecks.
 - **Public status page** with agent-written incident updates, and an Android app for it.
 - **API and MCP server** with read/write tokens and an audit log, so coding agents can work the same queue.
@@ -189,6 +208,7 @@ Preview reads and writes go to the configured PostgreSQL database. Day-to-day co
 | [docs/SETUP.md](docs/SETUP.md) | installing Syndex from scratch |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | how it works and how to run it: deploy, worker, agents, approvals, patching, backups, API/MCP, accounts |
 | [docs/OPERATOR-DESK.md](docs/OPERATOR-DESK.md) | installation preflight, inventory and probe review, filtered exports, and shift handoff |
+| [docs/N8N_EXIT_PLAN.md](docs/N8N_EXIT_PLAN.md) | historical migration and rollback record |
 | [AGENTS.md](AGENTS.md) | instructions for coding agents installing or working on Syndex |
 | [health/README.md](health/README.md) | health check spec |
 | [android/README.md](android/README.md), [status-android/README.md](status-android/README.md) | the apps |

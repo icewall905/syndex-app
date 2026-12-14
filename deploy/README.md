@@ -46,6 +46,10 @@ services. The hub binds to loopback by default at `http://localhost:9457`. Use a
    `curl -fsS http://localhost:9457/readyz` should succeed. Use your configured port in both curl commands.
    See `deploy/up.sh logs worker` and **Index → Service health** for check results.
 
+After the first check is visible, open **Overview** to see agents, Inbox items and approvals. Run a read-only
+investigation from a disposable test incident before enrolling executable repairs.
+See the [illustrated overview](../README.md#see-it-in-use) and [approval runbook](../docs/OPERATIONS.md#repair-approvals).
+
 The hub verifies private worker requests using both their lab token and source IP. The default Compose network
 uses `198.51.100.224/27` with the worker at `198.51.100.226`. If that overlaps another Docker network, configure
 `SYNDEX_COMPOSE_SUBNET`, `SYNDEX_COMPOSE_DYNAMIC_RANGE` and `SYNDEX_COMPOSE_WORKER_IP` in `deploy/.env`. Keep the

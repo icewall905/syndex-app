@@ -1,8 +1,8 @@
 # Syndex for Android
 
 Native Android client (Kotlin + Jetpack Compose, Material 3) for **Syndex**, by TDGS Studios. Syndex is a syndicate
-of AI agents (running on n8n) that keeps your infrastructure in order, plus an index (the CMDB) that gives you the
-complete overview; the hub serves both as a web dashboard and an API ([main README](../README.md)). This app talks
+of AI agents running in the hub, with an index (the CMDB) for inventory, health and incidents.
+The hub serves the web dashboard and API ([main README](../README.md)). This app talks
 to your own hub (e.g. https://agents.example.net; hub source `hub/server.py`), so you need a running hub first
 ([docs/SETUP.md](../docs/SETUP.md)). The public package ID is `dk.tdgs.syndex`. It can be installed alongside the older `dk.tdgs.agents` app. Set your hub address and sign in after installation.
 
@@ -16,10 +16,12 @@ with tabular numbers, one card, section headers, stat tiles, haloed status dots,
 states, and pull-to-refresh on every list. The 16 web palettes (light and dark) drive every colour, and text on status
 colours picks its own contrast (`onColor`, unit-tested across all palettes).
 
-| **Needs you** | A summary card (approvals, inbox, agents working; "All clear" when nothing waits). Command approvals (big Approve / Deny, deny note, countdown ring, Snooze 1 d / 7 d, saved plans you can still run or dismiss, late runs that failed, link to the asking run) and the Inbox: what is needed per item, evidence, Dispatcher status, and the same buttons as the web page: Acknowledge (with Undo), Dispatch agent (with instructions), Mute (1 d / 7 d / forever, with Undo), Wazuh *Send fix agent* / *Known issue* / *Not an issue*, Scout findings (new device: *Keep it* / *Ignore device*; quiet device: *Remove* / *Keep it*, soft removal), bulk "acknowledge all up again", health incidents: Snooze 1 d / 7 d / Ignore (with Undo). **Handled automatically** (`auto_actions`): each repair an agent ran without asking as *What was wrong* / *What I did* / *The result*, with a Solved / Not solved badge, the incident ticket, Open run and Seen / All seen. Dispatcher runs. |
+| Screen | What you can do |
+|---|---|
+| **Needs you** | Review approvals, Inbox items and Dispatcher progress. Approve, deny, acknowledge with Undo, dispatch with instructions, snooze or ignore checks, review Wazuh findings and Scout decisions, and inspect automatically handled work. |
 | **History** | Every recent run across agents under Today / Yesterday / date headers, filter by agent or failed, full-text search. |
 | **Agents** | "Your syndicate": the live map (agents on a ring around the Syndex hub, pulsing while working; tap one to open it), "Coming up" schedules, and one card per agent (hex avatar, role, duty, headline numbers, 14-day sparkline, models, tools). Tap for the agent page: KPIs, 30-day runs chart, tools, hosts, every run. |
-| **Assistant** | Same chats as the web Assistant page (`/api/assistant`). A new chat shows *Loading expert...* while the hub loads ~64k tokens of lab state into the agent (n8n `syndex-assistant`), then you chat: answers in markdown, tool calls collapsible, host changes go to Needs you for approval. Chat picker, New chat, Refresh snapshot, Rename, Delete. |
+| **Assistant** | Open the same chats as the web Assistant page (`/api/assistant`). Create or rename a chat, refresh its lab snapshot, and inspect answers and tool calls. When repair proposals are enabled, enrolled requests appear in Needs you. |
 | **CMDB** | Native version of the web CMDB app (`hub/static/cmdb.html`). Overview KPIs (`cmdb_summary`), search, down checks, hotspots, workers, recent changes. **Configuration items** (`cmdb_cis`): type tabs, search, filters. **CI detail** (`cmdb_ci`): overview, relationships (approve / reject / retire), health check config, incidents, history with actor, discovery agent. **Blast radius** (`blast`): severity summary and grouped list with dependency path, optionally at incident time. **Data quality** (`cmdb_review`, `cmdb_jobs`): review links, gap actions, stale links, jobs, closed gaps. **Incidents**: search and filters; an incident shows a state stepper (opened → investigating → identified → resolved) and its timeline. Writes send `actor:"android"`. |
 | **Service health** | Every CI with a check (typed checks and legacy TCP ports, `lab_health_cis()` set), one card per host plus one **Backups** card per PBS (`group:backup:<pbs>:<guest>`), down / warning counts, filters incl. Degraded and Check broken. A CI's Health tab lists its typed checks (`health_ci`) with detail and 24 h / 7 d uptime, and as on the web: **Send agent** on a degraded/down item (`health_dispatch`), **Edit** a check field by field (types and help from the hub's `health-fields.json`; `health_edit`), **Revert to file** (`health_revert`), **Remove** a check for a service that no longer exists (`health_remove`), Ignore health. |
 | **Wiki** | Search (`wiki_search`), filters (flagged, deleted, tags), pages rendered with `[[Page]]` / `[[ci:<key>]]` links (red when missing), CMDB items / links / backlinks, history (open and revert a revision), wiki agent checks, lock from agent, move to another parent, delete. Editor with preview, formatting buttons, page and CMDB-item link pickers, tags and change note; a stale edit gets the hub's conflict message instead of overwriting. A CI's overview lists the pages that link it. |
@@ -33,7 +35,7 @@ colours picks its own contrast (`onColor`, unit-tested across all palettes).
 
 ## Notifications
 
-Approvals expire after 15 minutes, so the app has to be told quickly. Syndex uses no push service
+Approvals use the hub's configured review window. Syndex uses no push service
 (no Firebase), so the phone asks the hub:
 
 - **Live watcher** (default on): a foreground service polls `/api/lab/view?view=overview` every
@@ -67,8 +69,8 @@ severity and updated by every poll. Tap opens Needs you.
 ## Sign-in
 
 Same username and password as the web page (Settings → Hub URL / Username / Password). The app
-sends them as HTTP basic auth, which `hub/server.py` accepts next to its session cookie; the n8n
-tokens stay on the hub. Stored in the app's private storage (backups disabled).
+sends them as HTTP basic auth, which `hub/server.py` accepts alongside browser sessions. The app
+stores its hub credentials in private storage with Android backups disabled.
 
 ## Install with Obtainium (official builds)
 
