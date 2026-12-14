@@ -25,8 +25,10 @@ CREATE TABLE IF NOT EXISTS lab_recurring_attempt (
 CREATE INDEX IF NOT EXISTS lab_recurring_attempt_started ON lab_recurring_attempt(started_at);
 
 -- Read-only checks a CVE repair received after it ended without an answer (kuma_native_repair_settle,
--- native_repair_verify_claim): at most three, the first two minutes after the run ended.
+-- native_repair_verify_claim): at most three, the first two minutes after the run ended, the next ten minutes
+-- after the previous check (settle_at is when the last one was claimed).
 ALTER TABLE kuma_repair_native ADD COLUMN IF NOT EXISTS settle_checks int NOT NULL DEFAULT 0;
+ALTER TABLE kuma_repair_native ADD COLUMN IF NOT EXISTS settle_at timestamptz;
 
 CREATE OR REPLACE FUNCTION lab_recurring_rule(check_key text, spec_hash text)
 RETURNS jsonb LANGUAGE sql STABLE AS $$
@@ -358,7 +360,7 @@ BEGIN
   -- The check is booked when it is claimed, so a second hub process leaves the row alone until the next one is due.
   -- "mitigated": the template's verify command reports the change in place, so the repair counts as verified and
   -- wazuh_native_claim closes the covered findings as mitigated. "absent" and "unknown" (the host could not be
-  -- reached) leave it with the operator; the note says how many checks were made.
+  -- reached) leave it with the operator; the note says what the checks found.
   IF op = 'native_repair_verify_claim' THEN
     SELECT x.id, x.host, x.template INTO cid, c.host, r.template FROM (
       SELECT k.id, k.host, n.template
@@ -367,12 +369,14 @@ BEGIN
         AND n.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
         AND kuma_cve_name_ok(n.template) AND lab_repair_enrolled(k.host, n.template)
         AND n.settle_checks < 3
-        AND n.finished_at + interval '2 minutes' + make_interval(mins => 10 * n.settle_checks) <= clock_timestamp()
+        -- two minutes after the run ended, then ten minutes after the previous check: a run that ended days ago
+        -- does not use all three checks in a row
+        AND coalesce(n.settle_at + interval '10 minutes', n.finished_at + interval '2 minutes') <= clock_timestamp()
         AND lab_site_addr_ok(k.host)
       ORDER BY k.id LIMIT 1
       FOR UPDATE OF n SKIP LOCKED) x;
     IF NOT FOUND THEN RETURN jsonb_build_object('ok', true); END IF;
-    UPDATE kuma_repair_native SET settle_checks = settle_checks + 1 WHERE command_id = cid;
+    UPDATE kuma_repair_native SET settle_checks = settle_checks + 1, settle_at = clock_timestamp() WHERE command_id = cid;
     RETURN jsonb_build_object('ok', true, 'id', cid, 'host', c.host, 'template', r.template);
   END IF;
 
@@ -523,9 +527,13 @@ BEGIN
       note = CASE
         WHEN a->>'result' = 'mitigated' THEN
           'Native repair verified by a read-only check after the run ended without an answer'
+        WHEN r.settle_checks >= 3 AND a->>'result' = 'unknown' THEN
+          'Native repair indeterminate: ' || r.settle_checks || ' read-only checks could not reach the host'
         WHEN r.settle_checks >= 3 THEN
           'Native repair indeterminate: ' || r.settle_checks || ' read-only checks did not find the change in place'
-        ELSE lab_left(c.note || ' (a read-only check did not find the change in place yet; checking again)', 1000) END
+        WHEN a->>'result' = 'unknown' THEN
+          'Native repair indeterminate: check ' || r.settle_checks || ' of 3 could not reach the host; checking again'
+        ELSE 'Native repair indeterminate: check ' || r.settle_checks || ' of 3 did not find the change in place; checking again' END
     WHERE id = c.id;
     RETURN jsonb_build_object('ok', true, 'id', c.id, 'status', CASE WHEN a->>'result' = 'mitigated' THEN 'verified' ELSE 'indeterminate' END,
       'checks', r.settle_checks);

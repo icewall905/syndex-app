@@ -200,7 +200,7 @@ DECLARE
   approve jsonb := jsonb_build_object('action', 'native_repair_authorize', 'by', 'operator', 'claim_hash', repeat('ab', 32));
   claim jsonb := '{"action":"native_repair_verify_claim"}';
   sysctl text := 'cve_sysctl:kernel.io_uring_disabled=2';
-  orphan int; unenrolled int; third int; fresh int; workload int; unstarted int; waiting int; r jsonb; n int;
+  orphan int; unenrolled int; third int; fresh int; workload int; unstarted int; waiting int; unreachable int; r jsonb; n int;
 BEGIN
   INSERT INTO lab_settings (key, value) VALUES
     ('site.site.networks', '["192.0.2.0/24"]'),
@@ -283,13 +283,16 @@ BEGIN
   END IF;
   r := lab_action(tok, jsonb_build_object('action', 'native_repair_verify', 'id', orphan, 'result', 'unknown'));
   IF r->>'status' IS DISTINCT FROM 'indeterminate'
-     OR (SELECT note FROM kuma_command WHERE id = orphan) NOT LIKE '%did not find the change in place yet%' THEN
+     OR (SELECT note FROM kuma_command WHERE id = orphan) IS DISTINCT FROM
+        'Native repair indeterminate: check 1 of 3 could not reach the host; checking again' THEN
     RAISE EXCEPTION 'An unreachable host did not leave the repair with the operator: %', r;
   END IF;
 
-  -- ten minutes later the change is in place: verified, and nothing is written to it again
+  -- the next check is due ten minutes after the previous one, however long ago the run ended
   IF lab_action(tok, claim) ? 'id' THEN RAISE EXCEPTION 'The second check ran before its time'; END IF;
-  UPDATE kuma_repair_native SET finished_at = now() - interval '13 minutes' WHERE command_id = orphan;
+  UPDATE kuma_repair_native SET finished_at = now() - interval '2 days' WHERE command_id = orphan;
+  IF lab_action(tok, claim) ? 'id' THEN RAISE EXCEPTION 'An old run used its checks one after the other'; END IF;
+  UPDATE kuma_repair_native SET settle_at = now() - interval '11 minutes' WHERE command_id = orphan;
   IF lab_action(tok, claim)->>'id' IS DISTINCT FROM orphan::text THEN RAISE EXCEPTION 'The second check was not claimed'; END IF;
   r := lab_action(tok, jsonb_build_object('action', 'native_repair_verify', 'id', orphan, 'result', 'mitigated'));
   IF r->>'status' IS DISTINCT FROM 'verified' OR r->>'checks' IS DISTINCT FROM '2'
@@ -304,10 +307,15 @@ BEGIN
 
   -- three checks without the change in place end the matter: it stays with the operator
   FOR n IN 1..3 LOOP
-    UPDATE kuma_repair_native SET finished_at = now() - interval '40 minutes' WHERE command_id = third;
+    IF lab_action(tok, claim) ? 'id' THEN RAISE EXCEPTION 'Read-only check % ran before its time', n; END IF;
+    UPDATE kuma_repair_native SET finished_at = now() - interval '2 days',
+      settle_at = CASE WHEN n > 1 THEN now() - interval '11 minutes' ELSE NULL END WHERE command_id = third;
     IF lab_action(tok, claim)->>'id' IS DISTINCT FROM third::text THEN RAISE EXCEPTION 'Read-only check % was not claimed', n; END IF;
     r := lab_action(tok, jsonb_build_object('action', 'native_repair_verify', 'id', third, 'result', 'absent'));
-    IF r->>'status' IS DISTINCT FROM 'indeterminate' OR r->>'checks' IS DISTINCT FROM n::text THEN
+    IF r->>'status' IS DISTINCT FROM 'indeterminate' OR r->>'checks' IS DISTINCT FROM n::text
+       OR (SELECT note FROM kuma_command WHERE id = third) IS DISTINCT FROM ('Native repair indeterminate: '
+            || CASE WHEN n < 3 THEN 'check ' || n || ' of 3 did not find the change in place; checking again'
+                    ELSE '3 read-only checks did not find the change in place' END) THEN
       RAISE EXCEPTION 'Check % was not recorded: %', n, r;
     END IF;
   END LOOP;
@@ -315,6 +323,21 @@ BEGIN
      OR (SELECT c.status || '|' || c.note FROM kuma_command c WHERE c.id = third)
         IS DISTINCT FROM 'indeterminate|Native repair indeterminate: 3 read-only checks did not find the change in place' THEN
     RAISE EXCEPTION 'A mitigation that is not in place was not left with the operator after three checks';
+  END IF;
+
+  -- checks that could not reach the host say so
+  INSERT INTO kuma_command (agent, service, host, command, class, reason, status, note)
+    VALUES ('repair-native', sysctl, host, 'fixture', 'repair_native', 'fixture', 'indeterminate', 'Native repair indeterminate')
+    RETURNING id INTO unreachable;
+  INSERT INTO kuma_repair_native (command_id, template, restart_id, fingerprint, finished_at, settle_checks, settle_at)
+    VALUES (unreachable, sysctl, '', repeat('a', 64), now() - interval '2 days', 2, now() - interval '11 minutes');
+  IF lab_action(tok, claim)->>'id' IS DISTINCT FROM unreachable::text THEN RAISE EXCEPTION 'The third check was not claimed'; END IF;
+  r := lab_action(tok, jsonb_build_object('action', 'native_repair_verify', 'id', unreachable, 'result', 'unknown'));
+  IF r->>'status' IS DISTINCT FROM 'indeterminate'
+     OR (SELECT c.status || '|' || c.note FROM kuma_command c WHERE c.id = unreachable)
+        IS DISTINCT FROM 'indeterminate|Native repair indeterminate: 3 read-only checks could not reach the host'
+     OR lab_action(tok, claim) ? 'id' THEN
+    RAISE EXCEPTION 'Checks that could not reach the host were reported as a change that is not in place: %', r;
   END IF;
 
   -- a workload repair that ended without an answer never gets a read-only check
