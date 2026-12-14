@@ -30,7 +30,7 @@ async function loadOverview(fresh) {
     const next = await view('overview', null, fresh);
     const { generated, snapshot_age_seconds: age = 0, ...state } = next;
     const key = JSON.stringify([state, Math.floor(Date.now() / 60000)]);
-    if (!refreshAgain && (key !== snapshot || LAB.failed)) {
+    if (!refreshAgain && (key !== snapshot || LAB.failed || clearingQueue.inbox.size || clearingQueue.approvals.size)) {
       data = next;
       await render();
       snapshot = key;
@@ -208,14 +208,17 @@ $('.overview-metrics').ontoggle = () => { if (data && $('.overview-metrics').ope
 
 function render() {
   const d = data, att = {};
-  d.attention.filter(x => x.kind !== 'approval' && x.kind !== 'wazuh_bundle').forEach(x => att[x.slug] = (att[x.slug] || 0) + 1);
-  (d.pending || []).forEach(x => att[x.agent || 'kuma'] = (att[x.agent || 'kuma'] || 0) + 1);
+  const items = visibleInboxRows(d.attention.filter(x => x.kind !== 'approval'));
+  const approvals = visibleQueueRows('approvals', [...(d.pending || []), ...(d.late_plans || [])], approvalQueueKey);
+  const visibleApprovals = new Set(approvals.map(approvalQueueKey));
+  const pend = (d.pending || []).filter(x => visibleApprovals.has(approvalQueueKey(x)));
+  const late = (d.late_plans || []).filter(x => visibleApprovals.has(approvalQueueKey(x)));
+  items.filter(x => x.kind !== 'wazuh_bundle').forEach(x => att[x.slug] = (att[x.slug] || 0) + 1);
+  pend.forEach(x => att[x.agent || 'kuma'] = (att[x.agent || 'kuma'] || 0) + 1);
   if (changed("tabs", [d.agents.map(a => [a.slug, a.name, a.kind, a.color]), att])) tabs(d.agents, att);
   nowRunning(d.snapshot_age_seconds > 15 && LAB.runningSnapshot ? LAB.runningSnapshot : d);
 
   // approvals: always first, big buttons for the phone
-  const pend = d.pending || [];
-  const late = d.late_plans || [];
   $('#apprsub').textContent = [pend.length ? `${pend.length} request${pend.length > 1 ? 's' : ''} paused until you decide` : '',
     late.length ? `${late.length} expired plan${late.length > 1 ? 's' : ''} you can still run` : ''].filter(Boolean).join(' · ');
   // keep a card stable while it has focus, unless that card is no longer in the list (decided, cleared or expired)
@@ -230,7 +233,7 @@ function render() {
   const tools30 = Object.values(d.tools_by_agent || {}).reduce((s, n) => s + Number(n), 0);
   const ssh = (d.tools || []).filter(t => /ssh|command/i.test(t.tool)).reduce((s, t) => s + t.n, 0);
   const ok = d.status.success || 0, all = Object.values(d.status).reduce((s, n) => s + n, 0);
-  const openAtt = d.attention.filter(x => x.kind !== 'approval' && x.kind !== 'wazuh_bundle').length;
+  const openAtt = items.filter(x => x.kind !== 'wazuh_bundle').length;
   const tk = d.tokens || {};
   const metrics = [
     ['Needs you', openAtt + pend.length, pend.length ? pend.length + ' approval(s) waiting' : 'open Inbox items', openAtt + pend.length > 0, pend.length ? '#approvals' : '#inbox'],
@@ -295,8 +298,7 @@ function render() {
   }
 
   // inbox
-  const items = d.attention.filter(x => x.kind !== 'approval');
-  if ((!document.activeElement.closest('#inboxsect') || document.activeElement.id === 'showall') && changed('inbox', [items, showAll])) {
+  if (!inboxCardHasFocus($('#att'), items) && changed('inbox', [items, showAll])) {
     const shown = showAll ? items : items.slice(0, 8);
     $('#bulk').innerHTML = bulkHTML(items); wireBulk($('#bulk'), items);
     $('#att').innerHTML = inboxHTML(shown); wireInbox($('#att'), shown);

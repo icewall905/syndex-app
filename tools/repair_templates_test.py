@@ -50,9 +50,10 @@ const source = fs.readFileSync('hub/static/common.js', 'utf8');
 const actions = [], toasts = [];
 const helpers = {
   badge: () => '', sshPrompt: () => '', ago: () => 'now', esc: s => String(s),
-  act: async action => actions.push(action), toast: msg => toasts.push(msg)
+  LAB: {}, act: async action => actions.push(action), toast: msg => toasts.push(msg)
 };
 vm.createContext(helpers);
+vm.runInContext(source.slice(source.indexOf('const clearingQueue'), source.indexOf('function ask(')), helpers);
 vm.runInContext(source.slice(source.indexOf('function snoozeBtns('), source.indexOf('function openContext(')), helpers);
 const row = {id: 5, class: 'repair_shadow', reason: 'Repair plan\nFixture', host: '192.0.2.23',
              command: 'echo PLAN_STALE', requested_at: '2026-01-01T00:00:00Z'};
@@ -64,9 +65,12 @@ assert.doesNotMatch(html, /Approve &amp; run|data-a="run_late"/);
 const button = {dataset: {a: 'approve'}};
 const card = {dataset: {id: '5', shadow: 'true'}, querySelectorAll: () => [button], remove: () => {}};
 helpers.wireApprovals({querySelectorAll: () => [card]});
-button.onclick().then(() => {
+const decision = button.onclick();
+assert.equal(helpers.visibleQueueRows('approvals', [row], row => String(row.id)).length, 0);
+decision.then(() => {
   assert.equal(actions[0].action, 'kuma_approve');
   assert.equal(toasts[0], 'Dry run confirmed');
+  assert.equal(helpers.visibleQueueRows('approvals', [row], row => String(row.id)).length, 0);
 });
 """
 

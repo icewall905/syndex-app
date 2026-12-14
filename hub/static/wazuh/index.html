@@ -113,8 +113,8 @@ function render() {
     $('#mitkpis').querySelectorAll('[data-go]').forEach(el => el.onclick = e => { e.preventDefault(); go(el.dataset.go); });
   }
 
-  const items = ((ov || {}).attention || []).filter(x => x.slug === 'wazuh' && x.kind !== 'approval');
-  if (!$('#att').matches(':focus-within')) {
+  const items = visibleInboxRows(((ov || {}).attention || []).filter(x => x.slug === 'wazuh' && x.kind !== 'approval'));
+  if (!inboxCardHasFocus($('#att'), items)) {
     const errors = Number(d.status.error) || 0;
     const errorNotice = errors ? `<div class="triage-notice"><strong>${num(errors)} triage ${errors === 1 ? 'error' : 'errors'}</strong><button class="btn" id="triage-errors" type="button">Review errors</button></div>` : '';
     $('#att').innerHTML = errorNotice + (items.length ? inboxHTML(items) : errors ? '' : '<div class="empty">No issues are waiting for a response.</div>');

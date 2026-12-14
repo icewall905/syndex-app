@@ -869,11 +869,61 @@ function toast(msg, opt = {}) {
   if (opt.undo) t.querySelector('.undo').onclick = async () => { t.classList.remove('show'); try { await opt.undo(); toast('Undone'); if (LAB.refresh) LAB.refresh(true); } catch (e) { toast('Undo failed: ' + e.message, { err: true }); } };
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), opt.undo || opt.err || opt.link ? 7000 : 3200);
 }
+// A refresh can return an overview captured before the action committed.
+const clearingQueue = { inbox: new Map(), approvals: new Map() };
+const inboxQueueKey = item => JSON.stringify([item.slug, item.kind, item.ref]);
+const approvalQueueKey = item => String(item.id);
+
+function visibleQueueRows(queue, rows, keyOf) {
+  const hidden = clearingQueue[queue], present = new Set(rows.map(keyOf)), now = Date.now();
+  for (const [key, until] of hidden) {
+    if (until !== Infinity && (!present.has(key) || until <= now)) hidden.delete(key);
+  }
+  return rows.filter(row => !hidden.has(keyOf(row)));
+}
+
+function visibleInboxRows(rows) {
+  const visible = visibleQueueRows('inbox', rows, inboxQueueKey);
+  const hiddenBundles = new Set(rows.filter(row => row.kind === 'wazuh_bundle' && clearingQueue.inbox.has(inboxQueueKey(row))).map(row => row.ref));
+  return visible.filter(row => !row.bundle || !hiddenBundles.has(row.bundle));
+}
+
+function inboxCardHasFocus(root, items) {
+  const card = root.querySelector('.ibx:focus-within');
+  return card && items.some(item => inboxQueueKey(item) === card.dataset.queueKey);
+}
+
+function beginQueueClear(queue, keys) {
+  const hidden = clearingQueue[queue];
+  keys.forEach(key => hidden.set(key, Infinity));
+  LAB.redraw?.();
+  return (ok, accepted = keys) => {
+    const confirmed = new Set(ok ? accepted : []);
+    keys.forEach(key => {
+      if (confirmed.has(key)) hidden.set(key, Date.now() + 30000);
+      else hidden.delete(key);
+    });
+    LAB.redraw?.();
+  };
+}
+
+async function clearInboxItem(item, perform) {
+  const finish = beginQueueClear('inbox', [inboxQueueKey(item)]);
+  let result;
+  try { return (result = await perform()); }
+  finally { finish(Boolean(result)); }
+}
+
 // run an action, toast the outcome (with Undo when given), refresh; never fails silently
-async function doAct(body, okMsg, undoBody) {
+async function doAct(body, okMsg, undoBody, inboxItems = []) {
   try {
     const r = await act(body);
-    toast(typeof okMsg === 'function' ? okMsg(r) : okMsg, undoBody ? { undo: () => act(typeof undoBody === 'function' ? undoBody(r) : undoBody) } : {});
+    if (r.ok === false) throw new Error(r.error || 'The hub did not confirm the action');
+    toast(typeof okMsg === 'function' ? okMsg(r) : okMsg, undoBody ? { undo: async () => {
+      await act(typeof undoBody === 'function' ? undoBody(r) : undoBody);
+      inboxItems.forEach(item => clearingQueue.inbox.delete(inboxQueueKey(item)));
+      if (inboxItems.length) LAB.redraw?.();
+    } } : {});
     if (LAB.refresh) LAB.refresh(true);
     return r;
   } catch (e) { toast('Failed: ' + e.message, { err: true }); return null; }
@@ -972,9 +1022,13 @@ function wireBulkRepairs(root, after) {
       const failed = [];
       for (const card of cards) {
         const id = card.dataset.id;
+        const finish = action === 'approve' ? beginQueueClear('approvals', [id]) : null;
+        let decided = false;
         try {
           const result = await act({action: 'kuma_' + action, command_id: id});
           if (!result.ok) throw new Error(result.error || 'Request refused');
+          decided = true;
+          finish?.(true);
           accepted++;
           if (action === 'approve') {
             for (let i = 0; i < 62; i++) {
@@ -983,7 +1037,7 @@ function wireBulkRepairs(root, after) {
               if (!['approved', 'running'].includes(status.status)) break;
             }
           }
-        } catch { failed.push(id); }
+        } catch { if (!decided) finish?.(false); failed.push(id); }
       }
       toast(`${accepted} ${action === 'approve' ? 'approved' : 'revalidated'}${failed.length ? ' · Check requests #' + failed.join(', #') : ''}`);
     } finally { bulkRepairBusy = false; if (after) after(); }
@@ -997,15 +1051,17 @@ function wireApprovals(root, after) {
     let note = '';
     if (a === 'deny') { note = await ask('Deny this request?', 'Optional: tell the agent why or what to do instead - it reads this.', 'e.g. restart only the app container, not the database', 'Deny'); if (note === null) return; }
     if (a === 'snooze') {
-      card.querySelectorAll('button').forEach(x => x.disabled = true);
+      const finish = beginQueueClear('approvals', [id]);
       try {
         const r = await act({ action: 'kuma_snooze', command_id: id, days: b.dataset.days });
         if (r.ok === false) throw new Error(r.error || 'failed');
-        toast(`Snoozed ${r.label || 'it'} until ${clock(r.until)} - plan declined`); card.remove(); if (after) after();
-      } catch (e) { toast('Failed: ' + e.message, { err: true }); card.querySelectorAll('button').forEach(x => x.disabled = false); }
+        finish(true);
+        toast(`Snoozed ${r.label || 'it'} until ${clock(r.until)} - plan declined`); if (after) after();
+      } catch (e) { finish(false); toast('Failed: ' + e.message, { err: true }); }
       return;
     }
     card.querySelectorAll('button').forEach(x => x.disabled = true);
+    const finish = a === 'revalidate' ? null : beginQueueClear('approvals', [id]);
     const msg = { approve: card.dataset.shadow ? 'Dry run confirmed' : 'Approved - the agent runs it within 15 s',
       deny: card.dataset.shadow ? 'Dry run denied' : 'Denied - the agent has been told',
       run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed',
@@ -1020,10 +1076,11 @@ function wireApprovals(root, after) {
         toast(`Native repair #${id} approved`);
         reportNativeRepair(id);
       } else toast(msg);
-      card.remove();
+      finish?.(true);
+      if (!finish) card.querySelectorAll('button').forEach(x => x.disabled = false);
       if (after) after();
     }
-    catch (e) { toast('Failed: ' + e.message); card.querySelectorAll('button').forEach(x => x.disabled = false); }
+    catch (e) { finish?.(false); toast('Failed: ' + e.message, { err: true }); card.querySelectorAll('button').forEach(x => x.disabled = false); }
   }));
 }
 async function reportNativeRepair(id) {
@@ -1461,7 +1518,7 @@ function inboxHTML(items) {
     }).join('');
     const ev = [x.detail && !['wazuh', 'scout'].includes(x.slug) ? `<div><b>Alert:</b> ${esc(short(x.detail, 400))}</div>` : '', x.root_cause ? `<div><b>Root cause (agent):</b> ${esc(x.root_cause)}</div>` : '',
       x.error ? `<div class="mono small">${esc(x.error)}</div>` : '', x.next_steps ? `<div><b>Agent's next steps:</b> ${esc(x.next_steps)}</div>` : ''].filter(Boolean).join('');
-    return `<div class="ibx t-${D.tone}" data-i="${i}">
+    return `<div class="ibx t-${D.tone}" data-i="${i}" data-queue-key="${esc(inboxQueueKey(x))}">
       <div class="r1">${badge(x.slug)}<b class="ttl">${esc(short(x.title, 120))}</b>${x.severity ? `<span class="tag ${/high|critical/.test(x.severity) ? 'crit' : ''}">${esc(x.severity)}</span>` : ''}${x.count > 1 && x.kind !== 'wazuh_bundle' ? `<span class="tag">${x.count} alerts</span>` : ''}${x.now_up === true ? '<span class="tag up">up again</span>' : x.now_up === false ? '<span class="tag crit">still down</span>' : ''}<span class="when">${ago(x.at)}</span></div>
       <div class="need"><span class="lbl">What's needed</span><div>${D.raw ? D.need : esc(D.need)}</div></div>
       ${dispatchLine(x)}
@@ -1498,30 +1555,26 @@ function wireInbox(root, items) {
     if (a === 'ci') return location.href = '/cmdb.html#/cis?ci=' + encodeURIComponent(x.entity || (x.scout || {}).entity || 'server:' + x.host) + (x.slug === 'health' ? '&tab=health' : '');
     if (a === 'device') return location.href = '/devices.html#' + ((x.scout || {}).device_id ? 'd=' + x.scout.device_id : 'q=' + encodeURIComponent(x.host || ''));
     if (a === 'scout_ok' || a === 'scout_no') {
-      card.classList.add('gone');
       const msg = { scout_new: ['Kept in the CMDB', 'Device ignored'], scout_removal: ['Removed from the CMDB', 'Kept'], scout_missing: ['Removed from the CMDB', 'Kept; not asked again for 30 days'], scout_changed: ['Marked as expected', 'Quiet for 7 days'] }[x.kind] || ['Done', 'Done'];
-      if (!await doAct({ action: 'scout_decide', id: x.ref, decision: a === 'scout_ok' ? 'approve' : 'dismiss' },
-        x.scout?.known_alias ? 'Acknowledged existing device' : msg[a === 'scout_ok' ? 0 : 1])) card.classList.remove('gone');
-      return;
+      return clearInboxItem(x, () => doAct({ action: 'scout_decide', id: x.ref, decision: a === 'scout_ok' ? 'approve' : 'dismiss' },
+        x.scout?.known_alias ? 'Acknowledged existing device' : msg[a === 'scout_ok' ? 0 : 1]));
     }
     if (a === 'replay') return openTheater(x.slug, x.ref);
     if (a === 'ack') {
       const body = x.slug === 'kuma' ? { action: 'kuma_ack', id: x.ref } : x.slug === 'health' ? { action: 'health_ack', id: x.ref } : { action: 'ack', slug: x.slug, id: x.ref };
       const undo = x.slug === 'kuma' ? { action: 'kuma_unack', id: x.ref } : x.slug === 'health' ? null : { action: 'unack', slug: x.slug, id: x.ref };
-      card.classList.add('gone'); if (!await doAct(body, 'Acknowledged', undo)) card.classList.remove('gone'); return;
+      return clearInboxItem(x, () => doAct(body, 'Acknowledged', undo, [x]));
     }
     if (a === 'h_snooze1' || a === 'h_snooze7' || a === 'h_ignore') {   // health incident: hide from the Inbox (lab_health_action)
       const days = a === 'h_snooze1' ? 1 : 7, ign = a === 'h_ignore';
-      card.classList.add('gone');
-      if (!await doAct(ign ? { action: 'health_ignore', id: x.ref } : { action: 'health_snooze', id: x.ref, days },
+      return clearInboxItem(x, () => doAct(ign ? { action: 'health_ignore', id: x.ref } : { action: 'health_snooze', id: x.ref, days },
         ign ? 'Ignored until it recovers' : `Snoozed for ${days} day${days > 1 ? 's' : ''}`,
-        { action: 'health_unsnooze', id: x.ref })) card.classList.remove('gone');
-      return;
+        { action: 'health_unsnooze', id: x.ref }, [x]));
     }
     if (a === 'mute') {
       const m = await muteDialog(x.monitor || x.host); if (!m) return;
-      return doAct({ action: 'kuma_mute', monitor: x.monitor || x.host, days: m.days, reason: m.reason }, r => `Muted ${x.monitor || x.host} ${m.days ? 'for ' + m.days + ' day' + (m.days > 1 ? 's' : '') : 'forever'}${r.changed ? ' · ' + r.changed + ' item(s) cleared' : ''}`,
-        r => ({ action: 'kuma_unmute', monitor: x.monitor || x.host, ids: r.ids }));
+      return clearInboxItem(x, () => doAct({ action: 'kuma_mute', monitor: x.monitor || x.host, days: m.days, reason: m.reason }, r => `Muted ${x.monitor || x.host} ${m.days ? 'for ' + m.days + ' day' + (m.days > 1 ? 's' : '') : 'forever'}${r.changed ? ' · ' + r.changed + ' item(s) cleared' : ''}`,
+        r => ({ action: 'kuma_unmute', monitor: x.monitor || x.host, ids: r.ids }), [x]));
     }
     if (a === 'dispatch') {
       const t = await ask('Dispatch an agent', `The Dispatcher reads current checks and relevant evidence, then reports its findings in Agents. Repairs require approval.`, 'Optional instructions, e.g. "verification only"', 'Dispatch');
@@ -1544,22 +1597,18 @@ function wireInbox(root, items) {
       return;
     }
     if (a === 'snooze_day' || a === 'snooze_week') {
-      b.disabled = true;
-      if (!await snoozeWazuh(x.ref, a)) b.disabled = false;
-      return;
+      return clearInboxItem(x, () => snoozeWazuh(x.ref, a));
     }
-    if (a.startsWith('b_')) return bundleAct(x, a, b, card);
+    if (a.startsWith('b_')) return bundleAct(x, a);
     if (a === 'approve_saved') {
-      b.disabled = true; card.classList.add('gone');
-      if (!await wazuhAct({ action: 'approve_saved_plan', group_id: +x.ref }, 'Approved - the plan runs within a minute; the result lands on the finding')) { b.disabled = false; card.classList.remove('gone'); }
-      return;
+      return clearInboxItem(x, () => wazuhAct({ action: 'approve_saved_plan', group_id: +x.ref }, 'Approved - the plan runs within a minute; the result lands on the finding'));
     }
     if (a === 'w_known') { const n = await ask('Mark as a known issue?', 'It stays visible but stops asking for attention.', 'Optional note', 'Known issue'); if (n === null) return; return wazuhAct({ action: 'mark_known', group_id: +x.ref, note: n }, 'Marked as known issue'); }
     if (a === 'w_fp') { const n = await ask('Not an issue?', 'Creates a rule on this host: matching alerts are no longer analysed.', 'Why is it harmless?', 'Not an issue', true); if (n === null) return; return wazuhAct({ action: 'mark_fp', group_id: +x.ref, scope: 'agent', reason: n }, 'Rule created'); }
   }));
 }
 // one decision for every finding in a bundle (wazuh_bulk in sql/wazuh_agent.sql)
-async function bundleAct(x, a, b, card) {
+async function bundleAct(x, a) {
   const ids = x.ids || [], n = ids.length, op = { b_watch: 'watch', b_snooze: 'snooze', b_known: 'known', b_fp: 'fp' }[a];
   const body = { action: 'bulk', op, group_ids: ids };
   if (op === 'snooze') body.days = 1;
@@ -1567,13 +1616,19 @@ async function bundleAct(x, a, b, card) {
   if (op === 'fp') { const t = await ask(`Not an issue: ${n} findings?`, 'Creates a rule on each host: matching alerts are no longer analysed.', 'Why is it harmless?', 'Not an issue', true); if (t === null) return; body.reason = t; }
   const msg = { watch: r => `Watching ${r.changed} for a patch: checked weekly`, snooze: r => `Snoozed ${r.changed} for 1 day`, known: r => `Marked ${r.changed} as known`, fp: r => `Rules created for ${r.changed}` }[op];
   const undo = { watch: 'unsnooze', snooze: 'unsnooze', known: 'reopen' }[op];
-  b.disabled = true; card.classList.add('gone');
+  const key = inboxQueueKey(x);
+  const finish = beginQueueClear('inbox', [key]);
   try {
     const r = await api('/wazuh/api/action', body); if (r.ok === false) throw new Error(r.error || 'failed');
     const text = msg(r) + (r.skipped ? ` · ${r.skipped} skipped (busy or already changed)` : '');
-    toast(text, undo && r.changed ? { undo: async () => { await api('/wazuh/api/action', { action: 'bulk', op: undo, group_ids: r.ids }); if (LAB.refresh) LAB.refresh(true); } } : {});
+    finish(!r.skipped);
+    toast(text, undo && r.changed ? { undo: async () => {
+      await api('/wazuh/api/action', { action: 'bulk', op: undo, group_ids: r.ids });
+      clearingQueue.inbox.delete(key);
+      LAB.redraw?.();
+    } } : {});
     if (LAB.refresh) LAB.refresh(true);
-  } catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; card.classList.remove('gone'); }
+  } catch (e) { finish(false); toast('Failed: ' + e.message, { err: true }); }
 }
 function prepareWazuhRepair(id) {
   return wazuhAct({ action: 'prepare_repair', group_id: id }, 'Checking the repair preconditions. If they pass, the plan will appear under Approvals.');
@@ -1595,7 +1650,14 @@ function bulkHTML(items) {
 }
 function wireBulk(root, items) {
   const b1 = root.querySelector('[data-b=ackup]');
-  if (b1) b1.onclick = async () => { b1.disabled = true; const r = await doAct({ action: 'kuma_ack_all_up' }, r => `Acknowledged ${r.changed} item${r.changed === 1 ? '' : 's'}`, r => ({ action: 'kuma_unack_ids', ids: r.ids })); if (!r) b1.disabled = false; };
+  if (b1) b1.onclick = async () => {
+    const candidates = items.filter(item => item.slug === 'kuma' && item.now_up === true);
+    const finish = beginQueueClear('inbox', candidates.map(inboxQueueKey));
+    const r = await doAct({ action: 'kuma_ack_all_up' }, r => `Acknowledged ${r.changed} item${r.changed === 1 ? '' : 's'}`,
+      r => ({ action: 'kuma_unack_ids', ids: r.ids }), candidates);
+    const ids = new Set((r?.ids || []).map(String));
+    finish(Boolean(r), candidates.filter(item => ids.has(String(item.ref))).map(inboxQueueKey));
+  };
   const b2 = root.querySelector('[data-b=dispall]');
   if (b2) b2.onclick = async () => {
     const down = items.filter(x => x.slug === 'kuma' && x.now_up === false && !(x.dispatch && ['queued', 'running'].includes(x.dispatch.status)));

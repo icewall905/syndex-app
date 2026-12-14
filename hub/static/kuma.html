@@ -65,7 +65,12 @@ function render() {
     <div class="meta"><span class="pill ${m.active ? 'on' : 'off'}">${m.active ? 'active' : 'inactive'}</span>${(m.running || []).length ? `<span class="pill run">${m.running.length} running now</span>` : ''}${(m.models || []).map(x => `<span class="pill">LLM ${esc(x)}</span>`).join('')}<span class="pill">${m.node_count || '?'} nodes</span><span>tracking since ${clock(k.first)}</span></div>`;
   $('#modeline').innerHTML = `Mode: <b>${d.approval_mode === 'ask' ? 'ask me' : 'block'}</b> · <a href="#" id="mode">${d.approval_mode === 'ask' ? 'switch to block (old behaviour)' : 'switch to ask me'}</a> · timeout ${d.approval_timeout} min`;
   $('#mode').onclick = e => { e.preventDefault(); doAct({ action: 'kuma_set_mode', mode: d.approval_mode === 'ask' ? 'block' : 'ask' }, 'Mode changed'); };
-  if (!$('#appr').querySelector('.appr:focus-within')) { $('#appr').innerHTML = approvalsHTML(d.pending, d.approval_timeout); wireApprovals($('#appr'), () => refresh(true)); }
+  const pending = visibleQueueRows('approvals', d.pending || [], approvalQueueKey);
+  const focusedApproval = $('#appr').querySelector('.appr:focus-within');
+  if (!focusedApproval || !pending.some(item => approvalQueueKey(item) === focusedApproval.dataset.id)) {
+    $('#appr').innerHTML = approvalsHTML(pending, d.approval_timeout);
+    wireApprovals($('#appr'), () => refresh(true));
+  }
 
   $('#kpis').innerHTML = [
     ['Alerts handled', num(k.runs), num(k.runs_24h) + ' in the last 24 h'],
@@ -76,8 +81,8 @@ function render() {
     ['Down now', num(k.down_now), 'monitors', k.down_now > 0],
   ].map(([l, v, n, al], i) => `<a class="kpi ${al ? 'alert' : ''}" href="${['#f=all', '#f=agent', '#f=verified', '#f=nollm', '#attention', '#down'][i]}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></a>`).join('');
 
-  const items = ((ov || {}).attention || []).filter(x => x.slug === 'kuma' && x.kind !== 'approval');
-  if (!document.querySelector('#att .ibx:focus-within')) {
+  const items = visibleInboxRows(((ov || {}).attention || []).filter(x => x.slug === 'kuma' && x.kind !== 'approval'));
+  if (!inboxCardHasFocus($('#att'), items)) {
     $('#bulk').innerHTML = bulkHTML(items); wireBulk($('#bulk'), items);
     $('#att').innerHTML = inboxHTML(items); wireInbox($('#att'), items);
   }
