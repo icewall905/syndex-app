@@ -150,6 +150,7 @@ read_page_extra_hosts = []
 
 [status]
 apex_labels = { "example.edu" = "examplehome" }  # status page component name for a bare site.domains name (no subdomain)
+names = {}  # spelling of a service on the status page, by subdomain: { "photobox" = "PhotoBox" }
 
 [matrix]
 # Native Matrix client API; leave empty until a bot account can post to the configured room.

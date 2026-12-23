@@ -843,6 +843,10 @@ verify the package state before recommending restoration or reinstall, then veri
 listeners from the monitor. If the cause remains uncertain, name the specific check that will
 decide the next action. Use needs_human when the fix falls outside the available templates.
 Put the action the operator should take in needs_action, without asking them to select a template.
+headline and next_step are read on a phone. headline names the thing and what is wrong with it, or that it
+works, in at most 60 characters, for example "vaultwarden: disk 92% full, mostly apt cache". next_step is the one
+thing the operator should do, in at most 100 characters, starting with a verb. Leave next_step empty when nothing
+needs doing. Use names instead of IP addresses, ticket numbers and check ids in both.
 If exactly one enrolled standard workload start or restart would
 help, propose its IPv4 host, template and observed restart_id (empty for start).
 Do not propose a start when the evidence shows the workload was stopped or removed on
@@ -876,7 +880,7 @@ path that changed; "drop_keyword" when the page text it asserts no longer applie
 workload was switched off on purpose for good; "except" with the host and the unit or container name
 when a failure is intended and belongs on the expected-failure list. Leave value and host empty where
 they do not apply. Propose only what the evidence supports; each one waits for the operator.
-Return JSON with summary, root_cause, checks, recommendations, needs_action, fix_status
+Return JSON with headline, next_step, summary, root_cause, checks, recommendations, needs_action, fix_status
 (not_needed, needs_fix, needs_human or failed), proposed_fix or null, repair_draft or null,
 expect_recovery (true or false) and monitoring_fixes (an array, empty when none).
 Use not_needed only when current evidence shows recovery. For a retry, use the previous repair
@@ -938,6 +942,8 @@ DISPATCH_MONITORING_FORMAT = {
     "required": list(DISPATCH_MONITORING_FIELDS)}
 
 DISPATCH_REPORT_PROPERTIES = {
+    "headline": {"type": "string"},
+    "next_step": {"type": "string"},
     "summary": {"type": "string"},
     "root_cause": {"type": "string"},
     **{field: {"type": "array", "items": {"type": "string"}}
@@ -997,6 +1003,11 @@ def dispatch_report(answer):
     for name in ("checks", "recommendations", "needs_action"):
         entries = result.get(name)
         report[name] = [trace_text(item, 600) for item in entries[:12] if isinstance(item, str)] if isinstance(entries, list) else []
+    # One line each for the phone (sql: lab_report_notice). A placeholder is worse than nothing there.
+    for name, limit in (("headline", 90), ("next_step", 160)):
+        line = " ".join((trace_text(result.get(name), limit) or "").split())
+        if actionable_handoff(line):
+            report[name] = line
     # Only a report that hands the incident back can ask Syndex to wait for a recovery it expects.
     report["expect_recovery"] = status == "needs_human" and result.get("expect_recovery") is True
     fixes = dispatch_monitoring(result.get("monitoring_fixes"))
@@ -1236,6 +1247,8 @@ def dispatch_handoff(report, evidence):
     report["needs_action"] = [item for item in report["needs_action"] if actionable_handoff(item)]
     if not report["needs_action"]:
         report["needs_action"] = [item for item in report["recommendations"] if actionable_handoff(item)]
+    if not report["needs_action"] and report.get("next_step"):
+        report["needs_action"] = [report["next_step"]]
     if not report["needs_action"]:
         report["needs_action"] = [
             "Review the proposed change, preconditions, verification and rollback in the repair draft."

@@ -41,6 +41,21 @@ CREATE OR REPLACE FUNCTION lab_status_label(rule text) RETURNS text LANGUAGE sql
       WHERE rule ~ ('Host\(`' || lab_site_re(a.key) || '`\)') ORDER BY a.key LIMIT 1))
 $$;
 
+-- How a service is written on the page: the site's own spelling (status.names), else each word capitalized, with
+-- the usual abbreviations in capitals.
+CREATE OR REPLACE FUNCTION lab_status_name(label text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(lab_site('status.names')->>label,
+    (SELECT string_agg(CASE WHEN w IN ('ai', 'api', 'dns', 'gpu', 'llm', 'mcp', 'stt', 'tts', 'vpn') THEN upper(w) ELSE initcap(w) END, ' ' ORDER BY i)
+       FROM regexp_split_to_table(label, '-') WITH ORDINALITY u(w, i)))
+$$;
+
+-- 'Immich is', 'Immich and Photos are', 'Hub, Mail and 3 more are': the subject of a template update.
+CREATE OR REPLACE FUNCTION lab_status_subject(comps text[]) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE cardinality(comps) WHEN 0 THEN 'This is' WHEN 1 THEN comps[1] || ' is' WHEN 2 THEN comps[1] || ' and ' || comps[2] || ' are'
+    WHEN 3 THEN comps[1] || ', ' || comps[2] || ' and ' || comps[3] || ' are'
+    ELSE comps[1] || ', ' || comps[2] || ' and ' || (cardinality(comps) - 2) || ' more are' END
+$$;
+
 CREATE OR REPLACE FUNCTION lab_status_rank(st text) RETURNS int LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE st WHEN 'down' THEN 3 WHEN 'degraded' THEN 2 WHEN 'up' THEN 1 WHEN 'asleep' THEN 1 WHEN 'ignored' THEN 1 ELSE 0 END
 $$;
@@ -128,7 +143,7 @@ LANGUAGE sql STABLE AS $$
       AND NOT EXISTS (SELECT 1 FROM hidden p WHERE p.entity IN (r.route, r.backend))
       AND NOT EXISTS (SELECT 1 FROM muted_checks m WHERE m.check_id = c.id)),
   svc AS (
-    SELECT 'Services'::text AS grp, label AS ckey, initcap(replace(label, '-', ' ')) AS name, min(host) AS host,
+    SELECT 'Services'::text AS grp, label AS ckey, lab_status_name(label) AS name, min(host) AS host,
            (ARRAY['unknown', 'up', 'degraded', 'down'])[max(lab_status_rank(st)) + 1] AS status,
            min(st_since) FILTER (WHERE st IN ('down', 'degraded')) AS since,
            coalesce(array_agg(DISTINCT evidence.check_id) FILTER (WHERE evidence.check_id IS NOT NULL), '{}') AS checks,
@@ -260,7 +275,7 @@ BEGIN
                 || CASE WHEN n = 1 THEN ' is unavailable' ELSE ' are unavailable' END,
               CASE WHEN infra OR n >= 3 THEN 'major' ELSE 'minor' END, comps, i.opened_at,
               jsonb_build_array(jsonb_build_object('at', now(), 'state', 'investigating', 'by', 'status',
-                'text', 'We are aware of a problem and are looking into it.')), 'new') RETURNING * INTO si;
+                'text', lab_status_subject(comps) || ' not answering. We are looking into it.')), 'new') RETURNING * INTO si;
       changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'opened'));
       CONTINUE;
     END IF;
@@ -271,21 +286,21 @@ BEGIN
       UPDATE lab_status_incident SET resolved_at = NULL, pending = NULL,
         state = CASE WHEN dispatch_id IS NOT NULL THEN 'identified' ELSE 'investigating' END
       WHERE id = si.id RETURNING * INTO si;
-      PERFORM lab_status_post(si.id, si.state, 'The problem has come back. We are looking into it again.', NULL);
+      PERFORM lab_status_post(si.id, si.state, lab_status_subject(si.components) || ' unavailable again. We are looking into it.', NULL);
       changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'reopened'));
     ELSIF si.state = 'investigating' THEN   -- its Dispatcher run finished: the cause is known
       SELECT * INTO d FROM lab_dispatch WHERE source_slug = 'health' AND ref IN (SELECT x::text FROM unnest(si.health_incidents || i.id) x)
         AND status = 'done' ORDER BY id DESC LIMIT 1;
       IF FOUND THEN
         UPDATE lab_status_incident SET state = 'identified', dispatch_id = d.id WHERE id = si.id;
-        PERFORM lab_status_post(si.id, 'identified', 'The cause has been identified and a fix is being worked on.', 'identified');
+        PERFORM lab_status_post(si.id, 'identified', 'We know why ' || lab_status_subject(si.components) || ' unavailable. A fix is being worked on.', 'identified');
         changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'identified'));
       END IF;
     END IF;
   END LOOP;
   FOR si IN SELECT * FROM lab_status_incident s WHERE s.state <> 'resolved' AND NOT (s.health_incidents && live) LOOP
     UPDATE lab_status_incident SET state = 'resolved', resolved_at = now() WHERE id = si.id;
-    PERFORM lab_status_post(si.id, 'resolved', 'This is working normally again.',
+    PERFORM lab_status_post(si.id, 'resolved', lab_status_subject(si.components) || ' working normally again.',
       CASE WHEN EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id = ANY(si.health_incidents)
         AND lab_status_availability(h.kind, h.check_name)) THEN 'resolved' END);
     changes := changes || jsonb_build_array(jsonb_build_object('id', si.id, 'title', si.title, 'event', 'resolved'));

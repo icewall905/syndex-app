@@ -91,6 +91,30 @@ data class DispatchState(val status: String, val position: Long, val fixStatus: 
     val busy get() = status == "queued" || status == "running"
 }
 
+/** The words of a phone notification, written by the hub (lab_attention_notice): what and where, then one line. */
+data class Notice(
+    val title: String, val body: String, val routine: Boolean = false, val critical: Boolean = false,
+    val ticket: String? = null, val cause: String? = null, val next: String? = null,
+) {
+    /** The collapsed line: what to do beats why, and why beats the plain symptom. */
+    val line get() = next ?: cause ?: body
+    val full get() = listOfNotNull(body.takeIf { it.isNotBlank() && it != next && it != cause }, cause?.let { "Cause: $it" }, next?.let { "Next: $it" }, ticket)
+        .joinToString("\n")
+    companion object {
+        fun parse(o: JSONObject?): Notice? = o?.str("title")?.let { t ->
+            Notice(t, o.str("body") ?: "", o.str("level") == "routine", o.optBoolean("critical"), o.str("ticket"), o.str("cause"), o.str("next"))
+        }
+    }
+}
+
+/** A health incident that closed in the last two hours (hub health_closed). */
+data class HealthClosed(val ref: String, val resolution: String?, val minutes: Long, val notice: Notice?) {
+    val recovered get() = resolution == "recovered" || resolution == "all checks recovered"
+    companion object {
+        fun parse(o: JSONObject) = HealthClosed(o.optString("ref"), o.str("resolution"), o.long("minutes"), Notice.parse(o.optJSONObject("notice")))
+    }
+}
+
 /** An Inbox item (lab_attention). The fields differ per agent, so the raw object stays available. */
 data class Attention(val raw: JSONObject) {
     val slug = raw.optString("slug")
@@ -121,6 +145,8 @@ data class Attention(val raw: JSONObject) {
         DispatchState(it.optString("status"), it.long("position"), it.str("fix_status"), it.str("summary"), it.str("exec_id"), parseTime(it.str("at")))
     }
     val execId = raw.str("exec_id")
+    val notice = Notice.parse(raw.optJSONObject("notice"))
+    val escalatedAt = parseTime(raw.str("escalated_at"))
     /** Wazuh: the bundle row (kind wazuh_bundle) this finding folds under; bundle rows carry the member ids. */
     val bundle = raw.str("bundle")
     val isBundle get() = kind == "wazuh_bundle"
@@ -150,12 +176,13 @@ data class Dispatch(
     val summary: String?, val fixStatus: String?, val at: Long?, val healthState: String? = null,
     /** Robin already answered this dispatch's fix plan: show the result, don't notify again. */
     val planDecided: Boolean = false,
+    val notice: Notice? = null,
 ) {
     companion object {
         fun parse(o: JSONObject) = Dispatch(
             o.optString("id"), o.optString("ref"), o.optString("slug"), o.optString("title"), o.optString("status"),
             o.str("exec_id"), o.str("summary"), o.str("fix_status"), parseTime(o.str("at")), o.str("health_state"),
-            o.optBoolean("plan_decided"),
+            o.optBoolean("plan_decided"), Notice.parse(o.optJSONObject("notice")),
         )
     }
 }
@@ -200,6 +227,7 @@ data class Overview(
     val late: List<Approval> = emptyList(),
     val fixQueue: List<QueuedAgentJob> = emptyList(),
     val autoRepairs: List<AutoRepair> = emptyList(),
+    val healthClosed: List<HealthClosed> = emptyList(),
 ) {
     /** Inbox = attention minus approvals (those are listed from [pending]). Same predicate as the web page. */
     val inbox get() = attention.filter { it.kind != "approval" }
@@ -232,6 +260,7 @@ data class Overview(
                 recent = o.optJSONArray("recent").objs().map(RecentRun::parse),
                 dispatches = o.optJSONArray("dispatches").objs().map(Dispatch::parse),
                 fixQueue = o.optJSONArray("fix_queue").objs().map(QueuedAgentJob::parse),
+                healthClosed = o.optJSONArray("health_closed").objs().map(HealthClosed::parse),
                 autoRepairs = AutoRepair.list(o.optJSONObject("auto_actions")),
                 status = map("status"), tokensIn = tk.long("in"), tokensOut = tk.long("out"),
                 toolsByAgent = map("tools_by_agent"),

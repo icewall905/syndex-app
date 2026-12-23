@@ -81,3 +81,15 @@ fun lasted(from: Long?, to: Long?, now: Long = System.currentTimeMillis()): Stri
 }
 
 fun pct(a: Double?) = when { a == null -> "—"; a >= 99.995 -> "100%"; else -> String.format(java.util.Locale.ROOT, "%.2f%%", a) }
+
+/** The title of an incident notification: what happened to which service. */
+fun changeTitle(c: Change): String = when (c.kind) {
+    "opened" -> c.incident.title
+    "identified" -> "Cause found: ${c.incident.title}"
+    else -> when (c.incident.components.size) {
+        0 -> "Resolved: ${c.incident.title}"
+        1 -> "${c.incident.components[0]} is back"
+        2 -> c.incident.components.joinToString(" and ") + " are back"
+        else -> "${c.incident.components[0]} and ${c.incident.components.size - 1} more are back"
+    }
+}

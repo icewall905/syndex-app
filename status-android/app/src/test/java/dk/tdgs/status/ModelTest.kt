@@ -38,4 +38,12 @@ class ModelTest {
         assertEquals("100%", pct(100.0)); assertEquals("99.68%", pct(99.68)); assertEquals("—", pct(null))
         assertEquals("1 h 5 min", lasted(0, 65 * 60_000L))
     }
+
+    @Test fun notificationTitlesNameTheService() {
+        val i = st("resolved").incidents[0]
+        assertEquals("The AI assistant is unavailable", changeTitle(Change(i, "opened")))
+        assertEquals("Gpu and Llm are back", changeTitle(Change(i, "resolved")))
+        assertEquals("Gpu is back", changeTitle(Change(i.copy(components = listOf("Gpu")), "resolved")))
+        assertEquals("Gpu and 2 more are back", changeTitle(Change(i.copy(components = listOf("Gpu", "Llm", "Dns")), "resolved")))
+    }
 }

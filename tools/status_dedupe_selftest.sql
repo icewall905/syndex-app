@@ -48,7 +48,7 @@ BEGIN
   IF n <> 1 THEN RAISE EXCEPTION 'flap opened % status incidents, want 1', n; END IF;
   IF NOT EXISTS (SELECT 1 FROM lab_status_incident WHERE id = s1 AND state = 'investigating' AND resolved_at IS NULL
                    AND pending IS NULL AND title = 'Flap guest is down' AND health_incidents = ARRAY[h1, h2]
-                   AND updates->-1->>'text' LIKE 'The problem has come back%')
+                   AND updates->-1->>'text' LIKE '%is unavailable again%')
   THEN RAISE EXCEPTION 'flap did not reopen the status incident: %', (SELECT to_jsonb(s) FROM lab_status_incident s WHERE id = s1); END IF;
   PERFORM lab_status_tick();   -- nothing changed: nothing new to post
   IF (SELECT jsonb_array_length(updates) FROM lab_status_incident WHERE id = s1) <> 3

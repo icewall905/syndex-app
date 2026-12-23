@@ -86,7 +86,7 @@ ENV = {
 SQL_KEYS = ["site.networks", "site.domains", "site.hub_url", "site.status_url", "site.owner",
             "network.router", "network.recovery_check", "network.recovery_agent_checks", "network.router_aliases", "network.other_routers", "traefik.instances",
             "ssh.protected_hosts", "ssh.native_repair_targets", "ssh.cve_mitigation_hosts", "ssh.recurring_repairs", "proxmox.nodes", "db.name",
-            "wazuh.manager", "wazuh.oom_repair_hosts", "wazuh.dashboard_url", "status.apex_labels"]
+            "wazuh.manager", "wazuh.oom_repair_hosts", "wazuh.dashboard_url", "status.apex_labels", "status.names"]
 
 
 def sql_settings():

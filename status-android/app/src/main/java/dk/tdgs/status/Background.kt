@@ -62,15 +62,17 @@ object Notifier {
     fun incident(ctx: Context, c: Change) {
         if (!allowed(ctx)) return
         val i = c.incident
-        val title = when (c.kind) { "opened" -> i.title; "identified" -> "Cause found: ${i.title}"; else -> "Resolved: ${i.title}" }
+        val title = changeTitle(c)
         val text = i.updates.firstOrNull()?.text ?: i.components.joinToString(", ")
+        // the affected services once, not again when the update names them
+        val affects = i.components.filterNot { it in title || it in text }
         val open = PendingIntent.getActivity(ctx, i.id.toInt(), Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = NotificationCompat.Builder(ctx, CH)
             .setSmallIcon(R.drawable.ic_notif)
             .setColor(if (c.kind == "resolved") 0xFF12B76A.toInt() else if (i.impact == "major") 0xFFEF4444.toInt() else 0xFFF5A524.toInt())
             .setContentTitle(title).setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text + "\n\nAffects: " + i.components.joinToString(", ")))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text + if (affects.isEmpty()) "" else "\n\nAlso affects: " + affects.joinToString(", ")))
             .setContentIntent(open).setAutoCancel(true)
             .setGroup("incident-${i.id}")
             .build()

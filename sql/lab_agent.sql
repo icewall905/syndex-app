@@ -739,6 +739,7 @@ BEGIN
     WHEN 'HostMemory' THEN 'memory nearly full'
     WHEN 'GuestCpu' THEN guest || ' CPU maxed out'
     WHEN 'GuestMemory' THEN guest || ' memory nearly full'
+    WHEN 'GpuTemperature' THEN 'GPU running hot'
     WHEN 'HostTemperature' THEN CASE WHEN arg = 'Tctl' THEN 'CPU (Tctl)' ELSE coalesce(arg, 'a') || ' sensor' END || ' running hot'
     WHEN 'DriveTemperature' THEN 'drive ' || coalesce(arg, '') || ' running hot'
     WHEN 'SmartFailure' THEN 'drive ' || coalesce(arg, '') || ' failing its SMART health check'
@@ -988,10 +989,11 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION lab_health_alert_title(i lab_health_incident) RETURNS text LANGUAGE sql STABLE AS $$
-  SELECT CASE WHEN i.kind = 'storm' THEN split_part(coalesce(i.last_detail, i.first_detail), ' | ', 1) ELSE   -- already '<host>: ...'
+  -- a closed incident is named by its fault: its last detail is the recovery ("HTTP 200 in 13 ms")
+  SELECT CASE WHEN i.kind = 'storm' THEN split_part(CASE WHEN i.resolved_at IS NULL THEN coalesce(i.last_detail, i.first_detail) ELSE i.first_detail END, ' | ', 1) ELSE   -- already '<host>: ...'
     coalesce(lab_cmdb_node(i.entity)->>'name', i.entity) || ': ' || CASE
       WHEN i.kind = 'tls' AND i.first_detail ~ 'expires .* \(-[0-9]+ days?\)' THEN 'certificate expired'
-      ELSE lab_health_headline(i.entity, coalesce(i.last_detail, i.first_detail))
+      ELSE lab_health_headline(i.entity, CASE WHEN i.resolved_at IS NULL THEN coalesce(i.last_detail, i.first_detail) ELSE i.first_detail END)
     END END;
 $$;
 
@@ -1140,6 +1142,172 @@ BEGIN
 END
 $$;
 
+-- ---- notices: the words of a phone notification. title = what and where (about 45 characters), body = one line.
+-- Clients that get no notice (an older hub) build the text themselves.
+CREATE OR REPLACE FUNCTION lab_notice_text(t text, n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN length(x) <= n THEN x
+              ELSE coalesce(nullif(regexp_replace(lab_left(x, n), '[\s,;:(]+[^\s]*$', ''), ''), lab_left(x, n)) || '…' END
+  FROM (SELECT btrim(regexp_replace(coalesce(t, ''), '\s+', ' ', 'g')) AS x) q;
+$$;
+
+CREATE OR REPLACE FUNCTION lab_notice_sentence(t text, n int) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT nullif(lab_notice_text(coalesce(substring(btrim(t) FROM '^(?:[^.!?]|[.!?](?!\s|$))*[.!?]'), t), n), '');
+$$;
+
+-- A CI as people call it: a route by its app ('immich-router-secure' is immich), anything else by its CMDB name.
+CREATE OR REPLACE FUNCTION lab_notice_name(entity text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN entity LIKE 'group:route:%'
+    THEN coalesce(nullif(regexp_replace(split_part(entity, ':', 4), '(-router)?(-secure)?$', ''), ''), entity)
+    ELSE coalesce(lab_cmdb_node(entity)->>'name', nullif(split_part(entity, ':', 3), ''), nullif(split_part(entity, ':', 2), ''), entity) END;
+$$;
+
+-- Agent prose for a phone: hosts by name instead of address, first letter in capitals.
+CREATE OR REPLACE FUNCTION lab_notice_prose(t text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE ip text; name text;
+BEGIN
+  t := btrim(regexp_replace(replace(coalesce(t, ''), '`', ''), '([[:alnum:]]) \((?:[0-9]{1,3}\.){3}[0-9]{1,3}\)', '\1', 'g'));
+  FOR ip IN SELECT DISTINCT m[1] FROM regexp_matches(t, '\m((?:[0-9]{1,3}\.){3}[0-9]{1,3})\M', 'g') m LOOP
+    name := lab_cmdb_node('server:' || ip)->>'name';
+    IF name <> ip THEN t := regexp_replace(t, '\m' || replace(ip, '.', '\.') || '\M', name, 'g'); END IF;
+  END LOOP;
+  -- a plain word, not the name of a service (web-1)
+  RETURN CASE WHEN t ~ '^[a-z]+(\s|,)' THEN upper(left(t, 1)) || substr(t, 2) ELSE t END;
+END $$;
+
+-- What a finished Dispatcher report adds: the cause, and the next step when it names a real one.
+CREATE OR REPLACE FUNCTION lab_report_notice(rep jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object(
+    'cause', coalesce(nullif(lab_notice_text(lab_notice_prose(rep->>'headline'), 90), ''), lab_notice_sentence(lab_notice_prose(lab_dispatch_summary(rep)), 160)),
+    'next', coalesce(nullif(lab_notice_text(lab_notice_prose(rep->>'next_step'), 120), ''), (
+      SELECT lab_notice_sentence(lab_notice_prose(regexp_replace(v, '^Operator: ', '')), 160)
+      FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(rep->'needs_action') = 'array' THEN rep->'needs_action' ELSE '[]' END) WITH ORDINALITY u(v, o)
+      WHERE v !~* '^(operator: )?(no|nothing) .*(action|repair|change|needed|required|warranted)'
+        AND v !~ '^For .* before choosing a repair\.$' AND v !~ '^Review the proposed change, preconditions'
+      ORDER BY o LIMIT 1)));
+$$;
+
+CREATE OR REPLACE FUNCTION lab_health_notice(i lab_health_incident) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  one_left lab_health_incident;
+  d text := CASE WHEN i.resolved_at IS NULL THEN coalesce(i.last_detail, i.first_detail) ELSE i.first_detail END;
+  who text := lab_notice_name(i.entity);
+  what text; body text; m text[]; items text[]; names text[]; n int; class text; rep jsonb;
+BEGIN
+  IF i.kind = 'storm' THEN
+    SELECT array_agg(DISTINCT x.name ORDER BY x.name), mode() WITHIN GROUP (ORDER BY x.class) INTO names, class FROM (
+      SELECT lab_notice_name(c.entity) AS name, CASE
+          WHEN t.d ~ 'HTTP 50[234]' THEN 'the app behind the proxy is not answering'
+          WHEN t.d ~* 'nothing is listening|connection refused' THEN 'the service is not running'
+          WHEN t.d ~* 'unreachable|timed out|timeout' THEN 'no answer from the host'
+          WHEN t.d ~* 'container|crashed|restart' THEN 'containers stopped or crashing'
+          WHEN t.d ~* 'is not running|failed|inactive' THEN 'services stopped' ELSE 'checks fail' END AS class
+      FROM lab_health_incident c
+      CROSS JOIN LATERAL (SELECT CASE WHEN c.resolved_at IS NULL THEN c.last_detail ELSE c.first_detail END AS d) t
+      WHERE c.kind <> 'storm' AND (i.resolved_at IS NOT NULL OR c.resolved_at IS NULL)
+        AND (c.suppressed_by = i.id OR c.suppressed_by IN (SELECT s.id FROM lab_health_incident s WHERE s.suppressed_by = i.id AND s.kind = 'storm'))) x;
+    n := coalesce(cardinality(names), 0);
+    IF n = 1 AND i.check_name NOT IN ('node event', 'lab-wide') THEN   -- one service left: its own fault says more than a count
+      SELECT c.* INTO one_left FROM lab_health_incident c
+      WHERE c.kind <> 'storm' AND c.suppressed_by = i.id AND (i.resolved_at IS NOT NULL OR c.resolved_at IS NULL) ORDER BY c.id LIMIT 1;
+    END IF;
+    what := CASE
+      WHEN i.check_name = 'node event' AND d ~ 'rebooted' THEN who || ' rebooted'
+      WHEN i.check_name = 'node event' AND d ~ 'guests stopped' THEN who || ': guests stopped'
+      WHEN i.check_name = 'node event' AND n = 0 THEN who || ': node problem'
+      WHEN i.check_name = 'lab-wide' THEN 'Outage on several hosts'
+      WHEN n = 0 THEN who || ': services down'
+      ELSE who || ': ' || n || ' service' || CASE WHEN n = 1 THEN '' ELSE 's' END || ' down' END;
+    body := CASE WHEN n = 0 THEN 'Several checks failed together.'
+      ELSE array_to_string(names[1:4], ', ') || CASE WHEN n > 4 THEN ' and ' || (n - 4) || ' more' ELSE '' END || ': ' || class || '.' END;
+    IF one_left.id IS NOT NULL THEN
+      what := lab_health_notice(one_left)->>'title';
+      body := lab_health_notice(one_left)->>'body';
+    END IF;
+  ELSE
+    items := lab_health_alert_items(d);
+    IF items IS NOT NULL THEN
+      what := CASE WHEN items[1] LIKE 'FilesystemCapacity %' AND lab_health_alert_reading(d, items[1]) IS NOT NULL
+          THEN 'disk ' || CASE WHEN items[1] = 'FilesystemCapacity /' THEN '' ELSE split_part(items[1], ' ', 2) || ' ' END || lab_health_alert_reading(d, items[1]) || ' full'
+          ELSE lab_health_alert_phrase(i.entity, items[1]) || coalesce(' (' || lab_health_alert_reading(d, items[1]) || ')', '') END
+        || CASE WHEN cardinality(items) > 1 THEN ' and ' || (cardinality(items) - 1) || ' more' ELSE '' END;
+      body := 'Alert limit is ' || substring(d FROM 'trigger ([0-9.]+)') || CASE WHEN items[1] ~ 'Temperature' THEN ' °C.' ELSE '%.' END;
+    ELSIF d ~ '^HTTP 50[234], expected' THEN
+      what := CASE substr(d, 6, 3) WHEN '502' THEN 'app not answering' WHEN '503' THEN 'not ready' ELSE 'app too slow' END || ' (' || substr(d, 6, 3) || ')';
+    ELSIF d ~ '^no HTTP answer: ' THEN what := 'not answering';
+    ELSIF d ~ '^HTTP [0-9]{3} but keyword ' THEN
+      what := 'page content changed';
+      m := regexp_match(d, 'but keyword ''(.*)'' not in the page$');
+      body := 'The page loads, but without the text “' || lab_notice_text(regexp_replace(m[1], '<[^>]*>', '', 'g'), 60) || '”.';
+    ELSIF d ~ '^HTTP [0-9]{3}, \S+ = .*, expected ' THEN
+      what := 'reports a problem';
+      body := lab_health_detail_text(i.entity, d) || '.';
+    ELSE what := CASE WHEN i.kind = 'tls' AND d ~ 'expires .* \(-[0-9]+ days?\)' THEN 'certificate expired' ELSE lab_health_headline(i.entity, d) END;
+    END IF;
+    what := who || ': ' || what;
+    n := (SELECT count(*) FROM lab_health_incident c WHERE c.suppressed_by = i.id AND (i.resolved_at IS NOT NULL OR c.resolved_at IS NULL));
+    body := coalesce(body, lab_health_hint(d), lab_health_detail_text(i.entity, d))
+      || CASE WHEN n > 0 THEN ' Also affects ' || n || ' other check' || CASE WHEN n = 1 THEN '' ELSE 's' END || '.' ELSE '' END;
+  END IF;
+  SELECT x.report INTO rep FROM lab_dispatch x WHERE x.source_slug = 'health' AND x.ref = i.id::text AND x.status = 'done' ORDER BY x.id DESC LIMIT 1;
+  RETURN jsonb_build_object('title', lab_notice_text(what, 60), 'body', body, 'level', 'alert', 'ticket', 'INC-H-' || i.id,
+    'critical', i.escalated_at IS NOT NULL OR EXISTS (
+      SELECT 1 FROM lab_health_incident x JOIN lab_health_check c ON c.id = x.check_id
+      WHERE (x.id = i.id OR x.suppressed_by = i.id AND x.resolved_at IS NULL) AND c.spec->'critical' = 'true'::jsonb))
+    || CASE WHEN rep IS NULL THEN '{}' ELSE jsonb_strip_nulls(lab_report_notice(rep)) END;
+END $$;
+
+-- level: 'alert' may sound, 'routine' never does (network housekeeping, CVEs without a patch).
+CREATE OR REPLACE FUNCTION lab_attention_notice(x jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
+DECLARE i lab_health_incident; s jsonb; host text; pkg text; cve text; no_patch boolean;
+BEGIN
+  IF x->>'slug' = 'health' THEN
+    SELECT * INTO i FROM lab_health_incident WHERE id = (x->>'ref')::bigint;
+    RETURN CASE WHEN FOUND THEN lab_health_notice(i) END;
+  ELSIF x->>'slug' = 'scout' AND x->>'kind' LIKE 'scout\_%' THEN
+    s := coalesce(x->'scout', '{}');
+    host := coalesce(nullif(s->>'name', ''), x->>'host');
+    RETURN jsonb_build_object('level', 'routine') || CASE
+      WHEN x->>'kind' IN ('scout_missing', 'scout_removal') THEN jsonb_build_object(
+        'title', lab_notice_text(CASE WHEN x->>'kind' = 'scout_removal' THEN 'Remove ' || host || ' from the CMDB?' ELSE host || ' went quiet' END, 60),
+        'body', coalesce('No answer for ' || (s->>'missed') || ' nights', 'No answer')
+          || coalesce(', last seen ' || to_char((s->>'last_seen')::timestamptz AT TIME ZONE 'Europe/Copenhagen', 'FMDD Mon'), '') || '.')
+      WHEN x->>'kind' = 'scout_changed' AND s->>'what' = 'mac' THEN jsonb_build_object(
+        'title', 'Different device at ' || coalesce(s->>'addr', host),
+        'body', 'Was ' || coalesce(nullif(s->>'old_vendor', ''), 'unknown') || ', now ' || coalesce(nullif(s->>'vendor', ''), 'unknown') || '.')
+      ELSE jsonb_build_object('title', lab_notice_text(x->>'title', 60), 'body', lab_notice_sentence(x->>'detail', 160)) END;
+  ELSIF x->>'slug' = 'wazuh' THEN
+    host := CASE WHEN x->>'host' IS NULL THEN coalesce(jsonb_array_length(x->'hosts'), 0) || ' hosts'
+                 ELSE coalesce(lab_cmdb_node('server:' || (x->>'host'))->>'name', x->>'host') END;
+    IF x->>'kind' = 'wazuh_bundle' THEN
+      no_patch := (x->>'no_patch')::int = (x->>'count')::int;
+      RETURN jsonb_build_object('level', CASE WHEN no_patch THEN 'routine' ELSE 'alert' END,
+        'title', lab_notice_text(regexp_replace(x->>'title', ' on .*$', '') || ' on ' || host, 60),
+        'body', 'Highest severity: ' || coalesce(x->>'severity', 'unknown') || CASE WHEN no_patch THEN ' · no patch yet' ELSE '' END);
+    END IF;
+    cve := substring(x->>'title' FROM '^(CVE-[0-9]+-[0-9]+) affects ');
+    pkg := substring(x->>'title' FROM '^CVE-[0-9]+-[0-9]+ affects (.+)$');
+    no_patch := x->>'patch_available' = 'false';
+    RETURN CASE
+      WHEN jsonb_typeof(x->'saved_plan') = 'object' THEN jsonb_build_object('level', 'alert', 'title', lab_notice_text('Repair plan ready for ' || host, 60),
+        'body', lab_notice_text(coalesce(cve || ' in ' || pkg, x->>'title'), 120))
+      WHEN x->>'kind' = 'error' THEN jsonb_build_object('level', 'alert', 'title', lab_notice_text('Security check failed on ' || host, 60),
+        'body', lab_notice_text(coalesce(cve || ' in ' || pkg, x->>'title') || ' was not investigated', 160))
+      WHEN cve IS NOT NULL THEN jsonb_build_object('level', CASE WHEN no_patch THEN 'routine' ELSE 'alert' END,
+        'title', lab_notice_text(pkg || ' vulnerable on ' || host, 60),
+        'body', cve || coalesce(' · ' || (x->>'severity'), '') || CASE WHEN no_patch THEN ' · no patch yet' WHEN x->>'patch_available' = 'true' THEN ' · patch available' ELSE '' END)
+      ELSE jsonb_build_object('level', 'alert', 'title', lab_notice_text(host || ': ' || (x->>'title'), 60),
+        'body', coalesce(lab_notice_sentence(x->>'detail', 160), 'Severity: ' || coalesce(x->>'severity', 'unknown'))) END;
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION lab_dispatch_notice(d lab_dispatch, i lab_health_incident) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_strip_nulls(jsonb_build_object(
+    'title', CASE WHEN i.id IS NOT NULL THEN lab_health_notice(i)->>'title' ELSE lab_notice_text(d.title, 60) END,
+    'body', coalesce(r->>'next', r->>'cause')) || r)
+  FROM (SELECT lab_report_notice(d.report) AS r) q WHERE d.status IN ('done', 'failed');
+$$;
+
 CREATE OR REPLACE FUNCTION lab_overview(tok text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE out jsonb;
 BEGIN
@@ -1197,7 +1365,12 @@ BEGIN
         WHERE outcome IN ('verified', 'recovered', 'reported') AND nullif(trim(summary), '') IS NOT NULL
         ORDER BY outcome, started_at DESC, exec_id DESC
       ) selected),
-    'attention', lab_attention(),
+    'attention', (SELECT coalesce(jsonb_agg(CASE WHEN x->>'bundle' IS NULL THEN x || jsonb_build_object('notice', lab_attention_notice(x)) ELSE x END ORDER BY o), '[]')
+      FROM jsonb_array_elements(lab_attention()) WITH ORDINALITY a(x, o)),
+    -- lets a phone turn "down" into "recovered" for an incident it announced
+    'health_closed', (SELECT coalesce(jsonb_agg(jsonb_build_object('ref', i.id::text, 'resolution', i.resolution, 'at', i.resolved_at,
+        'minutes', greatest(1, round(extract(epoch FROM i.resolved_at - i.opened_at) / 60)), 'notice', lab_health_notice(i)) ORDER BY i.resolved_at DESC), '[]')
+      FROM (SELECT * FROM lab_health_incident WHERE resolved_at > now() - interval '2 hours' AND suppressed_by IS NULL ORDER BY resolved_at DESC LIMIT 30) i),
     'pending', kuma_pending_plans(),
     'approval_timeout', (SELECT value FROM kuma_agent_settings WHERE key = 'approval_timeout_minutes'),
     'late_plans', kuma_late_plans(),
@@ -1247,7 +1420,7 @@ BEGIN
     'dispatches', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'slug', d.source_slug, 'ref', d.ref,
         'title', CASE WHEN i.id IS NOT NULL THEN lab_health_alert_title(i)
                       WHEN k.alert_status = 0 THEN lab_kuma_alert_title(k) ELSE d.title END, 'status', d.status,
-        'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report),
+        'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'notice', lab_dispatch_notice(d, i),
         'fix_status', d.report->>'fix_status', 'at', d.created_at,
         'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
         'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,

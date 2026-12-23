@@ -24,9 +24,9 @@ fun diff(ov: Overview, seenBefore: List<String>?): Events {
     // approvals are urgent: notify even on the very first poll
     val approvals = ov.pending.filter { "appr:${it.id}" !in seen }
     val gone = seen.filter { it.startsWith("appr:") && it !in pendingKeys }.map { it.removePrefix("appr:") }
-    // a Wazuh finding inside a bundle is announced by its bundle row, not on its own
+    // health incidents have their own life cycle (healthPlan); a Wazuh finding inside a bundle is announced by its bundle row, not on its own
     val bundles = ov.inbox.filter { it.isBundle }.map { it.ref }.toSet()
-    val attention = ov.inbox.filter { it.key !in seen && (it.bundle == null || it.bundle !in bundles) }
+    val attention = ov.inbox.filter { it.slug != "health" && it.key !in seen && (it.bundle == null || it.bundle !in bundles) }
     val finished = ov.dispatches.filter { it.status == "done" || it.status == "failed" }
     val dispatches = finished.filter { "disp:${it.id}" !in seen && !it.planDecided }
     val wazuhFindings = ov.inbox.filter { it.slug == "wazuh" }.mapNotNull { it.execId }.toSet()
@@ -45,12 +45,12 @@ fun diff(ov: Overview, seenBefore: List<String>?): Events {
 
 /** Outside watchdog: the phone notices when Syndex itself goes quiet. Null = all fine. Pure, so it is unit-tested.
  *  - the hub has not answered for [limitMs] (after at least one good poll), or
- *  - the hub answers but no health check result is newer than [limitMs] (health worker on worker-example stopped). */
+ *  - the hub answers but no health check result is newer than [limitMs] (the health worker stopped). */
 fun watchdog(now: Long, lastOk: Long, error: String?, healthLast: Long?, limitMs: Long = 10 * 60_000L): String? = when {
     !error.isNullOrBlank() && lastOk > 0 && now - lastOk > limitMs ->
         "The hub has not answered for ${(now - lastOk) / 60_000} min ($error). Nothing in the lab is being watched or reported."
     error.isNullOrBlank() && healthLast != null && now - healthLast > limitMs ->
-        "No health check has run for ${(now - healthLast) / 60_000} min: the health worker on worker-example or its timer has stopped."
+        "No health check has run for ${(now - healthLast) / 60_000} min: the health worker or its timer has stopped."
     else -> null
 }
 
@@ -69,23 +69,37 @@ object Poller {
         p.lastPollOk = System.currentTimeMillis(); p.lastPollError = ""
         guard(ctx, p, watchdog(p.lastPollOk, p.lastPollOk, null, ov.healthLastCheck))
         val ev = diff(ov, p.seen)
+        val health = healthPlan(ov.inbox, ov.healthClosed, decodeNotes(p.healthNotes), p.seen, System.currentTimeMillis())
         fun name(slug: String) = ov.agent(slug)?.name ?: slug
         if (p.notifyApprovals) ev.approvals.forEach { Notifier.approval(ctx, it, name(it.agent), ov.approvalTimeout) }
         ev.goneApprovals.forEach { id -> Notifier.cancel(ctx, 100_000 + (id.toIntOrNull() ?: id.hashCode() and 0xffff)) }
         if (p.notifyInbox) {
+            health.posts.forEach { if (!it.update || Notifier.shown(ctx, it.item.key)) Notifier.health(ctx, it.item, it.sound) }
+            health.recovered.forEach { healthKey(it.ref).let { key -> if (Notifier.shown(ctx, key)) Notifier.recovered(ctx, key, it) } }
             // a burst (overnight re-investigation, many alerts at once) is one notification, not a flood
-            if (ev.attention.size > 2) Notifier.attentionSummary(ctx, ev.attention) { name(it) }
-            else ev.attention.forEach { Notifier.attention(ctx, it, name(it.slug)) }
+            ev.attention.groupBy { it.notice?.routine == true }.forEach { (routine, items) ->
+                if (items.size > 2) Notifier.digest(ctx, items, routine) { name(it) }
+                else items.forEach { Notifier.attention(ctx, it, name(it.slug)) }
+            }
         }
-        if (p.notifyDispatch) ev.dispatches.take(3).forEach { Notifier.dispatch(ctx, it) }
+        // a report on an outage that is in the shade is already part of that notification
+        if (p.notifyDispatch) ev.dispatches.filterNot { it.slug == "health" && p.notifyInbox &&
+            (Notifier.shown(ctx, healthKey(it.ref)) || health.posts.any { h -> !h.update && h.item.ref == it.ref }) }
+            .take(3).forEach { Notifier.dispatch(ctx, it) }
         if (p.notifyFailures) ev.failures.take(3).forEach { Notifier.failed(ctx, it, name(it.slug)) }
+        Notifier.sweep(ctx, ov.inbox.map { it.key }.toSet(), ov.recent.filter { it.ack }.map { "fail:${it.slug}:${it.id}" }.toSet(),
+            keep = health.recovered.map { healthKey(it.ref) }.toSet())
+        Notifier.headers(ctx)
         p.seen = ev.seen
+        p.healthNotes = encodeNotes(health.notes)
         // home-screen widget: needs-you + health badge (same predicate as the Health tab)
         val badge = try { Api(p).lab("health_badge") } catch (e: Exception) { null }
         SyndexWidget.store(ctx, WidgetState(ov.needsYou, ov.pending.size, badge?.optInt("down") ?: 0, badge?.optInt("degraded") ?: 0,
             ov.agents.count { it.running.isNotEmpty() }, System.currentTimeMillis()))
         ov
     }
+
+    private fun healthKey(ref: String) = "att:health:health_down:$ref"
 
     private fun guard(ctx: Context, p: Prefs, problem: String?) {
         if (problem != null && !p.watchdogAlerted) { Notifier.watchdog(ctx, problem); p.watchdogAlerted = true }

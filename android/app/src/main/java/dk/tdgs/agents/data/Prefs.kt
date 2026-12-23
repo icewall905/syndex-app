@@ -61,6 +61,11 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getString("seen", null)?.let { s -> if (s.isEmpty()) emptyList() else s.split('\n') }
         set(v) = sp.edit().putString("seen", v?.takeLast(600)?.joinToString("\n")).apply()
 
+    /** Health incidents already announced: ref, alerted, escalated at, text hash (notify/Plan.kt). */
+    var healthNotes: String
+        get() = sp.getString("health_notes", "")!!
+        set(v) = sp.edit().putString("health_notes", v).apply()
+
     var lastPollOk: Long
         get() = sp.getLong("last_poll_ok", 0)
         set(v) = sp.edit().putLong("last_poll_ok", v).apply()

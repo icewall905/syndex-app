@@ -52,10 +52,21 @@ New events become notifications, each opening the item in the app:
 
 | Channel | When | Tap opens |
 |---|---|---|
-| Command approvals (high) | a command waits for approval; **Approve & run / Deny buttons** in the notification (device must be unlocked) | Needs you, scrolled to the approval |
-| Inbox items (high) | a new Inbox item | Needs you, scrolled to the item |
-| Dispatcher reports | a dispatched agent finished | that dispatcher run |
+| Approvals (high) | a command, repair or CMDB change waits for approval; a plain command has **Approve & run / Deny** buttons (device must be unlocked), plans are reviewed in the app | Needs you, scrolled to the approval |
+| Outages (high) | a health incident; buttons **Send agent** and **Snooze 1 day** | Needs you, scrolled to the item |
+| Inbox items (high) | another new Inbox item | Needs you, scrolled to the item |
+| Routine findings (silent) | a device came or went, a CVE without a patch | Needs you, scrolled to the item |
+| Agent reports | a dispatched agent finished; a report on an outage that is still in the shade updates that notification instead | that dispatcher run |
 | Failed runs | an agent run errored | that run |
+
+The hub writes the words (`notice` on `attention`, `dispatches` and `health_closed` in the overview, from
+`lab_attention_notice()`); with an older hub the app builds its own. `notify/Plan.kt` decides what is said and when it
+sounds, `notify/Notifier.kt` draws it:
+
+- **An outage is one notification.** It appears silently, sounds after 10 minutes if it is still open (at once when a
+  check has `critical = true`) and again when it escalates. The cause and next step are added silently. On recovery
+  it says so for an hour, then clears.
+- Notifications whose item left the Inbox are taken down. More than two new items in one poll are one digest.
 
 The first poll after sign-in only remembers what is already open (except approvals), so you are
 not flooded. Every channel can be tuned in Android's notification settings or switched off in the

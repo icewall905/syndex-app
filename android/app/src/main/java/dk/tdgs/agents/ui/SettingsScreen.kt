@@ -179,9 +179,9 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
                 SyndexCard {
                     Column(verticalArrangement = Arrangement.spacedBy(Space.m)) {
                         val h = LocalHub.current
-                        Toggle(Icons.Outlined.Gavel, h.warn, "Command approvals", "Approve or deny from the notification (unlock needed)", nA) { nA = it; saveToggles() }
-                        Toggle(Icons.Outlined.Inbox, MaterialTheme.colorScheme.primary, "New Inbox items", "Down monitors, Wazuh issues, failed agents", nI) { nI = it; saveToggles() }
-                        Toggle(Icons.Outlined.SmartToy, h.series("--s7"), "Dispatcher reports", "A dispatched agent finished", nD) { nD = it; saveToggles() }
+                        Toggle(Icons.Outlined.Gavel, h.warn, "Approvals", "Commands, repairs and CMDB changes. Commands can be approved from the notification.", nA) { nA = it; saveToggles() }
+                        Toggle(Icons.Outlined.Inbox, MaterialTheme.colorScheme.primary, "Outages and Inbox items", "An outage sounds after 10 minutes, at once if critical. Routine findings are silent.", nI) { nI = it; saveToggles() }
+                        Toggle(Icons.Outlined.SmartToy, h.series("--s7"), "Agent reports", "An agent you sent has finished", nD) { nD = it; saveToggles() }
                         Toggle(Icons.Outlined.ErrorOutline, h.crit, "Failed runs", "Any agent run that errored", nF) { nF = it; saveToggles() }
                     }
                 }

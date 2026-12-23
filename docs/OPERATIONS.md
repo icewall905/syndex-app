@@ -26,7 +26,7 @@ SQL functions read a fixed set of syndex.toml keys from `lab_settings` rows `sit
 `lab_site_text()`, `lab_site_list()`, `lab_site_addr_ok()` in `sql/patching.sql`). `tools/deploy.sh settings` loads them
 (`tools/siteconf.py sql`, list `SQL_KEYS`); `deploy.sh sql` and `init` load them first. Run it after editing syndex.toml.
 - `site.networks`: every host-taking action and repair template must target an address inside them; Scout ranges too
-- `site.domains`, `status.apex_labels`: status page component names; `traefik.instances` role `internal`: its routes
+- `site.domains`, `status.apex_labels`, `status.names`: status page component names; `traefik.instances` role `internal`: its routes
 - `ssh.protected_hosts`: automatic repair (`kuma_auto_policy`) and the patch agent (`lab_patch_protected()`) skip them
 - `db.ssh` host + `db.name`: the overseer's CMDB change set; `network.router`: Scout watch; `network.router_aliases`,
   `network.other_routers`: topology blast radius / router merge flag
@@ -883,6 +883,10 @@ Wazuh findings that share a CVE package (any host) or a non-CVE rule show as one
 below high is put on the weekly patch check without an Inbox item (`analysis.awaiting_patch`). A failed analysis is
 retried once automatically after 30 min (`wazuh_retry_pending`); only a second failure reaches the Inbox. The Android
 app sends one summary notification when a poll finds more than two new items.
+
+Phone notification texts come from `lab_attention_notice()` (health: `lab_health_notice()`): a title of what and where,
+one line of what to do or why, and `level` = `routine` for items that must not sound. The Dispatcher report has a
+`headline` and a `next_step` for this. Test: `tools/notice_selftest.sql`.
 
 High, critical and unclassified CVEs get an automatic CVE record and SearXNG search before triage. The analyst checks
 vendor workarounds and evaluates reversible containment against the affected host. An approval-ready mitigation
