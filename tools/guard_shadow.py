@@ -6,7 +6,11 @@ through lab-ssh-guard's safety filter (archive/n8n/inputs/sshtool.json "Safety C
   python3 tools/guard_shadow.py --site corpus.json  logged commands with this site's networks and lab domain
 
 corpus.json: a JSON list of commands, or of {"command", "host", "allow"} objects (rejected commands, judge log,
-approved plans...). Every command also runs with the shared read-only rules. Exit 1 on any difference.
+approved plans...). Every command also runs with the shared read-only rules.
+
+The n8n guard is archived and frozen. Where the native guard was changed on purpose since, the vectors list the exact
+commands: native_allow (only the native guard allows it) and native_reason (both block it, in other words). Exit 1 on
+any other difference, and in the shared cases also on a listed command that no longer differs.
 """
 import json
 import subprocess
@@ -42,6 +46,13 @@ def js_source(nets, domains):
     return src.replace(c, r"[\w.-]+\.(" + "|".join(d.replace(".", r"\.") for d in domains) + "|lan|local|internal)")
 
 
+def expected(command, js, py, vectors):
+    """A listed change of the native guard, and nothing more than what is listed."""
+    if command in vectors["native_allow"]:
+        return js["allowed"] == "no" and py["allowed"] == "yes"
+    return command in vectors["native_reason"] and {**js, "reason": ""} == {**py, "reason": ""} and py["allowed"] == "no"
+
+
 def main(argv):
     vectors = json.loads((ROOT / "archive" / "n8n" / "guard_vectors.json").read_text())
     if argv[:1] == ["--site"]:
@@ -60,12 +71,18 @@ def main(argv):
             cases.append({"host": item.get("host") or nets[0] + "73", "command": item["command"], "ctx": ctx})
     run = subprocess.run(["node", "-e", RUNNER], input=js_source(nets, domains) + "\n---CASES---\n" + json.dumps(cases),
                          capture_output=True, text=True, check=True)
-    diffs = 0
+    diffs, known = 0, set()
     for case, js in zip(cases, json.loads(run.stdout)):
         py = ssh_guard.decide(case["host"], case["command"], case["ctx"], nets, domains)
-        if py != js:
+        if py != js and expected(case["command"], js, py, vectors):
+            known.add(case["command"])
+        elif py != js:
             diffs += 1
             print(json.dumps({"command": case["command"][:300], "allow": bool(case["ctx"]["allow"]), "js": js, "py": py})[:1500])
+    if argv[:1] != ["--site"]:
+        for command in sorted(set(vectors["native_allow"] + vectors["native_reason"]) - known):
+            diffs += 1
+            print(json.dumps({"command": command, "stale": "listed as a native change, but both guards agree"}))
     # lab-ssh-guard's safety filter: the gate's check for commands the safety judge allowed
     tool = json.loads((ROOT / "archive" / "n8n" / "inputs" / "sshtool.json").read_text())
     safety = next(n for n in tool["nodes"] if n["name"] == "Safety Check")["parameters"]["jsCode"]
@@ -87,7 +104,7 @@ process.stdout.write(JSON.stringify(JSON.parse(parts[1]).map(c => fn({ first: ()
             print(json.dumps({"filter": command[:300], "js": js, "py": py})[:1500])
     print(f"{len(commands)} commands through the safety filter ({flagged} flagged)")
     allowed = sum(1 for c in cases if ssh_guard.decide(c["host"], c["command"], c["ctx"], nets, domains)["allowed"] == "yes")
-    print(f"{len(cases)} checks ({allowed} allowed, {len(cases) - allowed} blocked): {diffs} differences")
+    print(f"{len(cases)} checks ({allowed} allowed, {len(cases) - allowed} blocked): {diffs} differences, {len(known)} known native changes")
     return 1 if diffs else 0
 
 
