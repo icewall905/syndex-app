@@ -225,3 +225,59 @@ fun dispatchHealthLine(d: Dispatch): String? = when (d.healthState) {
     null -> null
     else -> "Health check closed"
 }
+
+/** An approval in a few words: why it exists (above the box) and what approving does (in the box). `all` is everything the agent wrote. `command`: the box shows a shell command. */
+data class PlanText(val why: String?, val does: String, val command: Boolean, val all: String = "")
+
+private val PLAN_TITLE = Regex("^Repair plan( \\([^\\n)]*\\))?[ \\t]*(\\n|$)")
+private val PLAN_FIELD = Regex("^([A-Z][A-Za-z0-9' /-]{1,40}):\\s+(.+)$")
+
+/** The plan in the agent's own words, short enough for a phone; the exact command stays one tap away. */
+internal fun planText(a: Approval): PlanText {
+    val command = a.command.trim()
+    if (a.patchBatch) return PlanText(a.reason?.trim(), command, false)
+    val written = a.reason.orEmpty().trim().replace(PLAN_TITLE, "").trim()
+    if (a.cmdbChange) return PlanText(written.ifBlank { null }, cmdbDecisions(command), false, written)
+    if (a.flagged || written.isBlank()) return PlanText(null, command, true)
+    // only a plan with a Change line is read as "Key: value" lines (Issue, Verification, …); any other is prose
+    if (!Regex("(?m)^Change:").containsMatchIn(written)) return PlanText(null, sentence(written), false, written)
+    val fields = LinkedHashMap<String, String>()
+    val lead = StringBuilder()
+    for (line in written.lines()) {
+        val m = PLAN_FIELD.find(line.trim())
+        when {
+            m != null -> fields[m.groupValues[1]] = m.groupValues[2]
+            fields.isEmpty() -> if (line.isNotBlank()) lead.append(line.trim()).append('\n')
+            // a key's value that continues on the next line
+            else -> fields[fields.keys.last()] = fields.values.last() + " " + line.trim()
+        }
+    }
+    val why = lead.toString().trim().ifBlank { fields["Issue"]?.trim().orEmpty() }.ifBlank { null }
+    val change = fields["Change"]?.trim().orEmpty()
+    // a Change line with no text of its own leaves nothing better than the exact command
+    return if (change.isBlank()) PlanText(why, command, true, written) else PlanText(why?.let(::sentence), sentence(change), false, written)
+}
+
+private fun sentence(text: String) = text.replaceFirstChar(Char::uppercase)
+
+/** Decisions of a CMDB review: the guard line, then one paragraph per decision (its label and the Overseer's reason). */
+internal fun cmdbDecisions(command: String): String = command.lines().dropWhile { it.isBlank() || it.startsWith("PLAN_STALE") }
+    .joinToString("\n").split(Regex("\\n\\s*\\n")).mapNotNull { para ->
+        val lines = para.trim().lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val label = lines.firstOrNull() ?: return@mapNotNull null
+        // the reason often repeats the label in front of its evidence
+        val reason = lines.drop(1).joinToString(" ").trim().removePrefix("$label:").trim()
+        val brief = if (reason.isEmpty() || reason == label) "" else firstSentence(sentence(reason), 120)
+        label + if (brief.isEmpty()) "" else "\n$brief"
+    }.joinToString("\n\n")
+
+/** The first sentence; a longer one is cut at its last clause before `max`, and an omission ends with an ellipsis. */
+internal fun firstSentence(text: String, max: Int): String {
+    val end = Regex("\\.\\s").find(text)?.range?.first?.plus(1) ?: text.length
+    if (end <= max) return text.substring(0, end)
+    val room = text.substring(0, max)
+    // the last comma or semicolon unless it sits too far back, else the last word
+    val clause = listOf(", ", "; ").maxOf { room.lastIndexOf(it) }.takeIf { it >= max / 2 } ?: room.lastIndexOf(' ')
+    val cut = clause.takeIf { it >= max / 2 } ?: max
+    return text.substring(0, cut).trimEnd().trimEnd(',', ';') + "…"
+}

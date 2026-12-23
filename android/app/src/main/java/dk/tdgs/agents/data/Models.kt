@@ -57,6 +57,10 @@ data class Approval(
     val reviewExpired: Boolean = false, val linkedWazuhFindingId: String? = null,
     /** One approval for a patch run's hosts (hub patch_batch): no deadline, runs in the next maintenance window. */
     val patchBatch: Boolean = false,
+    /** A CMDB change review proposed by the Overseer (hub class cmdb_change): the command is a list of decisions, not a shell script. */
+    val cmdbChange: Boolean = false,
+    /** The safety filter stopped this command (hub class dangerous, or a class the app does not know): the card shows the exact command. */
+    val flagged: Boolean = true,
 ) {
     val planSummary get() = reason?.takeIf { it.startsWith("Repair plan\n") }?.removePrefix("Repair plan\n")
 
@@ -77,6 +81,8 @@ data class Approval(
             o.optString("class") == "repair_native",
             o.optBoolean("review_expired"), o.str("wazuh_finding_id"),
             o.optString("class") == "patch_batch",
+            o.optString("class") == "cmdb_change",
+            o.optString("class") !in setOf("repair_plan", "repair_native", "repair_shadow", "patch_batch", "cmdb_change"),
         )
     }
 }

@@ -18,7 +18,7 @@ colours picks its own contrast (`onColor`, unit-tested across all palettes).
 
 | Screen | What you can do |
 |---|---|
-| **Needs you** | Review approvals, Inbox items and Dispatcher progress. Approve, deny, acknowledge with Undo, dispatch with instructions, snooze or ignore checks, review Wazuh findings and Scout decisions, and inspect automatically handled work. |
+| **Needs you** | Review approvals, Inbox items and Dispatcher progress. Approve, deny, acknowledge with Undo, dispatch with instructions, snooze or ignore checks, review Wazuh findings and Scout decisions, and inspect automatically handled work. Each approval says what the plan does in a few words that fit the phone; the agent's full text and the exact command are one tap away. |
 | **History** | Every recent run across agents under Today / Yesterday / date headers, filter by agent or failed, full-text search. |
 | **Agents** | "Your syndicate": the live map (agents on a ring around the Syndex hub, pulsing while working; tap one to open it), "Coming up" schedules, and one card per agent (hex avatar, role, duty, headline numbers, 14-day sparkline, models, tools). Tap for the agent page: KPIs, 30-day runs chart, tools, hosts, every run. |
 | **Assistant** | Open the same chats as the web Assistant page (`/api/assistant`). Create or rename a chat, refresh its lab snapshot, and inspect answers and tool calls. When repair proposals are enabled, enrolled requests appear in Needs you. |

@@ -10,7 +10,9 @@ import dk.tdgs.agents.data.agentOutput
 import dk.tdgs.agents.data.describe
 import dk.tdgs.agents.data.dispatchLine
 import dk.tdgs.agents.data.dispatchHealthLine
+import dk.tdgs.agents.data.firstSentence
 import dk.tdgs.agents.data.DispatchState
+import dk.tdgs.agents.data.planText
 import dk.tdgs.agents.data.toolLabel
 import dk.tdgs.agents.data.RecentRun
 import dk.tdgs.agents.ui.countdownFraction
@@ -200,6 +202,69 @@ class LogicTest {
         assertNull(plan(""""command":"[ -x /x ] || { echo PLAN_STALE; exit 1; }"""").expiresAt(15))
         assertNull(plan(""""command":"x","saved":true""").expiresAt(15))
         assertNotNull(plan(""""command":"x"""").expiresAt(15))
+    }
+
+    private fun approval(cls: String, reason: String, command: String) = Approval.parse(JSONObject(
+        """{"id":"9","agent":"dispatcher","host":"192.0.2.23","class":"$cls","reason":${JSONObject.quote(reason)},"command":${JSONObject.quote(command)},"requested_at":"2026-01-01T00:00:00Z"}"""))
+
+    @Test fun planTextShowsTheChangeNotTheScript() {
+        val t = planText(approval("repair_plan", "Repair plan\nIssue: The router container is gone, so app.example.net answers 502.\nChange: Start only the api-router service of the llm-proxies stack.\nVerification: The route answers 200.",
+            "[ -f /opt/compose/x.yml ] || { echo PLAN_STALE; exit 1; }\nsudo -n docker compose up -d api-router"))
+        assertEquals("The router container is gone, so app.example.net answers 502.", t.why)
+        assertEquals("Start only the api-router service of the llm-proxies stack.", t.does)
+        assertEquals(false, t.command)
+        assertEquals("Issue: The router container is gone, so app.example.net answers 502.\nChange: Start only the api-router service of the llm-proxies stack.\nVerification: The route answers 200.", t.all)
+        assertEquals("Restart the unit and wait until it answers.", // a value that continues on the next line
+            planText(approval("repair_plan", "Repair plan\nChange: Restart the unit\nand wait until it answers.", "true")).does)
+    }
+
+    @Test fun planTextKeepsTheLeadBeforeTheIssue() {
+        val t = planText(approval("repair_plan", "Repair plan\nFix and snooze for 7 days\nTemporary mitigation - no patch for this host yet.\nIssue: Glances serves its API on every interface.\nChange: Rebind the API to loopback.", "echo ok"))
+        assertEquals("Fix and snooze for 7 days\nTemporary mitigation - no patch for this host yet.", t.why)
+        assertEquals("Rebind the API to loopback.", t.does)
+    }
+
+    @Test fun planTextDropsAQualifiedTitleAndKeepsAProsePlan() {
+        val cve = planText(approval("repair_native", "Repair plan (CVE mitigation)\nIssue: Blocking an unused module mitigates one CVE.\nChange: Block kernel module sch_fiction with /etc/modprobe.d/syndex-cve.conf.",
+            "[ -z \"$(grep ^sch_fiction /proc/modules)\" ] || exit 1\nprintf 'install sch_fiction /bin/false\\n' | sudo -n tee /etc/modprobe.d/syndex-cve.conf"))
+        assertEquals("Blocking an unused module mitigates one CVE.", cve.why); assertEquals(false, cve.command)
+        assertEquals("Block kernel module sch_fiction with /etc/modprobe.d/syndex-cve.conf.", cve.does)
+        val prose = "Patch agent: db.example.net (198.51.100.8, debian 12, lxc). Why this needs you: reboot required. The script runs apt-get dist-upgrade and reboots one minute after PLAN_OK."
+        val p = planText(approval("repair_plan", prose, "sudo -n apt-get dist-upgrade || exit 1\nsudo -n shutdown -r +1"))
+        assertNull(p.why); assertEquals(prose, p.does); assertEquals(false, p.command); assertEquals(prose, p.all)
+    }
+
+    @Test fun cmdbReviewListsItsDecisionsWithoutTheGuardLine() {
+        val a = approval("cmdb_change", "Repair plan\nReview the proposed CMDB changes",
+            "PLAN_STALE: the review stops if the evidence changed.\n\nApprove runs_on service:192.0.2.5:web → server:192.0.2.5\nApprove runs_on service:192.0.2.5:web → server:192.0.2.5: the service's own check answers 200 with 0 fails, the parent server is up and fresh, the link was seen a moment ago, and the subject has 0 open gaps.\n\nRe-discover gap 72 (exposed_by)\nGap 72 has no entity for the backend, so the gap is rediscovered. Nothing else changes.")
+        assertEquals(true, a.cmdbChange); assertEquals(false, a.flagged)
+        val t = planText(a)
+        assertEquals("Review the proposed CMDB changes", t.why); assertEquals(false, t.command)
+        // a long reason ends at its last clause, so that every decision fits the card
+        assertEquals("Approve runs_on service:192.0.2.5:web → server:192.0.2.5\nThe service's own check answers 200 with 0 fails, the parent server is up and fresh, the link was seen a moment ago…\n\nRe-discover gap 72 (exposed_by)\nGap 72 has no entity for the backend, so the gap is rediscovered.", t.does)
+    }
+
+    @Test fun flaggedCommandsStayExact() {
+        val t = planText(approval("dangerous", "Piping remote content to shell", "curl -s https://packages.example.net/x.sh | sudo bash"))
+        assertEquals(true, t.command); assertNull(t.why)
+        assertEquals("curl -s https://packages.example.net/x.sh | sudo bash", t.does)
+        // a hub that does not send the class: the exact command is the safe choice
+        assertEquals(true, Approval.parse(JSONObject("""{"id":"1","agent":"kuma","host":"192.0.2.5","command":"systemctl restart x","reason":"restart"}""")).flagged)
+    }
+
+    @Test fun patchBatchListsItsHosts() {
+        val t = planText(approval("patch_batch", "Patch 3 hosts", "192.0.2.8\n192.0.2.9\n192.0.2.10"))
+        assertEquals("Patch 3 hosts", t.why); assertEquals("192.0.2.8\n192.0.2.9\n192.0.2.10", t.does); assertEquals(false, t.command)
+    }
+
+    @Test fun firstSentenceStopsAtTheFirstPeriodOrAtAWord() {
+        assertEquals("The link is fresh.", firstSentence("The link is fresh. The parent is up.", 200))
+        assertEquals("The subject has 0 open gaps and 11 sibling links…",
+            firstSentence("The subject has 0 open gaps and 11 sibling links on the same host answer", 50))
+        assertEquals("The link is fresh…", firstSentence("The link is fresh, the parent is up, and 11 siblings exist. More.", 20))
+        // the last word when the only comma sits too far back
+        assertEquals("A, very long reason without…", firstSentence("A, very long reason without any further commas here. More.", 30))
+        assertEquals("Restarts the unit.", planText(approval("repair_plan", "Repair plan\nChange: restarts the unit.", "true")).does) // sentence case
     }
 
     @Test fun wazuhSendAgentReanalysesUnlessARepairCanBePrepared() {

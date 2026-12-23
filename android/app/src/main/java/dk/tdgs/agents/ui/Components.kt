@@ -104,11 +104,14 @@ fun StatusDot(status: String) {
     }
 }
 
+/** A terminal box. wrap: text that has to fit a phone card (a plan in plain words) wraps instead of scrolling sideways. */
 @Composable
-fun Terminal(text: AnnotatedString, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
+fun Terminal(text: AnnotatedString, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, wrap: Boolean = false) {
     val h = LocalHub.current
     SelectionContainer {
-        Box(modifier.fillMaxWidth().background(h.term, RoundedCornerShape(Radius.s)).horizontalScroll(rememberScrollState()).padding(horizontal = Space.m, vertical = Space.gap)) {
+        Box(modifier.fillMaxWidth().background(h.term, RoundedCornerShape(Radius.s))
+            .then(if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState()))
+            .padding(horizontal = Space.m, vertical = Space.gap)) {
             Text(text, color = h.termInk, style = MonoStyle, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
         }
     }

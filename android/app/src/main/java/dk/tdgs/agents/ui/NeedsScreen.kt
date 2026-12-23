@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dk.tdgs.agents.data.Agent
@@ -80,6 +81,7 @@ import dk.tdgs.agents.data.ago
 import dk.tdgs.agents.data.describe
 import dk.tdgs.agents.data.dispatchLine
 import dk.tdgs.agents.data.dur
+import dk.tdgs.agents.data.planText
 import dk.tdgs.agents.data.parseTime
 import dk.tdgs.agents.data.short
 import dk.tdgs.agents.data.str
@@ -600,19 +602,45 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
                 a.noDeadline -> Tag("no deadline")
             }
         }
-        Text(if (a.patchBatch) "Patch batch: ${a.command.lines().count { it.isNotBlank() }} hosts" else if (a.dryRun) "Repair dry run for ${a.host}" else if (a.saved) "Saved plan for ${a.host}" else if (a.planSummary != null) "Repair plan for ${a.host}" else "Command for ${a.host}",
-            style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
+        val hosts = a.command.lines().count { it.isNotBlank() }
+        Text(when {
+            a.patchBatch -> "Patch batch: $hosts hosts"
+            a.dryRun -> "Repair dry run for ${a.host}"
+            a.saved -> "Saved plan for ${a.host}"
+            a.cmdbChange -> "CMDB change set"
+            !a.flagged || a.planSummary != null -> "Repair plan for ${a.host}"
+            else -> "Command for ${a.host}"
+        }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = Space.s))
         if (a.service != null) Row(Modifier.padding(top = Space.xs)) { Tag(a.service) }
-        (a.planSummary ?: a.reason?.takeIf { a.patchBatch })?.let { summary ->
-            Text(summary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = Space.s))
+        // the plan in a few words that fit the phone; the agent's full text and the exact command are one tap away
+        var full by rememberSaveable(a.id) { mutableStateOf(false) }
+        val text = planText(a)
+        (if (full) text.all else text.why)?.takeIf { it.isNotBlank() }?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = Space.s),
+                maxLines = if (full) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
         }
-        Terminal(if (a.patchBatch) androidx.compose.ui.text.AnnotatedString(a.command) else prompt(a.host, a.command), Modifier.padding(top = Space.s))
+        // a CMDB review shows every decision; a short flagged command or host list is already complete
+        val more = when {
+            text.command -> text.does.length > 300 || text.does.lines().size > 8
+            a.patchBatch -> hosts > 8
+            else -> true
+        }
+        Terminal(if (full) (if (a.patchBatch || a.cmdbChange) AnnotatedString(a.command) else prompt(a.host, a.command))
+                 else if (text.command) prompt(a.host, text.does) else AnnotatedString(text.does),
+            Modifier.padding(top = Space.s), maxLines = if (full) Int.MAX_VALUE else if (a.cmdbChange) 12 else 8, wrap = !full)
+        if (more) TextButton(
+            onClick = { full = !full }, contentPadding = PaddingValues(horizontal = Space.xs, vertical = 0.dp)) {
+            Icon(if (full) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(Space.xs))
+            Text((if (full) "Hide the full " else "Show the full ") + (if (text.command) "command" else "plan"))
+        }
         if (a.lateStatus == "failed" && !a.lateOutput.isNullOrBlank()) Terminal(androidx.compose.ui.text.AnnotatedString(a.lateOutput), Modifier.padding(top = Space.s), maxLines = 12)
         Text(when {
             a.reviewExpired -> "Revalidate the plan to reopen its approval window."
             a.lateStatus == "failed" -> "The late run did not pass its own verification. Requested ${ago(a.requestedAt)}."
             a.saved -> "The agent stopped waiting, but the plan checks its preconditions before making changes and stops if they changed. Requested ${ago(a.requestedAt)}."
-            a.planSummary != null || a.patchBatch -> "Requested ${ago(a.requestedAt)}"
+            a.cmdbChange -> "The review stops if the evidence changed. Requested ${ago(a.requestedAt)}."
+            !a.flagged || a.planSummary != null || a.patchBatch -> "Requested ${ago(a.requestedAt)}"
             else -> "Flagged by the safety filter: ${a.reason ?: "dangerous pattern"} · requested ${ago(a.requestedAt)}"
         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.s))
         Spacer(Modifier.height(Space.m))
@@ -718,7 +746,7 @@ fun InboxCard(x: Attention, agents: List<Agent>, focused: Boolean, onButton: (Bt
         if (d.suggestion != null) {
             Overline("Suggested", modifier = Modifier.padding(top = Space.m))
             Text(d.suggestion, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = Space.xxs))
-            if (d.suggestCommand != null) Terminal(AnnotatedString(d.suggestCommand), Modifier.padding(top = Space.xs), maxLines = 4)
+            if (d.suggestCommand != null) Terminal(AnnotatedString(d.suggestCommand), Modifier.padding(top = Space.xs), maxLines = 4, wrap = true)
         }
         if (d.hint != null) Text(d.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = Space.s))
         x.dispatch?.let { ds ->
