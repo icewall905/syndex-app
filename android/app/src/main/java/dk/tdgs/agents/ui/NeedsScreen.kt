@@ -651,11 +651,11 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         Spacer(Modifier.height(Space.m))
         Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
             if (a.reviewExpired) OutlinedButton(onClick = onRevalidate) { Text("Revalidate") }
-            if (!lateBusy && !a.reviewExpired) Button(onClick = onApprove, enabled = (left == null || left > 0) && (a.draftSha == null || full), colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
+            if (!lateBusy && !a.reviewExpired) Button(onClick = { if (a.draftSha != null && !full) full = true else onApprove() }, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
-                Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
+                Icon(if (a.draftSha != null && !full) Icons.Outlined.ExpandMore else Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
                     a.dryRun -> "Confirm dry run"
-                    a.draftSha != null -> if (full) "Approve this script" else "Read the plan first"
+                    a.draftSha != null -> if (full) "Approve this script" else "Show the script"
                     a.nativeRepair -> "Approve native repair"
                     a.patchBatch -> "Approve for the next window"
                     else -> "Approve & run"
