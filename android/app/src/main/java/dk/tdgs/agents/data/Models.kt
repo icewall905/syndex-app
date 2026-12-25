@@ -99,6 +99,8 @@ data class DispatchState(val status: String, val position: Long, val fixStatus: 
 data class Notice(
     val title: String, val body: String, val routine: Boolean = false, val critical: Boolean = false,
     val ticket: String? = null, val cause: String? = null, val next: String? = null,
+    /** Too early to announce this outage (hub lab_health_notice_hold). Null from an older hub. */
+    val hold: Boolean? = null,
 ) {
     /** The collapsed line: what to do beats why, and why beats the plain symptom. */
     val line get() = next ?: cause ?: body
@@ -106,7 +108,8 @@ data class Notice(
         .joinToString("\n")
     companion object {
         fun parse(o: JSONObject?): Notice? = o?.str("title")?.let { t ->
-            Notice(t, o.str("body") ?: "", o.str("level") == "routine", o.optBoolean("critical"), o.str("ticket"), o.str("cause"), o.str("next"))
+            Notice(t, o.str("body") ?: "", o.str("level") == "routine", o.optBoolean("critical"), o.str("ticket"), o.str("cause"), o.str("next"),
+                if (o.has("hold")) o.optBoolean("hold") else null)
         }
     }
 }
@@ -152,6 +155,8 @@ data class Attention(val raw: JSONObject) {
     }
     val execId = raw.str("exec_id")
     val notice = Notice.parse(raw.optJSONObject("notice"))
+    /** Listed in the Inbox, but too early to announce. */
+    val held get() = notice?.hold == true
     val escalatedAt = parseTime(raw.str("escalated_at"))
     /** Wazuh: the bundle row (kind wazuh_bundle) this finding folds under; bundle rows carry the member ids. */
     val bundle = raw.str("bundle")

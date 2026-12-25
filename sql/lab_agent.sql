@@ -1215,12 +1215,26 @@ CREATE OR REPLACE FUNCTION lab_report_notice(rep jsonb) RETURNS jsonb LANGUAGE s
       ORDER BY o LIMIT 1)));
 $$;
 
+-- True while a new outage is not worth a notification: most recover on their own first, and the news is better with the
+-- Dispatcher's result in it. Until health_notify_minutes (lab_settings, default 10; 0 = notify at once) have passed, or
+-- for up to 30 minutes while the Dispatcher expects a recovery. A question to the operator ends it at once. Never for a
+-- critical or escalated incident. The Inbox shows the incident from the start.
+CREATE OR REPLACE FUNCTION lab_health_notice_hold(i lab_health_incident, critical boolean) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT i.resolved_at IS NULL AND NOT critical AND w.minutes > 0 AND NOT coalesce(d.report ? 'question', false)
+    AND (now() < i.opened_at + make_interval(mins => w.minutes)
+      OR (coalesce(d.report->>'fix_status', '') = 'watching' AND now() < least((d.report#>>'{held,at}')::timestamptz, i.opened_at + interval '30 minutes')))
+  FROM (SELECT coalesce((SELECT CASE WHEN value ~ '^[0-9]{1,3}$' THEN value::int END FROM lab_settings
+                          WHERE key = 'health_notify_minutes'), 10) AS minutes) w
+  LEFT JOIN LATERAL (SELECT x.report FROM lab_dispatch x WHERE x.source_slug = 'health' AND x.ref = i.id::text AND x.status = 'done'
+                     ORDER BY x.id DESC LIMIT 1) d ON true;
+$$;
+
 CREATE OR REPLACE FUNCTION lab_health_notice(i lab_health_incident) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
 DECLARE
   one_left lab_health_incident;
   d text := CASE WHEN i.resolved_at IS NULL THEN coalesce(i.last_detail, i.first_detail) ELSE i.first_detail END;
   who text := lab_notice_name(i.entity);
-  what text; body text; m text[]; items text[]; names text[]; n int; class text; rep jsonb;
+  what text; body text; m text[]; items text[]; names text[]; n int; class text; rep jsonb; critical boolean;
 BEGIN
   IF i.kind = 'storm' THEN
     SELECT array_agg(DISTINCT x.name ORDER BY x.name), mode() WITHIN GROUP (ORDER BY x.class) INTO names, class FROM (
@@ -1278,10 +1292,15 @@ BEGIN
       || CASE WHEN n > 0 THEN ' Also affects ' || n || ' other check' || CASE WHEN n = 1 THEN '' ELSE 's' END || '.' ELSE '' END;
   END IF;
   SELECT x.report INTO rep FROM lab_dispatch x WHERE x.source_slug = 'health' AND x.ref = i.id::text AND x.status = 'done' ORDER BY x.id DESC LIMIT 1;
+  IF rep IS NULL AND i.resolved_at IS NULL AND EXISTS (
+    SELECT 1 FROM lab_dispatch x WHERE x.source_slug = 'health' AND x.ref = i.id::text AND x.status IN ('queued', 'running')) THEN
+    body := body || ' An agent is looking into it.';
+  END IF;
+  critical := i.escalated_at IS NOT NULL OR EXISTS (
+    SELECT 1 FROM lab_health_incident x JOIN lab_health_check c ON c.id = x.check_id
+    WHERE (x.id = i.id OR x.suppressed_by = i.id AND x.resolved_at IS NULL) AND c.spec->'critical' = 'true'::jsonb);
   RETURN jsonb_build_object('title', lab_notice_text(what, 60), 'body', body, 'level', 'alert', 'ticket', 'INC-H-' || i.id,
-    'critical', i.escalated_at IS NOT NULL OR EXISTS (
-      SELECT 1 FROM lab_health_incident x JOIN lab_health_check c ON c.id = x.check_id
-      WHERE (x.id = i.id OR x.suppressed_by = i.id AND x.resolved_at IS NULL) AND c.spec->'critical' = 'true'::jsonb))
+    'critical', critical, 'hold', lab_health_notice_hold(i, critical))
     || CASE WHEN rep IS NULL THEN '{}' ELSE jsonb_strip_nulls(lab_report_notice(rep)) END;
 END $$;
 
@@ -1457,9 +1476,10 @@ BEGIN
                              ELSE coalesce(i.resolution, 'closed') END END,
         'replay', d.exec_id IS NOT NULL AND (d.status = 'running' OR lab_replay_ok('dispatcher', d.exec_id::text)),
         -- no "dispatch finished" notification when the plan waits in Approvals (plan_saved) or a late-plan
-        -- follow-up found the problem gone
+        -- follow-up found the problem gone, or when an automatic investigation ended with its outage already over
         'plan_decided', coalesce((d.report->>'plan_decided')::boolean, false) OR coalesce((d.report->>'plan_saved')::boolean, false)
-          OR (d.instructions LIKE 'Auto: late plan follow-up.%' AND d.report->>'fix_status' = 'not_needed')) ORDER BY d.id DESC), '[]')
+          OR (d.instructions LIKE 'Auto: late plan follow-up.%' AND d.report->>'fix_status' = 'not_needed')
+          OR (d.instructions LIKE 'Auto:%' AND i.resolved_at IS NOT NULL)) ORDER BY d.id DESC), '[]')
         FROM (SELECT * FROM lab_dispatch ORDER BY id DESC LIMIT 10) d
         LEFT JOIN lab_health_incident i ON d.source_slug = 'health' AND d.ref = i.id::text
         LEFT JOIN kuma_agent_run k ON d.source_slug = 'kuma' AND d.ref = k.exec_id::text),

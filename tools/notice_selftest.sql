@@ -60,6 +60,34 @@ BEGIN
   UPDATE lab_health_incident SET escalated_at = now() WHERE id = storm RETURNING * INTO i;
   IF NOT (lab_health_notice(i)->>'critical')::boolean THEN RAISE EXCEPTION 'An escalated incident is critical'; END IF;
 
+  -- a new outage is announced after ten minutes, with the Dispatcher's result when there is one
+  INSERT INTO lab_health_incident(entity, check_id, check_name, kind, first_detail, last_detail, fails)
+    VALUES ('service:192.0.2.24:llm', 'service:192.0.2.24:llm#web', 'web', 'http', 'HTTP 502, expected 200', 'HTTP 502, expected 200', 3) RETURNING * INTO i;
+  IF lab_health_notice(i)->'hold' <> 'true' THEN RAISE EXCEPTION 'A new outage was announced at once'; END IF;
+  INSERT INTO lab_dispatch (source_slug, ref, title, status, instructions) VALUES ('health', i.id::text, 'llm', 'running', 'Auto: x') RETURNING id INTO did;
+  UPDATE lab_health_incident SET opened_at = now() - interval '11 minutes' WHERE id = i.id RETURNING * INTO i;
+  n := lab_health_notice(i);
+  IF n->'hold' <> 'false' OR n->>'body' !~ ' An agent is looking into it\.$' THEN RAISE EXCEPTION 'Announced without the running investigation: %', n; END IF;
+  UPDATE lab_dispatch SET status = 'done', finished_at = now(), report = jsonb_build_object('headline', 'llm: model loading', 'fix_status', 'watching',
+    'held', jsonb_build_object('at', now() + interval '15 minutes')) WHERE id = did;
+  n := lab_health_notice(i);
+  IF n->'hold' <> 'true' OR n->>'cause' <> 'llm: model loading' OR n->>'body' ~ 'An agent is' THEN RAISE EXCEPTION 'An expected recovery was announced: %', n; END IF;
+  UPDATE lab_health_incident SET opened_at = now() - interval '31 minutes' WHERE id = i.id RETURNING * INTO i;
+  IF lab_health_notice(i)->'hold' <> 'false' THEN RAISE EXCEPTION 'An outage of half an hour was still held'; END IF;
+  UPDATE lab_health_incident SET opened_at = now() - interval '1 minute' WHERE id = i.id RETURNING * INTO i;
+  UPDATE lab_dispatch SET report = '{"fix_status":"needs_human","question":{"text":"Q?","answers":["a","b"]}}' WHERE id = did;
+  IF lab_health_notice(i)->'hold' <> 'false' THEN RAISE EXCEPTION 'A question to the operator was held'; END IF;
+  UPDATE lab_dispatch SET report = '{"fix_status":"needs_human","needs_action":["Look."]}' WHERE id = did;
+  IF lab_health_notice(i)->'hold' <> 'true' THEN RAISE EXCEPTION 'A plain handback ended the hold'; END IF;
+  INSERT INTO lab_settings VALUES ('health_notify_minutes', '0') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  IF lab_health_notice(i)->'hold' <> 'false' THEN RAISE EXCEPTION 'The hold cannot be switched off'; END IF;
+  UPDATE lab_settings SET value = 'soon' WHERE key = 'health_notify_minutes';
+  IF lab_health_notice(i)->'hold' <> 'true' THEN RAISE EXCEPTION 'A bad setting ended the hold'; END IF;
+  DELETE FROM lab_settings WHERE key = 'health_notify_minutes';
+  UPDATE lab_health_incident SET escalated_at = now() WHERE id = i.id RETURNING * INTO i;
+  IF lab_health_notice(i)->'hold' <> 'false' THEN RAISE EXCEPTION 'An escalated outage was held'; END IF;
+  UPDATE lab_health_incident SET escalated_at = NULL, resolved_at = now(), resolution = 'recovered' WHERE id = i.id;
+
   -- network and security items
   n := lab_attention_notice('{"slug":"scout","kind":"scout_missing","host":"192.0.2.9","title":"tv (192.0.2.9) has gone quiet","scout":{"name":"tv","missed":3,"last_seen":"2026-01-16T04:00:00Z"}}');
   IF n->>'title' <> 'tv went quiet' OR n->>'body' <> 'No answer for 3 nights, last seen 16 Jan.' OR n->>'level' <> 'routine' THEN RAISE EXCEPTION 'Scout: %', n; END IF;
@@ -94,6 +122,8 @@ BEGIN
       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(ov->'health_closed') x WHERE x->>'ref' = id0::text AND x->>'resolution' = 'recovered' AND (x->>'minutes')::int >= 1)
       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(ov->'dispatches') x WHERE x#>>'{notice,cause}' = 'chat: model server reloading')
     THEN RAISE EXCEPTION 'Overview lacks notices'; END IF;
+    IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(ov->'dispatches') x WHERE x->>'id' = did::text AND x->'plan_decided' = 'true')
+    THEN RAISE EXCEPTION 'An investigation of an outage that is over is still announced'; END IF;
   ELSE RAISE EXCEPTION 'Test token was not accepted'; END IF;
 END $$;
 ROLLBACK;

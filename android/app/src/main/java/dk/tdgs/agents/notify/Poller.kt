@@ -43,7 +43,7 @@ fun diff(ov: Overview, seenBefore: List<String>?, repairsSince: Long = 0): Event
     done.map { "auto:${it.id}" }.let { keys -> seen.removeAll(keys.toSet()); seen += keys } // moved to the end: they stay listed for 7 days
     seen.removeAll(gone.map { "appr:$it" }.toSet())
     seen += pendingKeys
-    seen += ov.inbox.map { it.key }
+    seen += ov.inbox.filterNot { it.held }.map { it.key }
     seen += finished.map { "disp:${it.id}" }
     seen += ov.recent.filter { it.failed }.map { "fail:${it.slug}:${it.id}" }
     return if (first) Events(approvals, emptyList(), emptyList(), emptyList(), emptyList(), seen.toList())
@@ -94,9 +94,9 @@ object Poller {
                 else items.forEach { Notifier.attention(ctx, it, name(it.slug)) }
             }
         }
-        // a report on an outage that is in the shade is already part of that notification
+        // a report on an outage that is in the shade, or not announced yet, is part of that notification
         if (p.notifyDispatch) ev.dispatches.filterNot { it.slug == "health" && p.notifyInbox &&
-            (Notifier.shown(ctx, healthKey(it.ref)) || health.posts.any { h -> !h.update && h.item.ref == it.ref }) }
+            (ov.inbox.any { x -> x.held && x.ref == it.ref } || Notifier.shown(ctx, healthKey(it.ref)) || health.posts.any { h -> !h.update && h.item.ref == it.ref }) }
             .filterNot { p.notifyRepairs && toldByRepair(it, ov.autoRepairs) }
             .take(3).forEach { Notifier.dispatch(ctx, it) }
         if (p.notifyRepairs) ev.repairs.forEach { Notifier.repair(ctx, it) }
