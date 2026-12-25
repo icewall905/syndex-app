@@ -137,6 +137,25 @@ def decide(req, conf):
                     return None, "native repair takes a standard template only"
                 result.update(command=plan["command"], claim_url=claim_url, ssh_options=ssh_options)
         return result, None
+    if mode in ("draft_preview", "draft_execute"):
+        # A script an agent wrote for one case. The gate takes it apart, checks and rebuilds it itself, and runs it only after the hub's
+        # database confirms that an admin approved this exact hash (claim_repair).
+        from repair_templates import build_draft_preview
+
+        plan, why = build_draft_preview(req, conf.get("networks", []), conf.get("repair_draft_hosts"),
+                                        conf.get("root_hosts", []))
+        if plan is None:
+            return None, "repair draft refused: " + why
+        if plan["preview_sha256"] != req.get("preview_sha256"):
+            return None, "repair draft differs from the approved script"
+        claim_url = repair_claim_url(conf.get("native_repair_claim_url"))
+        ssh_options = native_repair_options(conf)
+        if not claim_url or not ssh_options:
+            return None, "native repair is not configured"
+        result = {"mode": mode, "host": plan["host"], "preview_sha256": plan["preview_sha256"]}
+        if mode == "draft_execute":
+            result.update(command=plan["command"], claim_url=claim_url, ssh_options=ssh_options)
+        return result, None
     if req.get("mode") == "judged":
         # the hub's safety judge allowed a command the read-only parser refused: as in n8n, the second check is
         # lab-ssh-guard's safety filter (catastrophic patterns) plus the hard rules
@@ -198,12 +217,13 @@ def main():
     if why:
         log(f"refused from={client} host={str(req.get('host'))[:64]!r} cmd={digest} reason={why[:200]!r}")
         print(json.dumps({"refused": why})); return 0
-    if verdict["mode"] in ("repair_shadow", "repair_native_preview"):
+    if verdict["mode"] in ("repair_shadow", "repair_native_preview", "draft_preview"):
         log(f"repair dry run from={client} host={verdict['host']} sha256={verdict['preview_sha256']}")
         print(json.dumps(verdict))
         return 0
     ssh_options = SSH
-    if verdict["mode"] == "repair_execute":
+    if verdict["mode"] in ("repair_execute", "draft_execute"):
+        digest = verdict["preview_sha256"][:12]
         if not claim_repair(verdict["claim_url"], req, verdict):
             print(json.dumps({"refused": "native repair claim was not accepted"}))
             return 0
@@ -260,6 +280,19 @@ def selftest():
     assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": {"192.0.2.5": ["cve_module_block"]}})[1]
     assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": {}})[1]
     assert decide(cve_attempt, {**cve_conf, "cve_mitigation_hosts": None})[1]
+    # repair drafts: the gate rebuilds the script, compares the hash and applies the refusals itself
+    from repair_templates import build_draft_preview
+    parts = {"host": "192.0.2.5", "precheck": "test -f /etc/sample.conf", "script": "cp -a /etc/sample.conf /etc/sample.conf.bak",
+             "verify": "test -f /etc/sample.conf.bak", "undo": "mv /etc/sample.conf.bak /etc/sample.conf"}
+    draft_conf = {**cve_conf, "repair_draft_hosts": ["192.0.2.5"]}
+    plan, _ = build_draft_preview(parts, conf["networks"], ["192.0.2.5"])
+    draft = {"host": "192.0.2.5", "command": plan["command"], "mode": "draft_execute", "preview_sha256": plan["preview_sha256"], "capability": "a" * 43, "id": 8}
+    assert decide(draft, draft_conf)[0]["command"] == plan["command"]
+    assert decide({**draft, "command": plan["command"].replace("sample", "other")}, draft_conf)[1] == "repair draft differs from the approved script"
+    for command in (plan["command"].replace("cp -a", "rm -rf"), plan["command"] + "\nid", "id", None):
+        assert decide({**draft, "command": command}, draft_conf)[1].startswith("repair draft refused"), command
+    assert decide(draft, cve_conf)[1] and decide(draft, {**draft_conf, "root_hosts": ["192.0.2.5"]})[1]
+    assert decide(draft, {**draft_conf, "native_repair_claim_url": ""})[1]
     cmd = remote("192.0.2.5", "echo 'a b' | wc -c", set(conf["root_hosts"]))
     assert "StrictHostKeyChecking=accept-new" in cmd and "UserKnownHostsFile=" + KNOWN_HOSTS in cmd and "StrictHostKeyChecking=no" not in cmd
     assert cmd[-2] == "agent@192.0.2.5" and cmd[-1].endswith("| sudo -n -H sh")

@@ -435,6 +435,7 @@ CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE s
 -- never qualify; one automatic attempt per host+script every 6 h and at most 6 per hour overall.
 INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'off') ON CONFLICT DO NOTHING;   -- on | off
 INSERT INTO kuma_agent_settings VALUES ('auto_restart', 'false') ON CONFLICT DO NOTHING;
+INSERT INTO kuma_agent_settings VALUES ('auto_apt_clean', 'false') ON CONFLICT DO NOTHING;
 INSERT INTO kuma_agent_settings VALUES ('auto_check_fix', 'false') ON CONFLICT DO NOTHING;   -- check corrections: lab_check_fix_step
 INSERT INTO kuma_agent_settings (key, value)
 SELECT k, CASE WHEN value = 'on' THEN 'true' ELSE 'false' END
@@ -854,7 +855,7 @@ CREATE OR REPLACE FUNCTION kuma_auto_notice(r jsonb) RETURNS jsonb LANGUAGE sql 
   FROM (SELECT r->>'result_state' AS st, r->>'class' = 'repair_native' AS native, r->>'class' LIKE 'repair%' AS repair,
           CASE WHEN r->>'service' ~ '^(container|unit)_start:' THEN 'start' WHEN r->>'service' ~ '^(container|unit)_restart:' THEN 'restart' ELSE 'repair' END AS verb,
           -- container_start:web -> web, unit_restart:web.service -> web, compose_recover:<project>:... -> the project
-          CASE WHEN r->>'class' = 'repair_native' THEN nullif(regexp_replace(split_part(r->>'service', ':', 2), '\.service$', ''), '') END AS thing) q;
+          CASE WHEN r->>'service' LIKE 'apt\_cache\_clean:%' THEN 'the apt cache' WHEN r->>'class' = 'repair_native' THEN nullif(regexp_replace(split_part(r->>'service', ':', 2), '\.service$', ''), '') END AS thing) q;
 $$;
 
 CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
@@ -1125,6 +1126,7 @@ CREATE OR REPLACE FUNCTION kuma_pending_plans() RETURNS jsonb LANGUAGE sql STABL
     'snooze', CASE WHEN c.class NOT IN ('repair_shadow', 'repair_native') THEN kuma_snooze_target(c) END,
     'saved', c.status = 'expired',
     'review_expired', c.class = 'repair_native' AND deadline.at <= now(),
+    'draft_sha256', (SELECT r.fingerprint FROM kuma_repair_native r WHERE r.command_id = c.id AND r.template LIKE 'draft:%'),
     'wazuh_finding_id', CASE WHEN c.class = 'repair_native' THEN (
       SELECT g.id FROM wazuh_alert_group g
       WHERE g.analysis->>'native_repair_request' = c.id::text AND g.status IN ('needs_action','remediating')

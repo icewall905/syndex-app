@@ -216,6 +216,7 @@ print(json.dumps({"networks": get("site.networks", []), "domains": get("site.dom
                   "native_repair_targets": get("ssh.native_repair_targets", {}),
                   "cve_mitigation_hosts": get("ssh.cve_mitigation_hosts", {}),
                   "native_repair_default": repair_default,
+                  "repair_draft_hosts": get("ssh.repair_draft_hosts", []),
                   "unprotected_names": get("ssh.unprotected_names", []),
                   "native_repair_claim_url": get("ssh.native_repair_claim_url", ""),
                   "native_repair_known_hosts": get("ssh.native_repair_known_hosts", "")}))')

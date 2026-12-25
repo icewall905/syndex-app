@@ -65,14 +65,21 @@ $$;
 -- (container_start, container_restart, unit_start, unit_restart) enrolls every template of that kind on that host.
 -- ssh.native_repair_default = {hosts, kinds, exclude} enrolls kinds on many hosts; exclude holds workload names (* is a
 -- wildcard). An agent host an admin set under Settings > Protected hosts is enrolled too. CVE mitigations are enrolled by kind through ssh.cve_mitigation_hosts.
+-- A repair draft ('draft:<hash>', a script written for one case) needs its host in ssh.repair_draft_hosts instead.
+-- Python twin of the kinds: KIND_ENROLLMENT in hub/repair_templates.py.
+CREATE OR REPLACE FUNCTION lab_repair_workload_kind(kind text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT kind IN ('container_start', 'container_restart', 'unit_start', 'unit_restart',
+                  'apt_cache_clean', 'journal_vacuum', 'compose_up_service');
+$$;
+
 CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
              WHEN jsonb_typeof(lab_site('ssh.native_repair_targets') -> p_host) = 'array'
              THEN lab_site('ssh.native_repair_targets') -> p_host ELSE '[]'::jsonb END) e(entry)
            WHERE e.entry = p_template
              OR (e.entry = split_part(p_template, ':', 1) || ':*'
-                 AND split_part(p_template, ':', 1) IN ('container_start', 'container_restart', 'unit_start', 'unit_restart')))
-     OR (split_part(p_template, ':', 1) IN ('container_start', 'container_restart', 'unit_start', 'unit_restart')
+                 AND lab_repair_workload_kind(split_part(p_template, ':', 1))))
+     OR (lab_repair_workload_kind(split_part(p_template, ':', 1))
          AND substr(p_template, strpos(p_template, ':') + 1) <> ''
          AND (coalesce(lab_site('ssh.native_repair_default') -> 'hosts' ? p_host, false)
               -- an admin chose protected or not protected for this host in Settings: either way it takes repairs
@@ -83,8 +90,11 @@ CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RET
                WHEN jsonb_typeof(lab_site('ssh.native_repair_default') -> 'exclude') = 'array'
                THEN lab_site('ssh.native_repair_default') -> 'exclude' ELSE '[]'::jsonb END) x(pattern)
              CROSS JOIN LATERAL (SELECT substr(p_template, strpos(p_template, ':') + 1) AS name) t
-             WHERE t.name LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')
-                OR regexp_replace(t.name, '\.service$', '') LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')))
+             CROSS JOIN LATERAL unnest(ARRAY[t.name] || string_to_array(t.name, ':')) part
+             WHERE part LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')
+                OR regexp_replace(part, '\.service$', '') LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')))
+     OR (p_template ~ '^draft:[0-9a-f]{12}$' AND p_host = ANY (lab_site_list('ssh.repair_draft_hosts'))
+         AND lab_site('ssh.root_hosts') ->> p_host IS NULL)
      OR (p_template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
          AND position('*' in p_template) = 0
          AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
@@ -143,11 +153,47 @@ BEGIN
      OR (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode') IS DISTINCT FROM 'ask' THEN RETURN NULL; END IF;
   setting := CASE WHEN kind IN ('container_restart', 'unit_restart') THEN 'auto_restart'
                   WHEN kind = 'container_start' THEN 'auto_container_start'
-                  WHEN kind = 'unit_start' THEN 'auto_unit_start' END;
+                  WHEN kind = 'unit_start' THEN 'auto_unit_start'
+                  WHEN kind = 'apt_cache_clean' THEN 'auto_apt_clean' END;   -- every other kind, and a draft, waits
   IF setting IS NULL THEN RETURN NULL; END IF;
   SELECT value = 'true' INTO switched_on FROM kuma_agent_settings WHERE key = setting;
   IF NOT switched_on THEN RETURN NULL; END IF;
   RETURN kind;
+END $$;
+
+-- The fixed script of a housekeeping template (Python twin: _housekeeping_plan in hub/repair_templates.py), or NULL.
+CREATE OR REPLACE FUNCTION lab_housekeeping_command(p_template text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE stale text := ' || { echo PLAN_STALE; exit 1; }'; project text; service text; size text; label text;
+BEGIN
+  IF p_template = 'apt_cache_clean:archives' THEN
+    size := 'du -sk /var/cache/apt/archives 2>/dev/null | cut -f1';
+    RETURN concat_ws(E'\n', 'before=$(' || size || ')', '[ "${before:-0}" -ge 51200 ]' || stale,
+      'sudo -n apt-get clean || exit 1', 'after=$(' || size || ')',
+      '[ "${after:-0}" -lt "$before" ] && echo PLAN_OK || exit 1');
+  ELSIF p_template ~ '^journal_vacuum:(200M|500M|1G)$' THEN
+    size := 'du -sk /var/log/journal 2>/dev/null | cut -f1';
+    RETURN concat_ws(E'\n', 'before=$(' || size || ')',
+      '[ "${before:-0}" -gt ' || CASE split_part(p_template, ':', 2) WHEN '200M' THEN '204800' WHEN '500M' THEN '512000' ELSE '1048576' END || ' ]' || stale,
+      'sudo -n journalctl --rotate --vacuum-size=' || split_part(p_template, ':', 2) || ' || exit 1', 'after=$(' || size || ')',
+      '[ "${after:-0}" -lt "$before" ] && echo PLAN_OK || exit 1');
+  ELSIF p_template ~ '^compose_up_service:[a-z0-9][a-z0-9_-]{0,62}:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$' THEN
+    project := split_part(p_template, ':', 2); service := split_part(p_template, ':', 3);
+    IF lab_repair_name_protected(project) OR lab_repair_name_protected(service) THEN RETURN NULL; END IF;
+    label := $cmd$=$(sudo -n docker inspect --type container --format '{{index .Config.Labels "com.docker.compose.project.%s"}}' "$p")$cmd$;
+    RETURN concat_ws(E'\n',
+      'p=$(sudo -n docker ps -aq --filter label=com.docker.compose.project=' || project || ' | head -n 1)' || stale,
+      '[ -n "$p" ]' || stale,
+      'd' || replace(label, '%s', 'working_dir') || stale,
+      'f' || replace(label, '%s', 'config_files') || stale,
+      '[ -n "$f" ] && cd "$d"' || stale,
+      'dc() { sudo -n env COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="$f" docker compose --project-directory "$d" -p ' || project || ' "$@"; }',
+      'dc config --services | grep -qxF -- ' || service || stale,
+      '[ -z "$(dc ps -q --status running ' || service || ')" ]' || stale,
+      'dc up -d --no-deps --no-build --pull never ' || service || ' || exit 1',
+      'i=0; while [ $i -lt 12 ]; do sleep 5; [ -n "$(dc ps -q --status running ' || service || ')" ] && { echo PLAN_OK; exit 0; }; i=$((i+1)); done',
+      'exit 1');
+  END IF;
+  RETURN NULL;
 END $$;
 
 -- Valid means the operator may approve it. A protected host is valid here and never automatic (kuma_native_auto_policy).
@@ -156,6 +202,11 @@ LANGUAGE sql STABLE AS $$
   SELECT coalesce(c.service = r.template
     AND r.fingerprint = encode(sha256(convert_to(c.host || E'\n' || r.template || E'\n' || c.command, 'UTF8')), 'hex')
     AND (coalesce(kuma_start_plan_kind(c.host, c.command), kuma_restart_plan_kind(c.host, c.command)) IS NOT NULL
+      OR (lab_site_addr_ok(c.host) AND c.command = lab_housekeeping_command(r.template))
+      -- a draft is bound to its text by the template name and the fingerprint; the hub and the gate check the text itself
+      OR (r.template = 'draft:' || left(encode(sha256(convert_to(c.command, 'UTF8')), 'hex'), 12)
+        AND lab_site_addr_ok(c.host) AND length(c.command) <= 9000
+        AND c.command LIKE '%echo PLAN_STALE; exit 1;%' AND c.command LIKE '%echo PLAN_UNDONE || echo PLAN_UNDO_FAILED%')
       OR (r.template = 'unit_recover:wazuh-agent.service' AND lab_site_addr_ok(c.host)
         AND c.command = concat_ws(E'\n',
           $cmd$[ "$(systemctl show --property=ActiveState --value wazuh-agent.service)" = failed ] && [ "$(systemctl show --property=Id --value wazuh-agent.service)" = "wazuh-agent.service" ] || { echo PLAN_STALE; exit 1; }$cmd$,
@@ -504,6 +555,10 @@ BEGIN
        OR coalesce(a->>'claim_hash', '') !~ '^[0-9a-f]{64}$' OR nullif(a->>'by', '') IS NULL THEN
       RETURN jsonb_build_object('ok', false, 'error', 'Standard repair is outside policy');
     END IF;
+    -- a draft is approved one at a time by someone who has its script on screen: the client names the hash it showed
+    IF r.template LIKE 'draft:%' AND a->>'reviewed' IS DISTINCT FROM r.fingerprint THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Open this plan and read its script to approve it. It cannot be approved together with others.');
+    END IF;
     PERFORM pg_advisory_xact_lock(hashtext('lab-native-repair'), hashtext(c.host));
     IF EXISTS (SELECT 1 FROM kuma_command n WHERE n.id <> cid AND n.host = c.host AND n.class = 'repair_native'
       AND (n.status = 'running' OR (n.status = 'approved' AND n.decided_at > now() - interval '90 seconds'))) THEN
@@ -515,7 +570,8 @@ BEGIN
         ELSE 'Manual native repair approval' END WHERE id = cid;
     UPDATE kuma_repair_native SET claim_hash = a->>'claim_hash', approved_by = lab_left(a->>'by', 120) WHERE command_id = cid;
     RETURN jsonb_build_object('ok', true, 'id', cid, 'native_repair', true, 'status', 'approved',
-      'host', c.host, 'template', r.template, 'restart_id', r.restart_id, 'preview_sha256', r.fingerprint);
+      'host', c.host, 'template', r.template, 'restart_id', r.restart_id, 'preview_sha256', r.fingerprint)
+      || CASE WHEN r.template LIKE 'draft:%' THEN jsonb_build_object('command', c.command) ELSE '{}' END;
   END IF;
 
   IF op IN ('native_repair_cancel','native_repair_reject') THEN

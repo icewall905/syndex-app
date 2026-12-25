@@ -970,7 +970,7 @@ function latePlanHTML(c) {
 }
 function approvalsHTML(pending, timeoutMin, late = []) {
   if (!pending.length && !late.length) return `<div class="noappr">Nothing waiting for approval.</div>`;
-  const native = pending.filter(c => c.class === 'repair_native');
+  const native = pending.filter(c => c.class === 'repair_native' && !c.draft_sha256);   // a written script is read and approved on its own card
   // one repair per host and template: a CVE sweep queues several per host, so the bulk buttons also work per host
   const live = native.filter(c => !c.review_expired);
   const hosts = [...new Set(live.map(c => c.host || '').filter(Boolean))];
@@ -990,18 +990,19 @@ function approvalsHTML(pending, timeoutMin, late = []) {
     const nativeRepair = c.class === 'repair_native';
     const plan = c.reason?.startsWith('Repair plan\n');
     const saved = !shadow && !nativeRepair && plan && (c.agent === 'wazuh' || c.command?.includes('PLAN_STALE'));
-    const actionLabel = batch ? 'Approve for the next maintenance window' : shadow ? 'Confirm dry run' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
+    const actionLabel = batch ? 'Approve for the next maintenance window' : shadow ? 'Confirm dry run' : c.draft_sha256 ? 'Approve this script' : nativeRepair ? 'Approve native repair' : c.agent === 'wazuh' && c.reason?.startsWith('Repair plan\nFix and snooze for 7 days\n')
       ? 'Fix and snooze' : 'Approve & run';
     const finding = c.wazuh_finding_id || (c.agent === 'wazuh' ? c.service?.match(/\bWazuh group #([0-9]+)$/)?.[1] : null);
     const context = finding
       ? `<a class="btn big ctx" href="/wazuh/#g${finding}">Open finding</a>`
       : c.exec_id ? `<button class="btn big ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="${esc(c.agent || 'kuma')}">Open run</button>` : '';
-    return `<div class="appr" data-id="${c.id}" data-host="${esc(c.host || '')}"${nativeRepair ? ' data-native-repair="true"' : ''}${shadow ? ' data-shadow="true"' : ''}>
+    return `<div class="appr" data-id="${c.id}" data-host="${esc(c.host || '')}"${nativeRepair && !c.draft_sha256 ? ' data-native-repair="true"' : ''}${c.draft_sha256 ? ` data-reviewed="${esc(c.draft_sha256)}"` : ''}${shadow ? ' data-shadow="true"' : ''}>
       <div class="row1">${badge(c.agent || 'kuma')}<b>${batch ? `Patch batch: ${(c.command || '').split('\n').filter(Boolean).length} hosts` : cmdb ? 'CMDB change set' : (shadow ? 'Repair dry run for ' : plan ? 'Repair plan for ' : 'Command for ') + esc(c.host || '?')}</b>${c.service ? `<span class="tag">${esc(c.service)}</span>` : ''}${c.review_expired ? '<span class="tag">Approval expired</span>' : saved || batch ? '' : `<span class="count mono" data-count="${exp}"></span>`}</div>
       ${shadow ? '<div class="why">Confirmation records the dry run for review. The workload keeps its current state.</div>' : ''}
       ${plan ? `<div class="why plan-summary">${esc(c.reason.slice('Repair plan\n'.length))}</div>` : ''}
       ${batch ? `<div class="why plan-summary">${esc(c.reason || '')}</div>` : ''}
       <div class="term">${cmdb || batch ? '' : `<span class="p">${sshPrompt(c.host)}</span> `}${esc(c.command)}</div>
+      ${c.draft_sha256 ? `<div class="why">Script SHA-256 <span class="mono">${esc(c.draft_sha256)}</span></div>` : ''}
       <div class="why">${plan || batch ? '' : `Flagged by the safety filter: <b>${esc(c.reason || 'dangerous pattern')}</b> · `}requested ${ago(c.requested_at)}</div>
       ${c.review_expired ? '<div class="why">Revalidate the plan to reopen its approval window.</div>' : ''}
       <div class="btns">${c.review_expired ? '<button class="btn big" data-a="revalidate">Revalidate</button>' : `<button class="btn big ok" data-a="approve">✓ ${esc(actionLabel)}</button>`}
@@ -1079,7 +1080,7 @@ function wireApprovals(root, after) {
       run_late: 'Running the saved plan - the result shows here in a few minutes', dismiss_late: 'Dismissed',
       revalidate: 'Repair ready for approval' }[a];
     try {
-      const result = await act({ action: 'kuma_' + a, command_id: id, note });
+      const result = await act({ action: 'kuma_' + a, command_id: id, note, ...(a === 'approve' && card.dataset.reviewed ? { reviewed: card.dataset.reviewed } : {}) });
       if (result.ok === false || (['deny', 'dismiss_late'].includes(a)
           && result.status !== 'canceled' && result.changed === 0)) {
         throw new Error(result.error || 'The hub did not confirm the decision');
@@ -1499,9 +1500,18 @@ function dispatchDraftHTML(draft) {
     [diagnostic ? 'Expected evidence' : 'Verify', draft.verification],
     ...(diagnostic ? [] : [['Rollback', draft.rollback]])];
   return `<details class="small" open><summary><b>${diagnostic ? 'Diagnostic script ready for review' : 'Repair draft ready for review'}</b></summary>
-    <p>Operator review required. This draft cannot run from the Inbox.</p>
+    <p>${diagnostic ? 'Operator review required. This script does not run from the Inbox.'
+      : draft.offered ? 'Offered under Approvals with its exact script. It runs once, after an admin approves it.'
+      : `These are written steps for you.${draft.refused ? ` Syndex did not offer to run them: ${esc(draft.refused)}.` : ''}`}</p>
     ${fields.map(([label, value]) => `<div><b>${label}:</b> ${esc(value)}</div>`).join('')}
-    ${draft.script ? `<pre class="term">${esc(draft.script)}</pre>` : ''}</details>`;
+    ${(diagnostic ? [['', draft.script]] : [['Check first', draft.precheck_script], ['Change', draft.script], ['Verify', draft.verify_script], ['Undo', draft.undo_script]])
+      .filter(([, text]) => text).map(([label, text]) => `${label ? `<div><b>${label}</b></div>` : ''}<pre class="term">${esc(text)}</pre>`).join('')}</details>`;
+}
+// A handback that needs a decision: each answer sends the Dispatcher back with it.
+function dispatchQuestionHTML(d) {
+  if (!d.question?.answers?.length) return '';
+  return `<div class="small"><b>${esc(d.question.text)}</b><div class="btns">${d.question.answers.map((answer, k) =>
+    `<button type="button" class="btn" data-answer-dispatch="${esc(d.id)}" data-answer="${k}">${esc(answer)}</button>`).join(' ')}</div></div>`;
 }
 function dispatchLine(x) {
   const d = x.dispatch; if (!d) return '';
@@ -1509,7 +1519,7 @@ function dispatchLine(x) {
     watching: `⏳ Dispatcher expects this to recover on its own${d.recheck_at ? ' and looks again at ' + clock(d.recheck_at) + ' UTC' : ''}` }[d.fix_status] || '🧭 Dispatcher reported';
   const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done, failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
   const monitoring = (d.monitoring || []).map((p, k) => `<button type="button" class="btn" data-monitoring-dispatch="${esc(d.id)}" data-monitoring-check="${esc(p.check_id)}" data-monitoring-action="${esc(p.action)}" data-monitoring-key="${k}">${esc(MONITORING_LABEL[p.action] || 'Review monitoring change')}</button>`).join(' ');
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${(d.monitoring || []).filter(p => p.auto).map(p => `<div class="small">${esc(p.auto)}</div>`).join('')}${dispatchDraftHTML(d.repair_draft)}</div>`;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${(d.monitoring || []).filter(p => p.auto).map(p => `<div class="small">${esc(p.auto)}</div>`).join('')}${dispatchQuestionHTML(d)}${dispatchDraftHTML(d.repair_draft)}</div>`;
 }
 // A monitoring proposal the Dispatcher attached to a finished investigation: what the button says and what applying it means.
 const MONITORING_LABEL = { container: 'Review check update', path: 'Review check update', replace_keyword: 'Review check update', drop_keyword: 'Review check update',
@@ -1542,7 +1552,7 @@ function inboxHTML(items) {
     const ev = [x.detail && !['wazuh', 'scout'].includes(x.slug) ? `<div><b>Alert:</b> ${esc(short(x.detail, 400))}</div>` : '', x.root_cause ? `<div><b>Root cause (agent):</b> ${esc(x.root_cause)}</div>` : '',
       x.error ? `<div class="mono small">${esc(x.error)}</div>` : '', x.next_steps ? `<div><b>Agent's next steps:</b> ${esc(x.next_steps)}</div>` : ''].filter(Boolean).join('');
     return `<div class="ibx t-${D.tone}" data-i="${i}" data-queue-key="${esc(inboxQueueKey(x))}">
-      <div class="r1">${badge(x.slug)}<b class="ttl">${esc(short(x.title, 120))}</b>${x.severity ? `<span class="tag ${/high|critical/.test(x.severity) ? 'crit' : ''}">${esc(x.severity)}</span>` : ''}${x.count > 1 && x.kind !== 'wazuh_bundle' ? `<span class="tag">${x.count} alerts</span>` : ''}${x.now_up === true ? '<span class="tag up">up again</span>' : x.now_up === false ? '<span class="tag crit">still down</span>' : ''}<span class="when">${ago(x.at)}</span></div>
+      <div class="r1">${badge(x.slug)}<b class="ttl">${esc(short(x.title, 120))}</b>${x.severity ? `<span class="tag ${/high|critical/.test(x.severity) ? 'crit' : ''}">${esc(x.severity)}</span>` : ''}${x.count > 1 && x.kind !== 'wazuh_bundle' ? `<span class="tag">${x.count} alerts</span>` : ''}${x.parent ? `<span class="tag">part of ${esc(x.parent)}</span>` : ''}${x.now_up === true ? '<span class="tag up">up again</span>' : x.now_up === false ? '<span class="tag crit">still down</span>' : ''}<span class="when">${ago(x.at)}</span></div>
       <div class="need"><span class="lbl">What's needed</span><div>${D.raw ? D.need : esc(D.need)}</div></div>
       ${dispatchLine(x)}
       ${repairs.length ? `<details${repairing ? ' open' : ''}><summary>Workload repairs (${repairs.length})</summary><div class="evd">${repairRows}</div></details>` : ''}
@@ -1584,6 +1594,13 @@ function wireInbox(root, items) {
       { park: 'Parked. Its incidents are silenced until you restore it.', except: 'Listed as an expected failure.' }[proposal.action]
         || 'Check updated. Waiting for the next probe.');
     if (!applied) b.disabled = false;
+  });
+  root.querySelectorAll('[data-answer-dispatch]').forEach(b => b.onclick = async () => {
+    const d = items[+b.closest('.ibx').dataset.i].dispatch, answer = d?.question?.answers[+b.dataset.answer];
+    if (!answer || String(d.id) !== b.dataset.answerDispatch) return;
+    const group = b.parentElement.querySelectorAll('button');
+    group.forEach(x => x.disabled = true);
+    if (!await doAct({ action: 'dispatch_answer', id: d.id, answer }, 'Sent. The Dispatcher continues with your answer.')) group.forEach(x => x.disabled = false);
   });
   root.querySelectorAll('.ibx').forEach(card => card.querySelectorAll(':scope > .btns button').forEach(b => b.onclick = async () => {
     const x = items[+card.dataset.i], a = b.dataset.a;

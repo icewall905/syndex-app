@@ -85,7 +85,7 @@ ENV = {
 # syndex.toml keys the SQL functions read (lab_site('<key>')); derived keys are computed in sql_settings()
 SQL_KEYS = ["site.networks", "site.domains", "site.hub_url", "site.status_url", "site.owner",
             "network.router", "network.recovery_check", "network.recovery_agent_checks", "network.router_aliases", "network.other_routers", "traefik.instances",
-            "ssh.protected_hosts", "ssh.native_repair_targets", "ssh.native_repair_default", "ssh.unprotected_names", "ssh.agent_hosts", "ssh.root_hosts",
+            "ssh.protected_hosts", "ssh.native_repair_targets", "ssh.native_repair_default", "ssh.repair_draft_hosts", "ssh.unprotected_names", "ssh.agent_hosts", "ssh.root_hosts",
             "ssh.cve_mitigation_hosts", "ssh.recurring_repairs", "proxmox.nodes", "db.name",
             "wazuh.manager", "wazuh.oom_repair_hosts", "wazuh.dashboard_url", "status.apex_labels", "status.names"]
 
