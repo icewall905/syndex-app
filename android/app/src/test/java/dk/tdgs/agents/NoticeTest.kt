@@ -58,6 +58,23 @@ class NoticeTest {
     @Test fun aCriticalCheckSoundsAtOnce() =
         assertEquals(listOf(true), healthPlan(listOf(health(critical = true)), emptyList(), emptyMap(), emptyList(), t0).posts.map { it.sound })
 
+    @Test fun theHubDecidesWhenAnOutageIsNews() {
+        fun hub(hold: Boolean, cause: String? = null) = health(cause = cause).let { it.raw.getJSONObject("notice").put("hold", hold); Attention(it.raw) }
+        val ov = Overview.parse(JSONObject().put("attention", org.json.JSONArray().put(hub(true).raw)))
+        val seen = diff(ov, emptyList()).seen
+        assertFalse(hub(true).key in seen)   // or it would count as already announced later
+        val held = healthPlan(listOf(hub(true)), emptyList(), emptyMap(), seen, t0 + 2 * HOLD_MS)
+        assertTrue(held.posts.isEmpty()); assertTrue(held.notes.isEmpty())
+        // recovered before it was announced: nothing to take back
+        assertTrue(healthPlan(emptyList(), listOf(closed), held.notes, seen, t0 + 60_000).recovered.isEmpty())
+        // one notification, with sound and the result, also when the hub lifts the hold early
+        val told = healthPlan(listOf(hub(false, "Model still loading")), emptyList(), held.notes, seen, t0 + 60_000)
+        assertEquals(listOf(true to false), told.posts.map { it.sound to it.update })
+        assertTrue(healthPlan(listOf(hub(false, "Model still loading")), emptyList(), told.notes, seen, t0 + 2 * HOLD_MS).posts.isEmpty())
+        // announced before (an older hub): updates go on
+        assertEquals(1, healthPlan(listOf(hub(true, "x")), emptyList(), mapOf("7" to HealthNote(true, null, 0)), seen, t0).posts.size)
+    }
+
     @Test fun signInAndUpgradeStayQuiet() {
         val first = healthPlan(listOf(health()), emptyList(), emptyMap(), null, t0 + 2 * HOLD_MS)
         assertTrue(first.posts.isEmpty()); assertTrue(first.notes.getValue("7").alerted)

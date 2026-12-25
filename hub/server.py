@@ -1915,7 +1915,7 @@ def check_ntfy_inbox():
         json.dumps([i["slug"], i["ref"], i["kind"] == "approval", i["kind"] == "wazuh_bundle"]
                    + (["escalated"] if i.get("escalated_at") else [])): i
         for i in overview["attention"]
-        if not i.get("bundle") and not (i.get("slug") == "health" and os.getenv("SYNDEX_CANARY_ENTITY")
+        if not i.get("bundle") and not (i.get("notice") or {}).get("hold") and not (i.get("slug") == "health" and os.getenv("SYNDEX_CANARY_ENTITY")
                                         and i.get("entity") == os.getenv("SYNDEX_CANARY_ENTITY"))
     }
     seen = sorted(items)

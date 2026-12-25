@@ -11,7 +11,7 @@ import dk.tdgs.agents.data.short
 
 // What a notification says and when it may sound. Pure, so it is unit-tested; Notifier.kt draws it.
 
-/** An outage makes no sound until it has lasted this long: most recover on their own before that. */
+/** With a hub that does not say when to announce an outage (Notice.hold): no sound until it has lasted this long. */
 const val HOLD_MS = 10 * 60_000L
 
 /** What the phone knows about an open health incident it has announced. */
@@ -30,8 +30,10 @@ fun healthPlan(inbox: List<Attention>, closed: List<HealthClosed>, notes: Map<St
         val old = notes[x.ref]
         // first poll after sign-in, or announced by an older app version: remember it, say nothing
         if (old == null && (seen == null || x.key in seen)) { next[x.ref] = HealthNote(true, x.escalatedAt, text); continue }
+        // most outages recover before the hub lifts its hold; when it does, one notification tells the result too
+        if (old == null && x.notice?.hold == true) continue
         val escalated = x.escalatedAt != null && x.escalatedAt != old?.escalatedAt
-        val due = x.notice?.critical == true || now - (x.at ?: 0) >= HOLD_MS
+        val due = x.notice?.critical == true || x.notice?.hold == false || now - (x.at ?: 0) >= HOLD_MS
         val sound = escalated || (due && old?.alerted != true)
         if (old == null || sound || old.text != text) posts += HealthPost(x, sound, update = old != null && !sound)
         next[x.ref] = HealthNote(sound || old?.alerted == true, x.escalatedAt, text)

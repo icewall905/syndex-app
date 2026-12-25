@@ -95,6 +95,8 @@ def build(rs, keys, over):
                  'not_keyword = "404 page not found"']
         if tls:
             lines.append("verify_tls = false")
+        if "fails_to_alert" in o:
+            lines.append(f"fails_to_alert = {int(o['fails_to_alert'])}")
         if o.get("enabled") is False:
             lines.append("enabled = false")
             skipped.setdefault("switched off in route_overrides.toml (check kept, not run)", []).append(f"{name}: {o.get('reason', '')}")

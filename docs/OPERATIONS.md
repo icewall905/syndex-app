@@ -720,6 +720,13 @@ Dispatcher back with that decision; a question can be answered once. Lines such 
 repair gate's own refusals never appear as **Needs you**. When the gate refuses a repair because the target is not
 enrolled, the handback names the `ssh.native_repair_targets` entry to add and what to do by hand until then.
 
+**When the phone hears about an outage.** Most outages recover on their own. The hub marks a new health incident `hold` in
+its notice (`lab_health_notice_hold`) for `health_notify_minutes` (`lab_settings`, 10 by default, `0` = notify at once), and for
+up to 30 minutes from the start while the Dispatcher expects a recovery. The app and ntfy say nothing until the hold ends; then one
+notification has the Dispatcher's result, or says that an agent is looking into it. An outage that recovers first is never
+announced. Critical and escalated incidents are never held, and a question to the operator ends the hold. The Inbox shows every
+incident from the start. App versions without `hold` post silently at once and sound after ten minutes.
+
 **Handbacks under another incident.** The Inbox shows an unresolved incident whose newest investigation handed it back,
 also when its parent was acknowledged, until someone acknowledges it after that report (`lab_health_handback_at`). Snoozing
 or ignoring the parent hides it.
