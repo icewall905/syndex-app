@@ -56,6 +56,14 @@ class Prefs private constructor(ctx: Context) {
         get() = sp.getBoolean("n_failures", true)
         set(v) = sp.edit().putBoolean("n_failures", v).apply()
 
+    var notifyRepairs: Boolean
+        get() = sp.getBoolean("n_repairs", true)
+        set(v) = sp.edit().putBoolean("n_repairs", v).apply()
+    /** First poll that knew about automatic repairs: older ones are not news after an update or sign-in. */
+    var repairsSince: Long
+        get() = sp.getLong("repairs_since", 0)
+        set(v) = sp.edit().putLong("repairs_since", v).apply()
+
     /** Event keys already notified (bounded, oldest dropped). null = never polled: seed silently. */
     var seen: List<String>?
         get() = sp.getString("seen", null)?.let { s -> if (s.isEmpty()) emptyList() else s.split('\n') }

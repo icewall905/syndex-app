@@ -4,6 +4,7 @@ import android.content.Context
 import dk.tdgs.agents.data.Api
 import dk.tdgs.agents.data.Approval
 import dk.tdgs.agents.data.Attention
+import dk.tdgs.agents.data.AutoRepair
 import dk.tdgs.agents.data.Dispatch
 import dk.tdgs.agents.data.Overview
 import dk.tdgs.agents.data.Prefs
@@ -15,9 +16,11 @@ import kotlinx.coroutines.sync.withLock
 data class Events(
     val approvals: List<Approval>, val attention: List<Attention>, val dispatches: List<Dispatch>,
     val failures: List<RecentRun>, val goneApprovals: List<String>, val seen: List<String>,
+    val repairs: List<AutoRepair> = emptyList(),
 )
 
-fun diff(ov: Overview, seenBefore: List<String>?): Events {
+/** [repairsSince]: automatic repairs started before this are remembered silently. */
+fun diff(ov: Overview, seenBefore: List<String>?, repairsSince: Long = 0): Events {
     val first = seenBefore == null
     val seen = LinkedHashSet(seenBefore ?: emptyList())
     val pendingKeys = ov.pending.map { "appr:${it.id}" }.toSet()
@@ -34,14 +37,22 @@ fun diff(ov: Overview, seenBefore: List<String>?): Events {
         it.failed && !it.ack && "fail:${it.slug}:${it.id}" !in seen &&
             (it.slug != "wazuh" || it.id !in wazuhFindings)
     }
+    // a repair is news once it has an outcome (the hub then sends its words)
+    val done = ov.autoRepairs.filter { it.notice != null }
+    val repairs = done.filter { "auto:${it.id}" !in seen && !it.seen && (it.at ?: 0) >= repairsSince }
+    done.map { "auto:${it.id}" }.let { keys -> seen.removeAll(keys.toSet()); seen += keys } // moved to the end: they stay listed for 7 days
     seen.removeAll(gone.map { "appr:$it" }.toSet())
     seen += pendingKeys
     seen += ov.inbox.map { it.key }
     seen += finished.map { "disp:${it.id}" }
     seen += ov.recent.filter { it.failed }.map { "fail:${it.slug}:${it.id}" }
     return if (first) Events(approvals, emptyList(), emptyList(), emptyList(), emptyList(), seen.toList())
-    else Events(approvals, attention, dispatches, failures, gone, seen.toList())
+    else Events(approvals, attention, dispatches, failures, gone, seen.toList(), repairs)
 }
+
+/** The repair notification already tells this story, unless the agent's report says the problem is still there. */
+fun toldByRepair(d: Dispatch, repairs: List<AutoRepair>) = d.execId != null && d.fixStatus in setOf("fixed", "not_needed") &&
+    repairs.any { it.execId == d.execId && it.notice != null }
 
 /** Outside watchdog: the phone notices when Syndex itself goes quiet. Null = all fine. Pure, so it is unit-tested.
  *  - the hub has not answered for [limitMs] (after at least one good poll), or
@@ -68,7 +79,8 @@ object Poller {
         }
         p.lastPollOk = System.currentTimeMillis(); p.lastPollError = ""
         guard(ctx, p, watchdog(p.lastPollOk, p.lastPollOk, null, ov.healthLastCheck))
-        val ev = diff(ov, p.seen)
+        if (p.repairsSince == 0L) p.repairsSince = System.currentTimeMillis()
+        val ev = diff(ov, p.seen, p.repairsSince)
         val health = healthPlan(ov.inbox, ov.healthClosed, decodeNotes(p.healthNotes), p.seen, System.currentTimeMillis())
         fun name(slug: String) = ov.agent(slug)?.name ?: slug
         if (p.notifyApprovals) ev.approvals.forEach { Notifier.approval(ctx, it, name(it.agent), ov.approvalTimeout) }
@@ -85,7 +97,9 @@ object Poller {
         // a report on an outage that is in the shade is already part of that notification
         if (p.notifyDispatch) ev.dispatches.filterNot { it.slug == "health" && p.notifyInbox &&
             (Notifier.shown(ctx, healthKey(it.ref)) || health.posts.any { h -> !h.update && h.item.ref == it.ref }) }
+            .filterNot { p.notifyRepairs && toldByRepair(it, ov.autoRepairs) }
             .take(3).forEach { Notifier.dispatch(ctx, it) }
+        if (p.notifyRepairs) ev.repairs.forEach { Notifier.repair(ctx, it) }
         if (p.notifyFailures) ev.failures.take(3).forEach { Notifier.failed(ctx, it, name(it.slug)) }
         Notifier.sweep(ctx, ov.inbox.map { it.key }.toSet(), ov.recent.filter { it.ack }.map { "fail:${it.slug}:${it.id}" }.toSet(),
             keep = health.recovered.map { healthKey(it.ref) }.toSet())

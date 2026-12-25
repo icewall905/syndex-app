@@ -204,6 +204,8 @@ data class AutoRepair(
     val wrong: String?, val did: String?, val result: String?, val state: String, val execId: String?, val at: Long?, val seen: Boolean,
     /** The safety judge let it run (web: Always allow / Never automatic apply). */
     val judged: Boolean = false,
+    /** The hub's words for the phone; null while it runs or when nothing was changed. */
+    val notice: Notice? = null,
 ) {
     companion object {
         fun parse(o: JSONObject) = AutoRepair(
@@ -211,9 +213,11 @@ data class AutoRepair(
             o.str("title") ?: o.str("service") ?: "Repair", o.str("wrong"), o.str("did"), o.str("result"),
             o.str("result_state") ?: "unknown", o.str("exec_id"), parseTime(o.str("requested_at")), o.optBoolean("seen"),
             (o.str("note") ?: "").let { it.startsWith("judge:") || it.startsWith("auto: judge") },
+            Notice.parse(o.optJSONObject("notice")),
         )
-        /** Only repair plans; read-only checks the judge allowed are not incidents. */
-        fun list(a: JSONObject?) = a?.optJSONArray("rows").objs().filter { it.str("class") == "repair_plan" }.map(::parse)
+        /** What agents changed: repairs, and commands with a notice. Read-only checks the judge allowed are not listed. */
+        fun list(a: JSONObject?) = a?.optJSONArray("rows").objs()
+            .filter { it.str("class") in setOf("repair_plan", "repair_native") || it.optJSONObject("notice") != null }.map(::parse)
     }
 }
 

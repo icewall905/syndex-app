@@ -16,6 +16,7 @@ import dk.tdgs.agents.MainActivity
 import dk.tdgs.agents.R
 import dk.tdgs.agents.data.Approval
 import dk.tdgs.agents.data.Attention
+import dk.tdgs.agents.data.AutoRepair
 import dk.tdgs.agents.data.Dispatch
 import dk.tdgs.agents.data.RecentRun
 import dk.tdgs.agents.data.HealthClosed
@@ -40,6 +41,7 @@ object Notifier {
     const val CH_ROUTINE = "routine"
     const val CH_DISPATCH = "dispatch"
     const val CH_FAIL = "failures"
+    const val CH_REPAIR = "repairs"
     const val CH_SERVICE = "watcher"
     const val SERVICE_ID = 1
     const val CH_WATCHDOG = "watchdog"
@@ -57,6 +59,7 @@ object Notifier {
             NotificationChannel(CH_ROUTINE, "Routine findings", NotificationManager.IMPORTANCE_LOW).apply { description = "Devices that came or went, and vulnerabilities without a patch. Never makes a sound." },
             NotificationChannel(CH_DISPATCH, "Agent reports", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "An agent you sent has finished" },
             NotificationChannel(CH_FAIL, "Failed runs", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "An agent run failed" },
+            NotificationChannel(CH_REPAIR, "Automatic repairs", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "What an agent fixed without asking. Makes a sound only when it did not work." },
             NotificationChannel(CH_WATCHDOG, "Syndex stopped watching", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "The hub is unreachable or its health checks stopped: nothing in the lab is being monitored"
             },
@@ -208,6 +211,20 @@ object Notifier {
             .build(), tag)
     }
 
+    /** What an agent did without asking. Silent when it worked. */
+    fun repair(ctx: Context, r: AutoRepair) {
+        val notice = r.notice ?: return
+        val key = "auto:${r.id}"
+        val tap = if (r.execId != null) openIntent(ctx, key.hashCode(), Nav.EXTRA to Nav.RUN, Nav.SLUG to r.agent, Nav.ID to r.execId)
+                  else openIntent(ctx, key.hashCode(), Nav.EXTRA to Nav.NEEDS)
+        post(ctx, ITEM_ID, base(ctx, CH_REPAIR, when (r.state) { "ok" -> GREEN; "bad" -> RED; "warn" -> AMBER; else -> TEAL })
+            .words(notice)
+            .setWhen(r.at ?: System.currentTimeMillis()).setShowWhen(true)
+            .setSilent(notice.routine).setGroup("repairs")
+            .setContentIntent(tap)
+            .build(), key)
+    }
+
     fun failed(ctx: Context, r: RecentRun, agentName: String) {
         val key = "fail:${r.slug}:${r.id}"
         val why = short(r.error, 300).ifBlank { "It stopped without an error message." }
@@ -230,7 +247,7 @@ object Notifier {
     fun headers(ctx: Context) {
         val now = active(ctx)
         for ((group, ch, title) in listOf(Triple("outages", CH_HEALTH, "Outages"), Triple("inbox", CH_INBOX, "Inbox"),
-            Triple("routine", CH_ROUTINE, "Routine findings"), Triple("approvals", CH_APPROVAL, "Approvals"))) {
+            Triple("routine", CH_ROUTINE, "Routine findings"), Triple("approvals", CH_APPROVAL, "Approvals"), Triple("repairs", CH_REPAIR, "Automatic repairs"))) {
             val items = now.count { it.notification.group == group && it.id != SUMMARY_ID }
             val header = now.any { it.id == SUMMARY_ID && it.tag == group }
             if (items == 0 && header) NotificationManagerCompat.from(ctx).cancel(group, SUMMARY_ID)

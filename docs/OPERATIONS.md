@@ -871,7 +871,8 @@ Recent activity section to see the last seven days of allowed commands, rule app
 **Seen** and **Mark all seen** set `seen_at` on those records (`kuma_auto_actions`). Judged
 read-only checks show the SSH outcome when it was recorded. **Add rule for future checks** allows the blocked
 subcommand prefix across hosts without another judge decision. **Prevent future judge approvals** applies to
-the exact command. There is no push notification for these decisions.
+the exact command. The Android app announces automatic repairs and commands that changed something (`kuma_auto_notice()`),
+silently when they worked; read-only checks are never announced and ntfy does not carry these.
 
 ## Wazuh vulnerability alerts without an LLM run
 

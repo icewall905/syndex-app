@@ -829,10 +829,35 @@ END $$;
 -- A repair plan row also carries wrong / did / result: the run's root cause (else the plan's Issue line), the plan's
 -- Change line, and the outcome from the run's final report (lab_dispatch / lab_overseer / wazuh_remediation by exec_id).
 -- result_state: ok | warn | bad | running | unknown.
+-- The phone notification for one automatic repair or command: what was done, where, and whether it worked. NULL while it
+-- runs, when nothing was changed (the target had moved on), and for read-only checks.
+CREATE OR REPLACE FUNCTION kuma_auto_notice(r jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN r->>'class' LIKE 'investigation%' OR r->>'note' NOT LIKE 'auto:%' OR st = 'running'
+      OR (native AND r->>'status' IN ('stale', 'pending')) THEN NULL
+    ELSE jsonb_strip_nulls(jsonb_build_object(
+      'title', lab_notice_text(CASE
+        WHEN NOT repair THEN 'Ran a command'
+        WHEN thing IS NULL THEN CASE st WHEN 'bad' THEN 'Repair failed' WHEN 'warn' THEN 'Repair not finished' ELSE 'Repair ran' END
+        WHEN st = 'bad' THEN 'Could not ' || verb || ' ' || thing
+        ELSE CASE verb WHEN 'start' THEN 'Started ' WHEN 'restart' THEN 'Restarted ' ELSE 'Repaired ' END || thing END, 40)
+        || ' on ' || lab_notice_name('server:' || (r->>'host')),
+      'body', CASE WHEN NOT repair THEN lab_notice_text(r->>'command', 160)
+        ELSE btrim(CASE WHEN st = 'ok' THEN 'It worked.' WHEN st = 'unknown' THEN 'The outcome was not recorded.' ELSE '' END
+          || CASE WHEN thing IS NULL THEN coalesce(' ' || lab_notice_sentence(lab_notice_prose(r->>'did'), 160), '') ELSE '' END) END,
+      'cause', CASE WHEN repair AND r->>'wrong' <> 'see the command' THEN lab_notice_sentence(lab_notice_prose(r->>'wrong'), 160) END,
+      'next', CASE WHEN st IN ('bad', 'warn') THEN CASE st WHEN 'bad' THEN 'It did not work.' ELSE 'The problem is not solved.' END || ' Open the run to see why.' END,
+      'ticket', r->>'ticket',
+      'level', CASE WHEN st IN ('bad', 'warn') THEN 'alert' ELSE 'routine' END)) END
+  FROM (SELECT r->>'result_state' AS st, r->>'class' = 'repair_native' AS native, r->>'class' LIKE 'repair%' AS repair,
+          CASE WHEN r->>'service' ~ '^(container|unit)_start:' THEN 'start' WHEN r->>'service' ~ '^(container|unit)_restart:' THEN 'restart' ELSE 'repair' END AS verb,
+          -- container_start:web -> web, unit_restart:web.service -> web, compose_recover:<project>:... -> the project
+          CASE WHEN r->>'class' = 'repair_native' THEN nullif(regexp_replace(split_part(r->>'service', ':', 2), '\.service$', ''), '') END AS thing) q;
+$$;
+
 CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('unseen', (SELECT count(*) FROM kuma_command WHERE seen_at IS NULL AND requested_at > now() - interval '7 days'
                                          AND (note LIKE 'auto:%' OR note LIKE 'judge:%')),
-    'rows', coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.id DESC), '[]'::jsonb))
+    'rows', coalesce(jsonb_agg(to_jsonb(r) || jsonb_build_object('notice', kuma_auto_notice(to_jsonb(r))) ORDER BY r.id DESC), '[]'::jsonb))
   FROM (SELECT c.id, c.agent, c.host, c.service, c.exec_id, c.class, c.status, lab_left(c.command, 2000) AS command,
           lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.ssh_result,
           c.seen_at IS NOT NULL AS seen,
@@ -884,8 +909,11 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
             FROM wazuh_remediation w WHERE w.exec_id = c.exec_id::text AND c.class = 'repair_plan'
           LIMIT 1) o0 ON true
         LEFT JOIN LATERAL (SELECT coalesce(o0.ticket0, o0.ticketd) AS ticket, o0.title, o0.st, o0.rep, coalesce(o0.closed, false) AS closed) o ON true
-        WHERE (c.note LIKE 'auto:%' OR c.note LIKE 'judge:%') AND c.requested_at > now() - interval '7 days'
-        ORDER BY c.id DESC LIMIT 30) r;
+        -- the newest 30, plus the newest 30 changes: a busy hour of read-only checks must not push a repair off the list
+        WHERE c.id IN ((SELECT id FROM kuma_command WHERE (note LIKE 'auto:%' OR note LIKE 'judge:%') AND requested_at > now() - interval '7 days'
+                          ORDER BY id DESC LIMIT 30)
+                       UNION (SELECT id FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '7 days'
+                          ORDER BY id DESC LIMIT 30))) r;
 $$;
 
 

@@ -74,6 +74,18 @@ BEGIN
   IF lab_notice_text('one two three four', 9) <> 'one two…' OR lab_notice_text('short', 9) <> 'short' THEN RAISE EXCEPTION 'Cut: %', lab_notice_text('one two three four', 9); END IF;
   IF lab_attention_notice('{"slug":"matrix","kind":"error"}') IS NOT NULL THEN RAISE EXCEPTION 'A failed run has no notice'; END IF;
 
+  -- an automatic repair says what was done and whether it worked; running, unchanged and read-only rows say nothing
+  t := '{"class":"repair_native","status":"verified","note":"auto: x (standard template)","host":"192.0.2.99","service":"container_start:web","result_state":"ok","wrong":"see the command"}';
+  n := kuma_auto_notice(t);
+  IF n->>'title' <> 'Started web on 192.0.2.99' OR n->>'body' <> 'It worked.' OR n->>'level' <> 'routine' OR n ? 'cause' THEN RAISE EXCEPTION 'Auto repair: %', n; END IF;
+  n := kuma_auto_notice(t || '{"status":"failed","result_state":"bad","service":"unit_restart:web.service","wrong":"The service crashed. More."}');
+  IF n->>'title' <> 'Could not restart web on 192.0.2.99' OR n->>'cause' <> 'The service crashed.' OR n->>'level' <> 'alert' OR n->>'next' IS NULL THEN RAISE EXCEPTION 'Failed auto repair: %', n; END IF;
+  n := kuma_auto_notice(t || '{"class":"repair_plan","service":"INC","did":"Clear the cache. More."}');
+  IF n->>'title' <> 'Repair ran on 192.0.2.99' OR n->>'body' <> 'It worked. Clear the cache.' THEN RAISE EXCEPTION 'Auto plan: %', n; END IF;
+  IF kuma_auto_notice(t || '{"class":"dangerous","command":"systemctl restart x"}')->>'title' <> 'Ran a command on 192.0.2.99' THEN RAISE EXCEPTION 'Auto command'; END IF;
+  IF kuma_auto_notice(t || '{"result_state":"running"}') IS NOT NULL OR kuma_auto_notice(t || '{"status":"stale","result_state":"warn"}') IS NOT NULL
+    OR kuma_auto_notice(t || '{"class":"investigation_judged","note":"judge: ok"}') IS NOT NULL THEN RAISE EXCEPTION 'Nothing to announce'; END IF;
+
   -- the overview carries the notices and the closed incidents
   INSERT INTO lab_settings VALUES ('webhook_token', tok) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
   IF lab_token_ok(tok) THEN
