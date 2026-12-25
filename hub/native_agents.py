@@ -882,13 +882,16 @@ ask for the narrow decision and give a conditional plan; do not assume remote ac
 Set expect_recovery true when the evidence shows this failure should clear on its own within
 about half an hour: a deliberate restart or redeploy, a model still loading, a dependency that is
 already back. Say what you saw. Syndex then looks again before it reports the incident to the operator.
-monitoring_fixes proposes corrections to monitoring. Each has the exact check_id, a short evidence
-sentence and an action with a value: "container" or "path" when the check names a container or URL
+monitoring_fixes proposes corrections to monitoring. Each has the exact check_id, a reason (one short
+sentence of evidence) and an action with a value: "container" or "path" when the check names a container or URL
 path that changed; "replace_keyword" with the new text as value when a healthy page changed its wording;
 "drop_keyword" with an empty value when no page text is worth asserting; "park" when the
 workload was switched off on purpose for good; "except" with the host and the unit or container name
 when a failure is intended and belongs on the expected-failure list. Leave value and host empty where
-they do not apply. Propose only what the evidence supports; each one waits for the operator.
+they do not apply. Propose only what the evidence supports. When the workload itself is healthy, Syndex tries a
+"container", "path" or "replace_keyword" correction twice and applies it if it passes, so give the exact value you
+saw on the host or page, one correction per check, and never text from an error or sign-in page. The others wait
+for the operator.
 Return JSON with headline, next_step, summary, root_cause, checks, recommendations, needs_action, fix_status
 (not_needed, needs_fix, needs_human or failed), proposed_fix or null, repair_draft or null,
 expect_recovery (true or false) and monitoring_fixes (an array, empty when none).
@@ -988,6 +991,11 @@ def dispatch_monitoring(value):
     """The well-formed monitoring proposals of a report. The database checks each against its health check again."""
     out = []
     for item in value[:3] if isinstance(value, list) else []:
+        # Without a strict output format models leave out unused fields and call the reason "evidence".
+        if isinstance(item, dict):
+            why = item.get("reason") or item.get("evidence")
+            item = {**item, "value": item.get("value") or "", "host": item.get("host") or "",
+                    "reason": why[:DISPATCH_MONITORING_FIELDS["reason"]] if isinstance(why, str) else ""}
         if not (isinstance(item, dict) and item.get("action") in DISPATCH_MONITORING_ACTIONS
                 and all(isinstance(item.get(field), str) and len(item[field]) <= limit
                         for field, limit in DISPATCH_MONITORING_FIELDS.items())):

@@ -419,6 +419,24 @@ function autoIncident(c, kind, why, judged, plan) {
       ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
     </div></div>`;
 }
+// A health check Syndex corrected after two passing trials (lab_check_fix).
+function checkFixRow(c) {
+  const st = AUTO_RESULT[c.result_state] ? c.result_state : 'unknown';
+  return `<div class="autorow autoinc ${st}${c.seen ? '' : ' new'}" data-id="${c.id}">
+    <div class="autohead">${badge(c.agent)}<span class="autores ${st}">${c.status === 'undone' ? 'Undone' : AUTO_RESULT[st]}</span>
+      ${incLink(c.ticket)}<b class="autotitle">${esc(c.title)}</b>
+      <span class="small">${ago(c.requested_at)} · <span class="mono">${esc(c.service)}</span></span></div>
+    <dl class="autosum">
+      <dt>What was wrong</dt><dd>${esc(c.wrong)}</dd>
+      <dt>What I did</dt><dd>Corrected the check: <span class="mono">${esc(c.change_from)}</span> → <span class="mono">${esc(c.change_to)}</span></dd>
+      <dt>The result</dt><dd class="res">${esc(c.result)}</dd>
+    </dl>
+    <div class="btns">
+      ${c.exec_id ? `<button class="btn ctx" data-a="ctx" data-exec="${esc(c.exec_id)}" data-agent="dispatcher">Open run</button>` : ''}
+      ${c.status === 'applied' ? '<button class="btn" data-a="undo">Undo</button>' : ''}
+      ${c.seen ? '' : '<button class="btn" data-a="seen">Seen</button>'}
+    </div></div>`;
+}
 function renderAuto(a) {
   const rows = a.rows || [], unseen = Number(a.unseen || 0);
   $('#autoopen').hidden = !rows.length;
@@ -427,6 +445,7 @@ function renderAuto(a) {
   $('#auto').innerHTML = rows.map(c => {
     const [kind, why] = autoKind(c), judged = kind === 'Safety judge';
     const plan = String(c.reason || '').startsWith('Repair plan\n');
+    if (c.class === 'check_fix') return checkFixRow(c);
     if (c.class === 'repair_plan') return autoIncident(c, kind, why, judged, plan);
     const readOnly = c.class === 'investigation_judged';
     const action = readOnly ? 'allowed a read-only check on' : plan ? 'ran a repair plan on' : 'ran a command on';
@@ -458,13 +477,14 @@ $('#auto').onclick = async ev => {
     return openContext(b.dataset.agent, b.dataset.exec);
   }
   const id = Number(row.dataset.id);
-  const body = b.dataset.a === 'seen' ? { action: 'command_seen', id }
+  const body = b.dataset.a === 'undo' ? { action: 'health_fix_undo', id, by: LAB.me?.user }
+    : b.dataset.a === 'seen' ? { action: 'command_seen', id }
     : { action: 'command_allow', id, kind: b.dataset.a === 'never' ? 'never' : undefined, by: LAB.me?.user };
   b.disabled = true;
   try {
     await act(body);
     if (body.action === 'command_allow') await act({ action: 'command_seen', id });
-    toast(b.dataset.a === 'never' ? 'The judge will leave this command to you' : b.dataset.a === 'allow' ? 'Allowed - rules are in Settings › Repair approvals' : 'Marked seen');
+    toast(b.dataset.a === 'undo' ? 'Undone. The old check is back.' : b.dataset.a === 'never' ? 'The judge will leave this command to you' : b.dataset.a === 'allow' ? 'Allowed - rules are in Settings › Repair approvals' : 'Marked seen');
     refresh(true);
   } catch (e) { toast('Failed: ' + e.message, { err: true }); b.disabled = false; }
 };

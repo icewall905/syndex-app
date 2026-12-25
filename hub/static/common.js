@@ -1509,7 +1509,7 @@ function dispatchLine(x) {
     watching: `⏳ Dispatcher expects this to recover on its own${d.recheck_at ? ' and looks again at ' + clock(d.recheck_at) + ' UTC' : ''}` }[d.fix_status] || '🧭 Dispatcher reported';
   const st = { queued: `⏳ Queued${d.position ? ' · #' + d.position + ' in line' : ''}`, running: '🧭 Dispatcher working…', done, failed: '⚠ Dispatcher failed', skipped: 'Investigation skipped' }[d.status] || d.status;
   const monitoring = (d.monitoring || []).map((p, k) => `<button type="button" class="btn" data-monitoring-dispatch="${esc(d.id)}" data-monitoring-check="${esc(p.check_id)}" data-monitoring-action="${esc(p.action)}" data-monitoring-key="${k}">${esc(MONITORING_LABEL[p.action] || 'Review monitoring change')}</button>`).join(' ');
-  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${dispatchDraftHTML(d.repair_draft)}</div>`;
+  return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${(d.monitoring || []).filter(p => p.auto).map(p => `<div class="small">${esc(p.auto)}</div>`).join('')}${dispatchDraftHTML(d.repair_draft)}</div>`;
 }
 // A monitoring proposal the Dispatcher attached to a finished investigation: what the button says and what applying it means.
 const MONITORING_LABEL = { container: 'Review check update', path: 'Review check update', replace_keyword: 'Review check update', drop_keyword: 'Review check update',
@@ -1531,7 +1531,7 @@ function inboxHTML(items) {
         done: { fixed: 'Verified', not_needed: 'No repair needed', needs_human: 'Needs review' }[r.fix_status] || 'Reported' }[r.status];
       const monitoring = (r.monitoring || []).map(p => `<div>
         <button type="button" class="btn" data-monitoring-repair="${esc(r.id)}" data-monitoring-check="${esc(p.check_id)}">Review check update</button>
-        ${esc(p.check_id)} · ${esc(p.from)} → ${esc(p.to)}${p.drop_keyword ? ' · Verify HTTP 200' : ''}
+        ${esc(p.check_id)} · ${esc(p.from)} → ${esc(p.to)}${p.drop_keyword ? ' · Verify HTTP 200' : ''}${p.auto ? `<div>${esc(p.auto)}</div>` : ''}
       </div>`).join('');
       return `<div class="small"><b>${esc(r.target)}</b> · ${esc(monitoring ? 'Check update ready' : state || r.status)}
         ${r.exec_id && r.replay ? `<a href="#" data-replay="${esc(r.exec_id)}" data-live="${r.status === 'running' ? 1 : 0}">watch ▶</a>` : ''}

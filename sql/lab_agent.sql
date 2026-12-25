@@ -1023,7 +1023,7 @@ CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LA
     'needs_action', CASE WHEN jsonb_typeof(d.report->'needs_action') = 'array' THEN d.report->'needs_action' END,
     'repair_draft', d.report->'repair_draft',
     'recheck_at', CASE WHEN d.report ? 'held' THEN d.report->'held'->>'at' END,
-    -- monitoring proposals of a finished investigation: each waits for the operator (dispatch_monitoring_apply)
+    -- monitoring proposals of a finished investigation: tested and applied by lab_check_fix_step or left to the operator (dispatch_monitoring_apply)
     'monitoring', CASE WHEN d.status = 'done' THEN lab_dispatch_monitoring_options(d) END,
     'started_at', d.started_at, 'investigation_started_at', d.investigation_started_at,
     'evidence_ready_at', d.evidence_ready_at, 'decision_at', d.decision_at,
@@ -1995,7 +1995,10 @@ END $$;
 -- expected-failure list). Each is checked against the current check here and again when it is applied.
 CREATE OR REPLACE FUNCTION lab_dispatch_monitoring_options(d lab_dispatch) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
-  SELECT coalesce(jsonb_agg(x ORDER BY x->>'check_id', x->>'action'), '[]') FROM (
+  SELECT coalesce(jsonb_agg(CASE WHEN fix.status IS NULL THEN x ELSE x || jsonb_build_object('auto',
+      CASE fix.status WHEN 'testing' THEN 'Syndex is testing this now and applies it when two trials pass.'
+                      WHEN 'refused' THEN 'Not applied automatically: ' || fix.detail END) END
+    ORDER BY x->>'check_id', x->>'action'), '[]') FROM (
     (SELECT DISTINCT ON (h.id) jsonb_build_object('check_id', h.id, 'hash', h.hash,
       'action', CASE WHEN h.kind = 'http' AND h.spec ? 'keyword' AND f->'drop_keyword' = 'true'::jsonb THEN 'drop_keyword'
                      WHEN h.kind = 'container' THEN 'container' ELSE 'path' END,
@@ -2063,10 +2066,12 @@ LANGUAGE sql STABLE AS $$
             AND item_host ~ '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$' AND new_value ~ '^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,127}$'
             AND NOT lab_inventory_excepted(item_host, new_value)))
     ORDER BY check_id, action, evidence)
-  ) q;
+  ) q LEFT JOIN lab_check_fix fix ON fix.dispatch_id = d.id AND fix.check_id = x->>'check_id' AND fix.change_to = x->>'to'
+      AND fix.status IN ('testing', 'refused');
 $$;
 
--- Applying a monitoring proposal is an explicit operator action. The proposal is derived again, so a check that
+-- Applying a monitoring proposal is an operator action, or lab_check_fix_result (sql/health.sql) after two passing
+-- trials of a container, path or replace_keyword correction. The proposal is derived again, so a check that
 -- changed since, a different expected change, or a newer finished investigation of the same incident makes it stale.
 CREATE OR REPLACE FUNCTION lab_dispatch_apply_monitoring(did int, check_key text, expected_change text, p_by text DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql AS $$
@@ -2095,12 +2100,7 @@ BEGIN
     spec := c.spec || jsonb_build_object('except', coalesce(c.spec->'except', '[]'::jsonb) || jsonb_build_array(
       jsonb_build_object('host', p->>'host', 'name', regexp_replace(p->>'name', '\.service$', ''), 'reason', p->>'evidence')));
   ELSE
-    spec := c.spec || CASE c.kind WHEN 'container' THEN jsonb_build_object('container', p->>'to')
-      ELSE CASE WHEN p ? 'keyword' THEN jsonb_build_object('keyword', p->>'keyword')
-                ELSE jsonb_build_object('url', p->>'to') END END;
-    IF p->'drop_keyword' = 'true'::jsonb THEN
-      spec := (spec - 'keyword') || jsonb_build_object('expect_status', jsonb_build_array(200));
-    END IF;
+    spec := lab_monitoring_spec(c.spec, c.kind, p);
   END IF;
   RETURN lab_health_action(jsonb_build_object('action', 'health_edit', 'id', c.id, 'spec', spec,
     'actor', coalesce(p_by, 'monitoring proposal')));   -- who edited the check

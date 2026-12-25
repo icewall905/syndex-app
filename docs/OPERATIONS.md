@@ -734,6 +734,19 @@ applied (`dispatch_monitoring_apply`) and refuses it when the check changed or a
 incident finished. A container or path move edits the check like an edit in the app. Parking parks the CI. An
 exception adds `{host, name, reason}` to the inventory check.
 
+**Automatic check corrections.** With **Correct outdated checks** on (`kuma.auto_check_fix`, off by default), Syndex
+applies a `replace_keyword`, `path` or `container` proposal itself. The health worker runs the old and the corrected
+check in the same pass, twice, at least 45 seconds apart. Both times the old check must fail in the way the correction
+answers (text missing from a 2xx page, 404 or 410, no such container) and the new one must pass; a web check needs a
+direct 2xx answer. For a web check, another live check of the same item must be up, and none may be down. It stays with
+the operator, with the reason on the Inbox item, when the investigation offers alternatives or parking, the new text is
+generic or reads like an error or sign-in page, the new path is the start page, the container already belongs to another
+service, the item is parked, muted or on hold, the check is a generated route check, the check was corrected in the last
+7 days or undone in the last 90, or six checks were corrected in 24 hours. Dropping a keyword, parking and exceptions
+always ask. `lab_check_fix` (`sql/health.sql`) keeps the old and new check. The correction is listed under **Handled
+automatically** with **Undo** and sent to the phone like a repair; the autosave job copies it, or its undo, into the
+check's file. Protected hosts are included: a correction changes Syndex, not the host.
+
 History and Replay distinguish partial reports from completed decisions. The timing panel shows queueing,
 evidence collection, approval, model queue and inference, tool time, and the previous attempt when present.
 Gateway timing logs link to native executions through a `dispatch:<execution-id>` trace ID.

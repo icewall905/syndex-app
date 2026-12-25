@@ -116,6 +116,35 @@ CREATE TABLE IF NOT EXISTS lab_health_edited (
   edited_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- A check correction an agent proposed that Syndex tests and applies itself (setting kuma.auto_check_fix).
+-- testing -> applied (two trial runs agreed) or refused (it stays in the Inbox for the operator) -> undone.
+CREATE TABLE IF NOT EXISTS lab_check_fix (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  dispatch_id    int NOT NULL,
+  check_id       text NOT NULL,
+  entity         text NOT NULL,
+  action         text NOT NULL,                    -- container, path or replace_keyword, never anything that hides a failure
+  change_from    text,
+  change_to      text NOT NULL,                    -- the proposal's exact "to": lab_dispatch_apply_monitoring matches it
+  evidence       text,
+  check_hash     text NOT NULL,                    -- the check the proposal was made for
+  old_spec       jsonb NOT NULL,
+  new_spec       jsonb NOT NULL,
+  status         text NOT NULL CHECK (status IN ('testing','applied','refused','undone')),
+  samples        int NOT NULL DEFAULT 0,
+  last_sample_at timestamptz,
+  detail         text,                             -- why it was refused, or what the last trial saw
+  outcome        text,                             -- first real result of the corrected check
+  outcome_detail text,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  decided_at     timestamptz,
+  undone_at      timestamptz,
+  undone_by      text,
+  seen_at        timestamptz,
+  UNIQUE (dispatch_id, check_id)
+);
+CREATE INDEX IF NOT EXISTS lab_check_fix_check ON lab_check_fix(check_id, created_at DESC);
+
 -- checks removed in the app (the service is gone): sync skips them until `tools/health.py sync --only <id>` restores one
 CREATE TABLE IF NOT EXISTS lab_health_removed (
   id         text PRIMARY KEY,
@@ -708,6 +737,189 @@ BEGIN
 END $$;
 
 
+-- ---------------------------------------------------------------- check corrections applied by Syndex
+-- The check a monitoring proposal leads to. Used for the trial and when it is applied, so both are the same check.
+CREATE OR REPLACE FUNCTION lab_monitoring_spec(spec jsonb, kind text, p jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN p->'drop_keyword' = 'true'::jsonb THEN (x - 'keyword') || '{"expect_status":[200]}'::jsonb ELSE x END
+  FROM (SELECT spec || CASE WHEN kind = 'container' THEN jsonb_build_object('container', p->>'to')
+                            WHEN p ? 'keyword' THEN jsonb_build_object('keyword', p->>'keyword')
+                            ELSE jsonb_build_object('url', p->>'to') END AS x) q
+$$;
+
+-- The trial of a corrected web check is stricter than the check: a direct 2xx answer. A redirect to a sign-in page proves nothing.
+CREATE OR REPLACE FUNCTION lab_check_fix_trial(spec jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN spec->>'kind' = 'http' THEN spec || '{"follow_redirects":false,"expect_status":["200-299"]}'::jsonb ELSE spec END
+$$;
+
+-- Why Syndex must leave this correction to the operator (NULL = it may apply it). Checked before the first trial and before applying.
+CREATE OR REPLACE FUNCTION lab_check_fix_blocked(f lab_check_fix) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE c lab_health_check; up int; bad text; word text := lower(btrim(coalesce(f.new_spec->>'keyword', '')));
+BEGIN
+  SELECT * INTO c FROM lab_health_check WHERE id = f.check_id;
+  IF c.id IS NULL OR NOT c.enabled OR c.hash <> f.check_hash THEN RETURN 'The check changed since the investigation.'; END IF;
+  IF f.action NOT IN ('container', 'path', 'replace_keyword') THEN RETURN 'This change can hide a failure.'; END IF;
+  IF c.entity LIKE 'group:route:%' THEN RETURN 'Route checks are generated; correct route_overrides.toml.'; END IF;
+  IF lab_health_muted(c.id) OR lab_cmdb_is_parked(c.entity)
+     OR EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity = c.entity) THEN
+    RETURN 'Monitoring of this item is muted, parked or on hold.';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM lab_health_incident i WHERE i.check_id = c.id AND i.resolved_at IS NULL) THEN
+    RETURN 'The incident is already closed.';
+  END IF;
+  IF EXISTS (SELECT 1 FROM lab_check_fix o WHERE o.check_id = c.id AND o.id IS DISTINCT FROM f.id
+             AND (o.status = 'applied' AND o.decided_at > now() - interval '7 days'
+               OR o.status = 'undone' AND o.undone_at > now() - interval '90 days')) THEN
+    RETURN 'This check was corrected automatically before.';
+  END IF;
+  IF (SELECT count(*) FROM lab_check_fix o WHERE o.status IN ('applied', 'undone') AND o.decided_at > now() - interval '24 hours') >= 6 THEN
+    RETURN 'Six checks were already corrected in the last 24 hours.';
+  END IF;
+  IF f.action <> 'container' AND coalesce(c.spec->>'method', 'GET') <> 'GET' THEN RETURN 'Only a GET check can be tried safely.'; END IF;
+  IF f.action = 'path' AND f.new_spec->>'url' ~ '^https?://[^/]+/?$' THEN
+    RETURN 'The start page proves less than the old path.';
+  END IF;
+  IF f.action = 'replace_keyword' AND (length(word) < 4 OR word ~ '[<>]'
+      OR word ~ '^(html|head|body|title|script|style|meta|link|href|http|https|true|false|null|doctype|content|charset|utf-8|name|data|page|home|login|log in|sign in)$'
+      OR word ~ '(error|exception|unavailable|not found|bad gateway|timed? ?out|maintenance|denied|forbidden|unauthori[sz]ed|failed|failure|offline|starting|nginx|apache|traefik|it works)') THEN
+    RETURN 'The new text is too general or reads like an error page.';
+  END IF;
+  IF f.action = 'container' AND (EXISTS (SELECT 1 FROM lab_health_check o WHERE o.id <> c.id AND o.enabled AND o.kind = 'container'
+        AND o.spec->>'host' = c.spec->>'host' AND lower(o.spec->>'container') = lower(f.change_to))
+      OR EXISTS (SELECT 1 FROM lab_cmdb_entity e WHERE e.entity <> c.entity
+        AND lower(e.entity) = lower('service:' || (c.spec->>'host') || ':' || f.change_to)
+        AND e.entity NOT IN (SELECT entity FROM lab_cmdb_retired))) THEN
+    RETURN 'The new container is already known as another service.';
+  END IF;
+  -- The workload is up: its other live checks say so. A container trial reads the running container itself.
+  SELECT count(*) FILTER (WHERE s.status = 'up' AND s.checked_at > now() - make_interval(secs => o.interval_s * 3 + 120)),
+         min(o.name) FILTER (WHERE s.status = 'down')
+    INTO up, bad
+    FROM lab_health_check o JOIN lab_health_state s ON s.check_id = o.id
+   WHERE o.entity = c.entity AND o.id <> c.id AND o.enabled AND o.kind IN ('http', 'tcp', 'container', 'systemd');
+  IF bad IS NOT NULL THEN RETURN 'Another check of this workload is down (' || bad || ').'; END IF;
+  IF up = 0 AND f.action <> 'container' THEN RETURN 'No other check confirms that the workload is up.'; END IF;
+  RETURN NULL;
+END $$;
+
+-- Queue the corrections of investigations that finished in the last hour, close trials that never got an answer, and note
+-- the first real result of an applied correction. Runs with every batch of health results.
+CREATE OR REPLACE FUNCTION lab_check_fix_step() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE d record; p jsonb; opts jsonb; c lab_health_check; f lab_check_fix; why text;
+BEGIN
+  UPDATE lab_check_fix x SET outcome = s.status, outcome_detail = s.detail
+    FROM lab_health_state s
+   WHERE x.status = 'applied' AND x.outcome IS NULL AND s.check_id = x.check_id AND s.checked_at > x.decided_at
+     AND s.status <> 'error';
+  UPDATE lab_check_fix SET status = 'refused', decided_at = now(), detail = 'No trial result within 30 minutes.'
+   WHERE status = 'testing' AND created_at < now() - interval '30 minutes';
+  IF coalesce((SELECT value FROM kuma_agent_settings WHERE key = 'auto_check_fix'), 'false') <> 'true' THEN
+    UPDATE lab_check_fix SET status = 'refused', decided_at = now(), detail = 'Automatic check corrections were switched off.' WHERE status = 'testing';
+    RETURN;
+  END IF;
+  IF lab_health_monitoring_paused() THEN RETURN; END IF;
+  FOR d IN SELECT x.id, lab_dispatch_monitoring_options(x) AS opts FROM lab_dispatch x WHERE x.status = 'done' AND x.finished_at > now() - interval '1 hour'
+             AND jsonb_typeof(x.report->'monitoring_fixes') = 'array' ORDER BY x.id LOOP
+    opts := d.opts;
+    FOR p IN SELECT x FROM jsonb_array_elements(opts) x WHERE x->>'action' IN ('container', 'path', 'replace_keyword') LOOP
+      CONTINUE WHEN EXISTS (SELECT 1 FROM lab_check_fix o WHERE o.dispatch_id = d.id AND o.check_id = p->>'check_id');
+      SELECT * INTO c FROM lab_health_check WHERE id = p->>'check_id';
+      f := NULL;
+      f.dispatch_id := d.id; f.check_id := c.id; f.entity := c.entity; f.action := p->>'action'; f.change_from := p->>'from';
+      f.change_to := p->>'to'; f.evidence := p->>'evidence'; f.check_hash := c.hash; f.old_spec := c.spec;
+      f.new_spec := lab_monitoring_spec(c.spec, c.kind, p);
+      why := CASE
+        WHEN (SELECT count(*) FROM jsonb_array_elements(opts) o WHERE o->>'check_id' = c.id
+                AND o->>'action' IN ('container', 'path', 'replace_keyword')) > 1 THEN 'The investigation proposed more than one correction.'
+        WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(opts) o WHERE o->>'action' = 'park') THEN 'The investigation also suggests parking the workload.'
+        WHEN EXISTS (SELECT 1 FROM lab_check_fix o WHERE o.check_id = c.id AND o.status = 'testing') THEN 'Another correction of this check is being tested.'
+        ELSE lab_check_fix_blocked(f) END;
+      INSERT INTO lab_check_fix (dispatch_id, check_id, entity, action, change_from, change_to, evidence, check_hash, old_spec, new_spec,
+                                 status, detail, decided_at)
+      VALUES (f.dispatch_id, f.check_id, f.entity, f.action, f.change_from, f.change_to, f.evidence, f.check_hash, f.old_spec, f.new_spec,
+              CASE WHEN why IS NULL THEN 'testing' ELSE 'refused' END, why, CASE WHEN why IS NOT NULL THEN now() END)
+      ON CONFLICT DO NOTHING;
+    END LOOP;
+  END LOOP;
+END $$;
+
+-- One trial: the old and the new check, run by the health worker in the same pass. Two agreeing trials apply the correction.
+CREATE OR REPLACE FUNCTION lab_check_fix_result(r jsonb) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE f lab_check_fix; why text; res jsonb; seen text := coalesce(r->'old'->>'detail', '');
+BEGIN
+  IF coalesce(r->>'id', '') !~ '^[0-9]{1,18}$' THEN RETURN 'stale'; END IF;
+  SELECT * INTO f FROM lab_check_fix WHERE id = (r->>'id')::bigint AND status = 'testing' FOR UPDATE;
+  IF NOT FOUND OR f.check_hash IS DISTINCT FROM r->>'hash' OR f.last_sample_at > now() - interval '45 seconds'
+     OR coalesce(r->'old'->>'status', 'error') = 'error' OR coalesce(r->'new'->>'status', 'error') = 'error' THEN RETURN 'stale'; END IF;
+  IF coalesce((SELECT value FROM kuma_agent_settings WHERE key = 'auto_check_fix'), 'false') <> 'true' THEN RETURN 'stale'; END IF;
+  why := CASE
+    WHEN r->'old'->>'status' <> 'down' THEN 'The current check passes again.'
+    -- the failure must be the kind this correction answers; anything else means the workload itself has a problem
+    WHEN NOT CASE f.action WHEN 'container' THEN seen LIKE 'no container named %'
+                           WHEN 'replace_keyword' THEN seen ~ '^HTTP 2[0-9][0-9] but keyword '
+                           ELSE seen ~ '^HTTP (404|410), expected ' OR seen ~ '^HTTP 2[0-9][0-9] but keyword ' END
+      THEN 'The failure is not an outdated check: ' || lab_left(seen, 160)
+    WHEN r->'new'->>'status' <> 'up' THEN 'The corrected check failed its trial: ' || lab_left(coalesce(r->'new'->>'detail', ''), 160)
+    ELSE lab_check_fix_blocked(f) END;
+  IF why IS NOT NULL THEN
+    UPDATE lab_check_fix SET status = 'refused', detail = why, decided_at = now(), last_sample_at = now() WHERE id = f.id;
+    RETURN 'refused';
+  END IF;
+  UPDATE lab_check_fix SET samples = samples + 1, last_sample_at = now(), detail = lab_left(r->'new'->>'detail', 240) WHERE id = f.id;
+  IF f.samples + 1 < 2 THEN RETURN 'testing'; END IF;
+  res := lab_dispatch_apply_monitoring(f.dispatch_id, f.check_id, f.change_to, 'dispatcher');
+  IF res->>'ok' IS DISTINCT FROM 'true' THEN
+    UPDATE lab_check_fix SET status = 'refused', detail = coalesce(res->>'error', 'The correction could not be applied.'), decided_at = now() WHERE id = f.id;
+    RETURN 'refused';
+  END IF;
+  UPDATE lab_check_fix SET status = 'applied', decided_at = clock_timestamp() WHERE id = f.id;
+  INSERT INTO lab_cmdb_history(entity, kind, evidence) VALUES (f.entity, 'health_check', jsonb_build_object(
+    'change', 'corrected automatically', 'check', split_part(f.check_id, '#', 2), 'from', f.change_from, 'to', f.change_to,
+    'reason', f.evidence, 'dispatch', f.dispatch_id));
+  RETURN 'applied';
+END $$;
+
+-- Put the check back as it was. It goes through health_edit, so the old version also returns to the check's file.
+CREATE OR REPLACE FUNCTION lab_check_fix_undo(fix_id bigint, p_by text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE f lab_check_fix; res jsonb;
+BEGIN
+  SELECT * INTO f FROM lab_check_fix WHERE id = fix_id AND status = 'applied' FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('ok', false, 'error', 'This correction is not active.'); END IF;
+  IF (SELECT spec FROM lab_health_check WHERE id = f.check_id) IS DISTINCT FROM f.new_spec THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'The check was edited after this correction. Edit it in the Index instead.');
+  END IF;
+  res := lab_health_action(jsonb_build_object('action', 'health_edit', 'id', f.check_id, 'spec', f.old_spec, 'actor', coalesce(nullif(p_by, ''), 'operator')));
+  IF res->>'ok' IS DISTINCT FROM 'true' THEN RETURN res; END IF;
+  UPDATE lab_check_fix SET status = 'undone', undone_at = now(), undone_by = lab_left(coalesce(nullif(p_by, ''), 'operator'), 60), seen_at = coalesce(seen_at, now()) WHERE id = f.id;
+  RETURN jsonb_build_object('ok', true, 'changed', 1);
+END $$;
+
+-- Rows for "Handled automatically" (kuma_auto_actions). Negative ids keep them apart from repair commands.
+CREATE OR REPLACE FUNCTION lab_check_fix_rows() RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (SELECT coalesce(jsonb_agg(to_jsonb(r) || jsonb_build_object('notice', CASE WHEN r.result_state <> 'running' AND r.status = 'applied' THEN
+      jsonb_strip_nulls(jsonb_build_object(
+        'title', lab_left('Corrected the ' || r.check_name || ' check of ' || r.title, 100),
+        'body', r.result, 'cause', r.wrong, 'ticket', r.ticket,
+        'next', CASE WHEN r.result_state = 'bad' THEN 'The problem is not solved. Open the incident to see why.' END,
+        'level', CASE WHEN r.result_state = 'bad' THEN 'alert' ELSE 'routine' END)) END) ORDER BY r.id), '[]')
+  FROM (SELECT -f.id AS id, 'dispatcher' AS agent, split_part(f.entity, ':', 2) AS host, f.check_id AS service, d.exec_id,
+          'check_fix' AS class, f.status, '' AS command, NULL::text AS reason, 'auto: check correction' AS note,
+          f.decided_at AS requested_at, f.seen_at IS NOT NULL AS seen, split_part(f.check_id, '#', 2) AS check_name,
+          CASE WHEN d.source_slug = 'health' THEN 'INC-H-' || d.ref ELSE 'INC-D-' || d.id END AS ticket,
+          coalesce(lab_cmdb_node(f.entity)->>'name', f.entity) AS title,
+          coalesce(nullif(f.evidence, ''), 'The check no longer matched the workload.') AS wrong,
+          'Corrected the check: ' || f.change_from || ' → ' || f.change_to AS did, f.change_from, f.change_to,
+          CASE WHEN f.status = 'undone' THEN 'unknown' WHEN f.outcome IS NULL THEN 'running'
+               WHEN f.outcome = 'down' THEN 'bad' ELSE 'ok' END AS result_state,
+          CASE WHEN f.status = 'undone' THEN 'Undone by ' || f.undone_by || '. The old check is back.'
+               WHEN f.outcome IS NULL THEN 'Two trials passed. Waiting for the next result.'
+               WHEN f.outcome = 'down' THEN 'The corrected check fails: ' || lab_left(coalesce(f.outcome_detail, ''), 200)
+               ELSE 'The check passes after two trials.' END AS result
+        FROM lab_check_fix f LEFT JOIN lab_dispatch d ON d.id = f.dispatch_id
+        WHERE f.status IN ('applied', 'undone') AND f.decided_at > now() - interval '7 days'
+        ORDER BY f.id DESC LIMIT 30) r);
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_health_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0; sus text[];
         gateway text; previous lab_health_state; observed timestamptz; pause_minutes text; changed timestamptz;
@@ -919,7 +1131,7 @@ BEGIN
     IF n > 0 AND (coalesce((a->>'recovering')::boolean, false) OR gateway IS NOT NULL) THEN
       PERFORM lab_fix_skip_recovered();
     END IF;
-    IF NOT coalesce((a->>'internal')::boolean, false) THEN PERFORM lab_inventory_eval(); END IF;
+    IF NOT coalesce((a->>'internal')::boolean, false) THEN PERFORM lab_inventory_eval(); PERFORM lab_check_fix_step(); END IF;
     IF random() < 0.01 THEN DELETE FROM lab_health_hourly WHERE hour < now() - interval '90 days'; END IF;
     IF cardinality(http_up) > 0 AND coalesce((a->>'container_followups')::boolean, false) THEN
       SELECT jsonb_agg(jsonb_build_object('id', hc.id, 'hash', hc.hash, 'spec', hc.spec) ORDER BY hc.id)
@@ -933,6 +1145,19 @@ BEGIN
     END IF;
     RETURN jsonb_build_object('ok', true, 'recorded', n, 'stale', stale,
       'container_followups', coalesce(followups, '[]'::jsonb));
+
+  ELSIF op = 'health_trials' THEN
+    -- tools/cmdb_worker.py health: trial runs of check corrections (view health_due "trials")
+    IF jsonb_typeof(a->'results') IS DISTINCT FROM 'array' OR jsonb_array_length(a->'results') > 50 THEN
+      RETURN jsonb_build_object('error', 'results: array of at most 50');
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('lab-fix-queue'));
+    RETURN jsonb_build_object('ok', true, 'trials', coalesce((SELECT jsonb_object_agg(coalesce(x->>'id', '?'), lab_check_fix_result(x))
+      FROM jsonb_array_elements(a->'results') x), '{}'));
+
+  ELSIF op = 'health_fix_undo' THEN
+    IF coalesce(a->>'id', '') !~ '^-?[0-9]{1,18}$' THEN RETURN jsonb_build_object('ok', false, 'error', 'Invalid correction'); END IF;
+    RETURN lab_check_fix_undo(abs((a->>'id')::bigint), a->>'by');
 
   ELSIF op = 'health_ack' THEN
     -- Acknowledge the current notification. A later critical escalation can request attention once.
@@ -1190,6 +1415,11 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM lab_health_check c WHERE c.entity = e.entity AND c.enabled)
           AND e.entity NOT IN (SELECT entity FROM lab_cmdb_retired)
           AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=e.entity)), '{}'),
+      -- check corrections to try: the old and the new check, run in the same pass (lab_check_fix_result)
+      'trials', CASE WHEN s = 'all' THEN '[]'::jsonb ELSE coalesce((SELECT jsonb_agg(jsonb_build_object('id', f.id, 'hash', f.check_hash,
+          'old', f.old_spec, 'new', lab_check_fix_trial(f.new_spec)) ORDER BY f.id)
+        FROM lab_check_fix f WHERE f.status = 'testing'
+          AND (f.last_sample_at IS NULL OR f.last_sample_at < now() - interval '45 seconds')), '[]') END,
       -- patches / certs checks judge collected data (sql/patching.sql), not a live probe
       'feeds', CASE WHEN EXISTS (SELECT 1 FROM lab_health_check c LEFT JOIN lab_health_state x ON x.check_id = c.id
                                  WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM lab_health_suspended p WHERE p.entity=c.entity) AND c.kind IN ('patches', 'certs')
