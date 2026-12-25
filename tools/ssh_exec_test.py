@@ -809,7 +809,7 @@ for host in ("192.0.2.5", "198.51.100.5"):
 print("Dispatcher uses the shared SSH guard for in-scope shell diagnostics and retains a blocked diagnostic draft.")
 
 # A handback says what the operator should do: no bare "human", no gate refusal, and never nothing.
-from native_agents import (DISPATCH_HANDOFF_PROMPT, actionable_handoff, assistant_readonly, dispatch_enrollment_hint,
+from native_agents import (DISPATCH_SOLUTION_PROMPT, actionable_handoff, assistant_readonly, dispatch_enrollment_hint,
                            dispatch_handoff, dispatch_monitoring, dispatch_next_check, dispatch_report)
 
 for placeholder in ("human", "Human.", "N/A", "none", "Manual review", "Review the available evidence before taking action.",
@@ -853,7 +853,7 @@ with patch.object(server, "local_agent_completion", return_value=unusable) as fi
     second.assert_called_once()
     assert report["needs_action"] == ["Start sample.service on 192.0.2.5 and confirm the listener answers."]
     retry = second.call_args.args[0]
-    assert retry[0]["content"] == DISPATCH_HANDOFF_PROMPT and second.call_args.args[1] is None
+    assert retry[0]["content"].startswith(DISPATCH_SOLUTION_PROMPT) and second.call_args.args[1] is None
     assert "human" in json.loads(retry[-1]["content"])["previous_answer"]
 with patch.object(server, "local_agent_completion", return_value=unusable) as first, \
         patch.object(server, "local_agent_completion", return_value=unusable) as second:
@@ -937,7 +937,7 @@ print("Dispatcher tells the operator which enrollment a refused repair needs.")
 
 # A crashed workload gets its standard repair even when the model only describes it. A clean exit, or a code that
 # `docker stop` also leaves, waits for the operator; a report that says to wait or park proposes nothing.
-from native_agents import DISPATCH_PLAN_PROMPT, dispatch_needs_plan, dispatch_observed, dispatch_standard_repair
+from native_agents import dispatch_has_solution, dispatch_observed, dispatch_standard_repair
 
 
 def container_reads(state, name="fixture", host="192.0.2.5"):
@@ -974,25 +974,96 @@ print("Dispatcher proposes the standard repair its own reads call for and asks b
 protected = {**workload, "standard_repairs": {"192.0.2.5": {"templates": ["container_start:*"], "approval": "always"}}}
 bare = {"summary": "The service is down.", "fix_status": "needs_human",
         "needs_action": ["Look at the service on the protected host and decide what to do."], "recommendations": []}
-assert dispatch_needs_plan(protected, bare) and not dispatch_needs_plan(workload, bare)
-assert not dispatch_needs_plan(protected, {**bare, "repair_draft": draft})
+question = {"text": "Should this service stay switched off?", "answers": ["Yes, leave it off", "No, start it again"]}
+scripts = {"host": "192.0.2.5", "precheck_script": "test -f /etc/sample.conf", "script": "systemctl restart sample.service",
+           "verify_script": "systemctl is-active --quiet sample.service", "undo_script": "true"}
+runnable = {**draft, **scripts}
+assert not dispatch_has_solution(protected, bare) and not dispatch_has_solution(workload, bare)
+assert not dispatch_has_solution(protected, {**bare, "repair_draft": draft})   # words alone cannot be approved
+for extra in ({"repair_draft": runnable}, {"question": question}, {"monitoring_fixes": [proposal]}, {"expect_recovery": True},
+              {"repair_draft": {**draft, "purpose": "diagnostic"}}):
+    assert dispatch_has_solution(protected, {**bare, **extra}), extra
+# a host Syndex cannot change is served by the written steps
+root_login = {**workload, "standard_repairs": {"192.0.2.5": {"templates": [], "approval": "always", "drafts": False}}}
+assert dispatch_has_solution(root_login, {**bare, "repair_draft": draft}) and not dispatch_has_solution(root_login, bare)
 answer_of = lambda body: {"choices": [{"message": {"content": json.dumps(body)}}]}
 for second_answer, planned in (({**bare, "repair_draft": draft}, True), (bare, False)):
     with patch.object(server, "local_agent_completion", return_value=answer_of(bare)) as first, \
             patch.object(server, "local_agent_completion", return_value=answer_of(second_answer)) as second:
         report = investigate_dispatch(protected, first, None, lambda *_: None, reformat=second)
-        assert second.call_args.args[0][0]["content"] == DISPATCH_PLAN_PROMPT and second.call_count == 1
+        assert second.call_args.args[0][0]["content"].startswith(DISPATCH_SOLUTION_PROMPT) and second.call_count == 1
         assert ("repair_draft" in report) is planned
-print("Dispatcher asks once more for a repair plan when a protected host comes back without one.")
+with patch.object(server, "local_agent_completion", return_value=answer_of({**bare, "repair_draft": {
+        **runnable, "script": "docker system prune -af"}})) as first, \
+        patch.object(server, "local_agent_completion", return_value=answer_of({**bare, "question": question})) as second:
+    report = investigate_dispatch(workload, first, None, lambda *_: None, reformat=second)
+    assert "not runnable: Docker system prune" in second.call_args.args[0][0]["content"] and report["question"] == question
+print("Dispatcher asks once more when a handback brings nothing to press.")
+
+for bad in (None, {"text": "Which one?", "answers": ["Only one"]}, {"text": "Which one?", "answers": ["a", "a"]},
+            {"text": "Which one?", "answers": ["a", "b", "c", "d"]}, {"text": "", "answers": ["a", "b"]}, {"text": "Which one?", "answers": "ab"}):
+    assert "question" not in dispatch_report(json.dumps({**bare, "question": bad})), bad
+
+# A runnable draft goes to the approval queue; a refused one comes back as written steps with the reason.
+finished = []
+
+
+def draft_action(body):
+    if body["action"] == "native_dispatch_finish":
+        finished.append(body["report"])
+        return {"ok": True}
+    return handback_action(body)
+
+
+for outcome in ({"ok": True, "id": 41}, {"ok": False, "error": "the host is not enrolled for repair drafts"}):
+    sent = []
+    result = run_dispatcher_investigation(draft_action, lambda *_: answer_of({**bare, "repair_draft": runnable, "question": question}),
+                                          lambda *_: {}, lambda run, report, fields: sent.append((report, fields)) or outcome)
+    assert len(sent) == 1 and sent[0][1]["draft"]["precheck"] == scripts["precheck_script"] and sent[0][1]["host"] == "192.0.2.5"
+    assert sent[0][0]["fix_status"] == "needs_fix" and sent[0][0]["repair_draft"]["offered"] and "question" not in sent[0][0]
+    assert result == outcome if outcome["ok"] else finished[-1]["repair_draft"]["refused"] == outcome["error"]
+assert finished[-1]["question"] == question and "offered" not in finished[-1]["repair_draft"]
+for extra in ({"expect_recovery": True}, {"repair_draft": draft}):   # wait first, or nothing to run
+    sent = []
+    run_dispatcher_investigation(draft_action, lambda *_: answer_of({**bare, "repair_draft": runnable, **extra}),
+                                 lambda *_: {}, lambda *args: sent.append(args) or {"ok": True})
+    assert not sent, extra
+
+# The hub offers a draft only for an enrolled host, has the gate confirm it, and never sends a claim hash for it.
+from repair_templates import DRAFT_SCRIPTS, build_draft_preview
+request = {**draft, "host": "192.0.2.5", **{part: scripts[key] for key, part in
+           (("precheck_script", "precheck"), ("script", "script"), ("verify_script", "verify"), ("undo_script", "undo"))}}
+draft_site = {"site": {"networks": ["192.0.2.0/24"]}, "ssh": {"repair_draft_hosts": ["192.0.2.5"], "protected_hosts": ["192.0.2.5"]}}
+
+
+def confirm(sent_request, timeout):
+    return types.SimpleNamespace(returncode=0, stdout=json.dumps({key: sent_request[key] for key in ("mode", "host", "preview_sha256")}))
+
+
+with patch.object(server, "SITE", draft_site), patch.object(server, "REPAIR_EXEC", True), patch.object(server, "DB_DSN", "x"), \
+        patch.object(server, "ssh_gate_target", return_value="gate"), patch.object(server, "ssh_gate_process", side_effect=confirm) as gate, \
+        patch.object(server, "lab_act", return_value={"ok": True, "id": 42}) as stored:
+    offer = lambda fields: server.repair_shadow_request({"draft": fields, "issue": "Down."}, native=True, dispatch={"id": "8", "report": {}})
+    assert offer(request)["ok"]
+    body, asked = stored.call_args.args[0], gate.call_args.args[0]
+    assert body["action"] == "native_dispatch_propose" and "auto_claim_hash" not in body and body["template"].startswith("draft:")
+    assert asked["mode"] == "draft_preview" and asked["command"] == body["command"] and scripts["script"] in body["command"]
+    assert body["reason"].startswith("Repair plan\n") and "No automatic rollback" in body["reason"]
+    stored.reset_mock()
+    for bad in ({**request, "host": "192.0.2.6"}, {**request, "script": "rm -rf /srv/x"}, {**request, "undo": ""}):
+        assert not offer(bad)["ok"], bad
+    # only a Dispatcher run may offer one
+    assert not server.repair_shadow_request({"draft": request}, native=True)["ok"] and not stored.called
+print("Runnable drafts are offered for approval, never run on their own, and come back as steps when refused.")
 
 # What the investigation is told, the restart identity read from the host, and recurring repairs on protected hosts.
 with patch.object(server, "SITE", {"ssh": {"root_hosts": {"192.0.2.1": "router"}, "protected_hosts": ["192.0.2.7"],
-        "native_repair_targets": {"192.0.2.5": ["compose_recover:example:engine:proxy"]},
+        "repair_draft_hosts": ["192.0.2.7"], "native_repair_targets": {"192.0.2.5": ["compose_recover:example:engine:proxy"]},
         "native_repair_default": {"hosts": ["192.0.2.5", "192.0.2.7"], "kinds": ["container_start"]}}}):
     assert server.standard_repair_kinds("192.0.2.5") == {
-        "templates": ["container_start:*", "compose_recover:example:engine:proxy"], "approval": "policy"}
-    assert server.standard_repair_kinds("192.0.2.7") == {"templates": ["container_start:*"], "approval": "always"}
-    assert server.standard_repair_kinds("192.0.2.1") == {"templates": [], "approval": "always"}
+        "templates": ["container_start:*", "compose_recover:example:engine:proxy"], "approval": "policy", "drafts": False}
+    assert server.standard_repair_kinds("192.0.2.7") == {"templates": ["container_start:*"], "approval": "always", "drafts": True}
+    assert server.standard_repair_kinds("192.0.2.1") == {"templates": [], "approval": "always", "drafts": False}
     # the same calls with and without a database in the environment
     with patch.object(server, "DB_DSN", ""), patch.object(server, "lab_act", return_value={"ok": True}) as recurring, \
             patch.object(server, "run_native_repair") as ran:

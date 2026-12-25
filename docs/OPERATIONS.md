@@ -196,7 +196,7 @@ To cancel a pending request, send `native_repair_shadow_cancel` with its returne
 Standard native repair execution has a separate, disabled-by-default path. Apply `sql/kuma_agent.sql`,
 `sql/repair_native.sql` and `sql/lab_agent.sql` before enabling `SYNDEX_REPAIR_EXEC=1` on a test hub.
 Set `ssh.native_repair_targets` to an explicit host-to-template map. An entry `container_start:*`, `container_restart:*`,
-`unit_start:*` or `unit_restart:*` enrolls every template of that kind on the host. The hub and the jumphost gate read
+`unit_start:*`, `unit_restart:*`, `apt_cache_clean:*`, `journal_vacuum:*` or `compose_up_service:*` enrolls every template of that kind on the host. The hub and the jumphost gate read
 the same table (`repair_target_allowed` in `hub/repair_templates.py`), so refresh the gate with `tools/deploy.sh gate`
 after adding such an entry. `ssh.native_repair_default = { hosts, kinds, exclude }` enrolls whole kinds on many hosts;
 `exclude` lists workload names to leave alone (`*` is a wildcard), such as one-shot jobs. The jumphost also needs
@@ -671,9 +671,9 @@ for a failed Wazuh agent, enroll `unit_recover:wazuh-agent.service` on the inten
 `unit_clear_stale_wazuh_lock:wazuh-agent.service` also requires a timed-out unit with no main or control process.
 It starts the unit only after the empty startup-lock directory is removed. Verify manager check-in separately.
 
-If no eligible template fits, Dispatcher can attach an operator review draft with the exact script, target,
-preconditions, expected result and rollback where applicable. Drafts are displayed on the incident. A draft does
-not create an executable approval or resume the investigation automatically. Legacy saved plans retained from
+If no eligible template fits, Dispatcher can attach a draft with the target, preconditions, expected result and
+rollback. A draft with all its scripts is offered under Approvals on an enrolled host ([repair drafts](#repair-drafts));
+any other draft is written steps on the incident. A diagnostic draft never runs from Syndex. Legacy saved plans retained from
 the n8n runtime have their own rules. See the [migration record](N8N_EXIT_PLAN.md).
 
 Native approvals use the configured review window. An expired request that still qualifies can be revalidated
@@ -711,11 +711,18 @@ evidence. The first transient failure can requeue the investigation once.
 The new attempt refreshes exact checks and can reuse recent recorded reads. Repeated SSH authentication failures
 are cached for five minutes. Typed checks and Reporting Client snapshots can still provide evidence.
 
-When a report hands an incident back without one line that says what to do, the Dispatcher asks the model once
-more for the handback, on the **Second try** model role (`retry` in Settings → AI models; the default chain when
-none is assigned). The second report is used only when it names something to do. Lines such as "human" and the
+**A handback carries something to press**: a standard repair, a runnable [repair draft](#repair-drafts), a monitoring
+proposal, or a question with two or three answers (`dispatch_has_solution`). A complete written draft is enough on a host
+Syndex cannot change (root login). Without any of these the Dispatcher asks the model once more, on the **Second
+try** model role (`retry` in Settings → AI models; the default chain when none is assigned), and uses the second report
+only when it brings the operator further. An answer in the Inbox (`dispatch_answer`, signed-in admins only) sends the
+Dispatcher back with that decision; a question can be answered once. Lines such as "human" and the
 repair gate's own refusals never appear as **Needs you**. When the gate refuses a repair because the target is not
 enrolled, the handback names the `ssh.native_repair_targets` entry to add and what to do by hand until then.
+
+**Handbacks under another incident.** The Inbox shows an unresolved incident whose newest investigation handed it back,
+also when its parent was acknowledged, until someone acknowledges it after that report (`lab_health_handback_at`). Snoozing
+or ignoring the parent hides it.
 
 **Waiting for a recovery.** A report can set `expect_recovery` when the failure should clear on its own (a service
 that is still starting, a restart in progress). For an automatic health investigation of a non-critical, not yet
@@ -773,8 +780,29 @@ stops a repair changes nothing: it then waits like any other proposal. The switc
 automatic repair hands the next plan to the operator. When the model names no usable template, the Dispatcher derives
 one from its own reads: start a container that exited with an error or a failed unit, restart an unhealthy container.
 A container that exited cleanly waits for the operator, and so does a derived start after exit code 137 or 143. A
-handback on a protected host without a plan gets one second attempt that asks for a standard repair or a repair draft.
+**Clean the apt cache** (`kuma.auto_apt_clean`) covers `apt_cache_clean:archives`, which deletes downloaded packages when
+they take at least 50 MB. `journal_vacuum:200M|500M|1G` and `compose_up_service:<project>:<service>` always wait.
 Recurring fixes below are the other automatic native path.
+
+#### Repair drafts
+
+A draft is a script the Dispatcher wrote for one case. `ssh.repair_draft_hosts` lists the hosts that take them (empty by
+default; root-login hosts never do). After a change, run `tools/deploy.sh settings` and `tools/deploy.sh gate`.
+
+- **Shape.** Four sh scripts in a fixed frame: check, change, verify, undo. A failed check changes nothing (`PLAN_STALE`). The
+  verification repeats for up to 60 seconds. If the change or the verification fails, the undo runs by itself. The whole
+  run is cut off after 170 seconds; a run cut off there is not rolled back and ends as `indeterminate`.
+- **Approval.** Always a signed-in admin, one draft at a time: the card shows the whole script and its SHA-256, and the client
+  sends that hash back (`reviewed`). **Approve All**, API tokens, agents and the automatic switches cannot approve one.
+- **One run.** The gate takes the script apart, checks and rebuilds it, compares the hash and claims the run with a one-time
+  capability. The database accepts the claim only for the approved hash and host.
+- **Refused by the hub and the gate** (`DRAFT_REFUSED` in `hub/repair_templates.py`, next to the shared guard rules): deleting
+  data recursively, volumes, images, databases, storage or guests; power and disks; accounts, SSH and secrets; firewall rules;
+  other hosts; downloaded, encoded or detached commands; other languages; commands held in variables; invisible characters.
+
+The refusals catch mistakes and obvious tricks. They are not a sandbox: an approved script runs as root, so the person who
+reads it is the control. With drafts enabled, someone who controls the hub or its database could run any script that passes
+the refusals on the enrolled hosts; with templates only, they could run just the templates.
 
 **Gate paths of the retired agents.** The standard plan and exact-command switches below apply to their compatible
 gate paths. Native read-only SSH can separately use the [safety judge](#safety-judge).

@@ -1098,8 +1098,8 @@ def run_scout_nightly(manual=False):
 
 
 def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=None, wazuh_run=None, matrix_run=None):
-    import subprocess
-    from repair_templates import build_repair_preview, repair_target_allowed
+    from repair_templates import (build_draft_preview, build_repair_preview, draft_approval_text,
+                                  repair_target_allowed)
 
     if assistant_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Assistant repair proposals are unavailable"}
@@ -1109,6 +1109,18 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         return {"ok": False, "error": "Native Wazuh repair proposals are unavailable"}
     if matrix_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Matrix repair proposals are unavailable"}
+    draft = body.get("draft") if dispatch is not None else None
+    if draft is not None:
+        # a script the Dispatcher wrote for this case: always approved by an admin, never automatic (docs/OPERATIONS.md)
+        plan, why = build_draft_preview(draft, site("site.networks", []), site("ssh.repair_draft_hosts", []),
+                                        site("ssh.root_hosts", {}))
+        if plan is None:
+            return {"ok": False, "error": "The repair draft cannot be offered for approval: " + why}
+        plan["force_approval"] = draft_approval_text(draft, body.get("issue"))
+        request = {"mode": "draft_preview", "host": plan["host"], "preview_sha256": plan["preview_sha256"],
+                   "command": plan["command"]}
+        return offer_repair(plan, request, {"action": "native_dispatch_propose", "id": dispatch["id"],
+                                            "report": dispatch["report"]})
     plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []),
                                 site("ssh.unprotected_names", []))
     if plan is None:
@@ -1121,18 +1133,7 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
     mode = "repair_native_preview" if native else "repair_shadow"
     request = {key: body[key] for key in ("host", "template", "restart_id") if key in body}
     request.update(mode=mode, preview_sha256=plan["preview_sha256"])
-    try:
-        process = ssh_gate_process(request, timeout=20)
-        reply = json.loads(process.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {"ok": False, "error": "The jumphost did not return a repair dry run"}
-    if process.returncode or not isinstance(reply, dict) or reply.get("mode") != mode \
-            or reply.get("host") != plan["host"] or reply.get("preview_sha256") != plan["preview_sha256"]:
-        return {"ok": False, "error": "The jumphost did not confirm the exact host and repair template"}
-    payload = {"action": "native_repair_submit" if native else "native_repair_shadow_request",
-               "host": plan["host"], "template": plan["template"], "restart_id": request.get("restart_id", ""),
-               "command": plan["command"], "preview_sha256": plan["preview_sha256"],
-               "reason": plan["force_approval"].encode("utf-8", "replace").decode()}
+    payload = {"action": "native_repair_submit" if native else "native_repair_shadow_request"}
     if assistant_run is not None:
         payload.update(action="native_assistant_repair", run_id=assistant_run)
     if dispatch is not None:
@@ -1151,11 +1152,29 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
     if (dispatch is not None or wazuh_run is not None) and body.get("ask") is not True:
         capability = secrets.token_urlsafe(32)
         payload["auto_claim_hash"] = hashlib.sha256(capability.encode()).hexdigest()
-    result = lab_act(payload)
+    result = offer_repair(plan, request, payload)
     if capability and isinstance(result, dict) and result.get("auto"):
         threading.Thread(target=run_native_repair, args=(result, capability, payload["auto_claim_hash"]),
                          daemon=True, name="auto-native-repair").start()
     return result
+
+
+def offer_repair(plan, request, payload):
+    """Have the gate confirm that it would build exactly this plan, then store it for approval."""
+    import subprocess
+
+    try:
+        process = ssh_gate_process(request, timeout=20)
+        reply = json.loads(process.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": False, "error": "The jumphost did not return a repair dry run"}
+    if process.returncode or not isinstance(reply, dict) or any(
+            reply.get(key) != value for key, value in (("mode", request["mode"]), ("host", plan["host"]),
+                                                       ("preview_sha256", plan["preview_sha256"]))):
+        return {"ok": False, "error": "The jumphost did not confirm the exact host and repair template"}
+    return lab_act({"host": plan["host"], "template": plan["template"], "restart_id": request.get("restart_id", ""),
+                    "command": plan["command"], "preview_sha256": plan["preview_sha256"],
+                    "reason": plan["force_approval"].encode("utf-8", "replace").decode(), **payload})
 
 
 def run_native_repair(plan, capability, claim_hash):
@@ -1164,6 +1183,9 @@ def run_native_repair(plan, capability, claim_hash):
 
     request = {key: plan[key] for key in ("id", "host", "template", "restart_id", "preview_sha256")}
     request.update(mode="repair_execute", capability=capability)
+    if plan["template"].startswith("draft:"):
+        # the gate checks and rebuilds the script, and claims the run with its hash
+        request.update(mode="draft_execute", command=plan["command"])
     outcome = "indeterminate"
     kind = plan["template"].partition(":")[0]
     success_marker = "PLAN_CVE_MITIGATED" if kind in CVE_KINDS else "PLAN_OK"
@@ -1186,10 +1208,11 @@ def run_native_repair(plan, capability, claim_hash):
         print(f"Native repair {plan['id']} result unavailable", file=sys.stderr, flush=True)
 
 
-def approve_native_repair(command_id, operator):
+def approve_native_repair(command_id, operator, reviewed=None):
     capability = secrets.token_urlsafe(32)
     claim_hash = hashlib.sha256(capability.encode()).hexdigest()
-    result = lab_act({"action": "native_repair_authorize", "id": command_id, "by": operator, "claim_hash": claim_hash})
+    result = lab_act({"action": "native_repair_authorize", "id": command_id, "by": operator, "claim_hash": claim_hash,
+                      **({"reviewed": reviewed} if isinstance(reviewed, str) else {})})
     if result.get("handled") is False:
         return None
     if result.get("ok"):
@@ -1232,17 +1255,18 @@ def observed_restart_id(host, template, agent, run_id):
 
 def standard_repair_kinds(host):
     """Standard repairs that may be proposed on a host, for the investigation: kinds ("container_start:*") and exact
-    templates, and whether each one waits for the operator ("always" on protected and root-login hosts)."""
+    templates, whether each one waits for the operator ("always" on protected and root-login hosts)
+    and whether a runnable draft may be offered there."""
     from repair_templates import KIND_ENROLLMENT, repair_target_allowed
 
     if host in site("ssh.root_hosts", {}):
-        return {"templates": [], "approval": "always"}
+        return {"templates": [], "approval": "always", "drafts": False}
     targets, (protected, default) = site("ssh.native_repair_targets", {}), host_protection()
     exact = targets.get(host) if isinstance(targets.get(host), list) else []
     kinds = [f"{kind}:*" for kind in sorted(KIND_ENROLLMENT)
              if repair_target_allowed(targets, host, f"{kind}:any-name", default=default)]
     return {"templates": kinds + [template for template in exact if template not in kinds],
-            "approval": "always" if host in protected else "policy"}
+            "approval": "always" if host in protected else "policy", "drafts": host in site("ssh.repair_draft_hosts", [])}
 
 
 def run_recurring_repair(job, capability, claim_hash):
@@ -1590,7 +1614,7 @@ ACTION_VIEWS = {   # exact action name, or a prefix ending in "_"
     "native_repair_": INBOX_VIEWS,
     "scout_": SUMMARY_VIEWS + ("scout", "inventory", "cmdb"),
     "cancel_run": SUMMARY_VIEWS + ("wazuh",),
-    **{a: INBOX_VIEWS for a in ("ack", "unack", "snooze", "add_note", "delete_note", "reanalyze", "dispatch", "investigate",
+    **{a: INBOX_VIEWS for a in ("ack", "unack", "snooze", "add_note", "delete_note", "reanalyze", "dispatch", "dispatch_answer", "investigate",
                                 "resolve", "reopen", "mark_fp", "unfp", "mark_known", "bulk", "approve_plan", "approve_saved_plan",
                                 "reject_plan", "prepare_repair", "queue_recheck", "cancel_recheck")},
 }
@@ -2703,7 +2727,7 @@ def native_execution(execution_id):
     return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_revalidate", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
-TOKEN_DENY.update({"health_fix_undo", "recurring_repair_set", "recurring_repair_rules", "host_protection", "host_protection_set"})
+TOKEN_DENY.update({"health_fix_undo", "recurring_repair_set", "recurring_repair_rules", "host_protection", "host_protection_set", "dispatch_answer"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
@@ -5617,7 +5641,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
-        if self.path == "/api/lab/action" and a in ("recurring_repair_set", "kuma_revalidate", "host_protection_set"):
+        if self.path == "/api/lab/action" and a in ("recurring_repair_set", "kuma_revalidate", "host_protection_set", "dispatch_answer"):
             if self.headers.get_content_type() != "application/json":
                 return self.send_json(415, b'{"error":"Send an application/json body."}')
             j["by"] = me
@@ -5668,7 +5692,7 @@ class Handler(SimpleHTTPRequestHandler):
             if self.path == "/api/lab/action" and a == "kuma_approve" and REPAIR_EXEC and DB_DSN and ssh_gate_target() \
                     and self.headers.get_content_type() == "application/json" \
                     and re.fullmatch(r"[1-9][0-9]{0,8}", str(j.get("command_id", ""))):
-                result = approve_native_repair(j["command_id"], me)
+                result = approve_native_repair(j["command_id"], me, j.get("reviewed"))
                 if result is not None:
                     invalidate(self.path, a)
                     return self.send_json(200, json.dumps(result).encode())
@@ -5720,7 +5744,7 @@ _agent_settings_lock = threading.Lock()
 def agent_settings_catalog():
     from native_agents import (
         ASSISTANT_APPROVAL_PROMPT, ASSISTANT_APPROVAL_TOOLS, ASSISTANT_READ_PROMPT,
-        ASSISTANT_WIKI_PROMPT, DISPATCH_FORMAT_PROMPT, DISPATCH_HANDOFF_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_TOOLS,
+        ASSISTANT_WIKI_PROMPT, DISPATCH_FORMAT_PROMPT, DISPATCH_INVESTIGATION_PROMPT, DISPATCH_SOLUTION_PROMPT, DISPATCH_TOOLS,
         INVENTORY_READ_TOOLS, OVERSEER_PROMPT, STATUS_PROMPT, WIKI_SHADOW_PROMPT,
     )
     from matrix_native import MATRIX_PROMPT, MATRIX_READ_TOOLS, MATRIX_SEARCH_TOOL, MATRIX_WRITE_TOOLS
@@ -5743,7 +5767,7 @@ def agent_settings_catalog():
              "Wiki edit proposal": ASSISTANT_WIKI_PROMPT}, descriptions(ASSISTANT_APPROVAL_TOOLS)),
         "dispatcher": agent("Dispatcher", "Inbox dispatches and health incidents",
             {"Investigation": DISPATCH_INVESTIGATION_PROMPT, "Report formatting retry": DISPATCH_FORMAT_PROMPT,
-             "Handoff retry": DISPATCH_HANDOFF_PROMPT},
+             "Solution retry": DISPATCH_SOLUTION_PROMPT},
             descriptions(DISPATCH_TOOLS), section="kuma",
             steps=["Loads the current check evidence and evaluates repair proposals through the repair policy."]),
         "matrix": agent("Matrix chat", "Messages in the configured Matrix room",

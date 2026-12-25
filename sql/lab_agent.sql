@@ -1018,10 +1018,36 @@ BEGIN
   END;
 END $$;
 
+-- The operator picked one of the answers a handback offered: investigate again with that decision.
+CREATE OR REPLACE FUNCTION lab_dispatch_answer(did int, choice text, who text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE d lab_dispatch; answer text; result jsonb;
+BEGIN
+  SELECT * INTO d FROM lab_dispatch WHERE id = did FOR UPDATE;
+  IF NOT FOUND OR d.status <> 'done' OR jsonb_typeof(d.report->'question'->'answers') IS DISTINCT FROM 'array' THEN
+    RETURN '{"ok":false,"error":"This investigation asks no question"}';
+  END IF;
+  SELECT v INTO answer FROM jsonb_array_elements_text(d.report->'question'->'answers') v WHERE v = choice;
+  IF answer IS NULL OR nullif(btrim(who), '') IS NULL THEN RETURN '{"ok":false,"error":"Choose one of the offered answers"}'; END IF;
+  IF d.report ? 'answered' OR EXISTS (SELECT 1 FROM lab_dispatch x WHERE x.source_slug = d.source_slug AND x.ref = d.ref AND x.id > did) THEN
+    RETURN '{"ok":false,"error":"This question was already answered or investigated again"}';
+  END IF;
+  IF d.source_slug = 'health' AND NOT EXISTS (SELECT 1 FROM lab_health_incident h WHERE h.id::text = d.ref AND h.resolved_at IS NULL) THEN
+    RETURN '{"ok":false,"error":"The incident is already resolved"}';
+  END IF;
+  result := lab_dispatch_create(d.source_slug, d.ref, format('The operator answered your question "%s" with: %s',
+    lab_left(d.report->'question'->>'text', 300), answer));
+  IF result->'ok' = 'true'::jsonb THEN
+    UPDATE lab_dispatch SET report = report || jsonb_build_object('answered',
+      jsonb_build_object('answer', answer, 'by', lab_left(who, 120), 'at', now())) WHERE id = did;
+  END IF;
+  RETURN result;
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_dispatch_state(src text, r text) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('id', d.id, 'status', d.status, 'exec_id', d.exec_id, 'summary', lab_dispatch_summary(d.report), 'fix_status', d.report->>'fix_status', 'at', d.created_at,
     'needs_action', CASE WHEN jsonb_typeof(d.report->'needs_action') = 'array' THEN d.report->'needs_action' END,
     'repair_draft', d.report->'repair_draft',
+    'question', CASE WHEN d.status = 'done' AND NOT d.report ? 'answered' THEN d.report->'question' END,
     'recheck_at', CASE WHEN d.report ? 'held' THEN d.report->'held'->>'at' END,
     -- monitoring proposals of a finished investigation: tested and applied by lab_check_fix_step or left to the operator (dispatch_monitoring_apply)
     'monitoring', CASE WHEN d.status = 'done' THEN lab_dispatch_monitoring_options(d) END,
@@ -1114,12 +1140,13 @@ BEGIN
     CROSS JOIN LATERAL (SELECT CASE WHEN f.kind = 'new' THEN lab_scout_new_context(f.subject, f.detail, f.created_at)
                                ELSE f.detail END AS info) d
     WHERE f.status = 'open' AND f.kind IN ('new', 'missing', 'removal', 'changed')
-  UNION ALL   -- native health incidents awaiting acknowledgment or newly escalated
+  UNION ALL   -- native health incidents awaiting acknowledgment, newly escalated, or handed back since (lab_health_handback_at)
     SELECT jsonb_build_object('slug', 'health', 'ref', i.id::text, 'at', i.opened_at, 'kind', 'health_down',
       'title', lab_health_alert_title(i),
       'detail', i.last_detail, 'summary', lab_health_detail_text(i.entity, i.last_detail), 'hint', lab_health_hint(i.last_detail), 'host', split_part(i.entity, ':', 2), 'entity', i.entity, 'ticket', 'INC-H-' || i.id,
       'check', i.check_name, 'check_kind', i.kind, 'fails', i.fails, 'escalated_at', i.escalated_at,
       'carried', (SELECT count(*) FROM lab_health_incident c WHERE c.suppressed_by = i.id AND c.resolved_at IS NULL),
+      'parent', 'INC-H-' || i.suppressed_by,
       'repairs', CASE WHEN i.kind = 'storm' THEN (
         SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.target), '[]') FROM (
           SELECT DISTINCT ON (d.context->>'repair_target')
@@ -1135,9 +1162,11 @@ BEGIN
           ORDER BY d.context->>'repair_target', d.id DESC
         ) r) END,
       'dispatch', lab_dispatch_state('health', i.id::text))
-    FROM lab_health_incident i WHERE i.resolved_at IS NULL AND i.suppressed_by IS NULL
-      AND (i.ack_at IS NULL OR i.ack_at < i.escalated_at)
+    FROM lab_health_incident i WHERE i.resolved_at IS NULL
       AND (i.snoozed_until IS NULL OR i.snoozed_until <= now())
+      AND (i.suppressed_by IS NULL AND (i.ack_at IS NULL OR i.ack_at < i.escalated_at)
+        OR lab_health_handback_at(i.id) > coalesce(i.ack_at, '-infinity')
+           AND NOT EXISTS (SELECT 1 FROM lab_health_incident p WHERE p.id = i.suppressed_by AND p.snoozed_until > now()))
   ) s);
 END
 $$;
@@ -1711,6 +1740,8 @@ BEGIN
       'workflow_id', (SELECT workflow_id FROM lab_agent WHERE slug = s));
   ELSIF act = 'dispatch' THEN
     RETURN lab_dispatch_create(s, a->>'ref', a->>'instructions');
+  ELSIF act = 'dispatch_answer' THEN
+    RETURN lab_dispatch_answer(e::int, a->>'answer', a->>'by');
   ELSIF act = 'dispatch_monitoring_apply' THEN
     RETURN lab_dispatch_apply_monitoring(e::int, a->>'check_id', a->>'expected_change', a->>'by');
   ELSIF act = 'ack' THEN
@@ -2357,7 +2388,7 @@ BEGIN
     -- or escalated, no draft to review, and the check is still down right now.
     IF terminal = 'success' AND jsonb_typeof(final_report) = 'object'
        AND final_report->>'fix_status' = 'needs_human' AND final_report->>'expect_recovery' = 'true'
-       AND NOT (final_report ? 'repair_draft') AND NOT (final_report ? 'repair_request')
+       AND NOT (final_report ? 'repair_draft') AND NOT (final_report ? 'question') AND NOT (final_report ? 'repair_request')
        AND coalesce(final_report->>'partial', 'false') <> 'true'
        AND d.source_slug = 'health' AND d.instructions LIKE 'Auto:%'
        AND EXISTS (SELECT 1 FROM lab_health_incident h JOIN lab_health_check c ON c.id = h.check_id AND c.enabled

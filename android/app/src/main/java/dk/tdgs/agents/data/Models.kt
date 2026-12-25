@@ -61,6 +61,8 @@ data class Approval(
     val cmdbChange: Boolean = false,
     /** The safety filter stopped this command (hub class dangerous, or a class the app does not know): the card shows the exact command. */
     val flagged: Boolean = true,
+    /** A script an agent wrote for this case (hub draft_sha256): approved on its own card, with the hash of the script shown. */
+    val draftSha: String? = null,
 ) {
     val planSummary get() = reason?.takeIf { it.startsWith("Repair plan\n") }?.removePrefix("Repair plan\n")
 
@@ -83,11 +85,13 @@ data class Approval(
             o.optString("class") == "patch_batch",
             o.optString("class") == "cmdb_change",
             o.optString("class") !in setOf("repair_plan", "repair_native", "repair_shadow", "patch_batch", "cmdb_change"),
+            o.str("draft_sha256"),
         )
     }
 }
 
-data class DispatchState(val status: String, val position: Long, val fixStatus: String?, val summary: String?, val execId: String?, val at: Long?) {
+data class DispatchState(val status: String, val position: Long, val fixStatus: String?, val summary: String?, val execId: String?, val at: Long?,
+                         val id: String? = null, val question: String? = null, val answers: List<String> = emptyList()) {
     val busy get() = status == "queued" || status == "running"
 }
 
@@ -142,7 +146,9 @@ data class Attention(val raw: JSONObject) {
     val recAction = raw.optJSONObject("recommendation")?.str("action")
     val recCommand = raw.optJSONObject("recommendation")?.str("command")
     val dispatch = raw.optJSONObject("dispatch")?.let {
-        DispatchState(it.optString("status"), it.long("position"), it.str("fix_status"), it.str("summary"), it.str("exec_id"), parseTime(it.str("at")))
+        DispatchState(it.optString("status"), it.long("position"), it.str("fix_status"), it.str("summary"), it.str("exec_id"), parseTime(it.str("at")),
+            it.str("id"), it.optJSONObject("question")?.str("text"),
+            it.optJSONObject("question")?.optJSONArray("answers")?.let { a -> List(a.length()) { i -> a.optString(i) } } ?: emptyList())
     }
     val execId = raw.str("exec_id")
     val notice = Notice.parse(raw.optJSONObject("notice"))

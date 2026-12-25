@@ -97,11 +97,16 @@ protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0
 native_repair_targets = {}
 # native_repair_targets = { "192.0.2.23" = ["unit_start:sample-worker.service"] }
 # An entry "<kind>:*" enrolls every template of that kind on the host: "container_start:*",
-# "container_restart:*", "unit_start:*" or "unit_restart:*".
+# "container_restart:*", "unit_start:*", "unit_restart:*", "apt_cache_clean:*" (delete downloaded packages),
+# "journal_vacuum:*" (trim the systemd journal) or "compose_up_service:*" (create one missing Compose service).
 # native_repair_targets = { "192.0.2.23" = ["container_restart:*", "unit_start:sample-worker.service"] }
 # Enroll whole kinds on many hosts at once. exclude: workload names to leave alone, * is a wildcard. Empty by default.
 native_repair_default = {}
 # native_repair_default = { hosts = ["192.0.2.23"], kinds = ["container_start", "container_restart", "unit_start", "unit_restart"], exclude = ["init-*", "*-init"] }
+# Hosts where the Dispatcher may offer a script it wrote for one case. An admin reads and approves the exact script;
+# it runs once, as root, and never automatically (docs/OPERATIONS.md, Repair drafts). Empty by default.
+repair_draft_hosts = []
+# repair_draft_hosts = ["192.0.2.23"]
 # Application names automatic start and restart repairs may touch although the default blocks them:
 # n8n hookshot postgres mariadb mysql redis traefik haproxy synapse qdrant wazuh authentik
 unprotected_names = []

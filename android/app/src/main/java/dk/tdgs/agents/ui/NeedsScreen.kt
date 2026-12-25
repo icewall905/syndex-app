@@ -209,7 +209,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
         item(key = "t1") { SectionHeader("Approvals", if (pend.isEmpty()) "Nothing waiting for approval." else "${pend.size} request${if (pend.size > 1) "s" else ""} paused until you decide") }
         val expiredNative = pend.filter { it.nativeRepair && it.reviewExpired }
         val currentNative = pend.filter {
-            it.nativeRepair && !it.reviewExpired &&
+            it.nativeRepair && it.draftSha == null && !it.reviewExpired &&
                 (it.expiresAt(o.approvalTimeout) ?: 0L) > System.currentTimeMillis()
         }
         item(key = "approval-batch") {
@@ -235,7 +235,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                         a.nativeRepair -> "Native repair approved"
                         else -> "Approved - the agent runs it within 15 s"
                     }) }, onFail = unhide,
-                        body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to ""))
+                        body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to "", "reviewed" to a.draftSha))
                 },
                 onRevalidate = {
                     vm.act({ "Repair ready for approval" },
@@ -345,6 +345,10 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 members = if (x.isBundle) all.filter { it.bundle == x.ref && !it.isBundle } else emptyList(),
                 onMember = { m, b -> onButton(m, b) },
                 onButton = { b -> onButton(x, b) },
+                onAnswer = { id, answer ->
+                    vm.act({ r -> okOr(r, "Sent. The Dispatcher continues with your answer.") },
+                        body = arrayOf("action" to "dispatch_answer", "id" to id, "answer" to answer))
+                },
                 onWatch = { exec -> vm.go(Screen.RunS("dispatcher", exec)) })
         }
 
@@ -634,6 +638,7 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
             Spacer(Modifier.width(Space.xs))
             Text((if (full) "Hide the full " else "Show the full ") + (if (text.command) "command" else "plan"))
         }
+        if (full && a.draftSha != null) Text("Script SHA-256 ${a.draftSha}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = Space.xs))
         if (a.lateStatus == "failed" && !a.lateOutput.isNullOrBlank()) Terminal(androidx.compose.ui.text.AnnotatedString(a.lateOutput), Modifier.padding(top = Space.s), maxLines = 12)
         Text(when {
             a.reviewExpired -> "Revalidate the plan to reopen its approval window."
@@ -646,10 +651,11 @@ fun ApprovalCard(a: Approval, agents: List<Agent>, timeoutMin: Int, focused: Boo
         Spacer(Modifier.height(Space.m))
         Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
             if (a.reviewExpired) OutlinedButton(onClick = onRevalidate) { Text("Revalidate") }
-            if (!lateBusy && !a.reviewExpired) Button(onClick = onApprove, enabled = left == null || left > 0, colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
+            if (!lateBusy && !a.reviewExpired) Button(onClick = onApprove, enabled = (left == null || left > 0) && (a.draftSha == null || full), colors = ButtonDefaults.buttonColors(containerColor = h.good, contentColor = onColor(h.good)),
                 modifier = Modifier.weight(1f).height(52.dp)) {
                 Icon(Icons.Default.Check, null); Spacer(Modifier.width(Space.s - Space.xxs)); Text(when {
                     a.dryRun -> "Confirm dry run"
+                    a.draftSha != null -> if (full) "Approve this script" else "Read the plan first"
                     a.nativeRepair -> "Approve native repair"
                     a.patchBatch -> "Approve for the next window"
                     else -> "Approve & run"
@@ -721,7 +727,7 @@ fun AutoRepairCard(r: AutoRepair, agents: List<Agent>, onTicket: (String) -> Uni
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InboxCard(x: Attention, agents: List<Agent>, focused: Boolean, onButton: (Btn) -> Unit, onWatch: (String) -> Unit,
-              members: List<Attention> = emptyList(), onMember: (Attention, Btn) -> Unit = { _, _ -> }) {
+              members: List<Attention> = emptyList(), onMember: (Attention, Btn) -> Unit = { _, _ -> }, onAnswer: (String, String) -> Unit = { _, _ -> }) {
     val h = LocalHub.current
     val d = describe(x)
     val tone = when (d.tone) { Tone.Ok -> h.good; Tone.Warn -> h.warn; Tone.Crit -> h.crit }
@@ -758,6 +764,12 @@ fun InboxCard(x: Attention, agents: List<Agent>, focused: Boolean, onButton: (Bt
                         Text(dispatchLine(ds), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                     }
                     if (ds.summary != null) Text(short(ds.summary, 240), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = Space.xs))
+                    if (ds.id != null && ds.answers.isNotEmpty()) {
+                        Text(ds.question ?: "", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = Space.s))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                            ds.answers.forEach { answer -> OutlinedButton(onClick = { onAnswer(ds.id, answer) }) { Text(answer) } }
+                        }
+                    }
                     if (ds.execId != null) TextButton(onClick = { onWatch(ds.execId) }, contentPadding = PaddingValues(0.dp)) {
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.xs))
                         Text(if (ds.status == "running") "Watch run" else "Open run")

@@ -920,6 +920,19 @@ BEGIN
         ORDER BY f.id DESC LIMIT 30) r);
 END $$;
 
+-- When the newest investigation of an incident (or of one workload of a storm) ended by handing it to the operator, else
+-- NULL. The Inbox shows such an incident until it is acknowledged after that time, whatever happened to its parent.
+-- plpgsql: lab_dispatch is created later (sql/lab_agent.sql).
+CREATE OR REPLACE FUNCTION lab_health_handback_at(incident bigint) RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (SELECT max(q.finished_at) FROM (
+    SELECT DISTINCT ON (coalesce(d.context->>'repair_target', '')) d.finished_at, d.status, d.report
+      FROM lab_dispatch d
+     WHERE d.source_slug = 'health' AND d.ref = incident::text OR d.context->>'repair_storm' = incident::text
+     ORDER BY coalesce(d.context->>'repair_target', ''), d.id DESC) q
+   WHERE q.status = 'done' AND q.report->>'fix_status' = 'needs_human');
+END $$;
+
 CREATE OR REPLACE FUNCTION lab_health_action(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE op text := a->>'action'; r jsonb; c lab_health_check; s lab_health_state; st text; n int := 0; stale int := 0; sus text[];
         gateway text; previous lab_health_state; observed timestamptz; pause_minutes text; changed timestamptz;
@@ -1164,7 +1177,7 @@ BEGIN
     IF coalesce(a->>'id', '') !~ '^[0-9]{1,18}$' THEN RETURN jsonb_build_object('error', 'Invalid incident'); END IF;
     UPDATE lab_health_incident SET ack_at = now(), ack_note = nullif(lab_left(a->>'note', 300), ''), updated_at = now()
     WHERE id = (a->>'id')::bigint AND resolved_at IS NULL
-      AND (ack_at IS NULL OR ack_at < escalated_at);
+      AND (ack_at IS NULL OR ack_at < escalated_at OR ack_at < lab_health_handback_at(id));
     GET DIAGNOSTICS n = ROW_COUNT;
     RETURN jsonb_build_object('ok', true, 'changed', n);
 
