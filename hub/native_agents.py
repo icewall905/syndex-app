@@ -847,11 +847,19 @@ headline and next_step are read on a phone. headline names the thing and what is
 works, in at most 60 characters, for example "vaultwarden: disk 92% full, mostly apt cache". next_step is the one
 thing the operator should do, in at most 100 characters, starting with a verb. Leave next_step empty when nothing
 needs doing. Use names instead of IP addresses, ticket numbers and check ids in both.
-If exactly one enrolled standard workload start or restart would
-help, propose its IPv4 host, template and observed restart_id (empty for start).
+The standard repair templates are container_start:<container> for an exited container,
+container_restart:<container> for a running but unhealthy container, unit_start:<unit>.service for a failed
+service and unit_restart:<unit>.service for an active service that does not respond. Use the exact observed name.
+standard_repairs in the evidence lists the templates each host accepts. If exactly one of these would help, set
+fix_status to needs_fix and propose its IPv4 host and template. Leave restart_id empty; Syndex reads it from the host.
+"approval": "always" marks a protected host: nothing runs there on its own, and the operator expects a plan that is
+ready to approve. Propose the standard repair when one fits. Otherwise give a complete repair_draft.
 Do not propose a start when the evidence shows the workload was stopped or removed on
 purpose: compose down, a redeploy or model switch in progress, a decommissioned stack.
 Report needs_human, say what you saw, and propose parking the item in monitoring_fixes.
+Exit code 137 or 143, or staying down after a reboot, does not show purpose on its own: a failed automatic
+restart leaves the same traces. Read the Docker journal or the autoheal log around the stop time before you
+call a stop deliberate.
 For a confirmed failed wazuh-agent.service on a reachable host, propose
 unit_recover:wazuh-agent.service with an empty restart_id when a restart is justified.
 First run the wazuh_agent_startup host diagnostic. If it shows a startup timeout, a failed unit
@@ -876,7 +884,8 @@ about half an hour: a deliberate restart or redeploy, a model still loading, a d
 already back. Say what you saw. Syndex then looks again before it reports the incident to the operator.
 monitoring_fixes proposes corrections to monitoring. Each has the exact check_id, a short evidence
 sentence and an action with a value: "container" or "path" when the check names a container or URL
-path that changed; "drop_keyword" when the page text it asserts no longer applies; "park" when the
+path that changed; "replace_keyword" with the new text as value when a healthy page changed its wording;
+"drop_keyword" with an empty value when no page text is worth asserting; "park" when the
 workload was switched off on purpose for good; "except" with the host and the unit or container name
 when a failure is intended and belongs on the expected-failure list. Leave value and host empty where
 they do not apply. Propose only what the evidence supports; each one waits for the operator.
@@ -886,6 +895,11 @@ expect_recovery (true or false) and monitoring_fixes (an array, empty when none)
 Use not_needed only when current evidence shows recovery. For a retry, use the previous repair
 outcome as evidence. Propose a materially different standard template on the same host only if
 the updated evidence supports it. Otherwise report what needs human review."""
+DISPATCH_PLAN_PROMPT = DISPATCH_PROMPT + (
+    "\nThe previous answer handed back an incident on a protected host without a repair plan. Write the investigation "
+    "again as the required report JSON with the plan: proposed_fix when a listed standard repair fits, otherwise a "
+    "repair_draft with the exact target, the change, its preconditions, the verification and the rollback. Use purpose "
+    "diagnostic only when the evidence does not yet decide the change. Do not invent facts the reads did not show.")
 DISPATCH_INVESTIGATION_PROMPT = (
     DISPATCH_PROMPT + "\nStart with the exact-check evidence already provided. "
     "Use a tool only to resolve a specific missing fact. If a tool reports unavailable evidence, "
@@ -932,7 +946,7 @@ DISPATCH_TOOLS = {
 DISPATCH_DRAFT_FIELDS = {"target": 200, "change": 900, "preconditions": 600,
                          "verification": 600, "rollback": 600, "script": 3000}
 # A monitoring proposal: what to change about a check, or park / except, with the evidence for it.
-DISPATCH_MONITORING_ACTIONS = ("container", "path", "drop_keyword", "park", "except")
+DISPATCH_MONITORING_ACTIONS = ("container", "path", "replace_keyword", "drop_keyword", "park", "except")
 DISPATCH_MONITORING_FIELDS = {"check_id": 200, "action": 20, "value": 200, "host": 253, "reason": 400}
 DISPATCH_MONITORING_FORMAT = {
     "type": "object", "additionalProperties": False,
@@ -978,11 +992,12 @@ def dispatch_monitoring(value):
                 and all(isinstance(item.get(field), str) and len(item[field]) <= limit
                         for field, limit in DISPATCH_MONITORING_FIELDS.items())):
             continue
-        applies = item["action"] in ("container", "path", "except")
+        # Models fill fields an action does not use (the new title on drop_keyword). That is not a reason to lose it.
+        item = {**item, "host": item["host"] if item["action"] == "except" else "",
+                "value": "" if item["action"] in ("drop_keyword", "park") else item["value"]}
         if (not item["check_id"].strip() or not item["reason"].strip()
-                or (item["host"] and item["action"] != "except")
-                or (item["action"] == "except" and not (item["host"].strip() and item["value"].strip()))
-                or (not applies and item["value"])):
+                or (item["action"] == "except" and not item["host"].strip())
+                or (item["action"] not in ("drop_keyword", "park") and not item["value"].strip())):
             continue
         out.append({field: trace_text(item[field].strip(), limit) for field, limit in DISPATCH_MONITORING_FIELDS.items()})
     return out
@@ -1013,6 +1028,10 @@ def dispatch_report(answer):
     fixes = dispatch_monitoring(result.get("monitoring_fixes"))
     if fixes:
         report["monitoring_fixes"] = fixes
+    offered = result.get("monitoring_fixes")
+    if isinstance(offered, list) and len(offered) > len(fixes):
+        report["checks"].append(f"{len(offered) - len(fixes)} monitoring proposal(s) were incomplete and left out: "
+                                + trace_text(json.dumps(offered, ensure_ascii=False), 300))
     draft = result.get("repair_draft")
     if status in ("needs_fix", "needs_human") and isinstance(draft, dict):
         fields = {key: trace_text(draft.get(key), limit).strip()
@@ -1060,6 +1079,8 @@ DISPATCH_TOOL_RESERVE = 70
 # Characters of one tool result the model sees (every tool keeps at least 4,000): host diagnostics carries the
 # container listing, whose deciding line was the one cut off.
 DISPATCH_TOOL_OUTPUT = {"host_diagnostics": 6000, "workload_diagnostics": 4000}
+DISPATCH_TEMPLATE = re.compile(r"(?:container_start|container_restart|unit_start|unit_start_inactive|unit_restart|"
+                               r"unit_recover|unit_clear_stale_wazuh_lock|compose_recover):\S{1,240}")
 DISPATCH_VERIFY_ONLY = re.compile(
     r"(?:(?:This is a )?verification[- ]only(?: dispatch)?[.]?(?:\s+Do not propose or perform a repair[.])?"
     r"|check only, change nothing[.]?)",
@@ -1086,7 +1107,7 @@ def dispatch_project(value, *, depth=0):
 def dispatch_context(context):
     original = context.get("context") or {}
     fields = ("title", "source", "ref", "instructions", "evidence", "verification",
-              "previous_repair", "diagnostic_availability", "recorded_reads", "reporting_client_evidence")
+              "previous_repair", "standard_repairs", "diagnostic_availability", "recorded_reads", "reporting_client_evidence")
     compact = {}
 
     def add(target, key, value):
@@ -1227,6 +1248,68 @@ def actionable_handoff(item):
     return len(text) >= 12 and " " in text and low not in HANDOFF_PLACEHOLDERS and not low.startswith(HANDOFF_GATE_REFUSALS)
 
 
+def dispatch_workload(context):
+    """(IPv4 host, name) of the one workload this dispatch is about, or None."""
+    ci = (context.get("evidence") or {}).get("ci") or (context.get("ref") if context.get("source") == "ci" else "")
+    match = re.fullmatch(r"service:(\d{1,3}(?:\.\d{1,3}){3}):([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})", str(ci or ""))
+    return match.groups() if match else None
+
+
+def dispatch_observed(cached, host, name):
+    """State this run itself read for one workload: ("container", state, exit code, health) or ("unit", state)."""
+    seen = None
+    for (tool, key), value in cached.items():
+        args = json.loads(key)
+        if tool != "workload_diagnostics" or not isinstance(value, dict) or not isinstance(args, dict) or args.get("host") != host:
+            continue
+        output = str(value.get("result") or "").strip()
+        if args.get("check") == "container_state" and args.get("target") == name:
+            state = re.fullmatch(rf"/{re.escape(name)} (\w+) (-?\d+) (?:true|false) \d+ ?(\w*)", output)
+            if state:
+                seen = ("container", state[1], int(state[2]), state[3])
+        elif args.get("check") == "unit_state" and args.get("target") in (name, name + ".service"):
+            state = re.search(r"^ActiveState=(\w+)$", output, re.M)
+            if state:
+                seen = ("unit", state[1])
+    return seen
+
+
+def dispatch_needs_plan(context, report):
+    """A handback about a workload on a protected host that names no repair, no draft and no monitoring fix."""
+    workload = dispatch_workload(context)
+    current = ((context.get("evidence") or {}).get("current") or {}).get("status")
+    policy = (context.get("standard_repairs") or {}).get(workload[0]) if workload else None
+    return bool(policy and policy.get("approval") == "always" and current != "up"
+                and report["fix_status"] == "needs_human"
+                and not any(report.get(key) for key in ("repair_draft", "proposed_fix", "expect_recovery", "monitoring_fixes")))
+
+
+def dispatch_standard_repair(context, report, cached):
+    """The standard repair the evidence calls for when the model names none or an unknown template: a crashed
+    container or failed unit is started, an unhealthy container restarted. Never when the report says to wait or park."""
+    workload = dispatch_workload(context)
+    current = ((context.get("evidence") or {}).get("current") or {}).get("status")
+    if (not workload or current == "up" or report.get("partial") or report.get("expect_recovery")
+            or report["fix_status"] not in ("needs_human", "needs_fix")
+            or any(fix["action"] == "park" for fix in report.get("monitoring_fixes", []))):
+        return None
+    host, name = workload
+    seen = dispatch_observed(cached, host, name)
+    template = None
+    if seen and seen[0] == "container":
+        if seen[1] == "exited" and seen[2] != 0:
+            template = f"container_start:{name}"
+        elif seen[1] == "running" and seen[3] == "unhealthy":
+            template = f"container_restart:{name}"
+    elif seen and seen[1] == "failed":
+        template = f"unit_start:{name.removesuffix('.service')}.service"
+    if not template:
+        return None
+    # Exit codes 137 and 143 are also what `docker stop` leaves, and the model did not call for this start.
+    ask = {"ask": True} if seen[0] == "container" and seen[1] == "exited" and seen[2] in (137, 143) else {}
+    return {"host": host, "template": template, "restart_id": "", **ask}
+
+
 def dispatch_enrollment_hint(proposed):
     """What to do when the repair gate refused a proposal because its target is not enrolled."""
     template = trace_text(proposed.get("template"), 200) or ""
@@ -1355,6 +1438,13 @@ def investigate_dispatch(context, complete, view, step, *, deadline=None, reform
             if second and second["fix_status"] == "needs_human" and any(
                     actionable_handoff(item) for item in second["needs_action"] + second["recommendations"]):
                 report = second
+        # A protected host never repairs itself, so its handback should carry something to approve or follow.
+        elif dispatch_needs_plan(compact, report):
+            second = dispatch_reformat(reformat, step, messages, answer, reads, DISPATCH_PLAN_PROMPT)
+            if second and second["fix_status"] in ("needs_human", "needs_fix") and (
+                    second.get("repair_draft") or DISPATCH_TEMPLATE.fullmatch(
+                        (second.get("proposed_fix") or {}).get("template") or "")):
+                report = second
     if evidence:
         recovery = dispatch_recovery(evidence)
         if evidence.get("current", {}).get("status") == "up":
@@ -1438,6 +1528,16 @@ def run_dispatcher_investigation(action, complete, view, propose, *, retry=None,
                 report["fix_status"] = "needs_human"
                 report["needs_action"].append("Verification found an issue requiring review.")
         proposed = report.pop("proposed_fix", None)
+        verify_only = DISPATCH_VERIFY_ONLY.fullmatch((context.get("instructions") or "").strip())
+        if not verify_only and not (proposed and DISPATCH_TEMPLATE.fullmatch(proposed.get("template") or "")):
+            if standard := dispatch_standard_repair(context, report, cached):
+                proposed = standard
+                report["fix_status"] = "needs_fix"
+        if proposed and str(proposed.get("template")).startswith("container_start:"):
+            # Only a crash this run saw starts without asking. A clean exit can be a finished job or a wanted stop.
+            seen = dispatch_observed(cached, proposed.get("host"), proposed["template"].partition(":")[2])
+            if not (seen and seen[:2] == ("container", "exited") and seen[2] != 0):
+                proposed = {**proposed, "ask": True}
         if report["fix_status"] == "needs_fix":
             approval_report = {key: value for key, value in report.items()
                                if key not in ("repair_draft", "expect_recovery", "monitoring_fixes")}

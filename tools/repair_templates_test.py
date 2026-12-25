@@ -409,9 +409,27 @@ def check_cve_templates():
                          covers=['nope']) is None
     assert template_plan('cve_module_block:sctp', host=HOST, networks=NETWORKS, protected_hosts={PROTECTED},
                          covers='CVE-2024-1086') is None
-    # Protected-host exceptions still require enrollment.
+    # A protected host gets a plan for the operator; enrollment still decides, and no automatic path accepts it (SQL).
     assert template_plan('cve_module_block:sctp', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
-    assert template_plan('container_start:web', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED}) is None
+    assert template_plan('container_start:web', host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
+    assert not repair_target_allowed({}, PROTECTED, 'container_start:web')
+    # ssh.unprotected_names narrows the application names only, and never for a CVE mitigation
+    for template, names, planned in (('container_start:hookshot', (), False), ('container_start:hookshot', ('hookshot',), True),
+                                     ('container_start:example-redis', ('postgres',), False),
+                                     ('unit_start:ssh.service', ('ssh',), False),
+                                     ('compose_recover:example:engine:traefik', ('traefik',), True),
+                                     ('cve_unit_mask:redis-server.service', ('redis',), False)):
+        plan = template_plan(template, host=HOST, networks=NETWORKS, protected_hosts=set(), covers=['CVE-2024-1086'],
+                             unprotected_names=names)
+        assert bool(plan) is planned, (template, names)
+    default = {'hosts': [HOST], 'kinds': ['container_start', 'unit_restart'], 'exclude': ['model-*', 'hub.app', 'job']}
+    for host, template, allowed in ((HOST, 'container_start:web', True), (HOST, 'unit_restart:web.service', True),
+                                    (PROTECTED, 'container_start:web', False), (HOST, 'container_restart:web', False),
+                                    (HOST, 'container_start:model-a', False), (HOST, 'container_start:hub.app', False),
+                                    (HOST, 'container_start:hubxapp', True), (HOST, 'unit_restart:job.service', False),
+                                    (HOST, 'container_start:', False), (HOST, 'cve_sysctl:kernel.io_uring_disabled=2', False)):
+        assert repair_target_allowed({}, host, template, default=default) is allowed, (host, template)
+    assert not repair_target_allowed({}, HOST, 'container_start:web', default={**default, 'exclude': 'web'})
     template = 'unit_recover:wazuh-agent.service'
     recovery = template_plan(template, host=PROTECTED, networks=NETWORKS, protected_hosts={PROTECTED})
     assert '= failed ]' in recovery['command'].splitlines()[0]
@@ -530,6 +548,9 @@ def check():
     policy_rows = []
     for row, expected, (_, _, _, policy) in zip(rows, results, CASES, strict=True):
         actual = template_plan(**row, networks=NETWORKS, protected_hosts={PROTECTED})
+        if row['host'] == PROTECTED:   # the retired n8n builder refused these hosts; the native plan waits for approval
+            assert expected is None
+            continue
         assert actual == expected, row['template']
         if actual:
             subprocess.run(['sh', '-n'], input=actual['command'], text=True, check=True)

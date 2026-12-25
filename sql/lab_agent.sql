@@ -1568,6 +1568,8 @@ BEGIN
   ELSIF act = 'case_close' THEN
     RETURN lab_case_close(a->>'ticket', coalesce(a->>'verdict', 'resolved'), a->>'note',
                           coalesce(a->>'who', a->>'by', 'operator'));
+  ELSIF act = 'host_protection' THEN RETURN lab_host_protection_list();     -- sql/repair_native.sql
+  ELSIF act = 'host_protection_set' THEN RETURN lab_host_protection_set(a);
   ELSIF act = 'history' THEN
     RETURN lab_history(a);
   ELSIF act = 'native_overseer_enqueue' THEN
@@ -1987,7 +1989,8 @@ END $$;
 
 -- A report can propose a monitoring correction. On a workload repair (repair_storm) that is a new container name
 -- or HTTP path for a check of the repair target. On an ordinary health dispatch the Dispatcher names the incident's
--- own check and one of: container / path / drop_keyword (the check no longer describes the workload), park (the
+-- own check (for a grouped incident: the check of an incident it carries) and one of: container / path /
+-- replace_keyword / drop_keyword (the check no longer describes the workload), park (the
 -- workload was switched off on purpose for good) or except (the failure is intended and belongs on the check's
 -- expected-failure list). Each is checked against the current check here and again when it is applied.
 CREATE OR REPLACE FUNCTION lab_dispatch_monitoring_options(d lab_dispatch) RETURNS jsonb
@@ -2024,18 +2027,23 @@ LANGUAGE sql STABLE AS $$
                                             'name', new_value, 'from', '', 'to', 'except:' || item_host || ':' || new_value,
                                             'drop_keyword', false, 'evidence', evidence)
       ELSE jsonb_build_object('check_id', check_id, 'hash', hash, 'action', action,
-        'from', CASE kind WHEN 'container' THEN spec->>'container' ELSE spec->>'url' END,
-        'to', CASE WHEN kind = 'container' THEN new_value
+        'from', CASE WHEN action = 'replace_keyword' THEN 'text ' || (spec->>'keyword')
+                     WHEN kind = 'container' THEN spec->>'container' ELSE spec->>'url' END,
+        'to', CASE WHEN action = 'replace_keyword' THEN 'text ' || new_value
+                   WHEN kind = 'container' THEN new_value
                    WHEN new_value = '' THEN spec->>'url'
                    ELSE substring(spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || new_value END,
-        'drop_keyword', action = 'drop_keyword', 'evidence', evidence) END AS x
+        'drop_keyword', action = 'drop_keyword', 'evidence', evidence)
+        || CASE WHEN action = 'replace_keyword' THEN jsonb_build_object('keyword', new_value) ELSE '{}' END END AS x
     FROM (
       SELECT h.id AS check_id, h.hash, h.kind, h.spec, i.entity AS incident_entity,
              f->>'action' AS action, coalesce(f->>'value', '') AS new_value, coalesce(f->>'host', '') AS item_host,
              lab_left(f->>'reason', 280) AS evidence
       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.report->'monitoring_fixes') = 'array'
                                      THEN d.report->'monitoring_fixes' ELSE '[]'::jsonb END) f
-      JOIN lab_health_incident i ON d.source_slug = 'health' AND i.id::text = d.ref
+      JOIN lab_health_incident root ON d.source_slug = 'health' AND root.id::text = d.ref
+      JOIN lab_health_incident i ON i.id = root.id
+        OR (i.suppressed_by = root.id AND i.resolved_at IS NULL AND i.check_id = f->>'check_id')
       JOIN lab_health_check h ON h.id = i.check_id AND h.enabled
     ) s
     WHERE d.status = 'done' AND NOT (d.context ? 'repair_storm') AND coalesce(evidence, '') <> ''
@@ -2045,6 +2053,9 @@ LANGUAGE sql STABLE AS $$
             AND spec->>'url' ~ '^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/%-]*)?$'
             AND new_value ~ '^/([A-Za-z0-9_.~-]+(/|$))*$' AND length(new_value) <= 180
             AND substring(spec->>'url' FROM '^https?://[A-Za-z0-9.:-]+') || new_value <> spec->>'url')
+        OR (action = 'replace_keyword' AND kind = 'http' AND spec ? 'keyword'
+            AND length(new_value) BETWEEN 3 AND 200 AND new_value !~ '[[:cntrl:]]'
+            AND new_value IS DISTINCT FROM spec->>'keyword')
         OR (action = 'drop_keyword' AND kind = 'http' AND spec ? 'keyword' AND coalesce(spec->>'method', 'GET') = 'GET')
         OR (action = 'park' AND incident_entity LIKE 'service:%' AND NOT lab_cmdb_is_parked(incident_entity)
             AND EXISTS (SELECT 1 FROM lab_cmdb_entity ent WHERE ent.entity = incident_entity))
@@ -2064,7 +2075,7 @@ BEGIN
   SELECT * INTO d FROM lab_dispatch WHERE id = did;
   SELECT x INTO p FROM jsonb_array_elements(lab_dispatch_monitoring_options(d)) x
    WHERE (x->>'action' = 'park' AND expected_change = 'park:' || (x->>'entity'))
-      OR (x->>'action' <> 'park' AND x->>'check_id' = check_key);
+      OR (x->>'action' <> 'park' AND x->>'check_id' = check_key AND x->>'to' = expected_change);
   IF p IS NULL OR (p->>'action' <> 'park' AND p->>'to' IS DISTINCT FROM expected_change) OR EXISTS (
     SELECT 1 FROM lab_dispatch newer WHERE newer.id > d.id AND (
         (d.context ? 'repair_storm' AND newer.context->>'repair_storm' = d.context->>'repair_storm'
@@ -2085,7 +2096,8 @@ BEGIN
       jsonb_build_object('host', p->>'host', 'name', regexp_replace(p->>'name', '\.service$', ''), 'reason', p->>'evidence')));
   ELSE
     spec := c.spec || CASE c.kind WHEN 'container' THEN jsonb_build_object('container', p->>'to')
-      ELSE jsonb_build_object('url', p->>'to') END;
+      ELSE CASE WHEN p ? 'keyword' THEN jsonb_build_object('keyword', p->>'keyword')
+                ELSE jsonb_build_object('url', p->>'to') END END;
     IF p->'drop_keyword' = 'true'::jsonb THEN
       spec := (spec - 'keyword') || jsonb_build_object('expect_status', jsonb_build_array(200));
     END IF;

@@ -27,7 +27,11 @@ SQL functions read a fixed set of syndex.toml keys from `lab_settings` rows `sit
 (`tools/siteconf.py sql`, list `SQL_KEYS`); `deploy.sh sql` and `init` load them first. Run it after editing syndex.toml.
 - `site.networks`: every host-taking action and repair template must target an address inside them; Scout ranges too
 - `site.domains`, `status.apex_labels`, `status.names`: status page component names; `traefik.instances` role `internal`: its routes
-- `ssh.protected_hosts`: automatic repair (`kuma_auto_policy`) and the patch agent (`lab_patch_protected()`) skip them
+- `ssh.protected_hosts`: nothing changes on them without approval. Automatic repair, judged changes and the patch agent
+  (`lab_patch_protected()`) skip them; an enrolled standard repair becomes a plan that waits for the operator
+  An admin changes it per host under **Agent settings > Protected hosts** (`lab_host_protection`). That choice wins over
+  the file and enrolls the host for `ssh.native_repair_default`. It applies at once, also to a repair the gate is about to claim
+- `ssh.native_repair_targets`, `ssh.native_repair_default`, `ssh.unprotected_names`: see [Automatic repair](#automatic-repair)
 - `db.ssh` host + `db.name`: the overseer's CMDB change set; `network.router`: Scout watch; `network.router_aliases`,
   `network.other_routers`: topology blast radius / router merge flag
 - `wazuh.manager`, `wazuh.oom_repair_hosts`, `wazuh.dashboard_url`: Wazuh labels, OOM repair, notification links
@@ -194,7 +198,8 @@ Standard native repair execution has a separate, disabled-by-default path. Apply
 Set `ssh.native_repair_targets` to an explicit host-to-template map. An entry `container_start:*`, `container_restart:*`,
 `unit_start:*` or `unit_restart:*` enrolls every template of that kind on the host. The hub and the jumphost gate read
 the same table (`repair_target_allowed` in `hub/repair_templates.py`), so refresh the gate with `tools/deploy.sh gate`
-after adding such an entry. The jumphost also needs
+after adding such an entry. `ssh.native_repair_default = { hosts, kinds, exclude }` enrolls whole kinds on many hosts;
+`exclude` lists workload names to leave alone (`*` is a wildcard), such as one-shot jobs. The jumphost also needs
 `ssh.native_repair_claim_url` at the hub's direct private `/internal/repair-claim` address, and
 `ssh.native_repair_known_hosts` with independently verified host keys. The hub accepts a claim only from
 the configured jumphost IP. Enroll workloads reachable through the agent account.
@@ -722,9 +727,9 @@ acknowledgement no longer covers it.
 Critical checks, escalated incidents, manual requests and reports with a repair draft are never held.
 
 **Monitoring proposals.** A report can propose a correction to the monitoring instead of, or next to, its handback:
-move a check to a new container or HTTP path, drop a keyword that the page no longer contains, park a workload that
-was switched off on purpose, or put an expected failure on the inventory check's `except` list. Each proposal
-carries its evidence and appears as a button on the Inbox item. The database derives the proposal again when it is
+move a check to a new container or HTTP path, replace a keyword after the page changed its wording, drop a keyword that
+the page no longer contains, park a workload that was switched off on purpose, or put an expected failure on the inventory check's `except` list. For a grouped incident it can name the check of any
+incident the group carries. Each proposal carries its evidence and appears as a button on the Inbox item. The database derives the proposal again when it is
 applied (`dispatch_monitoring_apply`) and refuses it when the check changed or a newer investigation of the same
 incident finished. A container or path move edits the check like an edit in the app. Parking parks the CI. An
 exception adds `{host, name, reason}` to the inventory check.
@@ -741,14 +746,22 @@ to the earlier repair-candidate trial. Native verification uses read-only eviden
 **Native repairs.** A standard start or restart that the Dispatcher or the Wazuh agent proposes for an enrolled,
 unprotected host runs at once when its switch is on: **Automatic service restarts** covers `container_restart` and
 `unit_restart`, **Start exited Docker containers** covers `container_start` and **Start failed systemd services**
-covers `unit_start` (an inactive unit, stopped cleanly, always waits). Enrollment is exact (`ssh.native_repair_targets`)
-or by kind (`container_restart:*`). Parked hosts, protected hosts and proposals from the Assistant or Matrix always
+covers `unit_start` (an inactive unit, stopped cleanly, always waits). Enrollment is exact (`ssh.native_repair_targets`),
+by kind (`container_restart:*`) or for many hosts at once (`ssh.native_repair_default`). Workload names of the host's
+own system (ssh, network, docker, containerd, systemd, dbus, Proxmox, Ceph, Corosync) are never touched. Application
+names such as postgres or traefik are blocked by default; `ssh.unprotected_names` takes them off the block for starts,
+restarts and Compose recovery, not for CVE mitigations. Parked hosts, protected hosts and proposals from the Assistant or Matrix always
 wait. The repair goes through the same gate: the gate claims it with a one-time capability and re-reads the switch,
 the enrollment and the park status right before it opens SSH; if any of them changed, the repair returns to the
-operator. One automatic attempt per host and template every 6 hours, one per agent run, six per hour overall (the
+operator. One automatic attempt per host and template every 6 hours (24 for a
+container start), one per agent run, six per hour overall (the
 limits `kuma_native_auto_policy` and `kuma_repair_native_action` share with every other automatic path). A limit that
 stops a repair changes nothing: it then waits like any other proposal. The switches are off by default. A failed
-automatic repair hands the next plan to the operator. Recurring fixes below are the other automatic native path.
+automatic repair hands the next plan to the operator. When the model names no usable template, the Dispatcher derives
+one from its own reads: start a container that exited with an error or a failed unit, restart an unhealthy container.
+A container that exited cleanly waits for the operator, and so does a derived start after exit code 137 or 143. A
+handback on a protected host without a plan gets one second attempt that asks for a standard repair or a repair draft.
+Recurring fixes below are the other automatic native path.
 
 **Gate paths of the retired agents.** The standard plan and exact-command switches below apply to their compatible
 gate paths. Native read-only SSH can separately use the [safety judge](#safety-judge).
@@ -858,7 +871,8 @@ Recent activity section to see the last seven days of allowed commands, rule app
 **Seen** and **Mark all seen** set `seen_at` on those records (`kuma_auto_actions`). Judged
 read-only checks show the SSH outcome when it was recorded. **Add rule for future checks** allows the blocked
 subcommand prefix across hosts without another judge decision. **Prevent future judge approvals** applies to
-the exact command. There is no push notification for these decisions.
+the exact command. The Android app announces automatic repairs and commands that changed something (`kuma_auto_notice()`),
+silently when they worked; read-only checks are never announced and ntfy does not carry these.
 
 ## Wazuh vulnerability alerts without an LLM run
 

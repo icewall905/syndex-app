@@ -91,7 +91,7 @@ pbs_namespaces = ["example-cluster"]                 # PBS namespaces backup che
 [ssh]
 # hosts where the agents log in as root instead of the agent account (address = why)
 root_hosts = { "192.0.2.52" = "Home Assistant SSH add-on", "198.51.100.11" = "Home Assistant SSH add-on", "198.51.100.1" = "router", "192.0.2.55" = "TrueNAS (users belong to its middleware)", "192.0.2.108" = "authentik (agent has a read-only sudo allowlist)", "198.51.100.193" = "authentik (agent has a read-only sudo allowlist)" }
-# hosts automatic repair templates never touch (hypervisors, jumphost, proxy, n8n, database, router ...)
+# hosts where nothing changes without approval (hypervisors, storage, router ...): an enrolled repair waits for you
 protected_hosts = ["192.0.2.7", "192.0.2.10", "192.0.2.12", "192.0.2.29", "192.0.2.41", "192.0.2.55", "192.0.2.60", "192.0.2.81", "192.0.2.150", "198.51.100.1", "198.51.100.16"]
 # Explicit host and workload allowlist for native repairs. Empty by default.
 native_repair_targets = {}
@@ -99,6 +99,12 @@ native_repair_targets = {}
 # An entry "<kind>:*" enrolls every template of that kind on the host: "container_start:*",
 # "container_restart:*", "unit_start:*" or "unit_restart:*".
 # native_repair_targets = { "192.0.2.23" = ["container_restart:*", "unit_start:sample-worker.service"] }
+# Enroll whole kinds on many hosts at once. exclude: workload names to leave alone, * is a wildcard. Empty by default.
+native_repair_default = {}
+# native_repair_default = { hosts = ["192.0.2.23"], kinds = ["container_start", "container_restart", "unit_start", "unit_restart"], exclude = ["init-*", "*-init"] }
+# Application names automatic start and restart repairs may touch although the default blocks them:
+# n8n hookshot postgres mariadb mysql redis traefik haproxy synapse qdrant wazuh authentik
+unprotected_names = []
 # Add "unit_recover:wazuh-agent.service" to a host's list to allow an approval request
 # for restarting its failed Wazuh agent, including on a protected host.
 # "unit_clear_stale_wazuh_lock:wazuh-agent.service" allows approval for clearing

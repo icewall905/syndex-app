@@ -57,6 +57,7 @@ New events become notifications, each opening the item in the app:
 | Inbox items (high) | another new Inbox item | Needs you, scrolled to the item |
 | Routine findings (silent) | a device came or went, a CVE without a patch | Needs you, scrolled to the item |
 | Agent reports | a dispatched agent finished; a report on an outage that is still in the shade updates that notification instead | that dispatcher run |
+| Automatic repairs | an agent fixed something, or ran a command, without asking; silent when it worked | that run |
 | Failed runs | an agent run errored | that run |
 
 The hub writes the words (`notice` on `attention`, `dispatches` and `health_closed` in the overview, from

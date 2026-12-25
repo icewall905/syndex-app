@@ -37,13 +37,21 @@ SSHD_OPTIONS = {
     'X11Forwarding': frozenset({'no'}),
 }
 SETUID_PATHS = frozenset({'/usr/bin/pkexec'})
-PROTECTED = re.compile(r'n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|'
-                       r'authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync', re.I)
+# Workload names automatic repair leaves alone. The system part always applies. The application part is a default an
+# installation can narrow with ssh.unprotected_names (SQL twin: lab_repair_name_protected in sql/kuma_agent.sql).
+PROTECTED_APPS = ('n8n', 'hookshot', 'postgres', 'mariadb', 'mysql', 'redis', 'traefik', 'haproxy', 'synapse', 'qdrant',
+                  'wazuh', 'authentik')
+PROTECTED_SYSTEM = re.compile(r'ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync', re.I)
 JS_SPACE = re.compile(r'[\t-\r \xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+')
 STALE = ' || { echo PLAN_STALE; exit 1; }'
 DOCKER_INSPECT = 'sudo -n docker inspect --type container --format'
 DOCKER_HEALTH = '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}'
 SYSTEMCTL_ID = 'systemctl show --property=Id --value'
+
+
+def name_protected(name, unprotected=()):
+    lowered = name.lower()
+    return bool(PROTECTED_SYSTEM.search(name)) or any(app in lowered for app in PROTECTED_APPS if app not in (unprotected or ()))
 
 
 def _issue_text(value):
@@ -134,9 +142,9 @@ def _restart_plan(kind, name, target_id, finding):
     return command, approval
 
 
-def _compose_recovery_plan(template):
+def _compose_recovery_plan(template, unprotected=()):
     _, project, engine, proxy = template.split(':')
-    if engine == proxy or any(PROTECTED.search(part) for part in (project, engine, proxy)):
+    if engine == proxy or any(name_protected(part, unprotected) for part in (project, engine, proxy)):
         return None
     command = [
         'set -f',
@@ -425,8 +433,10 @@ def _cve_template_plan(kind, name, host, service, finding, covers):
             'verify': verify, 'undo': '\n'.join(undo), 'covers': covers, 'force_approval': '\n'.join(approval)}
 
 
-def template_plan(template, *, host, networks, protected_hosts, service=None, issue='', restart_id='', covers=None):
-    """Return a reviewable standard plan, or None for a target outside policy."""
+def template_plan(template, *, host, networks, protected_hosts, service=None, issue='', restart_id='', covers=None,
+                  unprotected_names=()):
+    """Return a reviewable standard plan, or None for a target outside policy. A protected host gets a plan too: it
+    still needs enrollment, and it always waits for the operator (kuma_native_auto_policy, lab_recurring_candidate)."""
     if not isinstance(host, str) or not isinstance(template, str):
         return None
     host = host.strip()
@@ -434,9 +444,6 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
     match = TEMPLATE.fullmatch(template)
     wazuh_recovery = template in (WAZUH_AGENT_RECOVERY, WAZUH_AGENT_CLEAR_LOCK)
     if not (match or wazuh_recovery or COMPOSE_RECOVERY.fullmatch(template)):
-        return None
-    # These exceptions still require host enrollment and operator approval in the native repair flow.
-    if host in protected_hosts and not (wazuh_recovery or (match and match.group(3))):
         return None
     try:
         address = IPv4Address(host)
@@ -472,7 +479,7 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
                 'force_approval': 'Restart the failed Wazuh agent once after approval. '
                                   'The plan stops if the unit has recovered. Verify manager check-in after restart.'}
     if not match:
-        plan = _compose_recovery_plan(template)
+        plan = _compose_recovery_plan(template, unprotected_names)
         if plan is None:
             return None
         command, approval = plan
@@ -482,7 +489,8 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
         kind, name = match.group(1), match.group(2)
     else:
         kind, name = match.group(3), match.group(4)
-    if PROTECTED.search(name) or (kind.startswith('unit_') and not UNIT.fullmatch(name)):
+    # a CVE mitigation disables or removes something, so ssh.unprotected_names never applies to it
+    if name_protected(name, () if kind in CVE_KINDS else unprotected_names) or (kind.startswith('unit_') and not UNIT.fullmatch(name)):
         return None
     if kind.startswith('container_') and '@' in name:
         return None
@@ -502,12 +510,12 @@ def template_plan(template, *, host, networks, protected_hosts, service=None, is
             'force_approval': '\n'.join(approval)}
 
 
-def build_repair_preview(request, networks, protected_hosts):
+def build_repair_preview(request, networks, protected_hosts, unprotected_names=()):
     """Rebuild the plan from typed input. Unknown or invalid input yields no plan."""
     plan = template_plan(request.get('template'), host=request.get('host'),
                          networks=tuple(map(ip_network, networks)), protected_hosts=protected_hosts,
                          issue=request.get('issue'), restart_id=request.get('restart_id', ''),
-                         covers=request.get('covers'))
+                         covers=request.get('covers'), unprotected_names=unprotected_names)
     if plan is not None:
         payload = '\n'.join(plan[key] for key in ('host', 'template', 'command'))
         plan['preview_sha256'] = sha256(payload.encode()).hexdigest()
@@ -522,7 +530,22 @@ def template_undo(template, *, host, networks, protected_hosts):
     return {'host': plan['host'], 'template': plan['template'], 'command': plan['undo']}
 
 
-def repair_target_allowed(targets, host, template, cve_hosts=None):
+def _default_enrolled(default, host, template):
+    """ssh.native_repair_default = {hosts, kinds, exclude}: standard repairs for many hosts at once. exclude holds
+    workload names left out, with * as a wildcard (SQL twin: lab_repair_enrolled in sql/repair_native.sql)."""
+    if not isinstance(default, dict) or not isinstance(template, str):
+        return False
+    hosts, kinds, exclude = (default.get(key) or [] for key in ('hosts', 'kinds', 'exclude'))
+    if not all(isinstance(value, list) for value in (hosts, kinds, exclude)):
+        return False
+    kind, _, name = template.partition(':')
+    if kind not in KIND_ENROLLMENT or kind not in kinds or host not in hosts or not name:
+        return False
+    return not any(re.fullmatch('.*'.join(map(re.escape, str(pattern).split('*'))), candidate)
+                   for pattern in exclude for candidate in (name, name.removesuffix('.service')))
+
+
+def repair_target_allowed(targets, host, template, cve_hosts=None, default=None):
     """Exact host -> [template] enrollment (ssh.native_repair_targets), plus kind enrollment for CVE
     mitigations: ssh.cve_mitigation_hosts = { "<ip>": ["cve_module_block", ...] } allows any
     "cve_module_block:*" template on that host. A workload entry "<kind>:*" (container_start,
@@ -534,6 +557,8 @@ def repair_target_allowed(targets, host, template, cve_hosts=None):
         kind = template.partition(':')[0]
         if kind in KIND_ENROLLMENT and f'{kind}:*' in allowed:
             return True
+    if _default_enrolled(default, host, template):
+        return True
     if isinstance(template, str) and isinstance(cve_hosts, dict):
         kind = template.split(':', 1)[0]
         if kind in CVE_KINDS:

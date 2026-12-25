@@ -24,6 +24,7 @@ import dk.tdgs.agents.ui.ringAngle
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import dk.tdgs.agents.notify.diff
+import dk.tdgs.agents.notify.toldByRepair
 import dk.tdgs.agents.notify.watchdog
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -45,7 +46,7 @@ class LogicTest {
         val a = JSONObject("""{"rows":[
           {"id":226,"agent":"dispatcher","class":"repair_plan","ticket":"INC-H-497","title":"sendspin: cannot connect","wrong":"start limit hit",
            "did":"reset-failed and start","result":"Fixed: the plan ran.","result_state":"ok","exec_id":1133,"seen":false,"note":"auto: judge It only clears the start limit","requested_at":"2026-12-04T20:05:00+01:00"},
-          {"id":225,"agent":"dispatcher","class":"investigation_judged","seen":true}]}""")
+          {"id":225,"agent":"dispatcher","class":"investigation_judged","notice":null,"seen":true}]}""")
         val rows = AutoRepair.list(a)
         assertEquals(1, rows.size)
         val r = rows[0]
@@ -53,6 +54,26 @@ class LogicTest {
         assertEquals("sendspin: cannot connect", r.title)
         assertEquals(true, r.judged)
         assertEquals(emptyList<AutoRepair>(), AutoRepair.list(null))
+    }
+
+    @Test fun anAutomaticRepairIsNewsOnceItHasAnOutcome() {
+        fun ov(id: Int, notice: String?, seen: Boolean = false) = Overview.parse(JSONObject("{\"auto_actions\":{\"rows\":[{\"id\":$id,\"agent\":\"repair-native\"," +
+            "\"class\":\"repair_native\",\"exec_id\":8000000000000001,\"seen\":$seen,\"requested_at\":\"2026-01-10T12:00:00Z\",\"notice\":${notice ?: "null"}}]}}"))
+        val words = "{\"title\":\"Started web on web1\",\"body\":\"It worked.\",\"level\":\"routine\"}"
+        val at = java.time.Instant.parse("2026-01-10T12:00:00Z").toEpochMilli()
+        val running = diff(ov(1, null), emptyList(), at)
+        assertTrue(running.repairs.isEmpty() && "auto:1" !in running.seen)
+        val done = diff(ov(1, words), running.seen, at)
+        assertEquals("Started web on web1", done.repairs.single().notice?.title)
+        assertTrue(diff(ov(1, words), done.seen, at).repairs.isEmpty())
+        // older than the app update, first sign-in, or already marked seen on the web
+        assertTrue(diff(ov(1, words), emptyList(), at + 1).repairs.isEmpty())
+        assertTrue(diff(ov(1, words), null, at).repairs.isEmpty())
+        assertTrue(diff(ov(1, words, seen = true), emptyList(), at).repairs.isEmpty())
+        // the agent's own report is not a second notification, unless it says the problem is still there
+        fun report(fix: String) = dk.tdgs.agents.data.Dispatch.parse(JSONObject("{\"id\":1,\"status\":\"done\",\"exec_id\":8000000000000001,\"fix_status\":\"$fix\"}"))
+        assertTrue(toldByRepair(report("fixed"), done.repairs))
+        assertEquals(false, toldByRepair(report("needs_human"), done.repairs))
     }
 
     @Test fun firstPollSeedsSilentlyExceptApprovals() {

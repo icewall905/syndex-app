@@ -205,12 +205,18 @@ case "${1:-}" in
           echo "Scout Watch staged on the jumphost. Activate after switching ownership in PostgreSQL.";;
   gate) # hub key -> jumphost agent account, forced to ssh_gate.py (docs/OPERATIONS.md "Native SSH executor")
           gate_conf=$(python3 -c 'import json, sys; sys.path.insert(0, "tools"); from siteconf import get, host
+# Settings > Protected hosts can enroll any agent host; the database decides which, and the gate asks it before every repair.
+repair_default = get("ssh.native_repair_default", {})
+if repair_default:
+    repair_default = {**repair_default, "hosts": sorted({*repair_default.get("hosts", []), *get("ssh.agent_hosts", [])})}
 print(json.dumps({"networks": get("site.networks", []), "domains": get("site.domains", [])[:1],
                   "root_hosts": sorted(get("ssh.root_hosts", {})), "protected_hosts": get("ssh.protected_hosts", []),
                   "scout_jumphost": host("jumphost.ssh"), "scout_router": get("network.router", ""),
                   "scout_overlay": get("network.scout_overlay", None),
                   "native_repair_targets": get("ssh.native_repair_targets", {}),
                   "cve_mitigation_hosts": get("ssh.cve_mitigation_hosts", {}),
+                  "native_repair_default": repair_default,
+                  "unprotected_names": get("ssh.unprotected_names", []),
                   "native_repair_claim_url": get("ssh.native_repair_claim_url", ""),
                   "native_repair_known_hosts": get("ssh.native_repair_known_hosts", "")}))')
           ssh "$JUMP" "mkdir -p /usr/local/lib/agents-cmdb && cat > /etc/syndex-ssh-gate.json && chmod 644 /etc/syndex-ssh-gate.json" <<< "$gate_conf"

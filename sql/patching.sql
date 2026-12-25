@@ -34,6 +34,15 @@ CREATE OR REPLACE FUNCTION lab_site_text(k text) RETURNS text LANGUAGE sql STABL
 CREATE OR REPLACE FUNCTION lab_site_list(k text) RETURNS text[] LANGUAGE sql STABLE AS $$
   SELECT coalesce((SELECT array_agg(x ORDER BY i) FROM jsonb_array_elements_text(
     CASE WHEN jsonb_typeof(lab_site(k)) = 'array' THEN lab_site(k) END) WITH ORDINALITY t(x, i)), '{}') $$;
+-- Hosts where nothing changes without approval: syndex.toml ssh.protected_hosts, changed per host by an admin under
+-- Agent settings > Protected hosts. A choice there wins over the file. Read through lab_protected_hosts() only.
+CREATE TABLE IF NOT EXISTS lab_host_protection (
+  host text PRIMARY KEY, protected boolean NOT NULL, changed_by text NOT NULL, changed_at timestamptz NOT NULL DEFAULT now());
+CREATE OR REPLACE FUNCTION lab_protected_hosts() RETURNS text[] LANGUAGE sql STABLE AS $$
+  SELECT coalesce(array_agg(h ORDER BY h), '{}') FROM (
+    SELECT h FROM unnest(lab_site_list('ssh.protected_hosts')) h
+     WHERE NOT EXISTS (SELECT FROM lab_host_protection p WHERE p.host = h AND NOT p.protected)
+    UNION SELECT host FROM lab_host_protection WHERE protected) x $$;
 -- a bare IPv4 address inside site.networks (the address check every host-taking action uses)
 CREATE OR REPLACE FUNCTION lab_site_addr_ok(a text) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT CASE WHEN a ~ '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
@@ -119,15 +128,15 @@ INSERT INTO lab_settings VALUES ('patch_node_reboots', 'ask') ON CONFLICT DO NOT
 
 
 -- Hosts the patch agent never changes: Proxmox nodes, the site's core hosts in lab_patch_protected_host (Postgres,
--- Traefik, storage, router, jumphost, n8n, Wazuh ...: site data, seeded from site/sql/), syndex.toml ssh.protected_hosts
--- (the same list automatic repair never touches), lab_settings patch_protected and personal devices.
+-- Traefik, storage, router, jumphost, n8n, Wazuh ...: site data, seeded from site/sql/), the protected hosts
+-- (lab_protected_hosts, where automatic repair asks first), lab_settings patch_protected and personal devices.
 CREATE TABLE IF NOT EXISTS lab_patch_protected_host (host text PRIMARY KEY, why text NOT NULL);
 CREATE OR REPLACE FUNCTION lab_patch_protected() RETURNS TABLE (host text, why text) LANGUAGE sql STABLE AS $$
   SELECT p.host, p.why FROM lab_patch_protected_host p
   UNION SELECT DISTINCT g.host, 'Proxmox node' FROM lab_cmdb_guest g
   UNION SELECT split_part(e.entity, ':', 2), 'Proxmox node' FROM lab_cmdb_entity e
    WHERE e.entity LIKE 'server:%' AND EXISTS (SELECT 1 FROM lab_cmdb_relation r WHERE r.parent = e.entity AND r.kind = 'hosted_on' AND r.state = 'current')
-  UNION SELECT h, 'ssh.protected_hosts' FROM unnest(lab_site_list('ssh.protected_hosts')) h
+  UNION SELECT h, 'protected host' FROM unnest(lab_protected_hosts()) h
    WHERE h NOT IN (SELECT host FROM lab_patch_protected_host)
   -- Syndex itself: restarting its hub or database host would stop the patch run and every agent
   UNION SELECT lab_site_text('hub.host'), 'Syndex hub' WHERE lab_site_text('hub.host') IS NOT NULL

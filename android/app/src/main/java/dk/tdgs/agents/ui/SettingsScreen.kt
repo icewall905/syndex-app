@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Inbox
@@ -97,11 +98,12 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
     var nI by remember { mutableStateOf(p.notifyInbox) }
     var nD by remember { mutableStateOf(p.notifyDispatch) }
     var nF by remember { mutableStateOf(p.notifyFailures) }
+    var nR by remember { mutableStateOf(p.notifyRepairs) }
     if (onBack != null) BackHandler { onBack() }
 
     fun saveToggles() {
         p.liveAlerts = live; p.pollSeconds = poll
-        p.notifyApprovals = nA; p.notifyInbox = nI; p.notifyDispatch = nD; p.notifyFailures = nF
+        p.notifyApprovals = nA; p.notifyInbox = nI; p.notifyDispatch = nD; p.notifyFailures = nF; p.notifyRepairs = nR
         AlertService.sync(ctx)
     }
 
@@ -181,6 +183,7 @@ fun SettingsScreen(vm: AppVm, firstRun: Boolean, onSaved: () -> Unit, onBack: ((
                         val h = LocalHub.current
                         Toggle(Icons.Outlined.Gavel, h.warn, "Approvals", "Commands, repairs and CMDB changes. Commands can be approved from the notification.", nA) { nA = it; saveToggles() }
                         Toggle(Icons.Outlined.Inbox, MaterialTheme.colorScheme.primary, "Outages and Inbox items", "An outage sounds after 10 minutes, at once if critical. Routine findings are silent.", nI) { nI = it; saveToggles() }
+                        Toggle(Icons.Outlined.Build, h.good, "Automatic repairs", "What agents fixed without asking. Silent when it worked.", nR) { nR = it; saveToggles() }
                         Toggle(Icons.Outlined.SmartToy, h.series("--s7"), "Agent reports", "An agent you sent has finished", nD) { nD = it; saveToggles() }
                         Toggle(Icons.Outlined.ErrorOutline, h.crit, "Failed runs", "Any agent run that errored", nF) { nF = it; saveToggles() }
                     }
