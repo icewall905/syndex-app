@@ -1109,12 +1109,13 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
         return {"ok": False, "error": "Native Wazuh repair proposals are unavailable"}
     if matrix_run is not None and not (native and REPAIR_EXEC and DB_DSN and ssh_gate_target()):
         return {"ok": False, "error": "Native Matrix repair proposals are unavailable"}
-    plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []))
+    plan = build_repair_preview(body, site("site.networks", []), site("ssh.protected_hosts", []),
+                                site("ssh.unprotected_names", []))
     if plan is None:
         return {"ok": False, "error": "Select a standard repair template and a permitted target"}
     if native and (plan["host"] in site("ssh.root_hosts", {}) or not repair_target_allowed(
         site("ssh.native_repair_targets", {}), plan["host"], plan["template"],
-        cve_hosts=site("ssh.cve_mitigation_hosts", {}))
+        cve_hosts=site("ssh.cve_mitigation_hosts", {}), default=host_protection()[1])
     ):
         return {"ok": False, "error": "Standard repair target is not enrolled"}
     mode = "repair_native_preview" if native else "repair_shadow"
@@ -1146,7 +1147,8 @@ def repair_shadow_request(body, *, native=False, assistant_run=None, dispatch=No
     # proposes can run without waiting. The database keeps the hash of this single-use claim; when it approves the
     # repair on its own, the hub executes it here the same way it executes an operator approval.
     capability = None
-    if dispatch is not None or wazuh_run is not None:
+    # "ask": the evidence does not show a crash (a start after a clean exit), so the operator decides.
+    if (dispatch is not None or wazuh_run is not None) and body.get("ask") is not True:
         capability = secrets.token_urlsafe(32)
         payload["auto_claim_hash"] = hashlib.sha256(capability.encode()).hexdigest()
     result = lab_act(payload)
@@ -1196,6 +1198,53 @@ def approve_native_repair(command_id, operator):
     return result
 
 
+def host_protection():
+    """(protected hosts, ssh.native_repair_default with the hosts an admin chose in Settings). The database decides again
+    when a repair is submitted and claimed; without it the site file stands."""
+    protected, default = set(site("ssh.protected_hosts", [])), site("ssh.native_repair_default", {})
+    if DB_DSN:
+        try:
+            state = lab_act({"action": "host_protection"})
+            protected = set(state["protected"])
+            chosen = set(state["chosen"]) & set(site("ssh.agent_hosts", []))
+            if default and chosen:
+                default = {**default, "hosts": sorted({*default.get("hosts", []), *chosen})}
+        except (OSError, ValueError, TypeError, KeyError):
+            print("Protected hosts could not be read from the database; using the site file", file=sys.stderr, flush=True)
+    return protected, default
+
+
+def observed_restart_id(host, template, agent, run_id):
+    """The identity a restart plan is bound to, read from the host: the ID of an unhealthy container or the invocation
+    of an active unit. Empty when the target is in another state."""
+    kind, _, name = template.partition(":")
+    if kind == "container_restart" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
+        observed = ssh_check(host, "sudo -n docker inspect --type container --format "
+                             "'{{.Id}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' " + name, agent, run_id)
+        current = re.fullmatch(r"([a-f0-9]{64}) unhealthy", observed.strip())
+    elif kind == "unit_restart" and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service", name):
+        observed = ssh_check(host, "systemctl show --property=InvocationID --value " + name, agent, run_id)
+        current = re.fullmatch(r"([a-f0-9]{32})", observed.strip())
+    else:
+        return ""
+    return current[1] if current else ""
+
+
+def standard_repair_kinds(host):
+    """Standard repairs that may be proposed on a host, for the investigation: kinds ("container_start:*") and exact
+    templates, and whether each one waits for the operator ("always" on protected and root-login hosts)."""
+    from repair_templates import KIND_ENROLLMENT, repair_target_allowed
+
+    if host in site("ssh.root_hosts", {}):
+        return {"templates": [], "approval": "always"}
+    targets, (protected, default) = site("ssh.native_repair_targets", {}), host_protection()
+    exact = targets.get(host) if isinstance(targets.get(host), list) else []
+    kinds = [f"{kind}:*" for kind in sorted(KIND_ENROLLMENT)
+             if repair_target_allowed(targets, host, f"{kind}:any-name", default=default)]
+    return {"templates": kinds + [template for template in exact if template not in kinds],
+            "approval": "always" if host in protected else "policy"}
+
+
 def run_recurring_repair(job, capability, claim_hash):
     from repair_templates import build_repair_preview, repair_target_allowed
 
@@ -1203,22 +1252,18 @@ def run_recurring_repair(job, capability, claim_hash):
     host, template = job["host"], job["template"]
     submitted = False
     try:
-        if host in site("ssh.root_hosts", {}) or not repair_target_allowed(
-                site("ssh.native_repair_targets", {}), host, template):
+        # nobody approves a recurring repair, so a protected host never gets one
+        protected, default = host_protection()
+        if host in site("ssh.root_hosts", {}) or host in protected or not repair_target_allowed(
+                site("ssh.native_repair_targets", {}), host, template, default=default):
             return
         fields = {"host": host, "template": template}
         if template.startswith("container_restart:"):
-            name = template.split(":", 1)[1]
-            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
+            fields["restart_id"] = observed_restart_id(host, template, "repair-native", "recurring-" + str(job["dispatch_id"]))
+            if not fields["restart_id"]:
                 return
-            observed = ssh_check(host, "sudo -n docker inspect --type container --format "
-                                 "'{{.Id}} {{.State.Health.Status}}' " + name,
-                                 "repair-native", "recurring-" + str(job["dispatch_id"]))
-            current = re.fullmatch(r"([a-f0-9]{64}) unhealthy", observed.strip())
-            if not current:
-                return
-            fields["restart_id"] = current[1]
-        plan = build_repair_preview(fields, site("site.networks", []), site("ssh.protected_hosts", []))
+        plan = build_repair_preview(fields, site("site.networks", []), site("ssh.protected_hosts", []),
+                                    site("ssh.unprotected_names", []))
         if plan is None:
             return
         authorized = lab_act({**identity, "action": "native_recurring_authorize", "command": plan["command"],
@@ -2658,7 +2703,7 @@ def native_execution(execution_id):
     return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_revalidate", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
-TOKEN_DENY.update({"recurring_repair_set", "recurring_repair_rules"})
+TOKEN_DENY.update({"recurring_repair_set", "recurring_repair_rules", "host_protection", "host_protection_set"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
@@ -3722,9 +3767,18 @@ def dispatcher_investigation_tick():
         addresses.update(ci.split(":")[1:2])
         unavailable = {host: "SSH authentication unavailable" for host in addresses
                        if host in _dispatcher_ssh_unavailable}
-        return reporting_investigation_context(context) | {"diagnostic_availability": unavailable}
+        return reporting_investigation_context(context) | {
+            "diagnostic_availability": unavailable,
+            "standard_repairs": {host: standard_repair_kinds(host) for host in sorted(addresses)
+                                 if host and re.fullmatch(r"[0-9.]+", host)}}
 
     def propose(run, report, fields):
+        template = str(fields.get("template") or "")
+        if template.startswith(("container_restart:", "unit_restart:")):
+            observed = observed_restart_id(str(fields.get("host") or ""), template, "dispatcher", run["id"])
+            if not observed:
+                return {"ok": False, "error": "The restart target is not running unhealthy or active any more"}
+            fields = fields | {"restart_id": observed}
         return repair_shadow_request(fields | {"issue": report["summary"]}, native=True,
                                      dispatch={"id": run["id"], "report": report})
 
@@ -5563,7 +5617,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(403, b'{"ok":false,"error":"Health checks are deployed from site/health/checks (tools/deploy.sh health)"}')
         if me.startswith("token:") and a in TOKEN_DENY:
             return self.send_json(403, b'{"ok":false,"error":"API tokens cannot approve repair plans or change settings"}')
-        if self.path == "/api/lab/action" and a in ("recurring_repair_set", "kuma_revalidate"):
+        if self.path == "/api/lab/action" and a in ("recurring_repair_set", "kuma_revalidate", "host_protection_set"):
             if self.headers.get_content_type() != "application/json":
                 return self.send_json(415, b'{"error":"Send an application/json body."}')
             j["by"] = me
@@ -5918,9 +5972,11 @@ def assistant_shadow(payload, complete):
     def view(target, value):
         nonlocal misses
         if target == "propose_repair":
-            plan = build_repair_preview(value, site("site.networks", []), site("ssh.protected_hosts", []))
+            plan = build_repair_preview(value, site("site.networks", []), site("ssh.protected_hosts", []),
+                                        site("ssh.unprotected_names", []))
             if not plan or plan["host"] in site("ssh.root_hosts", {}) or not repair_target_allowed(
-                site("ssh.native_repair_targets", {}), plan["host"], plan["template"]
+                site("ssh.native_repair_targets", {}), plan["host"], plan["template"],
+                default=site("ssh.native_repair_default", {})
             ):
                 return {"error": "Standard repair is outside policy"}
             if native:

@@ -63,7 +63,8 @@ $$;
 
 -- Which repairs may run on a host. ssh.native_repair_targets lists exact templates per host; an entry "<kind>:*"
 -- (container_start, container_restart, unit_start, unit_restart) enrolls every template of that kind on that host.
--- CVE mitigations are enrolled by kind through ssh.cve_mitigation_hosts.
+-- ssh.native_repair_default = {hosts, kinds, exclude} enrolls kinds on many hosts; exclude holds workload names (* is a
+-- wildcard). An agent host an admin set under Settings > Protected hosts is enrolled too. CVE mitigations are enrolled by kind through ssh.cve_mitigation_hosts.
 CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
              WHEN jsonb_typeof(lab_site('ssh.native_repair_targets') -> p_host) = 'array'
@@ -71,6 +72,19 @@ CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RET
            WHERE e.entry = p_template
              OR (e.entry = split_part(p_template, ':', 1) || ':*'
                  AND split_part(p_template, ':', 1) IN ('container_start', 'container_restart', 'unit_start', 'unit_restart')))
+     OR (split_part(p_template, ':', 1) IN ('container_start', 'container_restart', 'unit_start', 'unit_restart')
+         AND substr(p_template, strpos(p_template, ':') + 1) <> ''
+         AND (coalesce(lab_site('ssh.native_repair_default') -> 'hosts' ? p_host, false)
+              -- an admin chose protected or not protected for this host in Settings: either way it takes repairs
+              OR (p_host = ANY (lab_site_list('ssh.agent_hosts'))
+                  AND EXISTS (SELECT 1 FROM lab_host_protection chosen WHERE chosen.host = p_host)))
+         AND coalesce(lab_site('ssh.native_repair_default') -> 'kinds' ? split_part(p_template, ':', 1), false)
+         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
+               WHEN jsonb_typeof(lab_site('ssh.native_repair_default') -> 'exclude') = 'array'
+               THEN lab_site('ssh.native_repair_default') -> 'exclude' ELSE '[]'::jsonb END) x(pattern)
+             CROSS JOIN LATERAL (SELECT substr(p_template, strpos(p_template, ':') + 1) AS name) t
+             WHERE t.name LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')
+                OR regexp_replace(t.name, '\.service$', '') LIKE replace(replace(replace(x.pattern, '\', '\\'), '_', '\_'), '*', '%')))
      OR (p_template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):'
          AND position('*' in p_template) = 0
          AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE
@@ -78,6 +92,40 @@ CREATE OR REPLACE FUNCTION lab_repair_enrolled(p_host text, p_template text) RET
              THEN lab_site('ssh.cve_mitigation_hosts') -> p_host ELSE '[]'::jsonb END) k(kind)
            WHERE k.kind = split_part(p_template, ':', 1)));
 $$;
+
+-- Agent settings > Protected hosts. "repairs": none (agents only report), steps (root login: written steps),
+-- approval (a plan waits for the operator) or automatic (runs under the Repair approvals switches).
+CREATE OR REPLACE FUNCTION lab_host_protection_list() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('ok', true, 'protected', to_jsonb(lab_protected_hosts()),
+    'chosen', coalesce((SELECT jsonb_agg(host ORDER BY host) FROM lab_host_protection), '[]'),
+    'hosts', coalesce(jsonb_agg(jsonb_build_object('host', h.host, 'name', nullif(e.details->>'name', ''),
+      'protected', h.host = ANY (lab_protected_hosts()), 'why', root.why,
+      'repairs', CASE WHEN root.why IS NOT NULL THEN 'steps'
+                      WHEN NOT lab_repair_enrolled(h.host, 'container_start:any') AND NOT lab_repair_enrolled(h.host, 'unit_start:any.service') THEN 'none'
+                      WHEN h.host = ANY (lab_protected_hosts()) THEN 'approval' ELSE 'automatic' END,
+      'changed_by', p.changed_by, 'changed_at', p.changed_at) ORDER BY h.host::inet), '[]'))
+  FROM (SELECT unnest(lab_site_list('ssh.agent_hosts')) UNION SELECT unnest(lab_protected_hosts())
+        UNION SELECT jsonb_object_keys(CASE WHEN jsonb_typeof(lab_site('ssh.root_hosts')) = 'object'
+                                            THEN lab_site('ssh.root_hosts') ELSE '{}' END)) h(host)
+  LEFT JOIN lab_cmdb_entity e ON e.entity = 'server:' || h.host
+  LEFT JOIN lab_host_protection p ON p.host = h.host
+  LEFT JOIN LATERAL (SELECT lab_site('ssh.root_hosts') ->> h.host AS why) root ON true
+  WHERE lab_site_addr_ok(h.host);
+$$;
+
+CREATE OR REPLACE FUNCTION lab_host_protection_set(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE target text := a->>'host';
+BEGIN
+  IF nullif(a->>'by', '') IS NULL OR jsonb_typeof(a->'protected') IS DISTINCT FROM 'boolean' THEN
+    RETURN '{"ok":false,"error":"A signed-in admin must choose protected or not protected"}';
+  END IF;
+  IF NOT EXISTS (SELECT FROM jsonb_array_elements(lab_host_protection_list()->'hosts') h WHERE h->>'host' = target) THEN
+    RETURN '{"ok":false,"error":"This host is not one the agents sign in to"}';
+  END IF;
+  INSERT INTO lab_host_protection (host, protected, changed_by) VALUES (target, (a->>'protected')::boolean, lab_left(a->>'by', 120))
+    ON CONFLICT (host) DO UPDATE SET protected = EXCLUDED.protected, changed_by = EXCLUDED.changed_by, changed_at = now();
+  RETURN lab_host_protection_list();
+END $$;
 
 -- Settings > Repair approvals on the native path. An enrolled standard start or restart on an unprotected host
 -- runs without asking when its switch is on: Automatic service restarts (container_restart, unit_restart), Start
@@ -89,7 +137,7 @@ CREATE OR REPLACE FUNCTION kuma_native_auto_policy(p_host text, p_template text)
 DECLARE kind text := split_part(p_template, ':', 1); setting text; switched_on boolean;
 BEGIN
   IF p_host IS NULL OR p_template IS NULL
-     OR p_host = ANY (lab_site_list('ssh.protected_hosts'))
+     OR p_host = ANY (lab_protected_hosts())
      OR NOT lab_repair_enrolled(p_host, p_template)
      OR lab_cmdb_is_parked('server:' || p_host)
      OR (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode') IS DISTINCT FROM 'ask' THEN RETURN NULL; END IF;
@@ -102,11 +150,12 @@ BEGIN
   RETURN kind;
 END $$;
 
+-- Valid means the operator may approve it. A protected host is valid here and never automatic (kuma_native_auto_policy).
 CREATE OR REPLACE FUNCTION kuma_repair_native_valid(c kuma_command, r kuma_repair_native) RETURNS boolean
 LANGUAGE sql STABLE AS $$
   SELECT coalesce(c.service = r.template
     AND r.fingerprint = encode(sha256(convert_to(c.host || E'\n' || r.template || E'\n' || c.command, 'UTF8')), 'hex')
-    AND (coalesce(kuma_start_template(c.host, c.command), kuma_restart_template(c.host, c.command)) IS NOT NULL
+    AND (coalesce(kuma_start_plan_kind(c.host, c.command), kuma_restart_plan_kind(c.host, c.command)) IS NOT NULL
       OR (r.template = 'unit_recover:wazuh-agent.service' AND lab_site_addr_ok(c.host)
         AND c.command = concat_ws(E'\n',
           $cmd$[ "$(systemctl show --property=ActiveState --value wazuh-agent.service)" = failed ] && [ "$(systemctl show --property=Id --value wazuh-agent.service)" = "wazuh-agent.service" ] || { echo PLAN_STALE; exit 1; }$cmd$,
@@ -119,8 +168,10 @@ LANGUAGE sql STABLE AS $$
           'sudo -n systemctl start wazuh-agent.service || exit 1',
           'sleep 5; systemctl is-active --quiet wazuh-agent.service && echo PLAN_OK || { systemctl status --no-pager -n 20 wazuh-agent.service; exit 1; }'))
       OR (r.template ~ '^compose_recover(:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){3}$'
-        AND r.template !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
-        AND lab_site_addr_ok(c.host) AND NOT (c.host = ANY(lab_site_list('ssh.protected_hosts'))))
+        AND NOT lab_repair_name_protected(split_part(r.template, ':', 2))
+        AND NOT lab_repair_name_protected(split_part(r.template, ':', 3))
+        AND NOT lab_repair_name_protected(split_part(r.template, ':', 4))
+        AND lab_site_addr_ok(c.host))
       OR (r.template ~ '^cve_(module_block|sysctl|pkg_remove|unit_mask|sshd_option|setuid_strip):[^\s:]{1,127}$'
         AND kuma_cve_name_ok(r.template)
         AND c.command LIKE '%PLAN_STALE%'
@@ -149,6 +200,7 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
       ELSE h.updated_at <= r.finished_at END
     AND r.template ~ '^(container_start|container_restart|unit_start):'
     AND lab_health_host(h.entity) = 'server:' || c.host
+    AND NOT (c.host = ANY (lab_protected_hosts()))   -- a rule repeats without approval
     AND NOT coalesce(lab_site('ssh.recurring_repairs') ? h.id, false)
     AND kuma_repair_native_valid(c, r)
   LIMIT 1;
@@ -228,7 +280,7 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
     AND (SELECT value FROM kuma_agent_settings WHERE key = 'approval_mode') = 'ask'
     AND lab_dispatch_runtime() = 'native'
     AND lab_health_host(h.entity) = 'server:' || (rule->>'host')
-    AND lab_site_addr_ok(rule->>'host') AND NOT (rule->>'host' = ANY(lab_site_list('ssh.protected_hosts')))
+    AND lab_site_addr_ok(rule->>'host') AND NOT (rule->>'host' = ANY(lab_protected_hosts()))
     AND lab_repair_enrolled(rule->>'host', rule->>'template')
     AND rule->>'template' ~ '^(container_start|container_restart|unit_start|compose_recover):'
   ORDER BY (h.spec->'critical' = 'true'::jsonb) DESC NULLS LAST, i.id LIMIT 1;
@@ -327,13 +379,15 @@ BEGIN
     -- Automatic repair policy (Settings > Repair approvals). The hub sends a claim hash only for a repair the Dispatcher
     -- or the Wazuh agent proposed, so Assistant and Matrix proposals always wait. One automatic attempt per agent run,
     -- one per host and template every 6 hours and six automatic repairs per hour, like every other automatic path.
+    -- A container that was started automatically within the last day and is down again waits too: it needs a look.
     -- A limit that stops it changes nothing: the repair then waits for the operator like any other proposal.
     auto := CASE WHEN a->>'auto_claim_hash' ~ '^[0-9a-f]{64}$' THEN kuma_native_auto_policy(c.host, r.template) END;
     IF auto IS NOT NULL THEN
       PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
       PERFORM pg_advisory_xact_lock(hashtext('lab-native-repair'), hashtext(c.host));
       IF NOT EXISTS (SELECT 1 FROM kuma_command x WHERE x.note LIKE 'auto:%' AND (
-                       (x.host = c.host AND x.service = r.template AND x.requested_at > now() - interval '6 hours')
+                       (x.host = c.host AND x.service = r.template AND x.requested_at > now() -
+                          CASE auto WHEN 'container_start' THEN interval '24 hours' ELSE interval '6 hours' END)
                        OR x.exec_id IS NOT DISTINCT FROM CASE WHEN a->>'exec' ~ '^[0-9]{1,18}$' THEN (a->>'exec')::bigint END))
          AND (SELECT count(*) FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '1 hour') < 6 THEN
         INSERT INTO kuma_command (exec_id, agent, service, host, command, class, reason, status, decided_at, note)

@@ -41,6 +41,60 @@ BEGIN
      OR kuma_native_auto_policy(host, 'cve_sysctl:kernel.io_uring_disabled=2') IS NOT NULL THEN
     RAISE EXCEPTION 'A protected, unenrolled or waiting repair was switched on';
   END IF;
+  -- a protected host accepts an enrolled plan, which then waits for the operator even with a claim hash
+  UPDATE lab_settings SET value = jsonb_build_array(host)::text WHERE key = 'site.ssh.protected_hosts';
+  r := lab_action(tok, submit);
+  IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'auto' OR (SELECT status FROM kuma_command WHERE id = (r->>'id')::int) <> 'pending' THEN
+    RAISE EXCEPTION 'A protected host did not get a plan that waits: %', r;
+  END IF;
+  DELETE FROM kuma_repair_native WHERE command_id = (r->>'id')::int;
+  DELETE FROM kuma_command WHERE id = (r->>'id')::int;
+  UPDATE lab_settings SET value = '["192.0.2.99"]' WHERE key = 'site.ssh.protected_hosts';
+  -- ssh.native_repair_default enrolls kinds on listed hosts, without the excluded names
+  INSERT INTO lab_settings (key, value) VALUES ('site.ssh.native_repair_default',
+    '{"hosts":["192.0.2.25","192.0.2.99"],"kinds":["container_start","unit_restart"],"exclude":["model-*","hub_app","job"]}');
+  IF NOT lab_repair_enrolled('192.0.2.25', 'container_start:web') OR NOT lab_repair_enrolled('192.0.2.25', 'unit_restart:web.service')
+     OR NOT lab_repair_enrolled('192.0.2.25', 'container_start:hubxapp')
+     OR lab_repair_enrolled('192.0.2.26', 'container_start:web') OR lab_repair_enrolled('192.0.2.25', 'container_restart:web')
+     OR lab_repair_enrolled('192.0.2.25', 'container_start:model-a') OR lab_repair_enrolled('192.0.2.25', 'container_start:hub_app')
+     OR lab_repair_enrolled('192.0.2.25', 'unit_restart:job.service') OR lab_repair_enrolled('192.0.2.25', 'container_start:')
+     OR lab_repair_enrolled('192.0.2.25', 'cve_sysctl:kernel.io_uring_disabled=2')
+     OR kuma_native_auto_policy('192.0.2.25', 'container_start:web') IS DISTINCT FROM 'container_start'
+     OR kuma_native_auto_policy('192.0.2.99', 'container_start:web') IS NOT NULL THEN
+    RAISE EXCEPTION 'ssh.native_repair_default enrolls the wrong repairs';
+  END IF;
+  -- Settings > Protected hosts: the choice wins over the file, enrolls the host and only takes known hosts
+  INSERT INTO lab_settings (key, value) VALUES ('site.ssh.agent_hosts', '["192.0.2.25","192.0.2.26","192.0.2.99"]'),
+    ('site.ssh.root_hosts', '{"192.0.2.1":"router"}');
+  r := lab_action(tok, '{"action":"host_protection"}');
+  IF (SELECT string_agg(h->>'host' || ' ' || (h->>'repairs') || ' ' || (h->>'protected'), ', ') FROM jsonb_array_elements(r->'hosts') h)
+     IS DISTINCT FROM '192.0.2.1 steps false, 192.0.2.25 automatic false, 192.0.2.26 none false, 192.0.2.99 approval true' THEN
+    RAISE EXCEPTION 'The protected hosts list is wrong: %', r;
+  END IF;
+  PERFORM lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.25","protected":true,"by":"operator"}');
+  PERFORM lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.26","protected":false,"by":"operator"}');
+  PERFORM lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.99","protected":false,"by":"operator"}');
+  IF lab_protected_hosts() IS DISTINCT FROM ARRAY['192.0.2.25'] OR kuma_native_auto_policy('192.0.2.25', 'container_start:web') IS NOT NULL
+     OR kuma_native_auto_policy('192.0.2.26', 'container_start:web') IS DISTINCT FROM 'container_start'
+     OR kuma_native_auto_policy('192.0.2.26', 'container_start:model-a') IS NOT NULL
+     OR kuma_native_auto_policy('192.0.2.99', 'container_start:web') IS DISTINCT FROM 'container_start'
+     OR lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.77","protected":false,"by":"operator"}')->>'ok' <> 'false'
+     OR lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.26","protected":"no","by":"operator"}')->>'ok' <> 'false'
+     OR lab_action(tok, '{"action":"host_protection_set","host":"192.0.2.26","protected":true}')->>'ok' <> 'false' THEN
+    RAISE EXCEPTION 'Protecting a host in Settings was applied wrongly';
+  END IF;
+  DELETE FROM lab_host_protection;
+  DELETE FROM lab_settings WHERE key IN ('site.ssh.native_repair_default', 'site.ssh.agent_hosts', 'site.ssh.root_hosts');
+  -- ssh.unprotected_names takes application names off the block, never system names or CVE mitigations
+  IF NOT lab_repair_name_protected('Example-Redis') OR NOT lab_repair_name_protected('ssh.service') OR lab_repair_name_protected('web') THEN
+    RAISE EXCEPTION 'The default protected names changed';
+  END IF;
+  INSERT INTO lab_settings (key, value) VALUES ('site.ssh.unprotected_names', '["redis","ssh"]');
+  IF lab_repair_name_protected('example-redis') OR NOT lab_repair_name_protected('postgres') OR NOT lab_repair_name_protected('ssh.service')
+     OR kuma_cve_name_ok('cve_unit_mask:redis-server.service') THEN
+    RAISE EXCEPTION 'ssh.unprotected_names was applied wrongly';
+  END IF;
+  DELETE FROM lab_settings WHERE key = 'site.ssh.unprotected_names';
   UPDATE kuma_agent_settings SET value = 'true' WHERE key = 'auto_restart';
   IF kuma_native_auto_policy(host, 'container_restart:sample-web') IS DISTINCT FROM 'container_restart' THEN
     RAISE EXCEPTION 'Automatic service restarts did not cover a container restart';
@@ -103,7 +157,7 @@ BEGIN
     RAISE EXCEPTION 'A repair that fell back to the operator lost its automatic marker: %', r;
   END IF;
 
-  -- limits: one automatic attempt per host and template every 6 hours
+  -- limits: one automatic attempt per host and template every 6 hours, for a container start every 24
   r := lab_action(tok, submit || jsonb_build_object('exec', 9002));
   IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'auto'
      OR (SELECT c.status || '|' || coalesce(c.note, '') FROM kuma_command c WHERE c.id = (r->>'id')::int) IS DISTINCT FROM 'pending|'
@@ -113,10 +167,16 @@ BEGIN
   PERFORM lab_action(tok, jsonb_build_object('action', 'native_repair_cancel', 'id', r->>'id'));
 
   UPDATE kuma_command SET requested_at = now() - interval '7 hours' WHERE id = cid;
+  r := lab_action(tok, submit || jsonb_build_object('exec', 9002));
+  IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'auto' THEN
+    RAISE EXCEPTION 'A container that stopped again within a day of its automatic start did not wait: %', r;
+  END IF;
+  PERFORM lab_action(tok, jsonb_build_object('action', 'native_repair_cancel', 'id', r->>'id'));
+  UPDATE kuma_command SET requested_at = now() - interval '25 hours' WHERE id = cid;
   r := lab_action(tok, submit || jsonb_build_object('exec', 9003));
   cid := (r->>'id')::int;
   IF r->>'ok' IS DISTINCT FROM 'true' OR r->>'auto' IS DISTINCT FROM 'container_start' THEN
-    RAISE EXCEPTION 'A host and template without an automatic attempt for 6 hours still waited: %', r;
+    RAISE EXCEPTION 'A host and template without an automatic attempt for a day still waited: %', r;
   END IF;
   r := lab_action(tok, gate || jsonb_build_object('id', cid));
   IF r->>'status' IS DISTINCT FROM 'running' THEN RAISE EXCEPTION 'The automatic repair could not be claimed: %', r; END IF;
@@ -127,7 +187,7 @@ BEGIN
   END IF;
 
   -- one automatic attempt per agent run
-  UPDATE kuma_command SET requested_at = now() - interval '7 hours' WHERE id = cid;
+  UPDATE kuma_command SET requested_at = now() - interval '25 hours' WHERE id = cid;
   r := lab_action(tok, submit || jsonb_build_object('exec', 9003));
   IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'auto' THEN
     RAISE EXCEPTION 'One agent run queued two automatic repairs: %', r;
@@ -493,10 +553,11 @@ DECLARE
   check_key text := ci || '#web';
   inv_key text := 'server:192.0.2.23#inventory';
   url text := 'http://192.0.2.23:8080/status';
-  incident bigint; inv_incident bigint; did int; inv_did int; eid bigint; run jsonb; r jsonb; options jsonb;
+  incident bigint; inv_incident bigint; storm bigint; did int; inv_did int; eid bigint; run jsonb; r jsonb; options jsonb;
   fixes jsonb := jsonb_build_array(
     jsonb_build_object('check_id', check_key, 'action', 'path', 'value', '/healthz', 'reason', 'The service answers its health probe on /healthz since the upgrade.'),
     jsonb_build_object('check_id', check_key, 'action', 'drop_keyword', 'reason', 'The page no longer contains the word; a 200 is the passing condition.'),
+    jsonb_build_object('check_id', check_key, 'action', 'replace_keyword', 'value', 'Ready now', 'reason', 'The page says Ready now since the upgrade.'),
     jsonb_build_object('check_id', check_key, 'action', 'park', 'reason', 'The workload was switched off on purpose.'),
     jsonb_build_object('check_id', check_key, 'action', 'container', 'value', 'other', 'reason', 'Not a container check.'),
     jsonb_build_object('check_id', check_key, 'action', 'path', 'value', '/health z', 'reason', 'Not a path.'),
@@ -529,7 +590,8 @@ BEGIN
   END LOOP;
 
   options := lab_dispatch_state('health', incident::text)->'monitoring';
-  IF jsonb_typeof(options) <> 'array' OR jsonb_array_length(options) <> 3
+  IF jsonb_typeof(options) <> 'array' OR jsonb_array_length(options) <> 4
+     OR NOT EXISTS (SELECT FROM jsonb_array_elements(options) o WHERE o->>'action' = 'replace_keyword' AND o->>'from' = 'text ready' AND o->>'to' = 'text Ready now')
      OR NOT EXISTS (SELECT FROM jsonb_array_elements(options) o WHERE o->>'action' = 'path' AND o->>'to' = 'http://192.0.2.23:8080/healthz'
                     AND o->>'from' = url AND o->>'evidence' = 'The service answers its health probe on /healthz since the upgrade.')
      OR NOT EXISTS (SELECT FROM jsonb_array_elements(options) o WHERE o->>'action' = 'drop_keyword' AND o->>'to' = url AND o->'drop_keyword' = 'true'::jsonb)
@@ -545,6 +607,24 @@ BEGIN
   IF r->>'ok' IS DISTINCT FROM 'false' OR r->>'error' IS DISTINCT FROM 'This monitoring proposal is stale. Refresh and investigate again.' THEN
     RAISE EXCEPTION 'A different change than the one shown was applied: %', r;
   END IF;
+  r := lab_action(tok, jsonb_build_object('action', 'dispatch_monitoring_apply', 'id', did, 'check_id', check_key,
+    'expected_change', 'text Ready now', 'by', 'operator'));
+  IF r->>'ok' IS DISTINCT FROM 'true'
+     OR (SELECT spec->>'keyword' IS DISTINCT FROM 'Ready now' OR spec->>'url' IS DISTINCT FROM url FROM lab_health_check WHERE id = check_key) THEN
+    RAISE EXCEPTION 'Replacing the keyword did not edit the check: %', r;
+  END IF;
+  -- the investigation of a group can name the check of an incident the group carries
+  INSERT INTO lab_health_incident (entity, check_id, check_name, kind, first_detail, last_detail)
+    VALUES ('server:192.0.2.23', 'server:192.0.2.23#storm', 'storm', 'storm', 'down', 'down') RETURNING id INTO storm;
+  UPDATE lab_health_incident SET suppressed_by = storm WHERE id = incident;
+  IF (SELECT array_agg(o->>'check_id' || ' ' || (o->>'action') ORDER BY o->>'action') FROM jsonb_array_elements(
+        lab_dispatch_monitoring_options(jsonb_populate_record(NULL::lab_dispatch, jsonb_build_object('id', 0, 'source_slug', 'health',
+          'ref', storm::text, 'status', 'done', 'context', '{}'::jsonb, 'report', jsonb_build_object('monitoring_fixes', fixes))))) o)
+     IS DISTINCT FROM ARRAY[check_key || ' drop_keyword', check_key || ' park', check_key || ' path'] THEN
+    RAISE EXCEPTION 'A grouped incident did not offer the fixes for the check it carries';
+  END IF;
+  UPDATE lab_health_incident SET suppressed_by = NULL WHERE id = incident;
+  DELETE FROM lab_health_incident WHERE id = storm;
   r := lab_action(tok, jsonb_build_object('action', 'dispatch_monitoring_apply', 'id', did, 'check_id', check_key,
     'expected_change', url, 'by', 'operator'));
   IF r->>'ok' IS DISTINCT FROM 'true'

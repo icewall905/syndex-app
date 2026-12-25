@@ -540,16 +540,26 @@ CREATE OR REPLACE FUNCTION kuma_readonly_rejection_ruleable(reason text) RETURNS
 $$;
 
 
+-- Workload names the start, restart and Compose recovery templates leave alone (hub/repair_templates.py
+-- name_protected). The system part always applies; ssh.unprotected_names takes names off the application part.
+CREATE OR REPLACE FUNCTION lab_repair_name_protected(p_name text) RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT p_name ~* '(ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+    OR EXISTS (SELECT FROM unnest(ARRAY['n8n','hookshot','postgres','mariadb','mysql','redis','traefik','haproxy','synapse',
+                                        'qdrant','wazuh','authentik']) app
+               WHERE strpos(lower(p_name), app) > 0
+                 AND NOT app = ANY (coalesce(lab_site_list('ssh.unprotected_names'), '{}')));
+$$;
+
+-- kuma_start_plan_kind / kuma_restart_plan_kind recognise a standard plan on any host, for repairs an operator approves.
+-- kuma_start_template / kuma_restart_template also refuse ssh.protected_hosts: every automatic path uses these.
 -- Match the whole script emitted by n8n/restart_plan.js before approving any restart.
-CREATE OR REPLACE FUNCTION kuma_restart_template(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+CREATE OR REPLACE FUNCTION kuma_restart_plan_kind(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
 DECLARE n text; target_id text;
-  protected_name constant text := '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)';
 BEGIN
-  IF lab_site_addr_ok(p_host) IS DISTINCT FROM true
-     OR p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN RETURN NULL; END IF;
+  IF lab_site_addr_ok(p_host) IS DISTINCT FROM true THEN RETURN NULL; END IF;
   n := substring(split_part(c, E'\n', 1) FROM ' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\) \|\| \{ echo PLAN_STALE; exit 1; \}$');
   target_id := substring(split_part(c, E'\n', 2) FROM '^\[ "\$s" = "/[a-zA-Z0-9_.-]+ ([a-f0-9]{64}) running/unhealthy" \]');
-  IF n IS NOT NULL AND target_id IS NOT NULL AND n !~* protected_name
+  IF n IS NOT NULL AND target_id IS NOT NULL AND NOT lab_repair_name_protected(n)
      AND c = concat_ws(E'\n',
        format($cmd$s=$(sudo -n docker inspect --type container --format '{{.Name}} {{.Id}} {{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' %s) || { echo PLAN_STALE; exit 1; }$cmd$, n),
        format($cmd$[ "$s" = "/%s %s running/unhealthy" ] || { echo PLAN_STALE; exit 1; }$cmd$, n, target_id),
@@ -560,7 +570,7 @@ BEGIN
   END IF;
   n := substring(split_part(c, E'\n', 1) FROM '^i=\$\(systemctl show --property=InvocationID --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)');
   target_id := substring(split_part(c, E'\n', 2) FROM '^\[ "\$i" = "([a-f0-9]{32})" \]');
-  IF n IS NOT NULL AND target_id IS NOT NULL AND target_id !~ '^0+$' AND n !~* protected_name
+  IF n IS NOT NULL AND target_id IS NOT NULL AND target_id !~ '^0+$' AND NOT lab_repair_name_protected(n)
      AND c = concat_ws(E'\n',
        format($cmd$i=$(systemctl show --property=InvocationID --value %s) || { echo PLAN_STALE; exit 1; }$cmd$, n),
        format($cmd$[ "$i" = "%s" ] && [ "$(systemctl show --property=Id --value %s)" = "%s" ] && systemctl is-active --quiet %s && d=$(systemctl show --property=BoundBy,ConsistsOf,PropagatesStopTo,RequiredBy --value %s) && [ -z "$d" ] || { echo PLAN_STALE; exit 1; }$cmd$, target_id, n, n, n, n),
@@ -571,21 +581,21 @@ BEGIN
   RETURN NULL;
 END $$;
 
+CREATE OR REPLACE FUNCTION kuma_restart_template(p_host text, c text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN p_host = ANY (lab_protected_hosts()) THEN NULL ELSE kuma_restart_plan_kind(p_host, c) END;
+$$;
+
 CREATE OR REPLACE FUNCTION kuma_restart_policy(p_host text, c text) RETURNS text LANGUAGE sql STABLE AS $$
   SELECT CASE WHEN (SELECT value FROM kuma_agent_settings WHERE key = 'auto_restart') = 'true'
               THEN kuma_restart_template(p_host, c) END;
 $$;
 
-CREATE OR REPLACE FUNCTION kuma_start_template(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+CREATE OR REPLACE FUNCTION kuma_start_plan_kind(p_host text, c text) RETURNS text LANGUAGE plpgsql STABLE AS $$
 DECLARE n text;
 BEGIN
   IF lab_site_addr_ok(p_host) IS DISTINCT FROM true THEN RETURN NULL; END IF;
-  -- syndex.toml ssh.protected_hosts: the same list lab_build.py puts into templatePlan (n8n/agent_fix_plan.js)
-  IF p_host = ANY (lab_site_list('ssh.protected_hosts')) THEN
-    RETURN NULL;
-  END IF;
   n := substring(c FROM '^s=\$\(sudo -n docker inspect --type container --format ''\{\{\.State\.Status\}\}'' ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})\)');
-  IF n IS NOT NULL AND n !~* '(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd)'
+  IF n IS NOT NULL AND NOT lab_repair_name_protected(n)
      AND c = concat_ws(E'\n',
        format('s=$(sudo -n docker inspect --type container --format ''{{.State.Status}}'' %s) || { echo PLAN_STALE; exit 1; }', n),
        '[ "$s" = exited ] || { echo PLAN_STALE; exit 1; }',
@@ -595,7 +605,7 @@ BEGIN
     RETURN 'container_start';
   END IF;
   n := substring(c FROM '^\[ "\$\(systemctl show --property=ActiveState --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)" = failed \]');
-  IF n IS NOT NULL AND n !~* '(n8n|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd)'
+  IF n IS NOT NULL AND NOT lab_repair_name_protected(n)
      AND c = concat_ws(E'\n',
        format('[ "$(systemctl show --property=ActiveState --value %s)" = failed ] || { echo PLAN_STALE; exit 1; }', n),
        format('sudo -n systemctl start %s || exit 1', n),
@@ -603,7 +613,7 @@ BEGIN
     RETURN 'unit_start';
   END IF;
   n := substring(c FROM '^\[ "\$\(systemctl show --property=ActiveState --value ([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,119}\.service)\)" = inactive \]');
-  IF n IS NOT NULL AND n !~* '(n8n|hookshot|postgres|mariadb|mysql|redis|traefik|haproxy|synapse|qdrant|wazuh|authentik|ssh|network|docker\.service|containerd|systemd-|dbus|pve|ceph|corosync)'
+  IF n IS NOT NULL AND NOT lab_repair_name_protected(n)
      AND c = concat_ws(E'\n',
        format($cmd$[ "$(systemctl show --property=ActiveState --value %s)" = inactive ] && [ "$(systemctl show --property=Id --value %s)" = "%s" ] || { echo PLAN_STALE; exit 1; }$cmd$, n, n, n),
        format('sudo -n systemctl start %s || exit 1', n),
@@ -612,6 +622,10 @@ BEGIN
   END IF;
   RETURN NULL;
 END $$;
+
+CREATE OR REPLACE FUNCTION kuma_start_template(p_host text, c text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN p_host = ANY (lab_protected_hosts()) THEN NULL ELSE kuma_start_plan_kind(p_host, c) END;
+$$;
 
 CREATE OR REPLACE FUNCTION kuma_policy_allowed(p_agent text, p_host text, p_command text, p_policy text)
 RETURNS boolean LANGUAGE sql STABLE AS $$
@@ -770,7 +784,7 @@ CREATE OR REPLACE FUNCTION kuma_judge_eligible(p_kind text, p_host text, p_comma
            WHEN 'readonly' THEN p_kind = 'readonly'
            ELSE false END
     AND lab_site_addr_ok(p_host) IS TRUE
-    AND NOT (p_host = ANY (lab_site_list('ssh.protected_hosts')) AND p_kind = 'change')
+    AND NOT (p_host = ANY (lab_protected_hosts()) AND p_kind = 'change')
     AND NOT kuma_hard_deny(p_command)
     AND length(coalesce(p_command, '')) BETWEEN 1 AND 4000
     AND NOT EXISTS (SELECT 1 FROM kuma_command_rule r WHERE r.kind = 'never' AND r.command = kuma_norm_cmd(p_command)

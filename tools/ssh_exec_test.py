@@ -155,7 +155,7 @@ assert not (tmp / "remote.txt").exists()
 assert submitted[0]["action"] == "native_repair_shadow_request"
 assert "ignored field" not in submitted[0]["command"]
 config_path.write_text(json.dumps({**gate_conf, "protected_hosts": [proposal["host"]]}))
-assert not server.repair_shadow_request(proposal)["ok"] and len(submitted) == 1
+assert server.repair_shadow_request(proposal)["ok"] and len(submitted) == 2   # a protected host gets a plan to approve
 assert not (tmp / "remote.txt").exists()
 print("Repair dry run: matching jumphost proof queues a review without opening target SSH.")
 
@@ -878,14 +878,19 @@ kept = dispatch_monitoring([
     {**proposal, "check_id": "server:192.0.2.5#inventory", "action": "except", "value": "demo.service",
      "host": "192.0.2.5", "reason": "The unit demonstrates a failure."},
     {**proposal, "reason": " "},                                                       # no evidence
-    {**proposal, "action": "drop_keyword", "value": "ready"},                           # takes no value
     {**proposal, "check_id": "server:192.0.2.5#inventory", "action": "except", "value": ""},   # no name
-    {**proposal, "host": "192.0.2.9"},                                                 # a host on a path change
     {**proposal, "action": "reboot"},                                                  # unknown action
     {**proposal, "value": "x" * 500}, "nonsense", None,
 ])
 assert [fix["action"] for fix in kept] == ["path", "park", "except"], kept
 assert all(set(fix) == {"check_id", "action", "value", "host", "reason"} for fix in kept)
+# a surplus value or host is dropped, not the proposal
+assert dispatch_monitoring([{**proposal, "action": "drop_keyword", "value": "ready", "host": "192.0.2.9"},
+                            {**proposal, "action": "replace_keyword", "value": "Ready now"},
+                            {**proposal, "action": "replace_keyword", "value": ""}]) == [
+    {**proposal, "action": "drop_keyword", "value": ""}, {**proposal, "action": "replace_keyword", "value": "Ready now"}]
+partial_offer = dispatch_report(json.dumps({"summary": "s", "fix_status": "needs_human", "monitoring_fixes": [{**proposal, "reason": ""}]}))
+assert "monitoring_fixes" not in partial_offer and "1 monitoring proposal(s) were incomplete" in partial_offer["checks"][-1]
 assert dispatch_monitoring("none") == [] and len(dispatch_monitoring([proposal] * 5)) == 3
 
 handback_context = {"source": "health", "title": "Fixture investigation", "evidence": down_check}
@@ -927,6 +932,75 @@ with patch.object(server, "local_agent_completion", return_value={"choices": [{"
     assert report["needs_action"][1] == "Restart the sample-web container on 192.0.2.5."
     assert any("Repair proposal could not be queued. Standard repair target is not enrolled" in check for check in report["checks"])
 print("Dispatcher tells the operator which enrollment a refused repair needs.")
+
+# A crashed workload gets its standard repair even when the model only describes it. A clean exit, or a code that
+# `docker stop` also leaves, waits for the operator; a report that says to wait or park proposes nothing.
+from native_agents import DISPATCH_PLAN_PROMPT, dispatch_needs_plan, dispatch_observed, dispatch_standard_repair
+
+
+def container_reads(state, name="fixture", host="192.0.2.5"):
+    return {("workload_diagnostics", json.dumps({"host": host, "check": "container_state", "target": name}, sort_keys=True)):
+            {"result": f"/{name} {state}"}}
+
+
+workload = {"source": "health", "evidence": down_check}
+described = {"fix_status": "needs_human", "summary": "The container crashed."}
+start = {"host": "192.0.2.5", "template": "container_start:fixture", "restart_id": ""}
+for state, expected in (("exited 1 false 0", start), ("exited 137 false 0 unhealthy", {**start, "ask": True}),
+                        ("exited 0 false 0", None), ("running 0 false 3 unhealthy", {**start, "template": "container_restart:fixture"}),
+                        ("running 0 false 0 healthy", None)):
+    assert dispatch_standard_repair(workload, described, container_reads(state)) == expected, state
+assert dispatch_standard_repair(workload, described, container_reads("exited 1 false 0", name="other")) is None
+assert dispatch_standard_repair(workload, described, container_reads("exited 1 false 0", host="192.0.2.6")) is None
+assert dispatch_standard_repair(workload, described, {("workload_diagnostics", json.dumps(
+    {"host": "192.0.2.5", "check": "unit_state", "target": "fixture.service"})): {"result": "Id=fixture.service\nActiveState=failed"}}
+    )["template"] == "unit_start:fixture.service"
+for extra in ({"expect_recovery": True}, {"partial": True}, {"fix_status": "not_needed"},
+              {"monitoring_fixes": [{"action": "park"}]}):
+    assert dispatch_standard_repair(workload, {**described, **extra}, container_reads("exited 1 false 0")) is None, extra
+for state, ask in (("exited 137 false 0", False), ("exited 0 false 0", True), ("running 0 false 0", True)):
+    reads = iter([{"choices": [{"message": {"tool_calls": [{"id": "s", "function": {"name": "workload_diagnostics",
+        "arguments": '{"host":"192.0.2.5","check":"container_state","target":"fixture"}'}}]}}]},
+        {"choices": [{"message": {"content": json.dumps({**response, "proposed_fix": start})}}]}])
+    sent = []
+    run_dispatcher_investigation(handback_action, lambda *_: next(reads), lambda *_: {"result": f"/fixture {state}"},
+                                 lambda run, report, fields: sent.append(fields) or {"ok": True, "id": 40})
+    assert sent[0].get("ask", False) is ask, (state, sent)
+print("Dispatcher proposes the standard repair its own reads call for and asks before starting a clean exit.")
+
+# A handback on a protected host without a plan gets one second attempt that must carry a plan.
+protected = {**workload, "standard_repairs": {"192.0.2.5": {"templates": ["container_start:*"], "approval": "always"}}}
+bare = {"summary": "The service is down.", "fix_status": "needs_human",
+        "needs_action": ["Look at the service on the protected host and decide what to do."], "recommendations": []}
+assert dispatch_needs_plan(protected, bare) and not dispatch_needs_plan(workload, bare)
+assert not dispatch_needs_plan(protected, {**bare, "repair_draft": draft})
+answer_of = lambda body: {"choices": [{"message": {"content": json.dumps(body)}}]}
+for second_answer, planned in (({**bare, "repair_draft": draft}, True), (bare, False)):
+    with patch.object(server, "local_agent_completion", return_value=answer_of(bare)) as first, \
+            patch.object(server, "local_agent_completion", return_value=answer_of(second_answer)) as second:
+        report = investigate_dispatch(protected, first, None, lambda *_: None, reformat=second)
+        assert second.call_args.args[0][0]["content"] == DISPATCH_PLAN_PROMPT and second.call_count == 1
+        assert ("repair_draft" in report) is planned
+print("Dispatcher asks once more for a repair plan when a protected host comes back without one.")
+
+# What the investigation is told, the restart identity read from the host, and recurring repairs on protected hosts.
+with patch.object(server, "SITE", {"ssh": {"root_hosts": {"192.0.2.1": "router"}, "protected_hosts": ["192.0.2.7"],
+        "native_repair_targets": {"192.0.2.5": ["compose_recover:example:engine:proxy"]},
+        "native_repair_default": {"hosts": ["192.0.2.5", "192.0.2.7"], "kinds": ["container_start"]}}}):
+    assert server.standard_repair_kinds("192.0.2.5") == {
+        "templates": ["container_start:*", "compose_recover:example:engine:proxy"], "approval": "policy"}
+    assert server.standard_repair_kinds("192.0.2.7") == {"templates": ["container_start:*"], "approval": "always"}
+    assert server.standard_repair_kinds("192.0.2.1") == {"templates": [], "approval": "always"}
+    with patch.object(server, "lab_act", return_value={"ok": True}) as recurring, patch.object(server, "run_native_repair") as ran:
+        server.run_recurring_repair({"dispatch_id": 1, "incident_id": 2, "host": "192.0.2.7", "template": "container_start:web"}, "c", "h")
+        assert [call.args[0]["action"] for call in recurring.call_args_list] == ["native_recurring_skip"] and not ran.called
+for template, output, expected in (("container_restart:web", "a" * 64 + " unhealthy", "a" * 64),
+                                   ("container_restart:web", "a" * 64 + " healthy", ""),
+                                   ("unit_restart:web.service", "b" * 32, "b" * 32), ("unit_restart:web.service", "", ""),
+                                   ("container_restart:web;id", "a" * 64 + " unhealthy", "")):
+    with patch.object(server, "ssh_check", return_value=output):
+        assert server.observed_restart_id("192.0.2.5", template, "dispatcher", 1) == expected, template
+print("Investigations see which repairs a host takes; protected hosts never repeat a repair without approval.")
 
 # Tools are offered while the run has time for them; a named tool may show a longer result.
 loop_catalog = {"peek": ("lab", None, "A read.")}

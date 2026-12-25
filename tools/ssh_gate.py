@@ -120,7 +120,7 @@ def decide(req, conf):
         protected = conf.get("protected_hosts")
         if not isinstance(protected, list):
             return None, "repair dry run target policy is missing"
-        plan = build_repair_preview(req, conf.get("networks", []), protected)
+        plan = build_repair_preview(req, conf.get("networks", []), protected, conf.get("unprotected_names") or ())
         if plan is None or plan["preview_sha256"] != req.get("preview_sha256"):
             return None, "repair dry run differs from the gate template or target policy"
         result = {"mode": mode, "host": plan["host"], "preview_sha256": plan["preview_sha256"]}
@@ -128,7 +128,8 @@ def decide(req, conf):
             claim_url = repair_claim_url(conf.get("native_repair_claim_url"))
             ssh_options = native_repair_options(conf)
             if not claim_url or not ssh_options or plan["host"] in conf.get("root_hosts", []) or not repair_target_allowed(
-                conf.get("native_repair_targets"), plan["host"], plan["template"], conf.get("cve_mitigation_hosts")
+                conf.get("native_repair_targets"), plan["host"], plan["template"], conf.get("cve_mitigation_hosts"),
+                conf.get("native_repair_default")
             ):
                 return None, "native repair target is not enrolled"
             if mode == "repair_execute":

@@ -1,7 +1,7 @@
 /* Shared settings controls for the general and agent settings pages. */
 shell('settings');
 const agentPage = !!document.querySelector('.agent-settings');
-const AGENT_SECTIONS = new Set(['llm', 'scout', 'overseer', 'kuma', 'wazuh', 'wiki', 'maintenance', 'hooks']);
+const AGENT_SECTIONS = new Set(['llm', 'scout', 'overseer', 'kuma', 'hosts', 'wazuh', 'wiki', 'maintenance', 'hooks']);
 const legacySection = location.hash.match(/^#f=(\w+)/)?.[1];
 if (!agentPage && AGENT_SECTIONS.has(legacySection)) location.replace('/agent-settings.html' + location.hash);
 let data = null, me = null, people = null, toks = null, ntfy = null, ntfyError = null, llm = null, llmError = null, hooks = null;
@@ -13,6 +13,7 @@ const SECTIONS = {
   scout: { group: 'Models and runtime', title: 'Scout', slug: 'scout', lede: 'Keeps the device inventory: watches the router\'s ARP, DHCP and WireGuard tables every 5 minutes, identifies new and changed devices with one careful scan each, sweeps the LAN every night, flags devices that went quiet and fills in missing names. It only looks at hosts; it never changes them.' },
   overseer: { group: 'Models and runtime', title: 'Overseer', slug: 'overseer', lede: 'Checks one CMDB item at a time against the real hosts and proposes a change set you approve on your phone.' },
   kuma: { group: 'Models and runtime', title: 'Repair approvals', slug: 'kuma', lede: 'Approval and automation settings for agent repair plans.' },
+  hosts: { group: 'Models and runtime', title: 'Protected hosts', slug: 'kuma', lede: 'On a protected host agents only prepare a repair and wait for your approval. On other hosts they fix standard faults themselves: starting a crashed workload or restarting an unhealthy one.', admin: true },
   wazuh: { group: 'Models and runtime', title: 'Security triage', slug: 'wazuh', lede: 'Triages Wazuh alerts of level 10 and up.' },
   wiki: { group: 'Models and runtime', title: 'Wiki agent', slug: 'wiki', lede: 'Checks wiki pages against the CMDB and the live lab (read-only lookups) and corrects what is wrong; every change is a revision you can revert, and locked pages are only flagged. Its model is the Wiki agent role under AI models, which by default waits for the other agents and runs one call at a time.' },
   monitoring: { group: 'Operations', title: 'Monitoring pause', lede: 'Hold back new health alerts while you work on the lab, or resume them early.', admin: true },
@@ -587,6 +588,41 @@ async function loadRecurringRepairs() {
   }
 }
 
+const HOST_REPAIRS = {
+  automatic: 'Agents fix standard faults here without asking.',
+  approval: 'Agents prepare a repair plan. You approve it.',
+  steps: 'Agents write the repair steps. You carry them out.',
+  none: 'Agents only report here until you choose.',
+};
+function drawProtectedHosts(panel, hosts) {
+  panel.innerHTML = hosts.map(h => {
+    const chosen = h.repairs !== 'none' || h.protected;
+    const option = (value, label) => `<label><input type="radio" name="protect-${esc(h.host)}" value="${value}" ${chosen && h.protected === (value === 'yes') ? 'checked' : ''}><span>${label}</span></label>`;
+    return `<div class="setrow" data-host="${esc(h.host)}" data-find="${esc(['protected host', h.host, h.name].join(' ').toLowerCase())}">
+      <div class="lbl"><label>${esc(h.name || h.host)}</label><p>${HOST_REPAIRS[h.protected && h.repairs === 'none' ? 'approval' : h.repairs]}</p>
+        <div class="meta">${h.name ? `<span>${esc(h.host)}</span>` : ''}${h.why ? `<span>${esc(h.why)}</span>` : ''}${h.changed_by ? `<span>Changed ${ago(h.changed_at)} by ${esc(h.changed_by)}</span>` : ''}</div></div>
+      <div class="ctl"><div class="seg" role="radiogroup" aria-label="Protection of ${esc(h.name || h.host)}">${option('yes', 'Protected')}${option('no', 'Not protected')}</div></div></div>`;
+  }).join('') || '<p>No hosts are set up for the agents yet.</p>';
+  panel.querySelectorAll('input').forEach(input => input.onchange = async () => {
+    const host = input.closest('[data-host]').dataset.host;
+    panel.querySelectorAll('input').forEach(x => x.disabled = true);
+    try {
+      const saved = await act({ action: 'host_protection_set', host, protected: input.value === 'yes', by: me.user });
+      hosts = saved.hosts;
+      toast(input.value === 'yes' ? 'Protected: agents ask first' : 'Not protected');
+    } catch (error) { toast(error.message, { err: true }); }
+    drawProtectedHosts(panel, hosts);
+    panel.querySelector(`[data-host="${host}"] input:checked`)?.focus();
+  });
+  filter();
+}
+async function loadProtectedHosts() {
+  const panel = $('#protected-hosts');
+  if (!panel) return;
+  try { drawProtectedHosts(panel, (await act({ action: 'host_protection' })).hosts); }
+  catch (error) { panel.textContent = error.message; }
+}
+
 function wireCommandReview() {
   const panel = $('#command-review');
   if (!panel) return;
@@ -677,7 +713,7 @@ function render(o) {
   const by = {};
   data.settings.forEach(s => (by[s.section] = by[s.section] || []).push(s));
   const keys = Object.keys(SECTIONS).filter(k => AGENT_SECTIONS.has(k) === agentPage
-    && (k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'ssh' || k === 'llm' || k === 'monitoring' ? !ro : k === 'hooks' ? !ro && hooks : by[k])));
+    && (k === 'me' || k === 'appearance' || (k === 'accounts' ? !ro && people : k === 'tokens' ? !ro && toks : k === 'ntfy' || k === 'ssh' || k === 'llm' || k === 'monitoring' || k === 'hosts' ? !ro : k === 'hooks' ? !ro && hooks : by[k])));
   const ag = slug => ((o && o.agents) || []).find(a => a.slug === slug) || agentBy(slug);
   const groups = [...new Set(keys.map(k => SECTIONS[k].group))];
   $('#setnav').innerHTML = groups.map(g => `<div class="setgrp"><h2>${g}</h2>${keys.filter(k => SECTIONS[k].group === g).map(k =>
@@ -686,7 +722,7 @@ function render(o) {
     + keys.map(k => {
       const S = SECTIONS[k], a = S.slug ? ag(S.slug) : null;
       const color = a ? `var(${a.color})` : 'var(--syn)', icon = a ? (ICONS[a.icon] || ICONS.bot) : k === 'me' ? ICON_ME : k === 'appearance' ? ICON_PALETTE : k === 'monitoring' ? ICON_MONITORING : k === 'maintenance' ? ICON_MAINTENANCE : k === 'llm' ? ICON_CHIP : k === 'hooks' ? ICON_HOOK : k === 'ntfy' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>' : ICON_PEOPLE;
-      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'ntfy' ? ntfyBody() : k === 'ssh' ? sshBody() : k === 'hooks' ? hooksBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
+      const body = k === 'appearance' ? appearanceBody() : k === 'accounts' ? accountsBody() : k === 'tokens' ? tokensBody() : k === 'me' ? meBody() : k === 'monitoring' ? monitoringBody() : k === 'hosts' ? '<div id="protected-hosts" aria-live="polite">Loading…</div>' : k === 'ntfy' ? ntfyBody() : k === 'ssh' ? sshBody() : k === 'hooks' ? hooksBody() : k === 'llm' ? llmBody() : (k === 'scout' ? scoutHead(ro) : '') + by[k].map(s => row(s, ro)).join('');
       const review = k === 'kuma' && !ro ? `<div id="command-review" class="command-review" data-find="rejected commands allowlist">
         <h3>Recurring fixes</h3>
         <div id="recurring-repairs" aria-live="polite">Loading…</div>
@@ -705,6 +741,7 @@ function render(o) {
   wire(); wireSsh(); wireNtfy(); wireHooks(); wireMonitoring(); drawMonitoring();
   wireCommandReview();
   loadRecurringRepairs();
+  loadProtectedHosts();
   updateMaintenanceClock();
   filter();
   focusSection(true);

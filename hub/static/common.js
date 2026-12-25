@@ -1512,7 +1512,7 @@ function dispatchLine(x) {
   return `<div class="disp ${d.status}"><b>${st}</b> ${d.status === 'queued' && d.blocker ? '· ' + esc(d.blocker) : ''} ${d.summary ? '· ' + esc(short(d.summary, 240)) : ''} ${d.exec_id && d.replay ? `<a href="#" data-replay="${d.exec_id}" data-live="${d.status === 'running' ? 1 : ''}">${d.status === 'running' ? 'watch live ▶' : 'watch ▶'}</a>` : ''}<span class="small">${ago(d.at)}</span>${(d.needs_action || []).length ? `<div class="small"><b>Needs you:</b> ${d.needs_action.map(esc).join(' · ')}</div>` : ''}${monitoring ? `<div class="small">${monitoring}</div>` : ''}${dispatchDraftHTML(d.repair_draft)}</div>`;
 }
 // A monitoring proposal the Dispatcher attached to a finished investigation: what the button says and what applying it means.
-const MONITORING_LABEL = { container: 'Review check update', path: 'Review check update', drop_keyword: 'Review check update',
+const MONITORING_LABEL = { container: 'Review check update', path: 'Review check update', replace_keyword: 'Review check update', drop_keyword: 'Review check update',
   park: 'Review: park this workload', except: 'Review: expected failure' };
 function monitoringChange(p) {
   if (p.action === 'park') return `Park ${p.entity}: Syndex stops investigating it and silences its open incidents. Undo it from the item's inspector.`;
