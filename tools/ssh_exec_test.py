@@ -891,6 +891,8 @@ assert dispatch_monitoring([{**proposal, "action": "drop_keyword", "value": "rea
     {**proposal, "action": "drop_keyword", "value": ""}, {**proposal, "action": "replace_keyword", "value": "Ready now"}]
 partial_offer = dispatch_report(json.dumps({"summary": "s", "fix_status": "needs_human", "monitoring_fixes": [{**proposal, "reason": ""}]}))
 assert "monitoring_fixes" not in partial_offer and "1 monitoring proposal(s) were incomplete" in partial_offer["checks"][-1]
+# seen live: "evidence" for the reason, and unused fields left out
+assert dispatch_monitoring([{"check_id": proposal["check_id"], "action": "path", "value": "/healthz", "evidence": proposal["reason"]}]) == [proposal]
 assert dispatch_monitoring("none") == [] and len(dispatch_monitoring([proposal] * 5)) == 3
 
 handback_context = {"source": "health", "title": "Fixture investigation", "evidence": down_check}

@@ -72,7 +72,7 @@ LAB_WORKER_IPS = frozenset(filter(None, (os.environ.get("SYNDEX_LAB_WORKER_IPS",
                                          if os.environ.get("SYNDEX_LAB_WORKER_IPS") else (HEALTH_WORKER_IP, SCOUT_WORKER_IP))))
 LAB_WORKER_VIEWS = frozenset(("inventory", "health_due", "health_keys", "health_edits", "health_coverage", "health",
                               "cmdb_cis", "cmdb_operations", "topology"))
-LAB_WORKER_ACTIONS = frozenset(("cmdb_claim", "cmdb_finish", "cmdb_discover", "cmdb_health_result", "health_results",
+LAB_WORKER_ACTIONS = frozenset(("cmdb_claim", "cmdb_finish", "cmdb_discover", "cmdb_health_result", "health_results", "health_trials",
                                 "cmdb_refresh_start", "cmdb_rel_import", "cmdb_refresh_finish", "patch_status", "patch_tls",
                                 "patch_view", "patch_run", "patch_plan", "patch_poll"))
 LAB_WORKER_ACTORS = frozenset(("worker", "patch", "refresh"))
@@ -2695,7 +2695,7 @@ READ_ACTIONS = {"/api/lab/action": {"history", "run", "kuma_detail", "kuma_monit
                 "/wazuh/api/action": {"detail", "events"}}
 # never for tokens, whatever the scope: a human approves repair plans and manages accounts/settings
 # Only machine-authorized health deployment and worker routes may write these.
-WORKER_ONLY = {"health_results", "health_sync_batch", "health_sync_finish"}
+WORKER_ONLY = {"health_results", "health_trials", "health_sync_batch", "health_sync_finish"}
 WORKER_ONLY_PREFIX = ("patch_", "native_")   # Worker-only SQL APIs.
 
 
@@ -2703,7 +2703,7 @@ def native_execution(execution_id):
     return bool(re.fullmatch(r"[0-9]{16}", execution_id)) and 8_000_000_000_000_000 <= int(execution_id) <= 9_007_199_254_740_991
 TOKEN_DENY = {"kuma_approve", "kuma_deny", "kuma_revalidate", "kuma_snooze", "kuma_run_late", "kuma_dismiss_late", "settings_set", "approve_plan", "approve_saved_plan", "reject_plan", "set_setting", "scout_decide", "scout_restore"}
 TOKEN_DENY.update({"command_review", "command_allow", "command_unallow", "command_seen"})
-TOKEN_DENY.update({"recurring_repair_set", "recurring_repair_rules", "host_protection", "host_protection_set"})
+TOKEN_DENY.update({"health_fix_undo", "recurring_repair_set", "recurring_repair_rules", "host_protection", "host_protection_set"})
 
 
 # ---- MCP (streamable HTTP, JSON responses) at /mcp. Tools wrap the same views/actions the pages use,
@@ -4840,7 +4840,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if not 0 < size <= 1_048_576:
                     return self.send_json(400, b'{"error":"bad body"}')
                 body = json.loads(self.rfile.read(size))
-                if not isinstance(body, dict) or body.get("action") not in ("health_results", "cmdb_health_result"):
+                if not isinstance(body, dict) or body.get("action") not in ("health_results", "health_trials", "cmdb_health_result"):
                     return self.send_json(400, b'{"error":"unsupported health action"}')
                 body["actor"] = "worker"
                 out = lab_action_reply(json.dumps(body).encode(), timeout=10)

@@ -542,6 +542,17 @@ def health(action, data, only=None, dry_run=False, recovery_view=None):
                 print(f"health_results batch NOT RECORDED ({error})")
         return accepted
 
+    def run_trial(t):
+        """A check correction (lab_check_fix): the old and the corrected check side by side, on fresh host data."""
+        probe_ro = ro if os.path.exists(RO_KEY) else None
+        out = {"id": t["id"], "hash": t["hash"]}
+        for side in ("old", "new"):
+            bad = health_engine.validate(t[side])
+            res = ({"status": "error", "detail": "invalid check: " + "; ".join(bad[:3])} if bad
+                   else health_engine.run(t[side], ro=probe_ro, secrets=secrets))
+            out[side] = {"status": res["status"], "detail": res["detail"]}
+        return out
+
     with ThreadPoolExecutor(max_workers=12) as pool, ThreadPoolExecutor(max_workers=4) as slow_pool:
         gateway = data.get("gateway") if recovery_view and not dry_run and not only else None
         if gateway:
@@ -596,6 +607,14 @@ def health(action, data, only=None, dry_run=False, recovery_view=None):
                 deadline = None
         sablier_judge(needs_sablier, sablier)
         record_typed(needs_sablier, routine=True)
+        trials = [] if only else list(slow_pool.map(run_trial, data.get("trials", [])[:50]))
+        for t in trials:
+            print(f"correction {t['id']}: now {t['old']['status']} {t['old']['detail']}; corrected {t['new']['status']} {t['new']['detail']}")
+        if trials and not dry_run:
+            try:
+                print(f"corrections: {action({'action': 'health_trials', 'results': trials}).get('trials')}")
+            except (RuntimeError, OSError) as error:   # tried again next pass
+                print(f"health_trials NOT RECORDED ({error})")
         legacy_results = list(pool.map(run_legacy, legacy.items()))
     sablier_judge(legacy_results, sablier)
     for r in legacy_results:

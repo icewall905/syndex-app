@@ -435,6 +435,7 @@ CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE s
 -- never qualify; one automatic attempt per host+script every 6 h and at most 6 per hour overall.
 INSERT INTO kuma_agent_settings VALUES ('auto_repair', 'off') ON CONFLICT DO NOTHING;   -- on | off
 INSERT INTO kuma_agent_settings VALUES ('auto_restart', 'false') ON CONFLICT DO NOTHING;
+INSERT INTO kuma_agent_settings VALUES ('auto_check_fix', 'false') ON CONFLICT DO NOTHING;   -- check corrections: lab_check_fix_step
 INSERT INTO kuma_agent_settings (key, value)
 SELECT k, CASE WHEN value = 'on' THEN 'true' ELSE 'false' END
 FROM kuma_agent_settings CROSS JOIN (VALUES ('auto_container_start'), ('auto_unit_start')) v(k)
@@ -715,6 +716,8 @@ BEGIN
     UPDATE kuma_command SET seen_at = now()
      WHERE seen_at IS NULL AND (note LIKE 'auto:%' OR note LIKE 'judge:%') AND (target_id IS NULL OR id = target_id);
     GET DIAGNOSTICS n = ROW_COUNT;
+    -- a check correction has the negative id of its lab_check_fix row
+    UPDATE lab_check_fix SET seen_at = now() WHERE seen_at IS NULL AND status = 'applied' AND (target_id IS NULL OR id = -target_id);
     RETURN jsonb_build_object('ok', true, 'changed', n);
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('kuma_auto_repair'));
@@ -856,8 +859,10 @@ $$;
 
 CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('unseen', (SELECT count(*) FROM kuma_command WHERE seen_at IS NULL AND requested_at > now() - interval '7 days'
-                                         AND (note LIKE 'auto:%' OR note LIKE 'judge:%')),
-    'rows', coalesce(jsonb_agg(to_jsonb(r) || jsonb_build_object('notice', kuma_auto_notice(to_jsonb(r))) ORDER BY r.id DESC), '[]'::jsonb))
+                                         AND (note LIKE 'auto:%' OR note LIKE 'judge:%'))
+      + (SELECT count(*) FROM lab_check_fix WHERE seen_at IS NULL AND status = 'applied' AND decided_at > now() - interval '7 days'),
+    'rows', coalesce((SELECT jsonb_agg(x ORDER BY (x->>'requested_at')::timestamptz DESC, (x->>'id')::bigint DESC) FROM jsonb_array_elements(
+      coalesce(jsonb_agg(to_jsonb(r) || jsonb_build_object('notice', kuma_auto_notice(to_jsonb(r)))), '[]') || lab_check_fix_rows()) x), '[]'))
   FROM (SELECT c.id, c.agent, c.host, c.service, c.exec_id, c.class, c.status, lab_left(c.command, 2000) AS command,
           lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.ssh_result,
           c.seen_at IS NOT NULL AS seen,
