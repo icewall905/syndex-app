@@ -991,7 +991,9 @@ with patch.object(server, "SITE", {"ssh": {"root_hosts": {"192.0.2.1": "router"}
         "templates": ["container_start:*", "compose_recover:example:engine:proxy"], "approval": "policy"}
     assert server.standard_repair_kinds("192.0.2.7") == {"templates": ["container_start:*"], "approval": "always"}
     assert server.standard_repair_kinds("192.0.2.1") == {"templates": [], "approval": "always"}
-    with patch.object(server, "lab_act", return_value={"ok": True}) as recurring, patch.object(server, "run_native_repair") as ran:
+    # the same calls with and without a database in the environment
+    with patch.object(server, "DB_DSN", ""), patch.object(server, "lab_act", return_value={"ok": True}) as recurring, \
+            patch.object(server, "run_native_repair") as ran:
         server.run_recurring_repair({"dispatch_id": 1, "incident_id": 2, "host": "192.0.2.7", "template": "container_start:web"}, "c", "h")
         assert [call.args[0]["action"] for call in recurring.call_args_list] == ["native_recurring_skip"] and not ran.called
 for template, output, expected in (("container_restart:web", "a" * 64 + " unhealthy", "a" * 64),
