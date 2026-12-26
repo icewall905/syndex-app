@@ -384,6 +384,7 @@ function autoKind(c) {
   const n = String(c.note || '');
   return n.startsWith('judge:') || n.startsWith('auto: judge') ? ['Safety judge', n.replace(/^(judge:|auto: judge)\s*/, '')]
     : n.startsWith('auto: allowlist') ? ['Your rule', 'exact command allowed in Settings']
+    : !n.startsWith('auto:') ? ['Approved repair', n]
     : ['Standard plan', n.replace(/^auto:\s*/, '')];
 }
 // A repair the agents ran on their own, as three plain answers: what was wrong, what was done, how it ended.
@@ -446,7 +447,7 @@ function renderAuto(a) {
     const [kind, why] = autoKind(c), judged = kind === 'Safety judge';
     const plan = String(c.reason || '').startsWith('Repair plan\n');
     if (c.class === 'check_fix') return checkFixRow(c);
-    if (c.class === 'repair_plan') return autoIncident(c, kind, why, judged, plan);
+    if (c.class === 'repair_plan' || c.undo === 'failed') return autoIncident(c, kind, why, judged, plan);
     const readOnly = c.class === 'investigation_judged';
     const action = readOnly ? 'allowed a read-only check on' : plan ? 'ran a repair plan on' : 'ran a command on';
     const outcome = readOnly ? JUDGED_SSH_RESULT[c.ssh_result?.status] || 'Execution outcome unavailable' : '';

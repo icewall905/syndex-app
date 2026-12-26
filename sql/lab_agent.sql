@@ -2353,8 +2353,8 @@ BEGIN
       RETURN jsonb_build_object('ok', true, 'retry', jsonb_build_object(
         'source', d.source_slug, 'title', d.title, 'context', d.context, 'instructions', d.instructions,
         'evidence', CASE WHEN d.source_slug = 'health' THEN lab_dispatch_health_evidence(d.ref) END,
-        'previous_repair', jsonb_build_object('host', result->'host', 'template', result->'template',
-          'status', repair_status)));
+        'previous_repair', jsonb_strip_nulls(jsonb_build_object('host', result->'host', 'template', result->'template',
+          'status', repair_status, 'undo', result->'undo'))));
     ELSIF retry_waiting AND t < (d.report->>'retry_started_at')::timestamptz + interval '15 minutes' THEN
       RETURN '{"ok":true,"waiting":true,"repair_status":"investigating_retry"}'::jsonb;
     END IF;
@@ -2370,7 +2370,8 @@ BEGIN
     summary_text := CASE WHEN probe->>'status' = 'up'
       THEN 'The repair completed and the independent health check passed.'
       WHEN repair_status = 'verified' THEN 'The repair completed, but independent recovery could not be verified.'
-      ELSE format('Repair request ended as %s. Review the workload before any further changes.', repair_status) END;
+      ELSE format('Repair request ended as %s%s. Review the workload before any further changes.', repair_status,
+        kuma_undo_words(result->>'undo')) END;
     final_report := coalesce(d.report, '{}') || jsonb_build_object(
       'summary', lab_left(concat_ws(' ', d.report->>'summary', summary_text), 2000),
       'fix_status', CASE WHEN probe->>'status' = 'up' THEN 'fixed' ELSE 'needs_human' END,

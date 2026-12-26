@@ -506,7 +506,8 @@ BEGIN
       WHEN c.status = 'approved' AND c.decided_at <= now() - interval '90 seconds' THEN 'expired'
       WHEN c.status = 'running' AND c.claimed_at <= now() - interval '5 minutes' THEN 'indeterminate'
       ELSE c.status END;
-    RETURN jsonb_build_object('ok', true, 'status', outcome, 'id', cid, 'host', c.host, 'template', r.template);
+    RETURN jsonb_build_object('ok', true, 'status', outcome, 'id', cid, 'host', c.host, 'template', r.template)
+      || CASE WHEN r.undo IS NULL THEN '{}' ELSE jsonb_build_object('undo', r.undo) END;
   END IF;
 
   IF op = 'native_repair_revalidate' THEN
@@ -696,9 +697,11 @@ BEGIN
         -- an automatic repair keeps its "auto:" marker: the rate limits and Handled automatically read it
         WHEN note LIKE 'auto: % (standard template)' THEN
           replace(note, ' (standard template)', ' ' || outcome || ' (standard template)')
-        ELSE CASE WHEN note LIKE 'auto:%' THEN note || ' ' ELSE 'Native repair ' END || outcome END)
+        ELSE CASE WHEN note LIKE 'auto:%' THEN note || ' ' ELSE 'Native repair ' END || outcome
+          || CASE WHEN outcome = 'failed' THEN kuma_undo_words(a->>'undo') ELSE '' END END)
     WHERE id = cid;
-    UPDATE kuma_repair_native SET claim_hash = NULL, finished_at = now() WHERE command_id = cid;
+    UPDATE kuma_repair_native SET claim_hash = NULL, finished_at = now(),
+      undo = CASE WHEN outcome = 'failed' AND a->>'undo' IN ('undone', 'failed', 'unknown') THEN a->>'undo' END WHERE command_id = cid;
     UPDATE lab_recurring_attempt SET status = outcome, finished_at = now() WHERE command_id = cid;
     RETURN jsonb_build_object('ok', true, 'status', outcome);
   END IF;

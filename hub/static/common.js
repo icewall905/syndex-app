@@ -1105,7 +1105,8 @@ async function reportNativeRepair(id) {
       if (['approved', 'running'].includes(result.status)) continue;
       const labels = { verified: 'verified', stale: 'preconditions changed', failed: 'failed',
         indeterminate: 'outcome needs review', expired: 'approval expired', canceled: 'canceled' };
-      if (labels[result.status]) toast(`Native repair #${id} · ${labels[result.status]}`);
+      const undo = { undone: ', change undone', failed: ', undo failed too: check the host', unknown: ', undo not confirmed' }[result.undo] || '';
+      if (labels[result.status]) toast(`Native repair #${id} · ${labels[result.status]}${undo}`, { err: result.undo === 'failed' });
       return;
     } catch { /* The hub may restart while a repair is in flight. */ }
   }
