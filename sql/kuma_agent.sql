@@ -427,6 +427,13 @@ CREATE TABLE IF NOT EXISTS kuma_repair_native (
   approved_by text,
   finished_at timestamptz
 );
+-- how a failed draft's own rollback ended: undone, failed (the host may be half-changed) or unknown (it did not say)
+ALTER TABLE kuma_repair_native ADD COLUMN IF NOT EXISTS undo text CHECK (undo IN ('undone', 'failed', 'unknown'));
+CREATE OR REPLACE FUNCTION kuma_undo_words(undo text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE undo WHEN 'undone' THEN ', and the change was undone'
+    WHEN 'failed' THEN ', and undoing the change failed too: the host may be left half-changed'
+    WHEN 'unknown' THEN ', and it did not report whether the change was undone' ELSE '' END;
+$$;
 CREATE INDEX IF NOT EXISTS kuma_command_exec ON kuma_command (exec_id);
 CREATE INDEX IF NOT EXISTS kuma_command_pending ON kuma_command (status) WHERE status = 'pending';
 
@@ -727,7 +734,8 @@ BEGIN
   END IF;
   IF action = 'command_seen' THEN
     UPDATE kuma_command SET seen_at = now()
-     WHERE seen_at IS NULL AND (note LIKE 'auto:%' OR note LIKE 'judge:%') AND (target_id IS NULL OR id = target_id);
+     WHERE seen_at IS NULL AND (target_id IS NULL OR id = target_id) AND (note LIKE 'auto:%' OR note LIKE 'judge:%'
+       OR id IN (SELECT command_id FROM kuma_repair_native WHERE undo = 'failed'));
     GET DIAGNOSTICS n = ROW_COUNT;
     -- a check correction has the negative id of its lab_check_fix row
     UPDATE lab_check_fix SET seen_at = now() WHERE seen_at IS NULL AND status = 'applied' AND (target_id IS NULL OR id = -target_id);
@@ -848,7 +856,12 @@ END $$;
 -- The phone notification for one automatic repair or command: what was done, where, and whether it worked. NULL while it
 -- runs, when nothing was changed (the target had moved on), and for read-only checks.
 CREATE OR REPLACE FUNCTION kuma_auto_notice(r jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
-  SELECT CASE WHEN r->>'class' LIKE 'investigation%' OR r->>'note' NOT LIKE 'auto:%' OR st = 'running'
+  SELECT CASE WHEN r->>'undo' = 'failed' THEN jsonb_strip_nulls(jsonb_build_object(
+      'title', 'Undo failed on ' || lab_notice_name('server:' || (r->>'host')),
+      'body', btrim('A repair did not work, and undoing it failed too. ' || coalesce(lab_notice_sentence(lab_notice_prose(r->>'did'), 160), '')),
+      'cause', CASE WHEN r->>'wrong' <> 'see the command' THEN lab_notice_sentence(lab_notice_prose(r->>'wrong'), 160) END,
+      'next', 'Check the host: it may be left half-changed.', 'ticket', r->>'ticket', 'level', 'alert'))
+    WHEN r->>'class' LIKE 'investigation%' OR r->>'note' NOT LIKE 'auto:%' OR st = 'running'
       OR (native AND r->>'status' IN ('stale', 'pending')) THEN NULL
     ELSE jsonb_strip_nulls(jsonb_build_object(
       'title', lab_notice_text(CASE
@@ -872,19 +885,21 @@ $$;
 
 CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('unseen', (SELECT count(*) FROM kuma_command WHERE seen_at IS NULL AND requested_at > now() - interval '7 days'
-                                         AND (note LIKE 'auto:%' OR note LIKE 'judge:%'))
+                                         AND (note LIKE 'auto:%' OR note LIKE 'judge:%'
+                                           OR id IN (SELECT command_id FROM kuma_repair_native WHERE undo = 'failed')))
       + (SELECT count(*) FROM lab_check_fix WHERE seen_at IS NULL AND status = 'applied' AND decided_at > now() - interval '7 days'),
     'rows', coalesce((SELECT jsonb_agg(x ORDER BY (x->>'requested_at')::timestamptz DESC, (x->>'id')::bigint DESC) FROM jsonb_array_elements(
       coalesce(jsonb_agg(to_jsonb(r) || jsonb_build_object('notice', kuma_auto_notice(to_jsonb(r)))), '[]') || lab_check_fix_rows()) x), '[]'))
   FROM (SELECT c.id, c.agent, c.host, c.service, c.exec_id, c.class, c.status, lab_left(c.command, 2000) AS command,
           lab_left(c.reason, 600) AS reason, c.note, c.piece, c.requested_at, c.late_status, c.ssh_result,
-          c.seen_at IS NOT NULL AS seen,
+          c.seen_at IS NOT NULL AS seen, n.undo,
           o.ticket, o.title,
           lab_left(coalesce(nullif(o.rep->>'root_cause', ''), substring(c.reason FROM E'\nIssue: ([^\n]+)'), o.title), 600) AS wrong,
           lab_left(coalesce(substring(c.reason FROM E'\nChange: ([^\n]+)'), split_part(c.command, E'\n', 1)), 400) AS did,
           -- a native repair: by its own status, unless the Dispatcher run that proposed it is still going or has
           -- since judged the recovery; then by that run's final report
-          CASE WHEN c.class = 'repair_native' THEN
+          CASE WHEN n.undo = 'failed' THEN 'bad'
+               WHEN c.class = 'repair_native' THEN
                  CASE WHEN c.status IN ('approved', 'running') OR (o.rep->>'fix_status' IS NOT NULL AND o.st IN ('queued', 'running'))
                         THEN 'running'
                       WHEN c.status = 'verified' THEN
@@ -898,7 +913,8 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
                WHEN o.rep->>'fix_status' = 'not_needed' THEN 'ok'
                WHEN o.rep->>'repair_verification' = 'not_run' OR o.st = 'partially_fixed' THEN 'warn'
                ELSE 'bad' END AS result_state,
-          lab_left(CASE WHEN c.class = 'repair_native' AND (o.rep IS NULL OR coalesce(o.rep->>'fix_status', '') = '') THEN c.note
+          lab_left(CASE WHEN n.undo = 'failed' THEN c.note
+                        WHEN c.class = 'repair_native' AND (o.rep IS NULL OR coalesce(o.rep->>'fix_status', '') = '') THEN c.note
                         WHEN o.rep IS NULL THEN CASE WHEN o.st IN ('done', 'failed', 'skipped') OR o.st IS NULL
                                                      THEN 'No outcome recorded. Open the run to see what it printed.'
                                                      ELSE 'The run is still going.' END
@@ -906,6 +922,7 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
                                                    '.'), '') || '.', o.st) END
                    || CASE WHEN o.closed THEN ' ' || o.ticket || ' is closed.' ELSE '' END, 400) AS result
         FROM kuma_command c
+        LEFT JOIN kuma_repair_native n ON n.command_id = c.id
         LEFT JOIN LATERAL (
           SELECT CASE d.source_slug WHEN 'health' THEN 'INC-H-' WHEN 'wazuh' THEN 'INC-W-' WHEN 'kuma' THEN 'INC-K-'
                    WHEN 'overseer' THEN 'INC-O-' END || d.ref AS ticket0, 'INC-D-' || d.id AS ticketd, d.title, d.status AS st,
@@ -927,9 +944,12 @@ CREATE OR REPLACE FUNCTION kuma_auto_actions() RETURNS jsonb LANGUAGE sql STABLE
             FROM wazuh_remediation w WHERE w.exec_id = c.exec_id::text AND c.class = 'repair_plan'
           LIMIT 1) o0 ON true
         LEFT JOIN LATERAL (SELECT coalesce(o0.ticket0, o0.ticketd) AS ticket, o0.title, o0.st, o0.rep, coalesce(o0.closed, false) AS closed) o ON true
-        -- the newest 30, plus the newest 30 changes: a busy hour of read-only checks must not push a repair off the list
+        -- the newest 30, plus the newest 30 changes: a busy hour of read-only checks must not push a repair off the list.
+        -- Also a repair the operator approved when its rollback failed: the host may be half-changed.
         WHERE c.id IN ((SELECT id FROM kuma_command WHERE (note LIKE 'auto:%' OR note LIKE 'judge:%') AND requested_at > now() - interval '7 days'
                           ORDER BY id DESC LIMIT 30)
+                       UNION (SELECT k.id FROM kuma_command k JOIN kuma_repair_native u ON u.command_id = k.id
+                          WHERE u.undo = 'failed' AND k.requested_at > now() - interval '7 days')
                        UNION (SELECT id FROM kuma_command WHERE note LIKE 'auto:%' AND requested_at > now() - interval '7 days'
                           ORDER BY id DESC LIMIT 30))) r;
 $$;

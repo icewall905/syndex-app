@@ -60,6 +60,24 @@ BEGIN
   UPDATE lab_settings SET value = '{}' WHERE key = 'site.ssh.root_hosts';
   UPDATE lab_settings SET value = '[]' WHERE key = 'site.ssh.repair_draft_hosts';
   IF lab_repair_enrolled(host, draft->>'template') THEN RAISE EXCEPTION 'A host that is not enrolled takes drafts'; END IF;
+  -- a failed draft records how its own rollback went; a failed rollback is listed and announced, also after a manual approval
+  FOREACH other IN ARRAY ARRAY['undone', 'unknown', 'failed'] LOOP
+    UPDATE kuma_command SET status = 'running', note = NULL WHERE id = cid;
+    UPDATE kuma_repair_native SET claim_hash = repeat('cd', 32) WHERE command_id = cid;
+    r := lab_action(tok, claim || jsonb_build_object('action', 'native_repair_finish', 'status', 'failed', 'undo', other));
+    plan := lab_action(tok, jsonb_build_object('action', 'native_repair_status', 'id', cid));
+    IF r->>'ok' <> 'true' OR plan->>'undo' IS DISTINCT FROM other
+       OR (SELECT note FROM kuma_command WHERE id = cid) IS DISTINCT FROM 'Native repair failed' || kuma_undo_words(other) THEN
+      RAISE EXCEPTION 'The rollback result % was not recorded: % %', other, r, plan;
+    END IF;
+    SELECT x INTO r FROM jsonb_array_elements(kuma_auto_actions()->'rows') x WHERE x->>'id' = cid::text;
+    IF (r IS NOT NULL) IS DISTINCT FROM (other = 'failed') THEN RAISE EXCEPTION 'Wrong listing for undo %: %', other, r; END IF;
+  END LOOP;
+  IF r->>'result_state' <> 'bad' OR r#>>'{notice,level}' <> 'alert' OR r#>>'{notice,title}' NOT LIKE 'Undo failed on %' THEN
+    RAISE EXCEPTION 'A failed rollback is not announced: %', r;
+  END IF;
+  PERFORM lab_action(tok, jsonb_build_object('action', 'command_seen', 'id', cid));
+  IF (SELECT seen_at FROM kuma_command WHERE id = cid) IS NULL THEN RAISE EXCEPTION 'A failed rollback cannot be marked as seen'; END IF;
   UPDATE kuma_command SET status = 'verified' WHERE id = cid;
 
   -- housekeeping: SQL and Python build the same script; only the apt cache is cleaned without asking

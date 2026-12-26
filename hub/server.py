@@ -1186,7 +1186,7 @@ def run_native_repair(plan, capability, claim_hash):
     if plan["template"].startswith("draft:"):
         # the gate checks and rebuilds the script, and claims the run with its hash
         request.update(mode="draft_execute", command=plan["command"])
-    outcome = "indeterminate"
+    outcome, undo = "indeterminate", None
     kind = plan["template"].partition(":")[0]
     success_marker = "PLAN_CVE_MITIGATED" if kind in CVE_KINDS else "PLAN_OK"
     try:
@@ -1200,10 +1200,14 @@ def run_native_repair(plan, capability, claim_hash):
                 outcome = "stale"
             elif reply.get("refused") or type(reply.get("code")) is int and reply["code"] not in (124, 255):
                 outcome = "failed"
+                if plan["template"].startswith("draft:") and not reply.get("refused"):
+                    # the frame's last line says how its own rollback went (repair_templates.DRAFT_TEXT)
+                    undo = {"PLAN_UNDONE": "undone", "PLAN_UNDO_FAILED": "failed"}.get(output[-1] if output else "", "unknown")
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     try:
-        lab_act({"action": "native_repair_finish", "id": plan["id"], "status": outcome, "claim_hash": claim_hash})
+        lab_act({"action": "native_repair_finish", "id": plan["id"], "status": outcome, "claim_hash": claim_hash,
+                 **({"undo": undo} if undo else {})})
     except (OSError, ValueError):
         print(f"Native repair {plan['id']} result unavailable", file=sys.stderr, flush=True)
 

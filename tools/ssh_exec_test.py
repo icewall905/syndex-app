@@ -208,6 +208,22 @@ for template, code, marker, expected in (
     )), patch.object(server, "lab_act") as store_result:
         server.run_native_repair(fixture, "fixture", "fixture")
         assert store_result.call_args.args[0]["status"] == expected
+for template, reply, expected in (
+    ("draft:fix", {"code": 1, "stdout": "changed\nPLAN_UNDONE\n"}, ("failed", "undone")),
+    ("draft:fix", {"code": 1, "stdout": "PLAN_UNDO_FAILED\n"}, ("failed", "failed")),
+    ("draft:fix", {"code": 1, "stdout": "PLAN_UNDONE\nmore output"}, ("failed", "unknown")),
+    ("draft:fix", {"code": 1, "stdout": ""}, ("failed", "unknown")),
+    ("draft:fix", {"refused": "no", "stdout": ""}, ("failed", None)),
+    ("draft:fix", {"code": 1, "stdout": "PLAN_STALE\n"}, ("stale", None)),
+    ("draft:fix", {"code": 124, "stdout": ""}, ("indeterminate", None)),
+    ("unit_start:fixture.service", {"code": 1, "stdout": ""}, ("failed", None)),
+):
+    fixture = {"id": 12, "host": "192.0.2.20", "template": template, "restart_id": "", "preview_sha256": "0"*64, "command": "fixture"}
+    with patch.object(server, "ssh_gate_process", return_value=types.SimpleNamespace(returncode=0, stdout=json.dumps(reply))), \
+            patch.object(server, "lab_act") as store_result:
+        server.run_native_repair(fixture, "fixture", "fixture")
+        sent = store_result.call_args.args[0]
+        assert (sent["status"], sent.get("undo")) == expected, (reply, sent)
 print("Native repair result handling accepts the success marker for its template and a zero exit.")
 
 # Timer and Run now share the same database claim, with an asynchronous manual execution.

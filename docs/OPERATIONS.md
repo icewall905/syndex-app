@@ -803,7 +803,9 @@ A draft is a script the Dispatcher wrote for one case. `ssh.repair_draft_hosts` 
 default; root-login hosts never do). After a change, run `tools/deploy.sh settings` and `tools/deploy.sh gate`.
 
 - **Shape.** Four sh scripts in a fixed frame: check, change, verify, undo. A failed check changes nothing (`PLAN_STALE`). The
-  verification repeats for up to 60 seconds. If the change or the verification fails, the undo runs by itself. The whole
+  verification repeats for up to 60 seconds. If the change or the verification fails, the undo runs by itself. Syndex
+  records whether it worked (`kuma_repair_native.undo`); a failed undo is listed under **Handled automatically** and sent to
+  the phone as an alert, also when the operator approved the repair. The whole
   run is cut off after 170 seconds; a run cut off there is not rolled back and ends as `indeterminate`.
 - **Approval.** Always a signed-in admin, one draft at a time: the card shows the whole script and its SHA-256, and the client
   sends that hash back (`reviewed`). **Approve All**, API tokens, agents and the automatic switches cannot approve one.
