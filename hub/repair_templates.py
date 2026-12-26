@@ -699,7 +699,7 @@ def draft_refusal(parts):
         for text in (joined, plain, plain.replace('\n', ' ; ')):   # the shared guard reads one command line
             if ssh_guard.hard_denied(text):
                 return 'it contains a hard-denied command'
-            if ssh_guard.SECRET.search(text):
+            if ssh_guard.SECRET.search(text) or ssh_guard.prints_keys(text):
                 return 'it touches a secret'
             if flagged := ssh_guard.dangerous(text):
                 return flagged[0]

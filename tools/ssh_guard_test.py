@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "hub"))
 import ssh_guard  # noqa: E402
 
 V = json.loads((ROOT / "archive" / "n8n" / "guard_vectors.json").read_text())
+V_KEYS = json.loads((ROOT / "tools" / "key_commands.json").read_text())
 NETS = ["192.0.2.", "198.51.100."]
 
 
@@ -41,6 +42,12 @@ checks = [
 ]
 r = run("echo x; docker exec c sh -c 'python3 -V'", judge_mode="readonly")
 checks.append((r["piece"] == "python3 -V" and r["judge"] == "yes", f"piece/judge: {r['piece']} {r['judge']}"))
+# read-only, but the output holds keys: no rule and no judge lets it through; the SQL twin has the same cases
+for c in V_KEYS["block"]:
+    r = run(c, allow=["ip", "wg", "cat", "nmcli", "gpg"], judge_mode="all")
+    checks.append((r["allowed"] == "no" and r["judge"] == "no" and ssh_guard.prints_keys(c), f"prints keys: {c} -> {r['reason']}"))
+checks += [(not ssh_guard.prints_keys(c), f"prints no keys: {c}") for c in V_KEYS["pass"]]
+checks.append((run("ip -s xfrm state count")["allowed"] == "yes", "counting IPsec states is fine"))
 fail += [why for good, why in checks if not good]
 fail += [f"SHOULD FLAG: {c}" for c in V["dangerous"] if not ssh_guard.dangerous(c)]
 fail += [f"SHOULD NOT FLAG: {c} -> {ssh_guard.dangerous(c)}" for c in V["not_dangerous"] if ssh_guard.dangerous(c)]

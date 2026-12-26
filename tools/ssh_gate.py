@@ -164,6 +164,8 @@ def decide(req, conf):
             return None, "invalid host or empty command"
         if ssh_guard.hard_denied(command):
             return None, "hard-denied command"
+        if ssh_guard.prints_keys(command):
+            return None, ssh_guard.KEY_REASON
         flagged = ssh_guard.dangerous(command)
         if flagged:
             return None, "; ".join(flagged)

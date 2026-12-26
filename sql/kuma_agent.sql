@@ -497,6 +497,17 @@ CREATE OR REPLACE FUNCTION kuma_norm_cmd(c text) RETURNS text LANGUAGE sql IMMUT
 $$;
 
 -- Never automatic, whatever a rule or the judge says (same idea as HARD_DENY in n8n/wazuh_guard.js).
+-- Commands that only read but print encryption keys (KEY_OUTPUT in hub/ssh_guard.py).
+CREATE OR REPLACE FUNCTION kuma_prints_keys(c text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT x ~* '\mip[[:space:]]+(-[^[:space:]]+[[:space:]]+((?!x)[[:alnum:]_.-]+[[:space:]]+)?)*x[frm]*[[:space:]]+(s(?!\w*[[:space:]]+c(o(u(nt?)?)?)?(?![\w-]))|m)\w*'
+    OR x ~* '\msetkey\M[^;|&]*[[:space:]]-\w*[DPcfx]'
+    OR x ~* '\mwg[[:space:]]+(showconf\M|show\M[^;|&]*[[:space:]](dump|private-key|preshared-keys)\M)|\mwg-quick[[:space:]]+strip\M'
+    OR x ~* '/etc/(wireguard|swanctl|ipsec\.secrets|ipsec\.d|NetworkManager/system-connections)(?![\w-])|/wg[\w-]*\.conf\M|/conf/config\.xml\M'
+    OR x ~* '\mnmcli\M[^;|&]*[[:space:]](--show-secrets|-\w*s\w*)(?=[[:space:]])'
+    OR x ~* '\mdmsetup\M[^;|&]*--showkeys|\mcryptsetup\M[^;|&]*--dump-(master|volume)-key|\mgpg2?\M[^;|&]*--export-secret'
+  FROM (SELECT regexp_replace(coalesce(c, ''), '[\\"'']', '', 'g') AS x) s;
+$$;
+
 CREATE OR REPLACE FUNCTION kuma_hard_deny(c text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
   -- command position only (start of a line, after ; & | ( or sudo / nohup / timeout), not words in comments or paths
   SELECT coalesce(c, '') ~* ('(^|[;&|(`\n][[:space:]]*|\m(sudo|nohup)[[:space:]]+(-[^[:space:]]+[[:space:]]+)*|\mtimeout[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]*/)?'
@@ -505,7 +516,8 @@ CREATE OR REPLACE FUNCTION kuma_hard_deny(c text) RETURNS boolean LANGUAGE sql I
     OR coalesce(c, '') ~* '\mrm[[:space:]]+(-[a-z]*[[:space:]]+)*-[a-z]*r[a-z]*[[:space:]]+(-[a-z]+[[:space:]]+)*/(\*)?([[:space:];&|]|$)'
     OR coalesce(c, '') ~* '\mdd[[:space:]][^;&|]*of=/dev/'
     OR coalesce(c, '') ~* '(^|[;&|(`\n][[:space:]]*|\msudo[[:space:]]+)(fdisk|sfdisk|parted)[[:space:]]+[^-[:space:]]'
-    OR coalesce(c, '') ~* '(/etc/(g?shadow|sudoers)|id_rsa|id_ed25519|\mapi[-_]?keys?\M)';
+    OR coalesce(c, '') ~* '(/etc/(g?shadow|sudoers)|id_rsa|id_ed25519|\mapi[-_]?keys?\M)'
+    OR kuma_prints_keys(c);
 $$;
 
 -- A word that changes things; a read-only rule never covers a command line that has one (CHANGING in n8n/wazuh_guard.js).
@@ -538,7 +550,7 @@ END $$;
 
 -- Rejected read-only rows the Rules can cover: refused by the parser, not by the budget, time limit or hard rules.
 CREATE OR REPLACE FUNCTION kuma_readonly_rejection_ruleable(reason text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
-  SELECT coalesce(reason, '') !~ '^(TOOL BUDGET|TIME LIMIT|[0-9]+ commands in this run|hard-denied|reading secrets|missing |invalid host|disk-destroying|reboot/shutdown)';
+  SELECT coalesce(reason, '') !~ '^(TOOL BUDGET|TIME LIMIT|[0-9]+ commands in this run|hard-denied|reading secrets|this command prints encryption keys|missing |invalid host|disk-destroying|reboot/shutdown)';
 $$;
 
 
