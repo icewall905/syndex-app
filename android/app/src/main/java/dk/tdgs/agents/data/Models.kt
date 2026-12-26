@@ -243,11 +243,26 @@ data class Overview(
     val fixQueue: List<QueuedAgentJob> = emptyList(),
     val autoRepairs: List<AutoRepair> = emptyList(),
     val healthClosed: List<HealthClosed> = emptyList(),
+    /** When the hub read this data, on the phone's clock. The hub may answer with an older snapshot. */
+    val readAt: Long = 0,
 ) {
     /** Inbox = attention minus approvals (those are listed from [pending]). Same predicate as the web page. */
     val inbox get() = attention.filter { it.kind != "approval" }
     /** Findings, not bundle rows: a bundle is a view of its members. */
-    val needsYou get() = inbox.count { !it.isBundle } + pending.size
+    val needsYou get() = needsYou(emptySet())
+    fun needsYou(hidden: Set<String>) = visibleInbox(hidden).count { !it.isBundle } + pending.count { "appr:${it.id}" !in hidden }
+
+    /** Inbox without the [hidden] keys; a hidden bundle takes its members with it. */
+    fun visibleInbox(hidden: Set<String>): List<Attention> {
+        val bundles = inbox.filter { it.isBundle && it.key in hidden }.map { it.ref }.toSet()
+        return inbox.filter { it.key !in hidden && (it.bundle == null || it.bundle !in bundles) }
+    }
+
+    /** Keys the user [cleared] (key -> when the hub confirmed it) that this data is too old to know about. */
+    fun hiddenKeys(cleared: Map<String, Long>): Set<String> {
+        val running = late.filter { it.lateStatus == "running" }.map { "appr:${it.id}" }.toSet() // just approved: back only if it fails
+        return cleared.filter { (key, at) -> at == CLEARING || readAt <= at + READ_MARGIN_MS || key in running }.keys
+    }
     fun agent(slug: String) = agents.firstOrNull { it.slug == slug }
 
     fun activeAgentRuns(): List<ActiveAgentRun> {
@@ -264,6 +279,11 @@ data class Overview(
     }
 
     companion object {
+        /** The action is still on its way to the hub. */
+        const val CLEARING = Long.MAX_VALUE
+        /** A snapshot is stamped when its read ends; the read (5 s at most) may have started before the action. */
+        const val READ_MARGIN_MS = 8_000L
+
         fun parse(o: JSONObject): Overview {
             fun map(k: String) = o.optJSONObject(k)?.let { m -> m.keys().asSequence().associateWith { m.long(it) } } ?: emptyMap()
             val tk = o.optJSONObject("tokens") ?: JSONObject()

@@ -151,7 +151,7 @@ fun AgentsApp(vm: AppVm, onConfigured: () -> Unit) {
         bottomBar = {
             // Four main screens one tap away; Agents, Assistant, History, Wiki and Settings sit in the More sheet (no sideways-scrolling tabs)
             if (screen is Screen.Home) NavigationBar {
-                val n = ov?.needsYou ?: 0
+                val n = ov?.let { it.needsYou(it.hiddenKeys(vm.cleared.value)) } ?: 0
                 val (down, warn) = vm.healthBadge.value
                 Tab.entries.filter { it.main }.forEach { t ->
                     NavigationBarItem(vm.tab.value == t, {

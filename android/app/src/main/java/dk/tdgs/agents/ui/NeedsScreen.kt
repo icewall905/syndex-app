@@ -115,7 +115,7 @@ internal fun countdownFraction(leftSecs: Long, timeoutMin: Int): Float =
 
 /** Inbox rows after optimistic hiding; bundle members fold under their bundle. */
 private fun inboxRows(o: Overview, hidden: Set<String>): Pair<List<Attention>, List<Attention>> {
-    val all = o.inbox.filter { it.key !in hidden }
+    val all = o.visibleInbox(hidden)
     val bundles = all.filter { it.isBundle }.map { it.ref }.toSet()
     return all to all.filter { it.isBundle || it.bundle == null || it.bundle !in bundles }
 }
@@ -138,7 +138,6 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
     val err by vm.error.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     var dlg by remember { mutableStateOf<Dlg?>(null) }
-    val hidden = remember { mutableStateOf(setOf<String>()) } // optimistic removal after an action
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var batchBusy by remember { mutableStateOf(false) }
@@ -146,6 +145,8 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
     fun runApprovalBatch(requests: List<Approval>, approve: Boolean) {
         if (batchBusy || requests.isEmpty()) return
         batchBusy = true
+        val waiting = if (approve) requests.map { "appr:${it.id}" }.toMutableSet() else mutableSetOf()
+        vm.clear(waiting)
         scope.launch {
             var accepted = 0
             val failed = mutableListOf<String>()
@@ -155,6 +156,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                         vm.api.act("action" to (if (approve) "kuma_approve" else "kuma_revalidate"),
                             "command_id" to request.id)
                         accepted++
+                        "appr:${request.id}".let { if (waiting.remove(it)) vm.confirmClear(listOf(it)) }
                         if (approve) {
                             for (attempt in 0 until 62) {
                                 delay(5000)
@@ -172,6 +174,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 vm.snack("$accepted " + (if (approve) "approved" else "revalidated") + detail, failed.isNotEmpty())
             } finally {
                 batchBusy = false
+                vm.restore(waiting) // failed, or never sent
                 vm.refresh(true)
             }
         }
@@ -188,18 +191,18 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
         dismissButton = { TextButton(onClick = { batchToApprove = emptyList() }) { Text("Cancel") } },
     )
     val o = ov
-    LaunchedEffect(o) { hidden.value = emptySet() } // fresh data from the hub replaces optimistic hiding
+    val hidden = o?.hiddenKeys(vm.cleared.value).orEmpty()
     fun scrollTo(key: String) {
         val oo = o ?: return
-        val i = needsKeys(oo, hidden.value, err != null).indexOf(key)
+        val i = needsKeys(oo, hidden, err != null).indexOf(key)
         if (i >= 0) scope.launch { list.animateScrollToItem(i) }
     }
 
     RefreshList(modifier, refreshing = loading, onRefresh = { vm.refresh(true) }, empty = o == null,
         error = err?.let { if (o != null) "Hub unreachable - showing the last data. $it" else it }, state = list) {
         if (o == null) return@RefreshList
-        val pend = (o.late + o.pending).distinctBy { it.id }.filter { "appr:${it.id}" !in hidden.value }
-        val (all, inbox) = inboxRows(o, hidden.value)
+        val pend = (o.late + o.pending).distinctBy { it.id }.filter { "appr:${it.id}" !in hidden }
+        val (all, inbox) = inboxRows(o, hidden)
         val findings = inbox.sumOf { if (it.isBundle) all.count { m -> m.bundle == it.ref && !m.isBundle } else 1 }
         val working = o.agents.filter { it.running.isNotEmpty() }
         item(key = "hero") {
@@ -223,18 +226,15 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
             }
         }
         items(pend, key = { "appr:" + it.id }) { a ->
-            val hide = { hidden.value += "appr:${a.id}" }
-            val unhide = { hidden.value -= "appr:${a.id}" }
             ApprovalCard(a, o.agents, o.approvalTimeout, focused = vm.focus.value == "appr:${a.id}",
                 onApprove = {
-                    hide()
-                    if (a.saved) vm.act({ r -> okOr(r, "Running the saved plan - the result shows here in a few minutes") }, onFail = unhide,
+                    if (a.saved) vm.act({ r -> okOr(r, "Running the saved plan - the result shows here in a few minutes") }, clears = listOf("appr:${a.id}"),
                         body = arrayOf("action" to "kuma_run_late", "command_id" to a.id))
                     else vm.act({ r -> okOr(r, when {
                         a.dryRun -> "Dry run confirmed"
                         a.nativeRepair -> "Native repair approved"
                         else -> "Approved - the agent runs it within 15 s"
-                    }) }, onFail = unhide,
+                    }) }, clears = listOf("appr:${a.id}"),
                         body = arrayOf("action" to "kuma_approve", "command_id" to a.id, "note" to "", "reviewed" to a.draftSha))
                 },
                 onRevalidate = {
@@ -242,15 +242,14 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                         body = arrayOf("action" to "kuma_revalidate", "command_id" to a.id))
                 },
                 onDeny = {
-                    if (a.saved && !a.nativeRepair) { hide(); vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to a.id)) }
+                    if (a.saved && !a.nativeRepair) { vm.act({ r -> okOr(r, "Dismissed") }, clears = listOf("appr:${a.id}"), body = arrayOf("action" to "kuma_dismiss_late", "command_id" to a.id)) }
                     else dlg = Dlg.Deny(a)
                 },
                 onSnooze = { days ->
-                    hide()
                     vm.act({ r ->
                         val until = parseTime(r.str("until"))?.let { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(it)) }
                         okOr(r, "Snoozed ${r.str("label") ?: "it"}" + (until?.let { " until $it" } ?: "") + " - plan declined")
-                    }, onFail = unhide, body = arrayOf("action" to "kuma_snooze", "command_id" to a.id, "days" to days))
+                    }, clears = listOf("appr:${a.id}"), body = arrayOf("action" to "kuma_snooze", "command_id" to a.id, "days" to days))
                 },
                 onContext = a.wazuhFindingId?.let { id -> { dlg = Dlg.WazuhFinding(id) } }
                     ?: a.execId?.let { { vm.go(Screen.RunS(a.agent, it)) } })
@@ -262,6 +261,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
             OutlinedButton(onClick = {
                 vm.act({ r -> "Acknowledged ${r.optInt("changed")} item(s)" },
                     undo = { r -> arrayOf("action" to "kuma_unack_ids", "ids" to r.optJSONArray("ids")) },
+                    clears = inbox.filter { it.slug == "kuma" && it.nowUp == true }.map { it.key },
                     body = arrayOf("action" to "kuma_ack_all_up"))
             }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Outlined.DoneAll, null, Modifier.size(18.dp)); Spacer(Modifier.width(Space.s))
@@ -269,39 +269,33 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
             }
         }
         fun onButton(x: Attention, b: Btn) {
-            val hide = { hidden.value += x.key }
-            val unhide = { hidden.value -= x.key }
             b.healthDays?.let { days ->
-                hide()
-                vm.act({ healthSnoozeMsg(days) }, onFail = unhide,
+                vm.act({ healthSnoozeMsg(days) }, clears = listOf(x.key),
                     undo = { _ -> arrayOf("action" to "health_unsnooze", "id" to x.ref) },
                     body = if (days == 0) arrayOf("action" to "health_ignore", "id" to x.ref) else arrayOf("action" to "health_snooze", "id" to x.ref, "days" to days))
                 return
             }
             when (b) {
                 Btn.Ack -> {
-                    hide()
                     val body: Array<Pair<String, Any?>> = when (x.slug) {
                         "kuma" -> arrayOf("action" to "kuma_ack", "id" to x.ref)
                         "health" -> arrayOf("action" to "health_ack", "id" to x.ref)
                         else -> arrayOf("action" to "ack", "slug" to x.slug, "id" to x.ref)
                     }
                     val undo: Array<Pair<String, Any?>> = if (x.slug == "kuma") arrayOf("action" to "kuma_unack", "id" to x.ref) else arrayOf("action" to "unack", "slug" to x.slug, "id" to x.ref)
-                    vm.act({ "Acknowledged" }, undo = if (x.slug == "health") null else { _ -> undo }, onFail = unhide, body = body)
+                    vm.act({ "Acknowledged" }, undo = if (x.slug == "health") null else { _ -> undo }, clears = listOf(x.key), body = body)
                 }
                 Btn.Dispatch, Btn.DispatchWith -> dlg = Dlg.DispatchD(x, b == Btn.DispatchWith)
                 Btn.Mute -> dlg = Dlg.MuteD(x)
                 Btn.Open -> vm.go(Screen.RunS(x.slug, x.ref))
                 Btn.PrepareRepair -> {
-                    hide()
-                    vm.act({ "Checking repair preconditions" }, wazuh = true, onFail = unhide,
+                    vm.act({ "Checking repair preconditions" }, wazuh = true, clears = listOf(x.key),
                         body = arrayOf("action" to "prepare_repair", "group_id" to x.ref))
                 }
                 Btn.SnoozeDay, Btn.SnoozeWeek -> {
                     val days = if (b == Btn.SnoozeDay) 1 else 7
-                    hide()
                     vm.act({ if (days == 1) "Recheck scheduled in 1 day" else "Recheck scheduled in 1 week" },
-                        wazuh = true, onFail = unhide, body = arrayOf("action" to "snooze", "group_id" to x.ref, "days" to days))
+                        wazuh = true, clears = listOf(x.key), body = arrayOf("action" to "snooze", "group_id" to x.ref, "days" to days))
                 }
                 Btn.WKnown -> dlg = Dlg.WKnown(x)
                 Btn.WFp -> dlg = Dlg.WFp(x)
@@ -309,34 +303,30 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                     ?: x.raw.optJSONObject("scout")?.optString("entity")?.ifBlank { null }
                     ?: "server:${x.host}"))
                 Btn.WWatch -> {
-                    hide()
-                    vm.act({ "Watching for a patch - checked again in 1 week" }, wazuh = true, onFail = unhide,
+                    vm.act({ "Watching for a patch - checked again in 1 week" }, wazuh = true, clears = listOf(x.key),
                         undo = { _ -> arrayOf("action" to "bulk", "op" to "unsnooze", "group_ids" to org.json.JSONArray(listOf(x.ref.toLongOrNull() ?: 0L))) },
                         body = arrayOf("action" to "snooze", "group_id" to x.ref, "days" to 7))
                 }
                 Btn.ApproveSaved -> {
-                    hide()
                     val cmd = x.raw.optJSONObject("saved_plan")?.str("command_id")
                     // a Kuma / Dispatcher saved plan runs through kuma_run_late; a Wazuh one is rebuilt from its verdict
-                    if (x.slug != "wazuh" && cmd != null) vm.act({ r -> okOr(r, "Running the saved plan - the result shows here in a few minutes") }, onFail = unhide,
+                    if (x.slug != "wazuh" && cmd != null) vm.act({ r -> okOr(r, "Running the saved plan - the result shows here in a few minutes") }, clears = listOf(x.key),
                         body = arrayOf("action" to "kuma_run_late", "command_id" to cmd))
-                    else vm.act({ "Approved - the plan runs within a minute; the result lands on the finding" }, wazuh = true, onFail = unhide,
+                    else vm.act({ "Approved - the plan runs within a minute; the result lands on the finding" }, wazuh = true, clears = listOf(x.key),
                         body = arrayOf("action" to "approve_saved_plan", "group_id" to (x.ref.toIntOrNull() ?: x.ref)))
                 }
                 Btn.DismissSaved -> {
                     val cmd = x.raw.optJSONObject("saved_plan")?.str("command_id") ?: return
-                    hide()
-                    vm.act({ r -> okOr(r, "Dismissed") }, onFail = unhide, body = arrayOf("action" to "kuma_dismiss_late", "command_id" to cmd))
+                    vm.act({ r -> okOr(r, "Dismissed") }, clears = listOf(x.key), body = arrayOf("action" to "kuma_dismiss_late", "command_id" to cmd))
                 }
-                Btn.BWatch, Btn.BSnooze -> bulk(vm, hidden, x, if (b == Btn.BWatch) "watch" else "snooze", null)
+                Btn.BWatch, Btn.BSnooze -> bulk(vm, x, if (b == Btn.BWatch) "watch" else "snooze", null)
                 Btn.BKnown, Btn.BFp -> dlg = Dlg.Bulk(x, b)
                 Btn.Reanalyze, Btn.TryFix -> dlg = Dlg.Reanalyze(x)
                 else -> b.scoutDecision?.let { dec ->
-                    hide()
                     val msg = when (b) { Btn.ScoutRemove, Btn.ScoutRemoveNow -> "Removed from the CMDB"; Btn.ScoutIgnore -> "Device ignored"
                         Btn.ScoutWatch, Btn.ScoutKeep -> "Kept; not asked again for 30 days"
                         Btn.ScoutExpected -> "Marked expected"; Btn.ScoutQuiet -> "Not asked about this kind of change for 7 days"; else -> "Kept in the CMDB" }
-                    vm.act({ msg }, onFail = unhide, body = arrayOf("action" to "scout_decide", "id" to x.ref, "decision" to dec))
+                    vm.act({ msg }, clears = listOf(x.key), body = arrayOf("action" to "scout_decide", "id" to x.ref, "decision" to dec))
                 }
             }
         }
@@ -352,7 +342,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                 onWatch = { exec -> vm.go(Screen.RunS("dispatcher", exec)) })
         }
 
-        val auto = o.autoRepairs.filter { "auto:${it.id}" !in hidden.value }
+        val auto = o.autoRepairs
         if (auto.isNotEmpty()) {
             val unseen = auto.filter { !it.seen }
             item(key = "t4") {
@@ -366,9 +356,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
                     onRun = r.execId?.let { e -> { vm.go(Screen.RunS(r.agent, e)) } },
                     onSeen = { vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id)) },
                     onRule = { never ->
-                        hidden.value += "auto:${r.id}"
                         vm.act({ res -> okOr(res, if (never) "The judge will leave this command to you" else "Allowed - rules are in Settings › Repair approvals") },
-                            onFail = { hidden.value -= "auto:${r.id}" },
                             body = arrayOf("action" to "command_allow", "id" to r.id, "kind" to (if (never) "never" else null), "by" to vm.accountName))
                         vm.act({ "Marked seen" }, body = arrayOf("action" to "command_seen", "id" to r.id))
                     })
@@ -397,7 +385,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
     LaunchedEffect(vm.focus.value, o) {
         val f = vm.focus.value ?: return@LaunchedEffect
         val oo = o ?: return@LaunchedEffect
-        val idx = needsKeys(oo, hidden.value, vm.error.value != null).indexOf(f)
+        val idx = needsKeys(oo, hidden, vm.error.value != null).indexOf(f)
         if (idx >= 0) list.animateScrollToItem(idx)
         delay(4000); vm.focus.value = null
     }
@@ -408,11 +396,10 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
             dlg = null
             if (t != null) {
                 val key = "appr:${d.a.id}"
-                hidden.value += key
                 vm.act({ r ->
                     check(!d.a.nativeRepair || r.str("status") == "canceled") { "The hub did not confirm the repair was rejected" }
                     "Denied - the agent has been told"
-                }, onFail = { hidden.value -= key },
+                }, clears = listOf(key),
                     body = arrayOf("action" to "kuma_deny", "command_id" to d.a.id, "note" to t))
             }
         }
@@ -435,11 +422,11 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
         is Dlg.WazuhFinding -> WazuhFindingDialog(vm, d.id) { dlg = null }
         is Dlg.WKnown -> PromptDialog("Mark as a known issue?", "It stays visible but stops asking for attention.", "Optional note", "Known issue") { t ->
             dlg = null
-            if (t != null) { hidden.value += d.x.key; vm.act({ "Marked as known issue" }, wazuh = true, onFail = { hidden.value -= d.x.key }, body = arrayOf("action" to "mark_known", "group_id" to (d.x.ref.toIntOrNull() ?: d.x.ref), "note" to t)) }
+            if (t != null) { vm.act({ "Marked as known issue" }, wazuh = true, clears = listOf(d.x.key), body = arrayOf("action" to "mark_known", "group_id" to (d.x.ref.toIntOrNull() ?: d.x.ref), "note" to t)) }
         }
         is Dlg.WFp -> PromptDialog("Not an issue?", "Creates a rule on this host: matching alerts are no longer analysed.", "Why is it harmless?", "Not an issue", needText = true) { t ->
             dlg = null
-            if (t != null) { hidden.value += d.x.key; vm.act({ "Rule created" }, wazuh = true, onFail = { hidden.value -= d.x.key }, body = arrayOf("action" to "mark_fp", "group_id" to (d.x.ref.toIntOrNull() ?: d.x.ref), "scope" to "agent", "reason" to t)) }
+            if (t != null) { vm.act({ "Rule created" }, wazuh = true, clears = listOf(d.x.key), body = arrayOf("action" to "mark_fp", "group_id" to (d.x.ref.toIntOrNull() ?: d.x.ref), "scope" to "agent", "reason" to t)) }
         }
         is Dlg.Reanalyze -> PromptDialog("Re-investigate?", "The Wazuh agent analyses this finding again now: fresh web search and read-only checks on the host. It asks for approval if it can prepare a repair.", "Optional context for the agent", "Analyse again") { t ->
             dlg = null
@@ -450,10 +437,10 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
             val n = d.x.ids.size
             when (d.b) {
                 Btn.BKnown -> PromptDialog("Mark $n findings as known issues?", "They stay visible but stop asking for attention.", "Optional note", "Known issue") { t ->
-                    dlg = null; if (t != null) bulk(vm, hidden, d.x, "known", t)
+                    dlg = null; if (t != null) bulk(vm, d.x, "known", t)
                 }
                 else -> PromptDialog("Not an issue: $n findings?", "Creates a rule on each host: matching alerts are no longer analysed.", "Why is it harmless?", "Not an issue", needText = true) { t ->
-                    dlg = null; if (t != null) bulk(vm, hidden, d.x, "fp", t)
+                    dlg = null; if (t != null) bulk(vm, d.x, "fp", t)
                 }
             }
         }
@@ -462,8 +449,7 @@ fun NeedsScreen(vm: AppVm, modifier: Modifier) {
 }
 
 /** One decision for every finding in a Wazuh bundle (wazuh_bulk in the hub's sql/wazuh_agent.sql). */
-private fun bulk(vm: AppVm, hidden: androidx.compose.runtime.MutableState<Set<String>>, x: Attention, op: String, note: String?) {
-    hidden.value += x.key
+private fun bulk(vm: AppVm, x: Attention, op: String, note: String?) {
     val undoOp = mapOf("watch" to "unsnooze", "snooze" to "unsnooze", "known" to "reopen")[op]
     val body = mutableListOf<Pair<String, Any?>>("action" to "bulk", "op" to op, "group_ids" to org.json.JSONArray(x.ids))
     if (op == "snooze") body += "days" to 1
@@ -472,7 +458,7 @@ private fun bulk(vm: AppVm, hidden: androidx.compose.runtime.MutableState<Set<St
         val n = r.optInt("changed")
         when (op) { "watch" -> "Watching $n for a patch - checked weekly"; "snooze" -> "Snoozed $n for 1 day"; "known" -> "Marked $n as known"; else -> "Rules created for $n" } +
             (r.optInt("skipped").takeIf { it > 0 }?.let { " · $it skipped" } ?: "")
-    }, wazuh = true, onFail = { hidden.value -= x.key },
+    }, wazuh = true, clears = listOf(x.key),
         undo = undoOp?.let { u -> { r -> arrayOf("action" to "bulk", "op" to u, "group_ids" to r.optJSONArray("ids")) } },
         body = body.toTypedArray())
 }
