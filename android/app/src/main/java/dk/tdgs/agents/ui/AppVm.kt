@@ -80,6 +80,12 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     private val _snacks = MutableSharedFlow<Snack>(extraBufferCapacity = 4)
     val snacks = _snacks.asSharedFlow()
 
+    /** Items the user acted on, hidden until the hub's data is newer than the action (Overview.hiddenKeys). */
+    val cleared = mutableStateOf(mapOf<String, Long>())
+    fun clear(keys: Collection<String>) { cleared.value += keys.associateWith { Overview.CLEARING } }
+    fun confirmClear(keys: Collection<String>) { cleared.value += keys.associateWith { System.currentTimeMillis() } }
+    fun restore(keys: Collection<String>) { cleared.value -= keys.toSet() }
+
     val stack = mutableStateListOf<Screen>(Screen.Home)
     val tab = mutableStateOf(Tab.Needs)
     /** Bumped after every action (and Undo) so screens with their own data (Incidents) reload. */
@@ -126,16 +132,20 @@ class AppVm(app: Application) : AndroidViewModel(app) {
 
     fun snack(text: String, error: Boolean = false) { _snacks.tryEmit(Snack(text, error = error)) }
 
-    /** Run an action, report the outcome (with Undo when given), refresh. Never fails silently. */
+    /** Run an action, report the outcome (with Undo when given), refresh. Never fails silently.
+     *  [clears]: keys of the items this settles; they disappear at once and return only on failure or Undo. */
     fun act(
         okMsg: (JSONObject) -> String, undo: ((JSONObject) -> Array<Pair<String, Any?>>)? = null,
-        wazuh: Boolean = false, onFail: () -> Unit = {}, body: Array<Pair<String, Any?>>,
+        wazuh: Boolean = false, clears: List<String> = emptyList(), onFail: () -> Unit = {}, body: Array<Pair<String, Any?>>,
     ) = viewModelScope.launch {
+        clear(clears)
         try {
             val r = if (wazuh) api.wazuh(*body) else api.act(*body)
-            _snacks.tryEmit(Snack(okMsg(r), undo?.let { u -> suspend { if (wazuh) api.wazuh(*u(r)) else api.act(*u(r)); acted.intValue++; refresh(true).join() } }))
+            val msg = okMsg(r)
+            confirmClear(clears)
+            _snacks.tryEmit(Snack(msg, undo?.let { u -> suspend { if (wazuh) api.wazuh(*u(r)) else api.act(*u(r)); restore(clears); acted.intValue++; refresh(true).join() } }))
         } catch (e: Exception) {
-            onFail()
+            restore(clears); onFail()
             _snacks.tryEmit(Snack("Failed: ${e.message}", error = true))
         }
         acted.intValue++

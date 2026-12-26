@@ -375,6 +375,31 @@ class LogicTest {
         assertEquals(Math.PI / 2, ringAngle(3, 6), 1e-9)
         assertEquals(-Math.PI / 2, ringAngle(0, 0), 1e-9)
     }
+
+    @Test fun clearedItemStaysHiddenUntilTheDataIsNewer() {
+        val o = ov(pending = """[{"id":"7","command":"x"}]""", attention = """[{"slug":"kuma","kind":"k","ref":"1"}]""")
+        val cleared = mapOf("appr:7" to 100_000L)
+        // a poll already in flight, a stale snapshot, and a read that may have started before the click
+        for (at in listOf(90_000L, 100_000L, 104_000L)) assertEquals(setOf("appr:7"), o.copy(readAt = at).hiddenKeys(cleared))
+        assertEquals(1, o.needsYou(setOf("appr:7")))
+        // still listed in newer data: it really needs an answer again
+        assertEquals(emptySet<String>(), o.copy(readAt = 120_000).hiddenKeys(cleared))
+        assertEquals(setOf("appr:7"), o.copy(readAt = 120_000).hiddenKeys(mapOf("appr:7" to Overview.CLEARING)))
+    }
+
+    @Test fun approvedSavedPlanStaysHiddenWhileItRuns() {
+        val plan = Approval.parse(JSONObject("""{"id":"7","command":"x"}"""))
+        val o = ov().copy(readAt = 120_000)
+        val cleared = mapOf("appr:7" to 100_000L)
+        assertEquals(setOf("appr:7"), o.copy(late = listOf(plan.copy(lateStatus = "running"))).hiddenKeys(cleared))
+        assertEquals(emptySet<String>(), o.copy(late = listOf(plan.copy(lateStatus = "failed"))).hiddenKeys(cleared))
+    }
+
+    @Test fun hiddenBundleTakesItsMembersAlong() {
+        val o = ov(attention = """[{"slug":"wazuh","kind":"wazuh_bundle","ref":"b"},{"slug":"wazuh","kind":"w","ref":"1","bundle":"b"},
+            {"slug":"wazuh","kind":"w","ref":"2"}]""")
+        assertEquals(listOf("2"), o.visibleInbox(setOf("att:wazuh:wazuh_bundle:b")).map { it.ref })
+    }
 }
 
 /** Parsers for the Security, Uptime, Devices, Metrics and Map screens (shapes from the hub's web pages). */

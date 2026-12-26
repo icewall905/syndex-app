@@ -77,8 +77,11 @@ class Api(private val prefs: Prefs) {
     suspend fun llm(): JSONObject = call("/api/llm")
     suspend fun llmOp(vararg kv: Pair<String, Any?>): JSONObject = call("/api/llm", obj(*kv))
 
-    suspend fun overview(fresh: Boolean = false) =
-        Overview.parse(call("/api/lab/view?view=overview" + if (fresh) "&fresh=1" else ""))
+    suspend fun overview(fresh: Boolean = false): Overview {
+        val asked = System.currentTimeMillis()
+        val j = call("/api/lab/view?view=overview" + if (fresh) "&fresh=1" else "")
+        return Overview.parse(j).copy(readAt = asked - j.optLong("snapshot_age_seconds") * 1000)
+    }
 
     suspend fun agent(slug: String, fresh: Boolean = false) =
         AgentView.parse(call("/api/lab/view?view=agent&slug=${enc(slug)}" + if (fresh) "&fresh=1" else ""))
