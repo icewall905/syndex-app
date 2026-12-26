@@ -173,6 +173,12 @@ The hub image needs `openssh-client` (`hub/Dockerfile`).
 - **Disable agent SSH** turns off this connection. Saving either this mode or deployment configuration removes
   the key saved through Settings. Settings changes apply without restarting the hub.
 
+**Commands that print keys.** Some commands only read, but show encryption keys to root: `ip xfrm state`, `wg show <if> dump`,
+`nmcli -s`, `gpg --export-secret-keys`, or any read of a VPN or OPNsense configuration file. `prints_keys` (`KEY_OUTPUT` in
+`hub/ssh_guard.py`) refuses them in the hub, in the gate and in agent-written scripts, and `kuma_prints_keys` does the same in SQL.
+Neither a read-only rule nor the safety judge can allow one. Add a case to `tools/key_commands.json` when you change either
+pattern: both self-tests read it. Agents can still use `ip xfrm state count` and `wg show <if> allowed-ips`.
+
 **Safety judge.** When Settings > Repair approvals > Safety judge is on, a command the parser refused goes to
 `safety_judge` (the native `syndex-judge`): `lab_judge_eligible` (setting, hard rules, protected hosts, never-rules),
 one call to the hub's model gateway as role `judge` (same rules text and JSON verdict, temperature 0, 45 s) and

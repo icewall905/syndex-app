@@ -41,6 +41,7 @@ $PSQL -q -v ON_ERROR_STOP=1 -f tools/wiki_shadow_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/wiki_native_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_assistant_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/replay_trace_selftest.sql
+$PSQL -q -v ON_ERROR_STOP=1 -f tools/key_commands_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_matrix_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/native_collector_selftest.sql
 $PSQL -q -v ON_ERROR_STOP=1 -f tools/status_dedupe_selftest.sql

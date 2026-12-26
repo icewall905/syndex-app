@@ -9,7 +9,7 @@ decide(host, command, ctx, nmap_nets) returns the same dict the JS Guard node re
 """
 import re
 
-__all__ = ["decide", "readonly", "hard_denied", "dangerous", "nmap_prefixes", "LAB_DOMAINS"]
+__all__ = ["decide", "readonly", "hard_denied", "dangerous", "prints_keys", "nmap_prefixes", "LAB_DOMAINS"]
 
 
 def J(src, flags=0):
@@ -38,6 +38,14 @@ CMDPOS = r"(?:^|[;&|(`]\s*|\bsudo\s+(?:-\S+\s+)*|\bnohup\s+|\btimeout\s+\S+\s+)"
 POWER = J(CMDPOS + r"(?:\S*/)?(?:reboot|shutdown|poweroff|halt|init\s+[06])(?![\w.-])|\bsystemctl\s+(?:[^\s;&|]+\s+)*(?:reboot|poweroff|halt|kexec)\b", I)
 DISK = J(CMDPOS + r"(?:\S*/)?(?:mkfs(?:\.\w+)?|wipefs)(?![\w-])|" + CMDPOS + r"(?:\S*/)?(?:fdisk|sfdisk|parted)\s+(?!-l\b)\S|\brm\s+-[a-z]*r[a-z]*\s+\/(\s|$)", I)
 SECRET = J(r"(\/etc\/(g?shadow|sudoers)|id_rsa|id_ed25519|\.pem\b|\.key\b|private|\bapi[-_]?keys?\b)", I)
+# Commands that only read, but print encryption keys to root: IPsec state, WireGuard, NetworkManager, disk encryption, GnuPG.
+# Never run for an investigation, whatever a rule or the safety judge says (SQL: kuma_prints_keys).
+KEY_OUTPUT = J(r"\bip\s+(?:-\S+\s+(?:(?!x)[\w.-]+\s+)?)*x[frm]*\s+(?:s(?!\w*\s+c(?:o(?:u(?:nt?)?)?)?(?![\w-]))|m)\w*|\bsetkey\b[^;|&]*\s-\w*[DPcfx]"
+               r"|\bwg\s+(?:showconf\b|show\b[^;|&]*\s(?:dump|private-key|preshared-keys)\b)|\bwg-quick\s+strip\b"
+               r"|\/etc\/(?:wireguard|swanctl|ipsec\.secrets|ipsec\.d|NetworkManager\/system-connections)(?![\w-])|\/wg[\w-]*\.conf\b|\/conf\/config\.xml\b"
+               r"|\bnmcli\b[^;|&]*\s(?:--show-secrets|-\w*s\w*)(?=\s)|\bdmsetup\b[^;|&]*--showkeys|\bcryptsetup\b[^;|&]*--dump-(?:master|volume)-key"
+               r"|\bgpg2?\b[^;|&]*--export-secret", I)
+KEY_REASON = "this command prints encryption keys or reads a file that holds them - never allowed; use ip xfrm state count, or wg show <if> allowed-ips"
 PUBLIC_CERT = J(r"\/(etc\/ssl\/certs|usr\/share\/ca-certificates(\/[\w-]+)?)\/[\w-][\w.-]*\.(pem|crt)(?![\w\/.-])"
                 r"|\/usr\/(lib|share|local\/lib)\/[\w.+\/-]*\/(cacert|ca-bundle|ca-certificates)\.(pem|crt)(?![\w\/.-])")   # packaged public CA bundles (certifi)
 
@@ -95,6 +103,11 @@ def nmap_prefixes(networks):
 
 def hard_denied(command):
     return bool(POWER.search(command) or DISK.search(command))
+
+
+def prints_keys(command):
+    """also with quotes or backslashes inside a word"""
+    return bool(KEY_OUTPUT.search(command) or KEY_OUTPUT.search(re.sub(r"[\\\"']", "", command)))
 
 
 class _Check:
@@ -481,6 +494,7 @@ class _Check:
                 and not (w[0] == "docker" and "__SUB__" not in rest and t(r"^compose -f \/[\w./-]+\.ya?ml ps(?: --format '[\w .{}\\-]+')?$", rest)):
             return "docker: read subcommands only (events needs --until)"
         if w0 == "docker" and t(r"^logs\b", rest) and t(r"(-f|--follow)\b", rest): return "no follow mode"
+        if w0 == "ip" and t(r"^(-[a-z0-9]+\s+)*xfrm\s+state\s+count$", rest): return None
         if w0 == "ip" and not t(r"^(-[a-z0-9]+\s+)*(a|addr|address|r|route|link|neigh|rule)(\s+(show|list|ls))?(\s|$)", rest): return "ip: show only"
         if w0 == "ip" and t(r"\b(add|del|delete|flush|set|change|replace)\b", rest): return "ip: show only"
         if w0 == "find" and t(r"-(exec|execdir|ok|delete|fprint|fls)\b", rest): return "find: no -exec/-delete"
@@ -523,6 +537,8 @@ def readonly(command, allow=(), nmap_nets=(), domains=LAB_DOMAINS):
     command = clean_command(command)
     if SECRET.search(PUBLIC_CERT.sub("", command)):
         return "reading secrets is not allowed", ""
+    if prints_keys(command):
+        return KEY_REASON, ""
     c = _Check(clean_rules(list(allow)), list(nmap_nets), domains)
     return c.check(command, 0), c.piece
 
@@ -574,6 +590,8 @@ def decide(host, command, ctx, nmap_nets, domains=LAB_DOMAINS):
         return block("hard-denied command")
     if SECRET.search(PUBLIC_CERT.sub("", command)):
         return block("reading secrets is not allowed")
+    if prints_keys(command):
+        return block(KEY_REASON)
     c = _Check(clean_rules(ctx.get("allow") or []), list(nmap_nets), domains)
     why = c.check(command, 0)
     state["piece"] = c.piece
