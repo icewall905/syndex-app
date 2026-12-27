@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS lab_host_patch (
   boot_at          timestamptz,
   lists_at         timestamptz                    -- newest apt list: data is as fresh as this
 );
+-- Installed packages built by Proxmox {name: version}, for the vendor CVE sweep (sql/wazuh_agent.sql)
+ALTER TABLE lab_host_patch ADD COLUMN IF NOT EXISTS vendor_packages jsonb NOT NULL DEFAULT '{}';
 
 -- One row per Traefik-served hostname (Host(...) rules of the internal Traefik), probed with SNI at that Traefik.
 CREATE TABLE IF NOT EXISTS lab_tls_cert (
@@ -208,7 +210,7 @@ BEGIN
       rb := coalesce((r->>'reboot_required')::boolean, false); kp := coalesce((r->>'kernel_pending')::boolean, false);
       INSERT INTO lab_host_patch AS t (host, observed_at, checked_at, error, os, virt, pkg_manager, unattended, security_n, other_n,
           security, other, removals, security_since, other_since, reboot_required, reboot_since, reboot_pkgs,
-          kernel_running, kernel_installed, kernel_pending, boot_at, lists_at)
+          kernel_running, kernel_installed, kernel_pending, boot_at, lists_at, vendor_packages)
       VALUES (r->>'host', now(), now(), lab_left(r->>'error', 300), lab_left(r->>'os', 60), lab_left(r->>'virt', 20), lab_left(r->>'pkg_manager', 10),
           (r->>'unattended')::boolean, sec, oth,
           coalesce(r->'security', '[]'), coalesce((SELECT jsonb_agg(x) FROM (SELECT x FROM jsonb_array_elements(r->'other') x LIMIT 200) q), '[]'),
@@ -220,14 +222,15 @@ BEGIN
                WHEN rb OR kp THEN coalesce(old.reboot_since, now()) END,
           coalesce(r->'reboot_pkgs', '[]'), lab_left(r->>'kernel_running', 80), lab_left(r->>'kernel_installed', 80), kp,
           CASE WHEN (r->>'boot_at') ~ '^[0-9]{9,11}$' THEN to_timestamp((r->>'boot_at')::bigint) END,
-          CASE WHEN (r->>'lists_at') ~ '^[0-9]{9,11}$' THEN to_timestamp((r->>'lists_at')::bigint) END)
+          CASE WHEN (r->>'lists_at') ~ '^[0-9]{9,11}$' THEN to_timestamp((r->>'lists_at')::bigint) END,
+          CASE WHEN jsonb_typeof(r->'vendor_packages') = 'object' THEN r->'vendor_packages' ELSE '{}' END)
       ON CONFLICT (host) DO UPDATE SET observed_at = EXCLUDED.observed_at, checked_at = EXCLUDED.checked_at, error = EXCLUDED.error,
           os = EXCLUDED.os, virt = EXCLUDED.virt, pkg_manager = EXCLUDED.pkg_manager, unattended = EXCLUDED.unattended,
           security_n = EXCLUDED.security_n, other_n = EXCLUDED.other_n, security = EXCLUDED.security, other = EXCLUDED.other,
           removals = EXCLUDED.removals, security_since = EXCLUDED.security_since, other_since = EXCLUDED.other_since,
           reboot_required = EXCLUDED.reboot_required, reboot_since = EXCLUDED.reboot_since, reboot_pkgs = EXCLUDED.reboot_pkgs,
           kernel_running = EXCLUDED.kernel_running, kernel_installed = EXCLUDED.kernel_installed, kernel_pending = EXCLUDED.kernel_pending,
-          boot_at = EXCLUDED.boot_at, lists_at = EXCLUDED.lists_at;
+          boot_at = EXCLUDED.boot_at, lists_at = EXCLUDED.lists_at, vendor_packages = EXCLUDED.vendor_packages;
       n := n + 1;
     END LOOP;
     RETURN jsonb_build_object('ok', true, 'stored', n);
@@ -363,7 +366,7 @@ BEGIN
   IF v = 'patch_status' THEN
     RETURN jsonb_build_object(
       'observed_at', (SELECT max(observed_at) FROM lab_host_patch),
-      'hosts', coalesce((SELECT jsonb_agg(to_jsonb(p) - 'other' || jsonb_build_object(
+      'hosts', coalesce((SELECT jsonb_agg(to_jsonb(p) - 'other' - 'vendor_packages' || jsonb_build_object(
           'name', (SELECT details->>'name' FROM lab_cmdb_entity WHERE entity = 'server:' || p.host),
           'protected', (SELECT why FROM lab_patch_protected() x WHERE x.host = p.host LIMIT 1),
           'guest', lab_patch_guest(p.host),

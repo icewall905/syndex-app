@@ -419,3 +419,111 @@ def collect(cve, fetch, fetch_text):
     intel["fix_commits"] = list(dict.fromkeys(u for u in intel["fix_commits"] if isinstance(u, str)))[:12]
     intel["refs"] = intel["refs"][:24]
     return intel
+
+
+# ---------------------------------------------------------------- vendor CVE sweep (Proxmox packages)
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"  # leakscan: ok
+VENDOR_WINDOW_DAYS = 119   # NVD refuses a publication range over 120 days
+DEB_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{1,127}")
+DEB_VERSION = re.compile(r"[0-9][A-Za-z0-9.+:~-]{0,79}")
+
+
+def deb_compare(a, b):
+    """dpkg --compare-versions as -1, 0 or 1."""
+    def split(version):
+        epoch, sep, rest = version.partition(":")
+        if not sep:
+            epoch, rest = "0", version
+        upstream, sep, revision = rest.rpartition("-")
+        return int(epoch) if epoch.isdigit() else 0, upstream if sep else rest, revision if sep else ""
+
+    def order(text):   # "~" sorts before the end of the string, letters before everything else
+        return [(-1 if c == "~" else ord(c) if c.isalpha() else ord(c) + 256) for c in text] + [0]
+
+    def key(part):     # alternating non-digit and digit runs, starting with a non-digit run
+        return [(order(text), int(digits or 0)) for text, digits in re.findall(r"([^0-9]*)([0-9]*)", part)]
+
+    x, y = split(a), split(b)
+    if x[0] != y[0]:
+        return 1 if x[0] > y[0] else -1
+    for left, right in ((key(x[1]), key(y[1])), (key(x[2]), key(y[2]))):
+        width = max(len(left), len(right))
+        left, right = (side + [([0], 0)] * (width - len(side)) for side in (left, right))
+        if left != right:
+            return 1 if left > right else -1
+    return 0
+
+
+def vendor_affected(version, ranges):
+    """(affected, fixed version or None) for an installed version and the affected ranges of a CVE record."""
+    for row in ranges:
+        start, below, last = (row.get(k) for k in ("from", "below", "last"))
+        if start and start != "0" and deb_compare(version, start) < 0:
+            continue
+        if below and deb_compare(version, below) < 0:
+            return True, below
+        if last and deb_compare(version, last) <= 0:
+            return True, None
+        if not below and not last and deb_compare(version, start) == 0:
+            return True, None
+    return False, None
+
+
+def parse_vendor_cves(body):
+    """[{cve, package, affected, severity, score, description}] of the CVEs in an NVD answer whose record names a
+    Proxmox package. The ranges come from the CNA's record, so NVD's own analysis (often weeks later) is not needed."""
+    out = []
+    for row in body.get("vulnerabilities") or []:
+        cve = row.get("cve") or {}
+        if not CVE_ID.match(str(cve.get("id") or "")) or cve.get("vulnStatus") == "Rejected":
+            continue
+        scores = [m["cvssData"] for key in ("cvssMetricV31", "cvssMetricV40", "cvssMetricV30")
+                  for m in (cve.get("metrics") or {}).get(key) or [] if isinstance(m.get("cvssData"), dict)]
+        packages = {}
+        for source in cve.get("affected") or []:
+            for item in source.get("affectedData") or []:
+                purl = re.match(r"pkg:deb/proxmox/([^@?]+)", str(item.get("packageURL") or ""))
+                name = purl.group(1) if purl else str(item.get("packageName") or item.get("product") or "")
+                if not DEB_NAME.fullmatch(name) or not (purl or "proxmox" in str(item.get("vendor") or "").lower()):
+                    continue
+                for v in item.get("versions") or []:
+                    bounds = {"from": v.get("version"), "below": v.get("lessThan"), "last": v.get("lessThanOrEqual")}
+                    bounds = {k: x for k, x in bounds.items() if x}
+                    if v.get("status") == "affected" and bounds.get("from") and all(
+                            isinstance(x, str) and DEB_VERSION.fullmatch(x) for x in bounds.values()):
+                        packages.setdefault(name, []).append(bounds)
+        for name, ranges in packages.items():
+            out.append({"cve": cve["id"], "package": name, "affected": ranges,
+                        "severity": str(scores[0].get("baseSeverity") or "").lower() if scores else "",
+                        "score": scores[0].get("baseScore") if scores else None,
+                        "description": (_english(cve.get("descriptions"), 1, 850) or [""])[0]})
+    return out
+
+
+def run_vendor_cve_sweep(action, fetch, *, force=False, now=None):
+    """Open and resolve findings for CVEs in Proxmox packages (sql/wazuh_agent.sql wazuh_vendor_sweep_*): every 6 h,
+    no LLM and no SSH. A failed CVE search stores nothing, so the next tick tries again."""
+    claim = action({"action": "native_wazuh_vendor_sweep_claim", "force": bool(force)})
+    if not claim.get("claimed"):
+        return claim
+    now = now or time.time()
+    stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+    status, body = fetch(f"{NVD_URL}?keywordSearch=proxmox&resultsPerPage=500"
+                         f"&pubStartDate={stamp(now - VENDOR_WINDOW_DAYS * 86400)}&pubEndDate={stamp(now)}")
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get("vulnerabilities"), list) \
+            or body.get("totalResults", 0) > len(body["vulnerabilities"]):
+        return {"ok": False, "error": f"CVE search failed ({_status_of(status)})"}
+    installed = {h["host"]: h["packages"] for h in claim.get("hosts") or []}
+    findings, fixed = [], []
+    for entry in parse_vendor_cves(body):
+        for host, packages in installed.items():
+            version = packages.get(entry["package"])
+            affected, below = vendor_affected(version, entry["affected"]) if version else (False, None)
+            if affected:
+                findings.append({**entry, "host": host, "installed": version, "fixed": below})
+    for row in claim.get("open") or []:
+        if row["host"] in installed:   # no fresh inventory: no verdict
+            version = installed[row["host"]].get(row["package"])
+            if not version or not vendor_affected(version, row.get("affected") or [])[0]:
+                fixed.append({"id": row["id"], "version": version})
+    return action({"action": "native_wazuh_vendor_sweep_store", "findings": findings, "fixed": fixed})

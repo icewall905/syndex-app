@@ -340,7 +340,7 @@ BEGIN
    WHERE (recheck_requested_at IS NOT NULL AND status NOT IN ('analyzing', 'remediating')
           AND (snoozed_until IS NULL OR snoozed_until <= now()))
       OR (NOT maintenance AND (
-            (snoozed_until <= now() AND status IN ('needs_action', 'error'))
+            (snoozed_until <= now() AND status IN ('needs_action', 'error') AND analysis->>'policy' IS DISTINCT FROM 'vendor_cve')
          OR (wazuh_runtime() = 'native' AND status = 'needs_action' AND snoozed_until IS NULL
              AND analysis->>'patch_available' = 'false' AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
              AND analyzed_at <= now() - interval '7 days')
@@ -351,6 +351,7 @@ BEGIN
              AND fingerprint ~ '\|CVE-[0-9]{4}-[0-9]+$'
              AND mitigation_applied_at IS NULL
              AND wazuh_sev_rank(severity) >= wazuh_sev_rank('high')
+             AND analysis->>'policy' IS DISTINCT FROM 'vendor_cve'   -- wazuh_vendor_sweep_store closes these
              AND coalesce(analysis->>'patch_available', '') IN ('', 'true')
              AND coalesce(analyzed_at, last_seen) <= now() - interval '72 hours')
          OR (status = 'error' AND analyzed_at < now() - interval '30 minutes' AND wazuh_retry_pending(id))
@@ -1977,6 +1978,113 @@ BEGIN
     RETURN '{"ok":true}'::jsonb;
   END IF;
   RETURN '{"ok":false,"error":"Unsupported kernel sweep action"}'::jsonb;
+END $$;
+
+-- ---------------------------------------------------------------- vendor CVE sweep
+-- Wazuh matches Debian packages against Debian's tracker, which marks Proxmox packages NOT-FOR-US, so their CVEs
+-- never raise an alert. hub/cve_intel.py run_vendor_cve_sweep compares the installed Proxmox packages (lab_host_patch.
+-- vendor_packages, daily) with the affected ranges of the published CVE records. No LLM: a finding is a version
+-- comparison, opened here as an ordinary Wazuh group and resolved here once the host has a fixed version.
+-- The raw event keeps location 'syndex-vendor-cve' and the affected ranges, so a finding outlives the CVE search window.
+CREATE OR REPLACE FUNCTION wazuh_vendor_open() RETURNS TABLE (id bigint, host text, package text, affected jsonb, seen_at timestamptz)
+LANGUAGE sql STABLE AS $$
+  SELECT g.id, g.agent, e.raw#>>'{data,vulnerability,package,name}', e.raw#>'{data,vulnerability,affected}',
+         (e.raw->>'timestamp')::timestamptz
+    FROM wazuh_alert_group g
+    JOIN LATERAL (SELECT x.raw FROM wazuh_alert_event x WHERE x.group_id = g.id AND x.raw->>'location' = 'syndex-vendor-cve'
+                   ORDER BY x.id DESC LIMIT 1) e ON true
+   WHERE g.rule_id IN ('23503', '23504', '23505', '23506') AND g.status IN ('needs_action', 'error', 'known') $$;
+
+CREATE OR REPLACE FUNCTION wazuh_vendor_sweep_claim(p_force boolean DEFAULT false) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE v_last timestamptz;
+BEGIN
+  IF wazuh_runtime() <> 'native' THEN RETURN '{"ok":true,"claimed":false,"runtime":"n8n"}'::jsonb; END IF;
+  -- an expired snooze returns to the Inbox as it was; there is nothing for an analyst to add
+  UPDATE wazuh_alert_group SET snoozed_until = NULL
+   WHERE snoozed_until <= now() AND status = 'needs_action' AND analysis->>'policy' = 'vendor_cve';
+  v_last := nullif(wazuh_setting('vendor_sweep_at'), '')::timestamptz;
+  IF NOT p_force AND v_last > now() - interval '6 hours' THEN
+    RETURN jsonb_build_object('ok', true, 'claimed', false, 'next_at', v_last + interval '6 hours');
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'claimed', true, 'last_at', v_last,
+    'hosts', (SELECT coalesce(jsonb_agg(jsonb_build_object('host', p.host, 'packages', p.vendor_packages) ORDER BY p.host), '[]')
+                FROM lab_host_patch p WHERE p.vendor_packages <> '{}' AND p.observed_at > now() - interval '3 days'
+                 AND NOT lab_personal_device(p.host, p.host)),
+    'open', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', o.id, 'host', o.host, 'package', o.package, 'affected', o.affected)), '[]')
+               FROM wazuh_vendor_open() o));
+END $$;
+
+CREATE OR REPLACE FUNCTION wazuh_vendor_sweep_store(a jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE f jsonb; g wazuh_alert_group; h lab_host_patch; v_open int := 0; v_closed int := 0; v_sev text; v_rule text;
+        v_level int; v_desc text; v_sum text; v_ver text; v_raw jsonb; v_analysis jsonb; v_recs jsonb; v_id bigint;
+BEGIN
+  IF jsonb_typeof(a->'findings') IS DISTINCT FROM 'array' OR jsonb_typeof(a->'fixed') IS DISTINCT FROM 'array' THEN
+    RETURN '{"ok":false,"error":"findings and fixed must be arrays"}'::jsonb;
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtext('wazuh-alert-agent'));
+  FOR f IN SELECT * FROM jsonb_array_elements(a->'findings') LOOP
+    SELECT * INTO h FROM lab_host_patch WHERE host = f->>'host';
+    v_ver := h.vendor_packages->>(f->>'package');
+    -- the hub compared this version: skip a row whose inventory moved on meanwhile
+    CONTINUE WHEN v_ver IS NULL OR v_ver IS DISTINCT FROM f->>'installed'
+      OR coalesce(f->>'cve', '') !~ '^CVE-[0-9]{4}-[0-9]{4,}$' OR jsonb_typeof(f->'affected') IS DISTINCT FROM 'array';
+    SELECT * INTO g FROM wazuh_alert_group WHERE agent = h.host AND rule_id LIKE '235%'
+       AND fingerprint LIKE '%|' || (f->>'cve') ORDER BY id DESC LIMIT 1;
+    -- open, snoozed or judged by the operator: leave it. Resolved: reopen only on inventory newer than the closing.
+    CONTINUE WHEN g.id IS NOT NULL AND (g.status <> 'resolved' OR h.observed_at <= coalesce(g.resolved_at, '-infinity'));
+    v_sev := CASE WHEN f->>'severity' IN ('critical', 'high', 'medium', 'low') THEN f->>'severity' ELSE 'medium' END;
+    v_rule := CASE v_sev WHEN 'critical' THEN '23506' WHEN 'high' THEN '23505' WHEN 'medium' THEN '23504' ELSE '23503' END;
+    v_level := CASE v_sev WHEN 'critical' THEN 13 WHEN 'high' THEN 10 WHEN 'medium' THEN 7 ELSE 5 END;
+    v_desc := (f->>'cve') || ' affects ' || (f->>'package');
+    v_sum := format('%s %s on %s is affected by %s%s. %s', f->>'package', v_ver, h.host, f->>'cve',
+      coalesce(' (CVSS ' || (f->>'score') || ')', ''),
+      CASE WHEN f->>'fixed' IS NOT NULL THEN 'Fixed in ' || (f->>'fixed') || '.' ELSE 'The CVE record names no fixed version.' END);
+    v_recs := CASE WHEN f->>'fixed' IS NOT NULL THEN jsonb_build_array(jsonb_build_object(
+        'action', format('Update %s to %s or later on %s. The finding closes itself after the next daily package sweep.', f->>'package', f->>'fixed', h.host),
+        'command', 'apt-get update && apt-get install --only-upgrade ' || (f->>'package'))) ELSE '[]'::jsonb END;
+    v_raw := jsonb_build_object('timestamp', h.observed_at, 'location', 'syndex-vendor-cve',
+      'rule', jsonb_build_object('id', v_rule, 'level', v_level, 'description', v_desc, 'groups', '["vulnerability-detector"]'::jsonb),
+      'agent', coalesce((SELECT e.raw->'agent' FROM wazuh_alert_event e WHERE e.agent = h.host AND e.raw#>>'{agent,id}' ~ '^[0-9]+$'
+                          ORDER BY e.id DESC LIMIT 1), jsonb_build_object('name', h.host, 'ip', h.host)),
+      'data', jsonb_build_object('vulnerability', jsonb_build_object('cve', f->>'cve', 'severity', initcap(v_sev),
+        'title', lab_left(f->>'description', 1000), 'affected', f->'affected', 'reference', 'https://nvd.nist.gov/vuln/detail/' || (f->>'cve'),
+        'package', jsonb_build_object('name', f->>'package', 'version', v_ver, 'condition', 'Package less than ' || (f->>'fixed')))));
+    v_analysis := jsonb_build_object('policy', 'vendor_cve', 'verdict', 'needs_action', 'severity', v_sev, 'summary', v_sum,
+      'root_cause', lab_left(f->>'description', 1000), 'package', f->>'package', 'version', v_ver, 'fixed_version', f->>'fixed',
+      'patch_available', f->>'fixed' IS NOT NULL, 'recommendations', v_recs);
+    INSERT INTO wazuh_alert_group AS t (fingerprint, agent, rule_id, rule_level, max_level, description, rule_groups, count)
+    VALUES (coalesce(g.fingerprint, h.host || '|' || v_rule || '||' || (f->>'cve')), h.host, v_rule, v_level, v_level, v_desc,
+            ARRAY['vulnerability-detector'], 1)
+    ON CONFLICT (fingerprint) DO UPDATE SET count = t.count + 1, last_seen = now(), description = EXCLUDED.description
+    RETURNING t.id INTO v_id;
+    UPDATE wazuh_alert_group SET status = 'needs_action', verdict = 'needs_action', severity = v_sev, confidence = 1, summary = v_sum,
+           root_cause = lab_left(f->>'description', 1000), recommendations = v_recs, analysis = v_analysis, analyzed_at = now(),
+           analyzed_level = v_level, resolved_at = NULL, notified_at = NULL, snoozed_until = NULL
+     WHERE id = v_id;
+    INSERT INTO wazuh_alert_event (alert_ts, group_id, agent, rule_id, level, description, srcip, disposition, raw)
+    VALUES (h.observed_at, v_id, h.host, v_rule, v_level, v_desc, '', 'vendor_cve', v_raw);
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (v_id, 'analysis', 'agent', 'Decided without an LLM run (vendor_cve): ' || v_sum, '{"policy":"vendor_cve"}');
+    v_open := v_open + 1;
+  END LOOP;
+
+  -- fixed: [{id, version|null}] the hub found outside the affected ranges, or no longer installed
+  FOR f IN SELECT * FROM jsonb_array_elements(a->'fixed') LOOP
+    SELECT o.id, p.vendor_packages->>o.package INTO v_id, v_ver FROM wazuh_vendor_open() o
+      JOIN lab_host_patch p ON p.host = o.host AND p.observed_at > o.seen_at
+     WHERE o.id = (f->>'id')::bigint AND p.vendor_packages->>o.package IS NOT DISTINCT FROM f->>'version';
+    CONTINUE WHEN NOT FOUND;
+    v_sum := CASE WHEN v_ver IS NULL THEN 'The package is no longer installed.' ELSE 'Fixed: the host now has version ' || v_ver || '.' END;
+    UPDATE wazuh_alert_group SET status = 'resolved', resolved_at = now(), snoozed_until = NULL, recheck_requested_at = NULL,
+           summary = v_sum || ' ' || coalesce(summary, '') WHERE id = v_id;
+    INSERT INTO wazuh_group_activity (group_id, kind, actor, text, data)
+    VALUES (v_id, 'status', 'agent', v_sum || ' Closed by the vendor CVE sweep.', '{"to":"resolved","policy":"vendor_cve"}');
+    v_closed := v_closed + 1;
+  END LOOP;
+
+  INSERT INTO wazuh_agent_settings (key, value) VALUES ('vendor_sweep_at', now()::text)
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+  RETURN jsonb_build_object('ok', true, 'opened', v_open, 'resolved', v_closed);
 END $$;
 
 -- The CVE intel cache read/write for native runs (hub/wazuh_native.py cve_intel_load):

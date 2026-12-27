@@ -945,6 +945,23 @@ silently when they worked; read-only checks are never announced and ntfy does no
 Groups that still reach the analyst get `wazuh_cve_context`: earlier verdicts for the same CVE and the same package
 version, and the CVE research bundle cached per CVE for 7 days (`wazuh_cve_research`).
 
+## CVEs in Proxmox packages
+
+Wazuh matches Debian packages against Debian's tracker, which does not cover packages built by Proxmox. The daily
+package sweep therefore stores every installed Proxmox package (`lab_host_patch.vendor_packages`), and the hub compares
+them every 6 h with the affected ranges of CVE records published in the last 119 days (NVD search "proxmox",
+`run_vendor_cve_sweep` in `hub/cve_intel.py`). No LLM and no SSH:
+
+- an affected version opens an ordinary Wazuh finding (`analysis.policy` = `vendor_cve`, event location
+  `syndex-vendor-cve`); the hourly digest announces it;
+- a fixed or removed package resolves it, on an inventory newer than the finding;
+- the sweep never patches. Updates come from the host's own schedule or the patch agent.
+
+Only records that name the package and a version range match; a CVE for "Proxmox VE" as a whole does not. A fix
+backported to an older release with a lower version number still shows as affected. `vendor_sweep_at` in
+`wazuh_agent_settings` is the last successful sweep; delete it to run within 30 minutes.
+Tests: `tools/vendor_cve_test.py`, `tools/vendor_cve_selftest.sql`.
+
 ## Inbox bundles
 
 Wazuh findings that share a CVE package (any host) or a non-CVE rule show as one bundle card

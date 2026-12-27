@@ -1645,6 +1645,10 @@ BEGIN
     RETURN wazuh_native_restart_recover();
   ELSIF act = 'native_wazuh_mitigation_claim' THEN
     RETURN wazuh_mitigation_research_claim();
+  ELSIF act = 'native_wazuh_vendor_sweep_claim' THEN
+    RETURN wazuh_vendor_sweep_claim(coalesce(a->>'force' = 'true', false));
+  ELSIF act = 'native_wazuh_vendor_sweep_store' THEN
+    RETURN wazuh_vendor_sweep_store(a);
   ELSIF act = 'native_wazuh_kernel_sweep_claim' THEN
     RETURN wazuh_kernel_sweep_claim(coalesce((a->>'force')::boolean, false));
   ELSIF act IN ('native_wazuh_check', 'native_wazuh_step', 'native_wazuh_heartbeat', 'native_wazuh_propose',
