@@ -111,6 +111,8 @@ if command -v apt-get >/dev/null 2>&1; then
   echo "PM	apt"
   echo "LISTS	$(stat -c %Y /var/lib/apt/lists/*Release 2>/dev/null | awk -v now="$(date +%s)" '$1 <= now' | sort -n | tail -1)"
   echo "UU	$(dpkg-query -W -f='${Status}' unattended-upgrades 2>/dev/null | grep -q 'ok installed' && echo yes || echo no)"
+  dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\t${Maintainer}\n' 2>/dev/null |
+    awk -F'\t' '$1 == "installed" && tolower($4) ~ /@proxmox[.]com>/ {print "V\t" $2 "\t" $3}' | head -400
   out=$(timeout 120 apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>&1); rc=$?
   echo "APT	$rc"
   printf '%s\n' "$out" | sed -n 's/^Inst /I	/p; s/^Remv /R	/p' | head -400
@@ -194,7 +196,7 @@ def patch_state(jump, host, **access):
     if output is None:
         evidence["error"] = "ssh failed"
         return evidence
-    facts, security, other, removals, errors = {}, [], [], [], []
+    facts, security, other, removals, errors, vendor = {}, [], [], [], [], {}
     for line in output.splitlines():
         key, _, value = line.partition("\t")
         if key == "I":
@@ -206,6 +208,9 @@ def patch_state(jump, host, **access):
             if KERNEL_PKG.match(name):
                 item["kernel"] = True
             (security if re.search(r"-security|Security", origins) else other).append(item)
+        elif key == "V":   # packages built by Proxmox: Debian's tracker, and so Wazuh, does not cover them
+            name, _, version = value.partition("\t")
+            vendor[name[:120]] = version[:80]
         elif key == "R":
             removals.append(value.split(" ")[0][:120])
         elif key == "X":
@@ -224,6 +229,7 @@ def patch_state(jump, host, **access):
         "reboot_pkgs": facts.get("RPKGS", "").split()[:40], "boot_at": num(facts.get("BOOT")),
         "lists_at": num(facts.get("LISTS")), "unattended": facts.get("UU") == "yes",
         "security": security, "other": other, "removals": removals[:40],
+        "vendor_packages": vendor,
         "error": ("apt-get -s exit " + facts["APT"] + ": " + "; ".join(errors))[:300] if pm == "apt" and facts.get("APT", "0") != "0" else None,
     })
     return evidence

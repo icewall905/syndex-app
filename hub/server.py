@@ -4009,6 +4009,16 @@ def wazuh_kernel_sweep_tick():
     time.sleep(1800)
 
 
+def wazuh_vendor_sweep_tick():
+    """CVEs in Proxmox packages, which Wazuh cannot match (wazuh_vendor_sweep_claim throttles it to every 6 h)."""
+    from cve_intel import run_vendor_cve_sweep
+
+    result = run_vendor_cve_sweep(lab_act, wazuh_fetch)
+    if result.get("ok") is not True or result.get("opened") or result.get("resolved"):
+        print("Vendor CVE sweep:", json.dumps(result), flush=True)
+    time.sleep(1800)
+
+
 def assist_native_reply(job, messages, text):
     from native_agents import assistant_approval_chat, assistant_readonly
 
@@ -6247,4 +6257,6 @@ if __name__ == "__main__":
                              daemon=True, name="native-wazuh-mitigation").start()
             threading.Thread(target=run_agent_loop, args=("wazuh-kernel-sweep", wazuh_kernel_sweep_tick, 1),
                              daemon=True, name="native-wazuh-kernel-sweep").start()
+            threading.Thread(target=run_agent_loop, args=("wazuh-vendor-sweep", wazuh_vendor_sweep_tick, 1),
+                             daemon=True, name="native-wazuh-vendor-sweep").start()
     httpd.serve_forever()
